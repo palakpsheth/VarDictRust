@@ -6315,6 +6315,7 @@ fn resolve_effective_config(
                     effective.zero_based_defined = true;
                 }
             }
+            effective.validate_sv_mode()?;
         }
     }
 

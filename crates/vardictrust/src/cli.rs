@@ -777,6 +777,18 @@ pub fn check_unsupported(args: &[String]) -> Result<(), vardictrust_core::types:
                 "Unknown single-dash option '{head}'; did you mean '-{head}'?"
             )));
         }
+        if arg == "--sv" {
+            if let Some(next) = args.get(i + 1).filter(|n| {
+                n.eq_ignore_ascii_case("local")
+                    || n.eq_ignore_ascii_case("graph")
+                    || n.eq_ignore_ascii_case("full")
+                    || n.eq_ignore_ascii_case("off")
+            }) {
+                return Err(vardictrust_core::types::VardictError::Parse(format!(
+                    "--sv requires '=' when specifying a mode; did you mean '--sv={next}'?"
+                )));
+            }
+        }
         if head == "--vcf" {
             saw_long_vcf = true;
         }
@@ -1604,7 +1616,7 @@ pub struct Cli {
     )]
     pub no_sv: bool,
 
-    /// Opt-in unified structural variant calling engine (local: local split/clip/indel stage; graph: local + assembly/graph reconstruction; full: complete local + graph + long-range/BND pipeline; off: disable SV calling, equivalent to -U/--nosv). Active modes (local|graph|full) require --compat=off (or a --preset that enables --compat=off) and stamp ##VarDictRustSv=mode=<MODE> in the VCF header [default when omitted: legacy; bare flag: full]
+    /// Opt-in unified structural variant calling engine (local: local split/clip/indel stage; graph: local + assembly/graph reconstruction; full: complete local + graph + long-range/BND pipeline; off: disable SV calling, equivalent to -U/--nosv). Active modes (local|graph|full) require --compat=off (or a --preset that enables --compat=off) and stamp `##VarDictRustSv=mode=<MODE>` in the VCF header [default when omitted: legacy; bare flag: full]
     #[arg(
         long = "sv",
         value_name = "local|graph|full|off",
@@ -2039,19 +2051,13 @@ impl Cli {
         let sv_mode = {
             let mut first_sv = None;
             for raw_sv in &self.sv {
-                let parsed = vardictrust_core::config::parse_sv_mode(raw_sv)
-                    .map_err(vardictrust_core::types::VardictError::Parse)?;
+                let parsed = vardictrust_core::config::parse_sv_mode(raw_sv)?;
                 if first_sv.is_none() {
                     first_sv = Some(parsed);
                 }
             }
             first_sv.unwrap_or(base.sv_mode)
         };
-        if self.no_sv && sv_mode.is_new_engine() {
-            return Err(vardictrust_core::types::VardictError::Unsupported(format!(
-                "--sv={sv_mode} cannot be combined with -U / --nosv"
-            )));
-        }
 
         let mut cfg = vardictrust_core::config::Config {
             exception_counter: base.exception_counter,
@@ -2290,6 +2296,51 @@ mod tests {
         std::iter::once("vardictrust".to_string())
             .chain(flags.iter().map(|s| s.to_string()))
             .collect()
+    }
+
+    fn run_bash_comp(
+        work_dir: &std::path::Path,
+        script_path: &std::path::Path,
+        words: &[&str],
+        cword: usize,
+        comp_line: Option<&str>,
+    ) -> Vec<String> {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.current_dir(work_dir)
+            .args([
+                "--norc",
+                "--noprofile",
+                "-u",
+                "-c",
+                concat!(
+                    "source \"$1\"; shift; ",
+                    "COMP_CWORD=\"$1\"; shift; ",
+                    "if [[ \"$1\" == \"1\" ]]; then COMP_LINE=\"$2\"; COMP_POINT=\"${#COMP_LINE}\"; else unset COMP_LINE COMP_POINT; fi; ",
+                    "shift 2; ",
+                    "COMP_WORDS=(\"$@\"); ",
+                    "_vardictrust; ",
+                    "if [[ ${#COMPREPLY[@]} -gt 0 ]]; then printf '%s\\n' \"${COMPREPLY[@]}\"; fi"
+                ),
+                "_",
+            ])
+            .arg(script_path)
+            .arg(cword.to_string())
+            .arg(if comp_line.is_some() { "1" } else { "0" })
+            .arg(comp_line.unwrap_or(""))
+            .args(words);
+        let out = cmd.output().expect("invoke _vardictrust under bash");
+        assert!(
+            out.status.success(),
+            "bash completion failed for {words:?} (cword={cword}, line={comp_line:?}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut items: Vec<String> = String::from_utf8(out.stdout)
+            .expect("utf8 COMPREPLY")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        items.sort();
+        items
     }
 
     #[test]
@@ -5351,7 +5402,7 @@ mod tests {
             "8-col amplicon BED must auto-satisfy -sp without -a, got: {run_err_8}"
         );
 
-        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
+        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 98
         let mut cmd = Cli::command();
         assert_eq!(cmd.get_arguments().count(), 98);
         let short_help = cmd.render_help().to_string();
@@ -6699,46 +6750,8 @@ mod tests {
             String::from_utf8_lossy(&syntax_check.stderr)
         );
 
-        let run_bash_comp = |words: &[&str],
-                             cword: usize,
-                             comp_line: Option<&str>|
-         -> Vec<String> {
-            let mut cmd = std::process::Command::new("bash");
-            cmd.current_dir(bash_dir.path())
-                .args([
-                    "--norc",
-                    "--noprofile",
-                    "-u",
-                    "-c",
-                    concat!(
-                        "source \"$1\"; shift; ",
-                        "COMP_CWORD=\"$1\"; shift; ",
-                        "if [[ \"$1\" == \"1\" ]]; then COMP_LINE=\"$2\"; COMP_POINT=\"${#COMP_LINE}\"; else unset COMP_LINE COMP_POINT; fi; ",
-                        "shift 2; ",
-                        "COMP_WORDS=(\"$@\"); ",
-                        "_vardictrust; ",
-                        "if [[ ${#COMPREPLY[@]} -gt 0 ]]; then printf '%s\\n' \"${COMPREPLY[@]}\"; fi"
-                    ),
-                    "_",
-                ])
-                .arg(&script_path)
-                .arg(cword.to_string())
-                .arg(if comp_line.is_some() { "1" } else { "0" })
-                .arg(comp_line.unwrap_or(""))
-                .args(words);
-            let out = cmd.output().expect("invoke _vardictrust under bash");
-            assert!(
-                out.status.success(),
-                "bash completion failed for {words:?} (cword={cword}, line={comp_line:?}): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let mut items: Vec<String> = String::from_utf8(out.stdout)
-                .expect("utf8 COMPREPLY")
-                .lines()
-                .map(ToOwned::to_owned)
-                .collect();
-            items.sort();
-            items
+        let run_bash_comp = |words: &[&str], cword: usize, comp_line: Option<&str>| {
+            self::run_bash_comp(bash_dir.path(), &script_path, words, cword, comp_line)
         };
 
         // Bare flags + space preserve BED file and option flag completion
@@ -7450,46 +7463,8 @@ mod tests {
         std::fs::write(bash_dir.path().join("targets.bed"), "chr1\t0\t10\n")
             .expect("write targets.bed");
 
-        let run_bash_comp = |words: &[&str],
-                             cword: usize,
-                             comp_line: Option<&str>|
-         -> Vec<String> {
-            let mut cmd = std::process::Command::new("bash");
-            cmd.current_dir(bash_dir.path())
-                .args([
-                    "--norc",
-                    "--noprofile",
-                    "-u",
-                    "-c",
-                    concat!(
-                        "source \"$1\"; shift; ",
-                        "COMP_CWORD=\"$1\"; shift; ",
-                        "if [[ \"$1\" == \"1\" ]]; then COMP_LINE=\"$2\"; COMP_POINT=\"${#COMP_LINE}\"; else unset COMP_LINE COMP_POINT; fi; ",
-                        "shift 2; ",
-                        "COMP_WORDS=(\"$@\"); ",
-                        "_vardictrust; ",
-                        "if [[ ${#COMPREPLY[@]} -gt 0 ]]; then printf '%s\\n' \"${COMPREPLY[@]}\"; fi"
-                    ),
-                    "_",
-                ])
-                .arg(&script_path)
-                .arg(cword.to_string())
-                .arg(if comp_line.is_some() { "1" } else { "0" })
-                .arg(comp_line.unwrap_or(""))
-                .args(words);
-            let out = cmd.output().expect("invoke _vardictrust under bash");
-            assert!(
-                out.status.success(),
-                "bash completion failed for {words:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let mut items: Vec<String> = String::from_utf8(out.stdout)
-                .expect("utf8 COMPREPLY")
-                .lines()
-                .map(ToOwned::to_owned)
-                .collect();
-            items.sort();
-            items
+        let run_bash_comp = |words: &[&str], cword: usize, comp_line: Option<&str>| {
+            self::run_bash_comp(bash_dir.path(), &script_path, words, cword, comp_line)
         };
 
         assert_eq!(
@@ -7566,5 +7541,89 @@ mod tests {
             fish_txt.contains("-l sv -f -a 'local graph full off'"),
             "fish completions missing --sv spec"
         );
+    }
+
+    #[test]
+    fn sv_mode_rejects_space_separated_mode_token() {
+        use vardictrust_core::config::SvMode;
+        use vardictrust_core::types::VardictError;
+
+        let parse_res =
+            |raw_flags: &[&str]| -> Result<vardictrust_core::config::Config, VardictError> {
+                let norm = normalize_args(&args(raw_flags));
+                check_unsupported(&norm)?;
+                let cli =
+                    Cli::try_parse_from(&norm).map_err(|e| VardictError::Parse(e.to_string()))?;
+                cli.to_config()
+            };
+
+        for mode_tok in ["off", "OFF", "local", "Local", "graph", "GRAPH", "full"] {
+            let err = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv",
+                mode_tok,
+            ])
+            .expect_err(&format!("'--sv {mode_tok}' must fail"));
+            assert!(
+                matches!(err, VardictError::Parse(_)),
+                "mode_tok={mode_tok}: expected VardictError::Parse, got {err:?}"
+            );
+            let expected = format!(
+                "--sv requires '=' when specifying a mode; did you mean '--sv={mode_tok}'?"
+            );
+            assert!(
+                err.to_string().contains(&expected),
+                "mode_tok={mode_tok}: expected '{expected}', got '{err}'"
+            );
+        }
+
+        // Disambiguated file path (`./off`) and `--` separator keep working as BED positionals
+        // with bare `--sv` selecting SvMode::Full.
+        let dot_slash_off =
+            parse_res(&["-G", "r.fa", "-b", "a.bam", "--compat=off", "--sv", "./off"])
+                .expect("--sv ./off must succeed with ./off as BED");
+        assert_eq!(dot_slash_off.sv_mode, SvMode::Full);
+        assert_eq!(dot_slash_off.bed.as_deref(), Some("./off"));
+
+        let dash_dash_off = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--compat=off",
+            "--sv",
+            "--",
+            "off",
+        ])
+        .expect("--sv -- off must succeed with off as BED after --");
+        assert_eq!(dash_dash_off.sv_mode, SvMode::Full);
+        assert_eq!(dash_dash_off.bed.as_deref(), Some("off"));
+
+        // Explicit --sv=local followed by a BED named "off" must remain valid.
+        let eq_then_off = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--compat=off",
+            "--sv=local",
+            "off",
+        ])
+        .expect("--sv=local off must accept off as BED");
+        assert_eq!(eq_then_off.sv_mode, SvMode::Local);
+        assert_eq!(eq_then_off.bed.as_deref(), Some("off"));
+
+        // Mandatory-value option taking "--sv" as its value must not trigger the guard.
+        let sample_dash_sv = parse_res(&["-G", "r.fa", "-b", "a.bam", "-N", "--sv", "off"])
+            .expect("-N --sv off must treat --sv as sample name and off as BED");
+        assert_eq!(sample_dash_sv.sample, "--sv");
+        assert_eq!(sample_dash_sv.sv_mode, SvMode::Legacy);
+        assert_eq!(sample_dash_sv.bed.as_deref(), Some("off"));
     }
 }

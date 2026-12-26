@@ -25474,6 +25474,11 @@ mod issue204_switch42_consensus_tags {
     }
 }
 
+/// Real-data provenance:
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA21144.chrom11.INV5Disc.bam`
+///   against `VarDictJava/testdata/fastas/hs38DH.fa` (`11:57970876-57971275`, real discordant `<INV>`).
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/L861Q.bam`
+///   against `VarDictJava/testdata/fastas/hg19.fa` (`chr7:55259400-55259600`, EGFR L861Q locus).
 #[test]
 fn sv_mode_real_bam_header_off_equivalence_and_guards() {
     use vardictrust_core::config::{

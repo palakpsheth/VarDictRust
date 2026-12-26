@@ -1264,6 +1264,7 @@ pub fn parse_orientation_bias_spec(
 /// Default is [`Self::Legacy`], preserving 100% VarDictJava v1.8.3 / existing SV calling
 /// behavior with zero output or header changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SvMode {
     /// Default legacy SV calling engine (100% backward-compatible; emits no `##VarDictRustSv` header).
     #[default]
@@ -1279,12 +1280,6 @@ pub enum SvMode {
 }
 
 impl SvMode {
-    /// Parse a `--sv[=local|graph|full|off]` value (case-insensitive).
-    #[inline]
-    pub fn parse_sv_mode(s: &str) -> Result<Self, String> {
-        parse_sv_mode(s)
-    }
-
     /// Returns `true` when the new unified SV engine is enabled (`Local`, `Graph`, or `Full`).
     #[inline]
     pub const fn is_new_engine(self) -> bool {
@@ -1328,7 +1323,7 @@ impl std::fmt::Display for SvMode {
 }
 
 impl std::str::FromStr for SvMode {
-    type Err = String;
+    type Err = crate::types::VardictError;
 
     #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -1342,12 +1337,15 @@ impl std::str::FromStr for SvMode {
 ///
 /// # Errors
 ///
-/// Returns `Err(String)` on empty, control-character, or unrecognized inputs (including `"legacy"`).
-pub fn parse_sv_mode(s: &str) -> Result<SvMode, String> {
+/// Returns [`crate::types::VardictError::Parse`] on empty, control-character, or
+/// unrecognized inputs (including `"legacy"`).
+pub fn parse_sv_mode(s: &str) -> Result<SvMode, crate::types::VardictError> {
     let invalid_err = |input: &str| {
         let sanitized =
             crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
-        format!("Invalid --sv '{sanitized}': expected 'local', 'graph', 'full', or 'off'")
+        crate::types::VardictError::Parse(format!(
+            "Invalid --sv '{sanitized}': expected 'local', 'graph', 'full', or 'off'"
+        ))
     };
     if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(invalid_err(s));
@@ -2141,7 +2139,18 @@ impl Config {
     /// [`SvMode::Off`] with [`Self::no_sv`].
     ///
     /// Called automatically by [`Self::validate_vcf_thresholds`] (and therefore by both
-    /// `Cli::to_config` and `vardictrust_core::run`'s `resolve_effective_config`).
+    /// `Cli::to_config` and `vardictrust_core::run`'s `resolve_effective_config`), and
+    /// again after auto-detecting an 8-column amplicon BED in `resolve_effective_config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::types::VardictError::Unsupported`] when an active unified SV mode
+    /// (`local`, `graph`, or `full`) is combined with:
+    /// - `-U` / `--nosv` (`self.no_sv == true`),
+    /// - any compatibility profile other than [`COMPAT_OFF`],
+    /// - `-p` / `--pileup`, `--pileup-sort`, or `-i` / `--splice`, or
+    /// - (`graph` / `full` only) amplicon mode (`-a`, `--preset amplicon`, or an auto-detected
+    ///   8-column amplicon BED) or `--emit-intermediate`.
     pub fn validate_sv_mode(&mut self) -> Result<(), crate::types::VardictError> {
         if self.sv_mode == SvMode::Off {
             self.no_sv = true;
@@ -2170,7 +2179,7 @@ impl Config {
         }
         if self.sv_mode.is_graph_enabled() && (self.amplicon.is_some() || self.emit_intermediate) {
             return Err(crate::types::VardictError::Unsupported(format!(
-                "--sv={} is not supported in amplicon mode (-a/--preset amplicon) or with --emit-intermediate (use --sv=local)",
+                "--sv={} is not supported in amplicon mode (-a, --preset amplicon, or an 8-column amplicon BED) or with --emit-intermediate (use --sv=local)",
                 self.sv_mode
             )));
         }
@@ -4479,14 +4488,26 @@ mod tests {
             ("OFF", SvMode::Off),
         ] {
             assert_eq!(parse_sv_mode(raw).unwrap(), expected, "raw={raw:?}");
-            assert_eq!(SvMode::parse_sv_mode(raw).unwrap(), expected);
             assert_eq!(raw.parse::<SvMode>().unwrap(), expected);
         }
 
         for bad in [
             "", "legacy", "LEGACY", " local", "full ", "on", "all", "local\n", "off\x00",
         ] {
-            assert!(parse_sv_mode(bad).is_err(), "expected Err on {bad:?}");
+            assert!(
+                matches!(
+                    parse_sv_mode(bad),
+                    Err(crate::types::VardictError::Parse(_))
+                ),
+                "expected VardictError::Parse on {bad:?}"
+            );
+            assert!(
+                matches!(
+                    bad.parse::<SvMode>(),
+                    Err(crate::types::VardictError::Parse(_))
+                ),
+                "expected FromStr VardictError::Parse on {bad:?}"
+            );
         }
 
         assert!(!SvMode::Legacy.is_new_engine());

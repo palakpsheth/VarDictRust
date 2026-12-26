@@ -74,6 +74,11 @@ fn vardictrust_bin() -> Command {
     cmd
 }
 
+/// Real-data provenance:
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/L861Q.bam`
+///   against `VarDictJava/testdata/fastas/hg19.fa` (`chr7:55259400-55259600`, EGFR L861Q locus).
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA21144.chrom11.INV5Disc.bam`
+///   against `VarDictJava/testdata/fastas/hs38DH.fa` (`11:57970876-57971275`, real discordant `<INV>`).
 #[test]
 fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
     ensure_fastas_converted();
@@ -228,6 +233,10 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
             &["--compat=off", "--sv=graph", "--emit-intermediate"][..],
             "--emit-intermediate",
         ),
+        (
+            &["--compat=off", "--sv", "off"][..],
+            "--sv requires '=' when specifying a mode; did you mean '--sv=off'?",
+        ),
     ] {
         let out = vardictrust_bin()
             .arg("-G")
@@ -248,4 +257,71 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
             "expected '{expected_stderr}' in stderr for {extra_args:?}, got: {stderr}"
         );
     }
+}
+
+/// Real-data provenance:
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/L861Q.bam`
+///   with 8-column amplicon BED
+///   `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/beds/correct_8columns_amplicon.bed`
+///   against `VarDictJava/testdata/fastas/hg19.fa` (`chr7:55259400-55259600`).
+#[test]
+fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let ref_hg19 = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+    let l861q_bam = bam_dir.join("L861Q.bam");
+    let amp_bed = bam_dir.join("beds/correct_8columns_amplicon.bed");
+
+    // Auto-detected 8-column amplicon BED (no -a, no --preset, no -R) must reject
+    // --sv=graph, --sv=full, and bare --sv with guidance mentioning 8-column amplicon BED.
+    for sv_flag in ["--sv=graph", "--sv=full", "--sv"] {
+        let out = vardictrust_bin()
+            .arg("-G")
+            .arg(&ref_hg19)
+            .arg("-b")
+            .arg(&l861q_bam)
+            .args(["--compat=off", sv_flag, "--threads=1"])
+            .arg(&amp_bed)
+            .output()
+            .unwrap_or_else(|e| panic!("spawn {sv_flag} on 8-col amplicon BED: {e}"));
+        assert!(
+            !out.status.success(),
+            "auto-detected 8-column amplicon BED must reject {sv_flag}; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("8-column amplicon BED") && stderr.contains("use --sv=local"),
+            "expected 8-column amplicon BED guidance for {sv_flag}, got: {stderr}"
+        );
+    }
+
+    // --sv=local remains supported with auto-detected 8-column amplicon BED under --compat=off.
+    let out_local = vardictrust_bin()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&l861q_bam)
+        .args(["-f", "0.005", "--compat=off", "--sv=local", "--threads=1"])
+        .arg(&amp_bed)
+        .output()
+        .expect("run --sv=local on 8-col amplicon BED");
+    assert!(
+        out_local.status.success(),
+        "--sv=local on 8-column amplicon BED failed: {}",
+        String::from_utf8_lossy(&out_local.stderr)
+    );
+    let local_vcf = String::from_utf8(out_local.stdout).expect("utf8 local vcf");
+    assert!(
+        local_vcf.contains("##VarDictRustSv=mode=local\n"),
+        "expected ##VarDictRustSv=mode=local in VCF header:\n{local_vcf}"
+    );
+    assert!(
+        local_vcf
+            .lines()
+            .any(|l| !l.starts_with('#') && !l.is_empty()),
+        "expected variant calls on L861Q.bam + correct_8columns_amplicon.bed under --sv=local"
+    );
 }
