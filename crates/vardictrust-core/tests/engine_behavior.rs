@@ -25473,3 +25473,175 @@ mod issue204_switch42_consensus_tags {
         );
     }
 }
+
+#[test]
+fn sv_mode_real_bam_header_off_equivalence_and_guards() {
+    use vardictrust_core::config::{
+        OrientationBiasConfig, SvMode, COMPAT_OFF, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
+    };
+
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let ref_hs38dh = droot
+        .join("VarDictJava/testdata/fastas/hs38DH.fa")
+        .to_string_lossy()
+        .into_owned();
+    let inv5_bam = bam_dir
+        .join("NA21144.chrom11.INV5Disc.bam")
+        .to_string_lossy()
+        .into_owned();
+
+    let base_inv5 = Config {
+        reference: ref_hs38dh,
+        bam: inv5_bam,
+        sample: "NA21144".to_string(),
+        sample_explicit: true,
+        region: Some("11:57970876-57971275".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        compat: COMPAT_OFF,
+        threads: 1,
+        ..Config::default()
+    };
+
+    // 1. Legacy under COMPAT_OFF calls the real discordant <INV> and emits zero ##VarDictRustSv.
+    let vcf_legacy = run_core_vcf(&base_inv5).expect("legacy INV5Disc run");
+    assert!(
+        !vcf_legacy.contains("##VarDictRustSv"),
+        "Legacy mode must omit ##VarDictRustSv header"
+    );
+    assert!(
+        extract_variants(&vcf_legacy)
+            .iter()
+            .any(|r| r.contains("\t<INV>\t")),
+        "NA21144.chrom11.INV5Disc.bam under COMPAT_OFF must call <INV>"
+    );
+
+    // 2. SvMode::Off matches no_sv=true byte-for-byte, suppresses <INV>, and omits ##VarDictRustSv.
+    let vcf_sv_off = run_core_vcf(&Config {
+        sv_mode: SvMode::Off,
+        ..base_inv5.clone()
+    })
+    .expect("SvMode::Off INV5Disc run");
+    let vcf_no_sv = run_core_vcf(&Config {
+        no_sv: true,
+        ..base_inv5.clone()
+    })
+    .expect("no_sv INV5Disc run");
+    assert_eq!(
+        vcf_sv_off, vcf_no_sv,
+        "SvMode::Off must match no_sv=true byte-for-byte on NA21144.chrom11.INV5Disc.bam"
+    );
+    assert!(!vcf_sv_off.contains("##VarDictRustSv"));
+    assert!(
+        extract_variants(&vcf_sv_off)
+            .iter()
+            .all(|r| !r.contains("\t<INV>\t")),
+        "SvMode::Off must suppress <INV> calling"
+    );
+
+    // 3. Local, Graph, Full emit ##VarDictRustSv=mode=<label> immediately after
+    //    ##VarDictRustOrientationPrior=... and before ##reference= on real BAM L861Q.bam.
+    let ref_hg19 = droot
+        .join("VarDictJava/testdata/fastas/hg19.fa")
+        .to_string_lossy()
+        .into_owned();
+    let l861q_bam = bam_dir.join("L861Q.bam").to_string_lossy().into_owned();
+    for (mode, label) in [
+        (SvMode::Local, "local"),
+        (SvMode::Graph, "graph"),
+        (SvMode::Full, "full"),
+    ] {
+        let cfg = Config {
+            reference: ref_hg19.clone(),
+            bam: l861q_bam.clone(),
+            sample: "L861Q".to_string(),
+            sample_explicit: true,
+            region: Some("chr7:55259400-55259600".to_string()),
+            freq: 0.005,
+            af_threshold: 0.005,
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::learned()),
+            sv_mode: mode,
+            threads: 1,
+            ..Config::default()
+        };
+        let vcf = run_core_vcf(&cfg).unwrap_or_else(|e| panic!("L861Q --sv={label} failed: {e}"));
+        let header_lines: Vec<&str> = vcf.lines().filter(|l| l.starts_with("##")).collect();
+        let ob_idx = header_lines
+            .iter()
+            .position(|l| l.starts_with("##VarDictRustOrientationPrior="))
+            .expect("expected ##VarDictRustOrientationPrior header");
+        let sv_idx = header_lines
+            .iter()
+            .position(|l| *l == format!("##VarDictRustSv=mode={label}"))
+            .unwrap_or_else(|| panic!("missing ##VarDictRustSv=mode={label} in header:\n{vcf}"));
+        let ref_idx = header_lines
+            .iter()
+            .position(|l| l.starts_with("##reference="))
+            .expect("expected ##reference= header");
+        assert_eq!(
+            sv_idx,
+            ob_idx + 1,
+            "VarDictRustSv must follow OrientationPrior"
+        );
+        assert_eq!(
+            ref_idx,
+            sv_idx + 1,
+            "VarDictRustSv must precede ##reference="
+        );
+        assert!(
+            !extract_variants(&vcf).is_empty(),
+            "L861Q.bam under --sv={label} must still emit variants"
+        );
+    }
+
+    // 4. Programmatic Config guards run inside vardictrust_core::run (resolve_effective_config).
+    for bad_cfg in [
+        Config {
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            sv_mode: SvMode::Full,
+            ..base_inv5.clone()
+        },
+        Config {
+            compat: COMPAT_V1_3,
+            sv_mode: SvMode::Local,
+            ..base_inv5.clone()
+        },
+        Config {
+            no_sv: true,
+            sv_mode: SvMode::Local,
+            ..base_inv5.clone()
+        },
+        Config {
+            pileup: true,
+            sv_mode: SvMode::Local,
+            ..base_inv5.clone()
+        },
+        Config {
+            splice: true,
+            sv_mode: SvMode::Local,
+            ..base_inv5.clone()
+        },
+        Config {
+            amplicon: Some("10:0.95".to_string()),
+            sv_mode: SvMode::Graph,
+            ..base_inv5.clone()
+        },
+        Config {
+            emit_intermediate: true,
+            sv_mode: SvMode::Full,
+            ..base_inv5.clone()
+        },
+    ] {
+        let mut sink = Vec::new();
+        let err = vardictrust_core::run_with_writer(&bad_cfg, &mut sink)
+            .expect_err("invalid sv_mode Config must fail in resolve_effective_config");
+        assert!(
+            matches!(err, VardictError::Unsupported(_)),
+            "expected VardictError::Unsupported, got {err:?}"
+        );
+    }
+}

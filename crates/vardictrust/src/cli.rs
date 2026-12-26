@@ -1,6 +1,6 @@
 //! CLI argument parser - drop-in compatible with VarDictJava v1.8.3 and
 //! `var2vcf_*.pl` flags, version-pinned `--compat=vardictjava|v1.1|v1.2|v1.3|off` profiles,
-//! `--preset` clinical workflow presets (`96` CLI options), and native
+//! `--preset` clinical workflow presets (`97` CLI options), and native
 //! BGZF/Tabix/CSI streaming options.
 //!
 //! ports Main.java / CmdParser.java / var2vcf_valid.pl / var2vcf_paired.pl
@@ -42,6 +42,7 @@ const GNU_ONLY_LONG_FLAGS_SINGLE_DASH: &[&str] = &[
     "-noise-model",
     "-methylation",
     "-hotspot",
+    "-sv",
     "-vcf-pval",
     "-min-splitreads",
     "-no-pstd-filter",
@@ -1603,6 +1604,17 @@ pub struct Cli {
     )]
     pub no_sv: bool,
 
+    /// Opt-in unified structural variant calling engine (local: local split/clip/indel stage; graph: local + assembly/graph reconstruction; full: complete local + graph + long-range/BND pipeline; off: disable SV calling, equivalent to -U/--nosv). Active modes (local|graph|full) require --compat=off (or a --preset that enables --compat=off) and stamp ##VarDictRustSv=mode=<MODE> in the VCF header [default when omitted: legacy; bare flag: full]
+    #[arg(
+        long = "sv",
+        value_name = "local|graph|full|off",
+        num_args = 0..=1,
+        default_missing_value = "full",
+        require_equals = true,
+        help_heading = "Structural Variants & Complex Indels"
+    )]
+    pub sv: Vec<String>,
+
     /// SV minimum length. [default: 1000]
     #[arg(
         short = 'L',
@@ -2024,6 +2036,23 @@ impl Cli {
             }
         }
 
+        let sv_mode = {
+            let mut first_sv = None;
+            for raw_sv in &self.sv {
+                let parsed = vardictrust_core::config::parse_sv_mode(raw_sv)
+                    .map_err(vardictrust_core::types::VardictError::Parse)?;
+                if first_sv.is_none() {
+                    first_sv = Some(parsed);
+                }
+            }
+            first_sv.unwrap_or(base.sv_mode)
+        };
+        if self.no_sv && sv_mode.is_new_engine() {
+            return Err(vardictrust_core::types::VardictError::Unsupported(format!(
+                "--sv={sv_mode} cannot be combined with -U / --nosv"
+            )));
+        }
+
         let mut cfg = vardictrust_core::config::Config {
             exception_counter: base.exception_counter,
             reference: self.reference.first().cloned().unwrap_or(base.reference),
@@ -2077,7 +2106,8 @@ impl Cli {
             max_mismatches_explicit: !self.max_mismatches.is_empty(),
             minmatch: self.minmatch.first().copied().unwrap_or(base.minmatch),
             lofreq: self.min_normal_af.first().copied().unwrap_or(base.lofreq),
-            no_sv: self.no_sv || base.no_sv,
+            no_sv: self.no_sv || base.no_sv || sv_mode == vardictrust_core::config::SvMode::Off,
+            sv_mode,
             sv_min_len: self.sv_min_len.first().copied().unwrap_or(base.sv_min_len),
             emit_intermediate: self.emit_intermediate || base.emit_intermediate,
             fisher: self.fisher || base.fisher,
@@ -2455,7 +2485,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 97);
+        assert_eq!(cmd.get_arguments().count(), 98);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -2532,8 +2562,9 @@ mod tests {
             rendered_long_help.contains("--orientation-bias")
                 && rendered_long_help.contains("--noise-model")
                 && rendered_long_help.contains("--methylation")
-                && rendered_long_help.contains("--hotspot"),
-            "expected --orientation-bias, --noise-model, --methylation, and --hotspot in long help:\n{rendered_long_help}"
+                && rendered_long_help.contains("--hotspot")
+                && rendered_long_help.contains("--sv"),
+            "expected --orientation-bias, --noise-model, --methylation, --hotspot, and --sv in long help:\n{rendered_long_help}"
         );
         for heading in [
             "Core Inputs & Outputs",
@@ -2586,6 +2617,7 @@ mod tests {
                 "--vcf-all-alleles",
                 "--all-alleles",
                 "--hotspot",
+                "--sv",
                 "vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off",
                 "--completions",
                 "-H",
@@ -2679,6 +2711,8 @@ mod tests {
             r"\-a [AMPLICON], \-\-amplicon [AMPLICON]",
             r"\-\-DP [MODE], \-DP [MODE], \-\-default\-printer [MODE], \-default\-printer [MODE], \-\-defaultPrinter [MODE], \-defaultPrinter [MODE]",
             "VarDictRustOrientationPrior",
+            "VarDictRustSv",
+            r"\-\-sv",
             "FORMAT/PS",
             "INFO/HAP",
             "INFO/HPS",
@@ -5099,7 +5133,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 97);
+        assert_eq!(Cli::command().get_arguments().count(), 98);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5319,7 +5353,7 @@ mod tests {
 
         // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 97);
+        assert_eq!(cmd.get_arguments().count(), 98);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {
@@ -6983,5 +7017,554 @@ mod tests {
             fish_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off")
         );
         assert!(fish_txt.contains("0.10:0.80:0.01 learn annotate off"));
+    }
+
+    #[test]
+    fn sv_mode_cli_and_completions_contract() {
+        use vardictrust_core::config::SvMode;
+        use vardictrust_core::types::VardictError;
+
+        let parse_res =
+            |raw_flags: &[&str]| -> Result<vardictrust_core::config::Config, VardictError> {
+                let norm = normalize_args(&args(raw_flags));
+                check_unsupported(&norm)?;
+                let cli =
+                    Cli::try_parse_from(&norm).map_err(|e| VardictError::Parse(e.to_string()))?;
+                cli.to_config()
+            };
+
+        // 1. Default omitted -> SvMode::Legacy, no_sv=false
+        let def = parse_res(&["-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10"]).unwrap();
+        assert_eq!(def.sv_mode, SvMode::Legacy);
+        assert!(!def.no_sv);
+
+        // 2. Single-dash -sv / -sv=full rejected by check_unsupported; -N -sv stays sample name
+        for bad_single in ["-sv", "-sv=full", "-sv=off"] {
+            let norm = normalize_args(&args(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                bad_single,
+                "-R",
+                "chr1:1-10",
+            ]));
+            let err = check_unsupported(&norm)
+                .expect_err(&format!("{bad_single} must fail check_unsupported"));
+            assert!(matches!(err, VardictError::Parse(_)), "got {err:?}");
+            assert!(
+                err.to_string().contains("did you mean '--sv'?"),
+                "expected '--sv' suggestion in '{err}'"
+            );
+        }
+        let sample_sv = parse_res(&["-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10", "-N", "-sv"])
+            .expect("-N -sv must keep '-sv' as sample name");
+        assert_eq!(sample_sv.sample, "-sv");
+        assert_eq!(sample_sv.sv_mode, SvMode::Legacy);
+
+        // 3. Bare --sv defaults to Full and does not swallow positional BED (nor -th/-z)
+        let bare_bed = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--compat=off",
+            "--sv",
+            "targets.bed",
+        ])
+        .unwrap();
+        assert_eq!(bare_bed.sv_mode, SvMode::Full);
+        assert!(!bare_bed.no_sv);
+        assert_eq!(bare_bed.bed.as_deref(), Some("targets.bed"));
+
+        let th_sv_bed = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--compat=off",
+            "-th",
+            "--sv",
+            "-z",
+            "targets.bed",
+        ])
+        .unwrap();
+        assert_eq!(th_sv_bed.sv_mode, SvMode::Full);
+        assert!(th_sv_bed.zero_based);
+        assert_eq!(th_sv_bed.bed.as_deref(), Some("targets.bed"));
+
+        // 4. Case-insensitive values + first-wins + all-validated
+        for (raw, expected) in [
+            ("--sv=local", SvMode::Local),
+            ("--sv=LOCAL", SvMode::Local),
+            ("--sv=graph", SvMode::Graph),
+            ("--sv=Graph", SvMode::Graph),
+            ("--sv=full", SvMode::Full),
+            ("--sv=FULL", SvMode::Full),
+            ("--sv=off", SvMode::Off),
+            ("--sv=OFF", SvMode::Off),
+        ] {
+            let cfg = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                raw,
+            ])
+            .unwrap_or_else(|e| panic!("{raw} failed: {e}"));
+            assert_eq!(cfg.sv_mode, expected, "raw={raw}");
+            assert_eq!(cfg.no_sv, expected == SvMode::Off, "raw={raw}");
+        }
+
+        let first_wins = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--compat=off",
+            "--sv=local",
+            "--sv=graph",
+        ])
+        .unwrap();
+        assert_eq!(first_wins.sv_mode, SvMode::Local);
+
+        for bad in ["--sv=legacy", "--sv=bogus", "--sv="] {
+            let err = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                bad,
+            ])
+            .expect_err(&format!("{bad} must fail"));
+            assert!(matches!(err, VardictError::Parse(_)), "got {err:?}");
+        }
+        assert!(parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--compat=off",
+            "--sv=local",
+            "--sv=bogus",
+        ])
+        .is_err());
+
+        // 5. --sv=off works under default parity mode and with explicit --nosv / -U
+        for off_flags in [
+            &["-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10", "--sv=off"][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--sv=off",
+                "--nosv",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--sv=off",
+                "-U",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "-nosv",
+                "--sv=off",
+            ][..],
+        ] {
+            let cfg = parse_res(off_flags).unwrap_or_else(|e| panic!("{off_flags:?} failed: {e}"));
+            assert_eq!(cfg.sv_mode, SvMode::Off);
+            assert!(cfg.no_sv);
+        }
+
+        // 6. Active --sv modes + --nosv / -U must error with VardictError::Unsupported
+        for conflict in [
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=local",
+                "--nosv",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=local",
+                "-U",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=graph",
+                "-U",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=full",
+                "--nosv",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv",
+                "-U",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--sv=local",
+                "--nosv",
+            ][..],
+        ] {
+            let err = parse_res(conflict).expect_err(&format!("{conflict:?} must fail"));
+            assert!(matches!(err, VardictError::Unsupported(_)), "got {err:?}");
+            assert!(err.to_string().contains("--nosv"), "unexpected msg: {err}");
+        }
+
+        // 7. Compat, preset, pileup/splice, amplicon, and emit-intermediate guards
+        for no_off in [
+            &["-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10", "--sv=local"][..],
+            &["-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10", "--sv=graph"][..],
+            &["-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10", "--sv"][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=v1.3",
+                "--sv=full",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--preset",
+                "wgs",
+                "--compat=v1.2",
+                "--sv=local",
+            ][..],
+        ] {
+            let err = parse_res(no_off).expect_err(&format!("{no_off:?} must fail"));
+            assert!(matches!(err, VardictError::Unsupported(_)), "got {err:?}");
+            assert!(
+                err.to_string().contains(
+                    "--sv=local|graph|full requires --compat=off (or a --preset that enables --compat=off)"
+                ),
+                "unexpected msg: {err}"
+            );
+        }
+
+        let preset_wgs_sv = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "wgs",
+            "--sv",
+            "targets.bed",
+        ])
+        .unwrap();
+        assert_eq!(preset_wgs_sv.sv_mode, SvMode::Full);
+
+        let preset_amp_local = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "amplicon",
+            "--sv=local",
+            "panel.bed",
+        ])
+        .unwrap();
+        assert_eq!(preset_amp_local.sv_mode, SvMode::Local);
+
+        for unsupported_combo in [
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "--preset",
+                "amplicon",
+                "--sv=graph",
+                "panel.bed",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "--preset",
+                "amplicon",
+                "--sv",
+                "panel.bed",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=graph",
+                "--emit-intermediate",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=full",
+                "--emit-intermediate",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=local",
+                "-p",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=local",
+                "-p",
+                "--pileup-sort",
+                "--emit-intermediate",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--compat=off",
+                "--sv=local",
+                "-i",
+            ][..],
+        ] {
+            let err = parse_res(unsupported_combo)
+                .expect_err(&format!("{unsupported_combo:?} must fail"));
+            assert!(
+                matches!(err, VardictError::Unsupported(_)),
+                "combo={unsupported_combo:?} got {err:?}"
+            );
+        }
+
+        let local_inter = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--compat=off",
+            "--sv=local",
+            "--emit-intermediate",
+        ])
+        .unwrap();
+        assert_eq!(local_inter.sv_mode, SvMode::Local);
+        assert!(local_inter.emit_intermediate);
+
+        // 8. Bash, Zsh, Fish completions for --sv (require_equals parity with --orientation-bias)
+        let mut bash_buf = Vec::new();
+        completions_man::write_completions(CompletionShell::Bash, &mut bash_buf).unwrap();
+        let bash_txt = String::from_utf8(bash_buf).unwrap();
+        assert!(bash_txt.contains("--sv)") && bash_txt.contains("\"local graph full off\""));
+
+        let bash_dir = tempfile::TempDir::new().expect("create bash completion tempdir");
+        let script_path = bash_dir.path().join("vardictrust.bash");
+        std::fs::write(&script_path, &bash_txt).expect("write vardictrust.bash");
+        std::fs::write(bash_dir.path().join("targets.bed"), "chr1\t0\t10\n")
+            .expect("write targets.bed");
+
+        let run_bash_comp = |words: &[&str],
+                             cword: usize,
+                             comp_line: Option<&str>|
+         -> Vec<String> {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.current_dir(bash_dir.path())
+                .args([
+                    "--norc",
+                    "--noprofile",
+                    "-u",
+                    "-c",
+                    concat!(
+                        "source \"$1\"; shift; ",
+                        "COMP_CWORD=\"$1\"; shift; ",
+                        "if [[ \"$1\" == \"1\" ]]; then COMP_LINE=\"$2\"; COMP_POINT=\"${#COMP_LINE}\"; else unset COMP_LINE COMP_POINT; fi; ",
+                        "shift 2; ",
+                        "COMP_WORDS=(\"$@\"); ",
+                        "_vardictrust; ",
+                        "if [[ ${#COMPREPLY[@]} -gt 0 ]]; then printf '%s\\n' \"${COMPREPLY[@]}\"; fi"
+                    ),
+                    "_",
+                ])
+                .arg(&script_path)
+                .arg(cword.to_string())
+                .arg(if comp_line.is_some() { "1" } else { "0" })
+                .arg(comp_line.unwrap_or(""))
+                .args(words);
+            let out = cmd.output().expect("invoke _vardictrust under bash");
+            assert!(
+                out.status.success(),
+                "bash completion failed for {words:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut items: Vec<String> = String::from_utf8(out.stdout)
+                .expect("utf8 COMPREPLY")
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            items.sort();
+            items
+        };
+
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--sv", "tar"],
+                2,
+                Some("vardictrust --sv tar")
+            ),
+            vec!["targets.bed"],
+            "bare --sv + space must preserve BED/file completion"
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--sv", "--com"],
+                2,
+                Some("vardictrust --sv --com")
+            ),
+            vec!["--compat", "--completions"],
+            "bare --sv + space must preserve flag completion"
+        );
+        assert_eq!(
+            run_bash_comp(&["vardictrust", "--sv", "="], 2, Some("vardictrust --sv=")),
+            vec!["full", "graph", "local", "off"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--sv", "=", "l"],
+                3,
+                Some("vardictrust --sv=l")
+            ),
+            vec!["local"]
+        );
+        assert_eq!(
+            run_bash_comp(&["vardictrust", "--sv="], 1, Some("vardictrust --sv=")),
+            vec!["--sv=full", "--sv=graph", "--sv=local", "--sv=off"]
+        );
+        assert_eq!(
+            run_bash_comp(&["vardictrust", "--sv=g"], 1, Some("vardictrust --sv=g")),
+            vec!["--sv=graph"]
+        );
+        assert!(
+            run_bash_comp(&["vardictrust", "--sv", "="], 2, Some("vardictrust --sv =")).is_empty(),
+            "space before '=' must not suggest --sv values"
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--sv", "=", ""],
+                3,
+                Some("vardictrust --sv= ")
+            ),
+            vec!["targets.bed", "vardictrust.bash"],
+            "space after '=' must fall back to file completion"
+        );
+        assert!(run_bash_comp(
+            &["vardictrust", "--sv", "=", "bogus"],
+            3,
+            Some("vardictrust --sv=bogus")
+        )
+        .is_empty());
+
+        let mut zsh_buf = Vec::new();
+        completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
+        let zsh_txt = String::from_utf8(zsh_buf).unwrap();
+        assert!(
+            zsh_txt.contains("--sv=-[")
+                && zsh_txt.contains("::local|graph|full|off:(local graph full off)"),
+            "zsh completions missing --sv require_equals spec"
+        );
+
+        let mut fish_buf = Vec::new();
+        completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
+        let fish_txt = String::from_utf8(fish_buf).unwrap();
+        assert!(
+            fish_txt.contains("-l sv -f -a 'local graph full off'"),
+            "fish completions missing --sv spec"
+        );
     }
 }

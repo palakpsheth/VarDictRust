@@ -1259,6 +1259,112 @@ pub fn parse_orientation_bias_spec(
     })
 }
 
+/// Structural variant calling engine selector (`--sv[=local|graph|full|off]`).
+///
+/// Default is [`Self::Legacy`], preserving 100% VarDictJava v1.8.3 / existing SV calling
+/// behavior with zero output or header changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SvMode {
+    /// Default legacy SV calling engine (100% backward-compatible; emits no `##VarDictRustSv` header).
+    #[default]
+    Legacy,
+    /// Explicitly disable SV calling (`--sv=off`; equivalent to `-U` / `--nosv`; emits no `##VarDictRustSv` header).
+    Off,
+    /// New unified SV engine — local split/clip/indel stage only (`--sv=local`; requires `--compat=off`).
+    Local,
+    /// New unified SV engine — local + assembly/graph stage (`--sv=graph`; requires `--compat=off`).
+    Graph,
+    /// New unified SV engine — full local + assembly/graph + long-range/BND pipeline (`--sv=full` or bare `--sv`; requires `--compat=off`).
+    Full,
+}
+
+impl SvMode {
+    /// Parse a `--sv[=local|graph|full|off]` value (case-insensitive).
+    #[inline]
+    pub fn parse_sv_mode(s: &str) -> Result<Self, String> {
+        parse_sv_mode(s)
+    }
+
+    /// Returns `true` when the new unified SV engine is enabled (`Local`, `Graph`, or `Full`).
+    #[inline]
+    pub const fn is_new_engine(self) -> bool {
+        matches!(self, Self::Local | Self::Graph | Self::Full)
+    }
+
+    /// Returns `true` when assembly/graph SV reconstruction is enabled (`Graph` or `Full`).
+    #[inline]
+    pub const fn is_graph_enabled(self) -> bool {
+        matches!(self, Self::Graph | Self::Full)
+    }
+
+    /// Value for the VCF `##VarDictRustSv=mode=<label>` metadata line (`None` for `Legacy`/`Off`).
+    #[inline]
+    pub const fn header_label(self) -> Option<&'static str> {
+        match self {
+            Self::Legacy | Self::Off => None,
+            Self::Local => Some("local"),
+            Self::Graph => Some("graph"),
+            Self::Full => Some("full"),
+        }
+    }
+
+    /// Canonical lowercase name of this mode.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Off => "off",
+            Self::Local => "local",
+            Self::Graph => "graph",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl std::fmt::Display for SvMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SvMode {
+    type Err = String;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_sv_mode(s)
+    }
+}
+
+/// Parse a `--sv[=local|graph|full|off]` argument into [`SvMode`].
+///
+/// Accepts case-insensitive `"local"`, `"graph"`, `"full"`, or `"off"`.
+///
+/// # Errors
+///
+/// Returns `Err(String)` on empty, control-character, or unrecognized inputs (including `"legacy"`).
+pub fn parse_sv_mode(s: &str) -> Result<SvMode, String> {
+    let invalid_err = |input: &str| {
+        let sanitized =
+            crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
+        format!("Invalid --sv '{sanitized}': expected 'local', 'graph', 'full', or 'off'")
+    };
+    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(invalid_err(s));
+    }
+    if s.eq_ignore_ascii_case("local") {
+        Ok(SvMode::Local)
+    } else if s.eq_ignore_ascii_case("graph") {
+        Ok(SvMode::Graph)
+    } else if s.eq_ignore_ascii_case("full") {
+        Ok(SvMode::Full)
+    } else if s.eq_ignore_ascii_case("off") {
+        Ok(SvMode::Off)
+    } else {
+        Err(invalid_err(s))
+    }
+}
+
 /// Central engine and `var2vcf` post-filter configuration struct.
 ///
 /// Preserves all VarDictJava v1.8.3 (`Configuration.java`) and `var2vcf_*.pl` defaults;
@@ -1314,6 +1420,8 @@ pub struct Config {
     pub lofreq: f64,
     /// Disable SV calling.
     pub no_sv: bool,
+    /// Structural variant calling engine mode (`--sv[=local|graph|full|off]`; default: [`SvMode::Legacy`]).
+    pub sv_mode: SvMode,
     /// SV minimum length (default: 1000).
     pub sv_min_len: u32,
     /// Emit intermediate .var instead of VCF.
@@ -1508,6 +1616,7 @@ impl Default for Config {
             minmatch: 0,
             lofreq: 0.05,
             no_sv: false,
+            sv_mode: SvMode::Legacy,
             sv_min_len: 1000,
             emit_intermediate: false,
             fisher: false,
@@ -2023,6 +2132,48 @@ impl Config {
             }
         }
 
+        self.validate_sv_mode()?;
+
+        Ok(())
+    }
+
+    /// Validates [`Self::sv_mode`] compatibility and mode guards, and reconciles
+    /// [`SvMode::Off`] with [`Self::no_sv`].
+    ///
+    /// Called automatically by [`Self::validate_vcf_thresholds`] (and therefore by both
+    /// `Cli::to_config` and `vardictrust_core::run`'s `resolve_effective_config`).
+    pub fn validate_sv_mode(&mut self) -> Result<(), crate::types::VardictError> {
+        if self.sv_mode == SvMode::Off {
+            self.no_sv = true;
+            return Ok(());
+        }
+        if !self.sv_mode.is_new_engine() {
+            return Ok(());
+        }
+        if self.no_sv {
+            return Err(crate::types::VardictError::Unsupported(format!(
+                "--sv={} cannot be combined with -U / --nosv",
+                self.sv_mode
+            )));
+        }
+        if self.compat != COMPAT_OFF {
+            return Err(crate::types::VardictError::Unsupported(
+                "--sv=local|graph|full requires --compat=off (or a --preset that enables --compat=off)"
+                    .to_string(),
+            ));
+        }
+        if self.pileup || self.pileup_sort || self.splice {
+            return Err(crate::types::VardictError::Unsupported(format!(
+                "--sv={} is not supported with -p/--pileup, --pileup-sort, or -i/--splice",
+                self.sv_mode
+            )));
+        }
+        if self.sv_mode.is_graph_enabled() && (self.amplicon.is_some() || self.emit_intermediate) {
+            return Err(crate::types::VardictError::Unsupported(format!(
+                "--sv={} is not supported in amplicon mode (-a/--preset amplicon) or with --emit-intermediate (use --sv=local)",
+                self.sv_mode
+            )));
+        }
         Ok(())
     }
 }
@@ -4307,5 +4458,174 @@ mod tests {
         assert!(!c.exempt_consensus_n(false));
         c.compat = COMPAT_OFF;
         assert!(c.exempt_consensus_n(true));
+    }
+
+    #[test]
+    fn sv_mode_parse_and_validation_contract() {
+        assert_eq!(SvMode::default(), SvMode::Legacy);
+        assert_eq!(Config::default().sv_mode, SvMode::Legacy);
+        assert_eq!(COMPAT_SWITCH_COUNT, 57);
+        assert_eq!(CompatProfile::all_switches().len(), 57);
+
+        for (raw, expected) in [
+            ("local", SvMode::Local),
+            ("LOCAL", SvMode::Local),
+            ("Local", SvMode::Local),
+            ("graph", SvMode::Graph),
+            ("GRAPH", SvMode::Graph),
+            ("full", SvMode::Full),
+            ("FULL", SvMode::Full),
+            ("off", SvMode::Off),
+            ("OFF", SvMode::Off),
+        ] {
+            assert_eq!(parse_sv_mode(raw).unwrap(), expected, "raw={raw:?}");
+            assert_eq!(SvMode::parse_sv_mode(raw).unwrap(), expected);
+            assert_eq!(raw.parse::<SvMode>().unwrap(), expected);
+        }
+
+        for bad in [
+            "", "legacy", "LEGACY", " local", "full ", "on", "all", "local\n", "off\x00",
+        ] {
+            assert!(parse_sv_mode(bad).is_err(), "expected Err on {bad:?}");
+        }
+
+        assert!(!SvMode::Legacy.is_new_engine());
+        assert!(!SvMode::Off.is_new_engine());
+        assert!(SvMode::Local.is_new_engine());
+        assert!(SvMode::Graph.is_new_engine());
+        assert!(SvMode::Full.is_new_engine());
+
+        assert!(!SvMode::Legacy.is_graph_enabled());
+        assert!(!SvMode::Off.is_graph_enabled());
+        assert!(!SvMode::Local.is_graph_enabled());
+        assert!(SvMode::Graph.is_graph_enabled());
+        assert!(SvMode::Full.is_graph_enabled());
+
+        assert_eq!(SvMode::Legacy.header_label(), None);
+        assert_eq!(SvMode::Off.header_label(), None);
+        assert_eq!(SvMode::Local.header_label(), Some("local"));
+        assert_eq!(SvMode::Graph.header_label(), Some("graph"));
+        assert_eq!(SvMode::Full.header_label(), Some("full"));
+
+        // SvMode::Off sets no_sv = true and is idempotent across repeated validate calls,
+        // including under default COMPAT_VARDICTJAVA_1_8_3.
+        let mut off_cfg = Config {
+            sv_mode: SvMode::Off,
+            ..Config::default()
+        };
+        assert!(!off_cfg.no_sv);
+        off_cfg.validate_vcf_thresholds().unwrap();
+        assert!(off_cfg.no_sv);
+        off_cfg.validate_vcf_thresholds().unwrap();
+        assert!(off_cfg.no_sv);
+
+        // New engine modes + compat != COMPAT_OFF must fail with exact guidance.
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            for compat in [
+                COMPAT_VARDICTJAVA_1_8_3,
+                COMPAT_V1_1,
+                COMPAT_V1_2,
+                COMPAT_V1_3,
+            ] {
+                let mut cfg = Config {
+                    sv_mode: mode,
+                    compat,
+                    ..Config::default()
+                };
+                let err = cfg.validate_vcf_thresholds().unwrap_err();
+                assert!(
+                    matches!(err, crate::types::VardictError::Unsupported(_)),
+                    "mode={mode} compat={:?} got {err:?}",
+                    compat.target
+                );
+                assert!(
+                    err.to_string().contains(
+                        "--sv=local|graph|full requires --compat=off (or a --preset that enables --compat=off)"
+                    ),
+                    "unexpected msg: {err}"
+                );
+            }
+        }
+
+        // New engine modes + no_sv must fail with VardictError::Unsupported.
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            let mut cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                no_sv: true,
+                ..Config::default()
+            };
+            assert!(matches!(
+                cfg.validate_vcf_thresholds().unwrap_err(),
+                crate::types::VardictError::Unsupported(_)
+            ));
+        }
+
+        // New engine modes + pileup / pileup_sort / splice must fail with VardictError::Unsupported.
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            for (label, mutate) in [
+                (
+                    "pileup",
+                    (|c: &mut Config| c.pileup = true) as fn(&mut Config),
+                ),
+                ("pileup_sort", |c: &mut Config| c.pileup_sort = true),
+                ("splice", |c: &mut Config| c.splice = true),
+            ] {
+                let mut cfg = Config {
+                    sv_mode: mode,
+                    compat: COMPAT_OFF,
+                    ..Config::default()
+                };
+                mutate(&mut cfg);
+                assert!(
+                    matches!(
+                        cfg.validate_vcf_thresholds().unwrap_err(),
+                        crate::types::VardictError::Unsupported(_)
+                    ),
+                    "mode={mode} {label} must fail with Unsupported"
+                );
+            }
+        }
+
+        // Graph-enabled modes reject amplicon and emit_intermediate, while Local allows both.
+        for mode in [SvMode::Graph, SvMode::Full] {
+            let mut amp_cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                amplicon: Some("10:0.95".to_string()),
+                ..Config::default()
+            };
+            assert!(matches!(
+                amp_cfg.validate_vcf_thresholds().unwrap_err(),
+                crate::types::VardictError::Unsupported(_)
+            ));
+
+            let mut var_cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                emit_intermediate: true,
+                ..Config::default()
+            };
+            assert!(matches!(
+                var_cfg.validate_vcf_thresholds().unwrap_err(),
+                crate::types::VardictError::Unsupported(_)
+            ));
+        }
+
+        let mut local_amp = Config {
+            sv_mode: SvMode::Local,
+            compat: COMPAT_OFF,
+            amplicon: Some("10:0.95".to_string()),
+            ..Config::default()
+        };
+        local_amp.validate_vcf_thresholds().unwrap();
+
+        let mut local_var = Config {
+            sv_mode: SvMode::Local,
+            compat: COMPAT_OFF,
+            emit_intermediate: true,
+            ..Config::default()
+        };
+        local_var.validate_vcf_thresholds().unwrap();
     }
 }

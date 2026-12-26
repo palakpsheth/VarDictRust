@@ -265,6 +265,13 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     )?;
     writeln!(out, "                return 0")?;
     writeln!(out, "                ;;")?;
+    writeln!(out, "            --sv)")?;
+    writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"local graph full off\" -- \"${{val}}\") )"
+    )?;
+    writeln!(out, "                return 0")?;
+    writeln!(out, "                ;;")?;
     writeln!(out, "        esac")?;
     writeln!(out, "    fi")?;
     writeln!(out)?;
@@ -377,6 +384,7 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
         "preset" => "(wgs wes amplicon ctdna hifi ont)",
         "orientation_bias" => "(0.10\\:0.80\\:0.01 learn annotate off)",
         "noise_model" => "(0.005 annotate off)",
+        "sv" => "(local graph full off)",
         "validation_stringency" => "(SILENT LENIENT)",
         "debug_print" => "(OUT ERR)",
         _ => " ",
@@ -511,6 +519,7 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
             "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont'"),
             "orientation_bias" => line.push_str(" -f -a '0.10:0.80:0.01 learn annotate off'"),
             "noise_model" => line.push_str(" -f -a '0.005 annotate off'"),
+            "sv" => line.push_str(" -f -a 'local graph full off'"),
             "validation_stringency" => line.push_str(" -f -a 'SILENT LENIENT'"),
             "debug_print" => line.push_str(" -f -a 'OUT ERR'"),
             "reference" | "bam" | "output" | "stats_json" => line.push_str(" -F"),
@@ -654,7 +663,7 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         out,
         "{}",
         escape_roff(
-            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; long-read --preset hifi|ont emits phased FORMAT/GT with FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias."
+            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; opt-in --sv=local|graph|full (with --compat=off) emits ##VarDictRustSv=mode=local|graph|full; long-read --preset hifi|ont emits phased FORMAT/GT with FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias."
         )
     )?;
     writeln!(out, ".PP")?;
@@ -755,6 +764,7 @@ mod tests {
         let mut saw_noise_model = false;
         let mut saw_methylation = false;
         let mut saw_hotspot = false;
+        let mut saw_sv = false;
         for arg in cmd.get_arguments() {
             if arg.is_positional() {
                 continue;
@@ -803,14 +813,23 @@ mod tests {
                     HELP_HEADINGS[1]
                 );
             }
+            if arg.get_long() == Some("sv") {
+                saw_sv = true;
+                assert_eq!(
+                    heading, HELP_HEADINGS[5],
+                    "--sv must belong to HELP_HEADINGS[5] ({:?})",
+                    HELP_HEADINGS[5]
+                );
+            }
         }
         assert!(saw_orientation_bias, "missing --orientation-bias on Cli");
         assert!(saw_noise_model, "missing --noise-model on Cli");
         assert!(saw_methylation, "missing --methylation on Cli");
         assert!(saw_hotspot, "missing --hotspot on Cli");
+        assert!(saw_sv, "missing --sv on Cli");
         assert_eq!(
-            non_pos, 96,
-            "expected 96 non-positional CLI flags + 1 positional BED = 97"
+            non_pos, 97,
+            "expected 97 non-positional CLI flags + 1 positional BED = 98"
         );
 
         let mut man_buf = Vec::new();
@@ -820,8 +839,10 @@ mod tests {
             man_txt.contains(r"\-\-orientation\-bias")
                 && man_txt.contains(r"\-\-noise\-model")
                 && man_txt.contains(r"\-\-methylation")
-                && man_txt.contains(r"\-\-hotspot"),
-            "manpage missing --orientation-bias, --noise-model, --methylation, or --hotspot"
+                && man_txt.contains(r"\-\-hotspot")
+                && man_txt.contains(r"\-\-sv")
+                && man_txt.contains("VarDictRustSv"),
+            "manpage missing --orientation-bias, --noise-model, --methylation, --hotspot, or --sv"
         );
         assert!(
             man_txt.contains("57 CompatProfile"),
