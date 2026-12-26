@@ -25999,11 +25999,7 @@ fn sv_local_e2e_single_somatic_amplicon_intermediate_and_placed_oea() {
     );
 
     // 2. --emit-intermediate (.var) is allowed with --sv=local (36 columns in Simple mode).
-    let var_single = run_core_vcf(&Config {
-        emit_intermediate: true,
-        ..single_l861q
-    })
-    .expect("L861Q --sv=local --emit-intermediate");
+    let var_single = run_core_var(&single_l861q).expect("L861Q --sv=local --emit-intermediate");
     assert!(!var_single.contains("##VarDictRustSv"));
     assert!(
         var_single
@@ -26188,39 +26184,53 @@ fn sv_local_tiled_equals_untiled_seam_straddling_conservation() {
     };
     assert_eq!(single_base.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
 
-    let vcf_tiled = run_core_vcf(&Config {
-        tile_size: Some(115),
-        stats_json_path: Some(stats_tiled.to_string_lossy().into_owned()),
-        ..single_base.clone()
-    })
-    .expect("CALR --sv=local single tiled");
+    let vcf_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            stats_json_path: Some(stats_tiled.to_string_lossy().into_owned()),
+            ..single_base.clone()
+        },
+        "calr_single_tiled",
+        false,
+    );
     let stats_txt = fs::read_to_string(&stats_tiled).expect("read stats json");
     assert!(
         stats_txt.contains("\"tiles_count\": 3"),
         "expected 3 split tiles at tile_size=115 on 289 bp region, got:\n{stats_txt}"
     );
-    let vcf_untiled = run_core_vcf(&Config {
-        tile_size: Some(10_000_000),
-        ..single_base.clone()
-    })
-    .expect("CALR --sv=local single untiled");
+    let vcf_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..single_base.clone()
+        },
+        "calr_single_untiled",
+        false,
+    );
     assert_eq!(
         vcf_tiled, vcf_untiled,
         "single-sample --sv=local VCF must satisfy Tiled == Untiled across seam-straddling CALR 52D"
     );
 
-    let var_tiled = run_core_vcf(&Config {
-        emit_intermediate: true,
-        tile_size: Some(115),
-        ..single_base.clone()
-    })
-    .expect("CALR --sv=local .var tiled");
-    let var_untiled = run_core_vcf(&Config {
-        emit_intermediate: true,
-        tile_size: Some(10_000_000),
-        ..single_base
-    })
-    .expect("CALR --sv=local .var untiled");
+    let var_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..single_base.clone()
+        },
+        "calr_single_tiled",
+        true,
+    );
+    let var_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..single_base
+        },
+        "calr_single_untiled",
+        true,
+    );
     assert_eq!(
         var_tiled, var_untiled,
         "single-sample --sv=local .var must satisfy Tiled == Untiled across seam-straddling CALR 52D"
@@ -26240,16 +26250,24 @@ fn sv_local_tiled_equals_untiled_seam_straddling_conservation() {
         threads: 2,
         ..Config::default()
     };
-    let som_tiled = run_core_vcf(&Config {
-        tile_size: Some(115),
-        ..som_base.clone()
-    })
-    .expect("CALR --sv=local somatic tiled");
-    let som_untiled = run_core_vcf(&Config {
-        tile_size: Some(10_000_000),
-        ..som_base
-    })
-    .expect("CALR --sv=local somatic untiled");
+    let som_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..som_base.clone()
+        },
+        "calr_somatic_tiled",
+        false,
+    );
+    let som_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..som_base
+        },
+        "calr_somatic_untiled",
+        false,
+    );
     assert_eq!(
         som_tiled, som_untiled,
         "paired somatic --sv=local VCF must satisfy Tiled == Untiled across seam-straddling CALR 52D"
@@ -26278,16 +26296,24 @@ fn sv_local_tiled_equals_untiled_seam_straddling_conservation() {
         threads: 2,
         ..Config::default()
     };
-    let hg002_tiled = run_core_vcf(&Config {
-        tile_size: Some(2_600),
-        ..hg002_base.clone()
-    })
-    .expect("HG002 chr20 insertion --sv=local tiled");
-    let hg002_untiled = run_core_vcf(&Config {
-        tile_size: Some(10_000_000),
-        ..hg002_base
-    })
-    .expect("HG002 chr20 insertion --sv=local untiled");
+    let hg002_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(2_600),
+            ..hg002_base.clone()
+        },
+        "hg002_chr20_tiled",
+        false,
+    );
+    let hg002_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..hg002_base
+        },
+        "hg002_chr20_untiled",
+        false,
+    );
     assert_eq!(
         hg002_tiled, hg002_untiled,
         "HG002 chr20 insertion BAM under --sv=local must satisfy Tiled == Untiled"
