@@ -1,5 +1,4 @@
-//! Three-tier composite `O(1)` collapsed-repeat sink guard (`Issue #229`) with bounded
-//! `< 16 KiB` sliding `BTreeMap` bin tracking.
+//! Three-tier composite `O(1)` collapsed-repeat sink guard (`Issue #229`) with bounded `< 16 KiB` RAM.
 //!
 //! Separates pathological centromeric/pericentromeric collapsed-repeat pileup storms
 //! (e.g. `HG008` `chr2:32,916,253-32,916,424` with `1,318` CRAI slices/1 kbp and `10.97M`
@@ -7,10 +6,11 @@
 //! at `9.4%` `MAPQ <= 5`) from both tandem-repeat truth SVs (`HG002 v5.0q` TRF max `309`
 //! reads/256 bp, up to `100%` soft-clipped) and ultra-deep `10,000x..75,000x` clinical
 //! amplicon/capture panels (`C08-D3` max `75,797` reads/256 bp at `0.56%` `MAPQ <= 5`;
-//! `C06-D4` `CALR 52D` / `ETV6` max `26,037` reads/256 bp at `0.04%` `MAPQ <= 5` and up to
-//! `44.2%` soft-clip / `91.9%` improper-pair rate) with **0% false-trip rate**.
+//! `C06-D4` `ETV6` max `26,037` reads/256 bp at `0.004%` `MAPQ <= 5` [`1` read, `91.9%`
+//! improper-pair rate] and `CALR 52D` peak `11,270` reads/256 bp at `0.04%` `MAPQ <= 5`
+//! [`4` reads, `44.2%` soft-clip rate]) with **0% false-trip rate**.
 
-use crate::types::Pos1;
+use crate::types::{Pos1, VardictError};
 use std::collections::BTreeMap;
 
 /// Maximum number of active `256 bp` genomic bins retained simultaneously in [`BinDensityTracker`]
@@ -68,10 +68,68 @@ pub const DEFAULT_SINK_GUARD_CONFIG: SinkGuardConfig = SinkGuardConfig {
     tier3_min_frac_mq_le5: 0.05,
 };
 
+impl SinkGuardConfig {
+    /// Validates all numeric bounds and floating-point fraction thresholds on `self`.
+    ///
+    /// # Errors
+    /// Returns [`VardictError::Parse`] if `bin_width_bp == 0`, `crai_probe_reads == 0`,
+    /// `tier2_min_raw_reads == 0`, `tier3_min_raw_reads == 0`,
+    /// `tier2_min_mq_le5_reads > tier2_min_raw_reads`, or any fraction threshold is non-finite
+    /// (`NaN`/`±Inf`) or outside `0.0..=1.0`.
+    pub fn validate(&self) -> Result<(), VardictError> {
+        if self.bin_width_bp == 0 {
+            return Err(VardictError::Parse(
+                "SinkGuardConfig::bin_width_bp must be >= 1 (got 0)".to_string(),
+            ));
+        }
+        if self.crai_probe_reads == 0 {
+            return Err(VardictError::Parse(
+                "SinkGuardConfig::crai_probe_reads must be >= 1 (got 0)".to_string(),
+            ));
+        }
+        if self.tier2_min_raw_reads == 0 || self.tier3_min_raw_reads == 0 {
+            return Err(VardictError::Parse(
+                "SinkGuardConfig::tier2_min_raw_reads and tier3_min_raw_reads must be >= 1"
+                    .to_string(),
+            ));
+        }
+        if self.tier2_min_mq_le5_reads > self.tier2_min_raw_reads {
+            return Err(VardictError::Parse(format!(
+                "SinkGuardConfig::tier2_min_mq_le5_reads ({}) cannot exceed tier2_min_raw_reads ({})",
+                self.tier2_min_mq_le5_reads, self.tier2_min_raw_reads
+            )));
+        }
+        for (name, val) in [
+            (
+                "crai_probe_min_frac_mq_le5",
+                self.crai_probe_min_frac_mq_le5,
+            ),
+            ("tier2_min_frac_mq_le5", self.tier2_min_frac_mq_le5),
+            ("tier3_min_frac_mq_le5", self.tier3_min_frac_mq_le5),
+        ] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(VardictError::Parse(format!(
+                    "SinkGuardConfig::{name} must be finite in 0.0..=1.0 (got {val})"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for SinkGuardConfig {
     #[inline]
     fn default() -> Self {
         DEFAULT_SINK_GUARD_CONFIG
+    }
+}
+
+#[inline]
+fn sanitize_frac_threshold(thr: f64, default_thr: f64) -> f64 {
+    if thr.is_finite() {
+        thr
+    } else {
+        default_thr
     }
 }
 
@@ -91,27 +149,35 @@ pub enum SinkTier {
 pub struct CraiProbeCounters {
     /// Total reads inspected in the probe slice.
     pub probed_reads: u32,
-    /// Reads in the probe slice with `MAPQ <= config.mq_threshold`.
+    /// Reads in the probe slice with `MAPQ <= config.mq_threshold` (clamped to `<= probed_reads`).
     pub mq_le5_reads: u32,
 }
 
 impl CraiProbeCounters {
-    /// Constructs probe counters from `(probed_reads, mq_le5_reads)`.
+    /// Constructs probe counters from `(probed_reads, mq_le5_reads)`, clamping `mq_le5_reads <= probed_reads`.
     #[inline]
+    #[must_use]
     pub const fn new(probed_reads: u32, mq_le5_reads: u32) -> Self {
+        let clamped = if mq_le5_reads < probed_reads {
+            mq_le5_reads
+        } else {
+            probed_reads
+        };
         Self {
             probed_reads,
-            mq_le5_reads,
+            mq_le5_reads: clamped,
         }
     }
 
-    /// Observed `MAPQ <= mq_threshold` fraction (`0.0` when `probed_reads == 0`).
+    /// Observed `MAPQ <= mq_threshold` fraction in `0.0..=1.0` (`0.0` when `probed_reads == 0`).
     #[inline]
+    #[must_use]
     pub fn frac_mq_le5(self) -> f64 {
         if self.probed_reads == 0 {
             0.0
         } else {
-            f64::from(self.mq_le5_reads) / f64::from(self.probed_reads)
+            let clamped = self.mq_le5_reads.min(self.probed_reads);
+            f64::from(clamped) / f64::from(self.probed_reads)
         }
     }
 }
@@ -122,7 +188,7 @@ pub enum CraiPreDecodeVerdict {
     /// Window is below CRAI density limits (or probe confirmed clean high-MAPQ clinical amplicon coverage).
     Allow,
     /// CRAI slice/byte threshold was exceeded and no probe was supplied yet; caller should decode
-    /// up to `max_probe_reads` from the first overlapping slice and re-invoke [`check_crai_pre_decode`].
+    /// up to `max_probe_reads` (`>= 1`) from the first overlapping slice and re-invoke [`check_crai_pre_decode`].
     ProbeFirstSlice { max_probe_reads: u32 },
     /// Tier 1 sink confirmed: both CRAI density and probe `frac_mq_le5 >= crai_probe_min_frac_mq_le5` tripped.
     TripTier1 {
@@ -137,12 +203,14 @@ pub enum CraiPreDecodeVerdict {
 impl CraiPreDecodeVerdict {
     /// Returns `true` when Tier 1 confirmed a collapsed-repeat sink.
     #[inline]
+    #[must_use]
     pub const fn is_tripped(&self) -> bool {
         matches!(self, Self::TripTier1 { .. })
     }
 
     /// Returns `true` when a first-slice probe is required before deciding.
     #[inline]
+    #[must_use]
     pub const fn needs_probe(&self) -> bool {
         matches!(self, Self::ProbeFirstSlice { .. })
     }
@@ -152,9 +220,14 @@ impl CraiPreDecodeVerdict {
 ///
 /// - If `ov_slices_1kb < config.crai_max_ov_slices_1kb && ov_bytes_1kb < config.crai_max_bytes_1kb`,
 ///   returns [`CraiPreDecodeVerdict::Allow`] in `O(1)` without probing.
-/// - Otherwise, requests [`CraiPreDecodeVerdict::ProbeFirstSlice`] when `probe.is_none()`, or
-///   trips [`CraiPreDecodeVerdict::TripTier1`] iff `probe.frac_mq_le5() >= config.crai_probe_min_frac_mq_le5`.
+/// - If the sanitized `crai_probe_min_frac_mq_le5 <= 0.0`, short-circuits directly to
+///   [`CraiPreDecodeVerdict::TripTier1`] without requiring a probe.
+/// - Otherwise, requests [`CraiPreDecodeVerdict::ProbeFirstSlice`] (`max_probe_reads >= 1`) when
+///   `probe.is_none()`, or trips [`CraiPreDecodeVerdict::TripTier1`] iff
+///   `probe.frac_mq_le5() >= min_frac` (sanitizing non-finite `NaN`/`±Inf` thresholds to
+///   [`DEFAULT_SINK_GUARD_CONFIG`]).
 #[inline]
+#[must_use]
 pub fn check_crai_pre_decode(
     config: &SinkGuardConfig,
     ov_slices_1kb: u32,
@@ -166,21 +239,43 @@ pub fn check_crai_pre_decode(
     if !dense {
         return CraiPreDecodeVerdict::Allow;
     }
+    let min_frac = sanitize_frac_threshold(
+        config.crai_probe_min_frac_mq_le5,
+        DEFAULT_SINK_GUARD_CONFIG.crai_probe_min_frac_mq_le5,
+    );
+    if min_frac <= 0.0 {
+        let (probed_reads, mq_le5_reads, frac_mq_le5) = match probe {
+            Some(p) => (
+                p.probed_reads,
+                p.mq_le5_reads.min(p.probed_reads),
+                p.frac_mq_le5(),
+            ),
+            None => (0, 0, 0.0),
+        };
+        return CraiPreDecodeVerdict::TripTier1 {
+            ov_slices_1kb,
+            ov_bytes_1kb,
+            probed_reads,
+            mq_le5_reads,
+            frac_mq_le5,
+        };
+    }
     let Some(p) = probe else {
         return CraiPreDecodeVerdict::ProbeFirstSlice {
-            max_probe_reads: config.crai_probe_reads,
+            max_probe_reads: config.crai_probe_reads.max(1),
         };
     };
     if p.probed_reads == 0 {
         return CraiPreDecodeVerdict::Allow;
     }
+    let clamped_mq_le5 = p.mq_le5_reads.min(p.probed_reads);
     let frac = p.frac_mq_le5();
-    if frac >= config.crai_probe_min_frac_mq_le5 {
+    if frac >= min_frac {
         CraiPreDecodeVerdict::TripTier1 {
             ov_slices_1kb,
             ov_bytes_1kb,
             probed_reads: p.probed_reads,
-            mq_le5_reads: p.mq_le5_reads,
+            mq_le5_reads: clamped_mq_le5,
             frac_mq_le5: frac,
         }
     } else {
@@ -191,53 +286,82 @@ pub fn check_crai_pre_decode(
 /// Returns `true` when secondary `sv.rs` mate/endpoint region re-scans must hard-skip a 1 kbp
 /// CRAM window (`ov_slices_1kb >= config.crai_sv_rescan_hard_skip_slices_1kb`).
 #[inline]
+#[must_use]
 pub const fn should_hard_skip_sv_rescan(config: &SinkGuardConfig, ov_slices_1kb: u32) -> bool {
     ov_slices_1kb >= config.crai_sv_rescan_hard_skip_slices_1kb
 }
 
-/// Compact 8-byte per-bin streaming read counters stored in [`BinDensityTracker`].
+/// Per-bin 64-bit streaming read counters stored in [`BinDensityTracker`].
+///
+/// Using `u64` eliminates `u32::MAX` counter-saturation skew on extreme collapsed-repeat bins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BinCounters {
     /// Total reads starting in this `bin_width_bp` genomic bin.
-    pub raw_reads: u32,
-    /// Subset of reads in this bin with `MAPQ <= config.mq_threshold`.
-    pub mq_le5_reads: u32,
+    pub raw_reads: u64,
+    /// Subset of reads in this bin with `MAPQ <= config.mq_threshold` (clamped to `<= raw_reads`).
+    pub mq_le5_reads: u64,
 }
 
 impl BinCounters {
-    /// Constructs bin counters from `(raw_reads, mq_le5_reads)`.
+    /// Constructs bin counters from `(raw_reads, mq_le5_reads)`, clamping `mq_le5_reads <= raw_reads`.
     #[inline]
-    pub const fn new(raw_reads: u32, mq_le5_reads: u32) -> Self {
+    #[must_use]
+    pub const fn new(raw_reads: u64, mq_le5_reads: u64) -> Self {
+        let clamped = if mq_le5_reads < raw_reads {
+            mq_le5_reads
+        } else {
+            raw_reads
+        };
         Self {
             raw_reads,
-            mq_le5_reads,
+            mq_le5_reads: clamped,
         }
     }
 
-    /// Fraction of reads in this bin with `MAPQ <= config.mq_threshold` (`0.0` if empty).
+    /// Fraction of reads in this bin with `MAPQ <= config.mq_threshold` in `0.0..=1.0` (`0.0` if empty).
     #[inline]
+    #[must_use]
     pub fn frac_mq_le5(self) -> f64 {
         if self.raw_reads == 0 {
             0.0
         } else {
-            f64::from(self.mq_le5_reads) / f64::from(self.raw_reads)
+            let clamped = self.mq_le5_reads.min(self.raw_reads);
+            (clamped as f64) / (self.raw_reads as f64)
         }
     }
 
     /// Evaluates Tier 2 and Tier 3 streaming sink predicates against `config` in `O(1)`.
+    ///
+    /// Checks integer read minimums BEFORE performing floating-point division so `>99.9%` of
+    /// normal WGS bins pay zero division cost, and sanitizes non-finite `NaN`/`±Inf` thresholds
+    /// to [`DEFAULT_SINK_GUARD_CONFIG`].
     #[inline]
+    #[must_use]
     pub fn evaluate_streaming_tier(self, config: &SinkGuardConfig) -> Option<SinkTier> {
         if self.raw_reads == 0 {
             return None;
         }
-        let frac = self.frac_mq_le5();
-        if self.raw_reads >= config.tier2_min_raw_reads
-            && self.mq_le5_reads >= config.tier2_min_mq_le5_reads
-            && frac >= config.tier2_min_frac_mq_le5
-        {
+        let clamped_mq_le5 = self.mq_le5_reads.min(self.raw_reads);
+        let meets_t2_counts = self.raw_reads >= u64::from(config.tier2_min_raw_reads)
+            && clamped_mq_le5 >= u64::from(config.tier2_min_mq_le5_reads);
+        let meets_t3_counts = self.raw_reads >= u64::from(config.tier3_min_raw_reads);
+        if !meets_t2_counts && !meets_t3_counts {
+            return None;
+        }
+
+        let frac = (clamped_mq_le5 as f64) / (self.raw_reads as f64);
+        let t2_min_frac = sanitize_frac_threshold(
+            config.tier2_min_frac_mq_le5,
+            DEFAULT_SINK_GUARD_CONFIG.tier2_min_frac_mq_le5,
+        );
+        if meets_t2_counts && frac >= t2_min_frac {
             return Some(SinkTier::Tier2StreamingComposite);
         }
-        if self.raw_reads >= config.tier3_min_raw_reads && frac >= config.tier3_min_frac_mq_le5 {
+        let t3_min_frac = sanitize_frac_threshold(
+            config.tier3_min_frac_mq_le5,
+            DEFAULT_SINK_GUARD_CONFIG.tier3_min_frac_mq_le5,
+        );
+        if meets_t3_counts && frac >= t3_min_frac {
             return Some(SinkTier::Tier3CentromericValve);
         }
         None
@@ -259,15 +383,30 @@ pub struct SinkTrip {
     pub counters: BinCounters,
 }
 
-/// Bounded `O(1)`-amortized sliding genomic bin density tracker (`<= 256` active bins, `< 16 KiB` RAM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveBinSlot {
+    bin_id: u32,
+    tripped: bool,
+    last_touch_tick: u64,
+    counters: BinCounters,
+}
+
+/// Bounded `O(1)` sliding genomic bin density tracker (`<= 256` active bins, `< 16 KiB` RAM).
 ///
-/// Backed by `BTreeMap<u32, BinCounters>` capped strictly at [`MAX_ACTIVE_BINS`] (`256`).
-/// When a newly encountered bin would exceed `256` active bins, the oldest (lowest-coordinate)
-/// bin is evicted via `BTreeMap::pop_first()` in `O(1)` time (tree height `<= 3` at `<= 256` keys).
+/// Combines a compact `BTreeMap<u32, u8>` coordinate index (`<= 5.4 KiB` worst-case B-tree heap)
+/// with a fixed-capacity `<= 256`-slot table (`<= 8.0 KiB`) storing [`BinCounters`], a monotonic
+/// `u64` `last_touch_tick`, and `tripped: bool` (`< 14 KiB < 16 KiB` total RAM).
+///
+/// When a newly encountered bin arrives at capacity (`256` active bins), the tracker evicts the
+/// least-recently-updated **untripped** bin first, evicting the oldest tripped bin only if all
+/// `256` active bins have tripped — preventing both out-of-order ping-pong thrashing and
+/// post-65.5 kbp sink amnesia across large tiles.
 #[derive(Clone, Debug)]
 pub struct BinDensityTracker {
     config: SinkGuardConfig,
-    bins: BTreeMap<u32, BinCounters>,
+    index: BTreeMap<u32, u8>,
+    slots: Vec<ActiveBinSlot>,
+    next_tick: u64,
     evicted_bins: u64,
     tripped_bin_events: u64,
 }
@@ -275,10 +414,13 @@ pub struct BinDensityTracker {
 impl BinDensityTracker {
     /// Creates an empty bounded [`BinDensityTracker`] using `config`.
     #[inline]
+    #[must_use]
     pub const fn new(config: SinkGuardConfig) -> Self {
         Self {
             config,
-            bins: BTreeMap::new(),
+            index: BTreeMap::new(),
+            slots: Vec::new(),
+            next_tick: 0,
             evicted_bins: 0,
             tripped_bin_events: 0,
         }
@@ -286,24 +428,28 @@ impl BinDensityTracker {
 
     /// Active [`SinkGuardConfig`].
     #[inline]
+    #[must_use]
     pub const fn config(&self) -> &SinkGuardConfig {
         &self.config
     }
 
     /// Effective non-zero bin width in base pairs (`config.bin_width_bp.max(1)`).
     #[inline]
+    #[must_use]
     pub fn bin_width_bp(&self) -> u32 {
         self.config.bin_width_bp.max(1)
     }
 
     /// Maps a 1-based genomic coordinate `pos` to its bin identifier (`pos.0 / bin_width_bp`).
     #[inline]
+    #[must_use]
     pub fn bin_id_for_pos(&self, pos: Pos1) -> u32 {
         pos.0 / self.bin_width_bp()
     }
 
     /// Returns the 1-based inclusive `(start, end)` genomic interval corresponding to `bin_id`.
     #[inline]
+    #[must_use]
     pub fn bin_bounds(&self, bin_id: u32) -> (Pos1, Pos1) {
         let w = self.bin_width_bp();
         let raw_start = bin_id.saturating_mul(w);
@@ -311,64 +457,85 @@ impl BinDensityTracker {
         (Pos1(raw_start.max(1)), Pos1(end))
     }
 
-    /// Number of currently active bins in the `BTreeMap` (always `<= MAX_ACTIVE_BINS`).
+    /// Number of currently active bins in the tracker (always `<= MAX_ACTIVE_BINS`).
     #[inline]
+    #[must_use]
     pub fn active_bin_count(&self) -> usize {
-        self.bins.len()
+        self.index.len()
     }
 
-    /// Total upstream bins evicted across the lifetime of this tracker.
+    /// Total bins evicted across the lifetime of this tracker.
     #[inline]
+    #[must_use]
     pub const fn evicted_bins(&self) -> u64 {
         self.evicted_bins
     }
 
     /// Number of distinct bin transitions into a tripped state observed so far.
     #[inline]
+    #[must_use]
     pub const fn tripped_bin_events(&self) -> u64 {
         self.tripped_bin_events
     }
 
-    /// Read-only view of the bounded `BTreeMap<u32, BinCounters>`.
+    /// Iterates active `(bin_id, BinCounters)` pairs in deterministic ascending `bin_id` order.
     #[inline]
-    pub const fn bins(&self) -> &BTreeMap<u32, BinCounters> {
-        &self.bins
+    pub fn iter_bins(&self) -> impl Iterator<Item = (u32, BinCounters)> + '_ {
+        self.index.iter().filter_map(|(&bin_id, &slot_idx)| {
+            self.slots
+                .get(usize::from(slot_idx))
+                .map(|slot| (bin_id, slot.counters))
+        })
     }
 
-    /// Upper-bound estimate of total stack + B-tree heap memory in bytes (guaranteed `< 16 KiB`).
+    /// Upper-bound estimate of total stack + `Vec` + `BTreeMap` heap memory in bytes (guaranteed `< 16 KiB`).
     ///
-    /// Accounts for worst-case 50% `std::collections::BTreeMap` (`B = 6`) node occupancy
-    /// (`<= 52` leaf/internal nodes of `<= 256` bytes each + `size_of::<Self>()`).
+    /// Accounts for `size_of::<Self>()`, `slots.capacity() * size_of::<ActiveBinSlot>()` (`<= 8,192 B`),
+    /// and worst-case 50% `std::collections::BTreeMap<u32, u8>` (`B = 6`) node occupancy (`<= 52`
+    /// `72 B` leaves + `<= 10` `168 B` internal nodes = `<= 22 B/entry`, `<= 5,632 B` at `256` bins).
     #[inline]
+    #[must_use]
     pub fn approx_ram_bytes(&self) -> usize {
-        const WORST_CASE_BYTES_PER_ENTRY_WITH_BTREE_OVERHEAD: usize = 48;
-        std::mem::size_of::<Self>().saturating_add(
-            self.bins
-                .len()
-                .saturating_mul(WORST_CASE_BYTES_PER_ENTRY_WITH_BTREE_OVERHEAD),
-        )
+        const WORST_CASE_BTREE_U32_U8_BYTES_PER_ENTRY: usize = 22;
+        let slots_bytes = self
+            .slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ActiveBinSlot>());
+        let btree_bytes = self
+            .index
+            .len()
+            .saturating_mul(WORST_CASE_BTREE_U32_U8_BYTES_PER_ENTRY);
+        std::mem::size_of::<Self>()
+            .saturating_add(slots_bytes)
+            .saturating_add(btree_bytes)
     }
 
     /// Resets all active bins and counters (e.g. when advancing to a new chromosome).
     #[inline]
     pub fn clear(&mut self) {
-        self.bins.clear();
+        self.index.clear();
+        self.slots.clear();
+        self.next_tick = 0;
         self.evicted_bins = 0;
         self.tripped_bin_events = 0;
     }
 
     /// Looks up the current [`BinCounters`] for the bin containing `pos`, if still active.
     #[inline]
+    #[must_use]
     pub fn counters_at(&self, pos: Pos1) -> Option<BinCounters> {
         let bin_id = self.bin_id_for_pos(pos);
-        self.bins.get(&bin_id).copied()
+        let &slot_idx = self.index.get(&bin_id)?;
+        self.slots.get(usize::from(slot_idx)).map(|s| s.counters)
     }
 
     /// Evaluates whether the active bin containing `pos` has tripped Tier 2 or Tier 3.
     #[inline]
+    #[must_use]
     pub fn check_pos(&self, pos: Pos1) -> Option<SinkTrip> {
         let bin_id = self.bin_id_for_pos(pos);
-        let counters = self.bins.get(&bin_id).copied()?;
+        let &slot_idx = self.index.get(&bin_id)?;
+        let counters = self.slots.get(usize::from(slot_idx))?.counters;
         let tier = counters.evaluate_streaming_tier(&self.config)?;
         let (bin_start, bin_end) = self.bin_bounds(bin_id);
         Some(SinkTrip {
@@ -384,50 +551,108 @@ impl BinDensityTracker {
     /// returning `Some(SinkTrip)` whenever the read's `256 bp` bin satisfies Tier 2 or Tier 3.
     #[inline]
     pub fn observe_read(&mut self, pos: Pos1, mapq: u8) -> Option<SinkTrip> {
-        let is_low_mq = u32::from(mapq <= self.config.mq_threshold);
+        let is_low_mq = u64::from(mapq <= self.config.mq_threshold);
         self.observe_batch(pos, 1, is_low_mq)
     }
 
     /// Records a batch of `(raw_reads, mq_le5_reads)` into the bin containing `pos`,
-    /// enforcing the `<= MAX_ACTIVE_BINS` (`256`) `BTreeMap` cap via `O(1)` `pop_first` eviction.
+    /// enforcing the `<= MAX_ACTIVE_BINS` (`256`) cap via LRU-untripped-first eviction.
+    ///
+    /// When `raw_reads == 0`, returns `self.check_pos(pos)` immediately without mutating active
+    /// bins or evicting entries.
     pub fn observe_batch(
         &mut self,
         pos: Pos1,
-        raw_reads: u32,
-        mq_le5_reads: u32,
+        raw_reads: u64,
+        mq_le5_reads: u64,
     ) -> Option<SinkTrip> {
+        if raw_reads == 0 {
+            return self.check_pos(pos);
+        }
+
         let bin_id = self.bin_id_for_pos(pos);
         let clamped_mq_le5 = mq_le5_reads.min(raw_reads);
+        self.next_tick = self.next_tick.saturating_add(1);
+        let tick = self.next_tick;
 
-        let (was_tripped, updated) = if let Some(entry) = self.bins.get_mut(&bin_id) {
-            let prev = entry.evaluate_streaming_tier(&self.config).is_some();
-            entry.raw_reads = entry.raw_reads.saturating_add(raw_reads);
-            entry.mq_le5_reads = entry
+        if let Some(&slot_idx) = self.index.get(&bin_id) {
+            let slot = self.slots.get_mut(usize::from(slot_idx))?;
+            let prev_counters = slot.counters;
+            let already_flagged = slot.tripped;
+            slot.counters.raw_reads = slot.counters.raw_reads.saturating_add(raw_reads);
+            slot.counters.mq_le5_reads = slot
+                .counters
                 .mq_le5_reads
                 .saturating_add(clamped_mq_le5)
-                .min(entry.raw_reads);
-            (prev, *entry)
-        } else {
-            while self.bins.len() >= MAX_ACTIVE_BINS {
-                let _ = self.bins.pop_first();
-                self.evicted_bins = self.evicted_bins.saturating_add(1);
-            }
-            let counters = BinCounters::new(raw_reads, clamped_mq_le5);
-            self.bins.insert(bin_id, counters);
-            (false, counters)
-        };
+                .min(slot.counters.raw_reads);
+            slot.last_touch_tick = tick;
+            let updated = slot.counters;
 
-        let tier = updated.evaluate_streaming_tier(&self.config)?;
-        if !was_tripped {
-            self.tripped_bin_events = self.tripped_bin_events.saturating_add(1);
+            let tier = updated.evaluate_streaming_tier(&self.config)?;
+            let was_tripped = already_flagged
+                || prev_counters
+                    .evaluate_streaming_tier(&self.config)
+                    .is_some();
+            slot.tripped = true;
+            if !was_tripped {
+                self.tripped_bin_events = self.tripped_bin_events.saturating_add(1);
+            }
+            let (bin_start, bin_end) = self.bin_bounds(bin_id);
+            return Some(SinkTrip {
+                tier,
+                bin_id,
+                bin_start,
+                bin_end,
+                counters: updated,
+            });
         }
+
+        let counters = BinCounters::new(raw_reads, clamped_mq_le5);
+        let tripped_tier = counters.evaluate_streaming_tier(&self.config);
+        let is_tripped = tripped_tier.is_some();
+
+        if self.slots.len() < MAX_ACTIVE_BINS {
+            if self.slots.capacity() < MAX_ACTIVE_BINS {
+                self.slots
+                    .reserve_exact(MAX_ACTIVE_BINS.saturating_sub(self.slots.len()));
+            }
+            let slot_idx = u8::try_from(self.slots.len()).ok()?;
+            self.slots.push(ActiveBinSlot {
+                bin_id,
+                tripped: is_tripped,
+                last_touch_tick: tick,
+                counters,
+            });
+            self.index.insert(bin_id, slot_idx);
+        } else {
+            let (victim_usize, victim_old_bin_id) = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| (s.tripped, s.last_touch_tick, s.bin_id))
+                .map(|(idx, s)| (idx, s.bin_id))?;
+            let victim_u8 = u8::try_from(victim_usize).ok()?;
+            let _ = self.index.remove(&victim_old_bin_id);
+            let slot = self.slots.get_mut(victim_usize)?;
+            *slot = ActiveBinSlot {
+                bin_id,
+                tripped: is_tripped,
+                last_touch_tick: tick,
+                counters,
+            };
+            self.index.insert(bin_id, victim_u8);
+            self.evicted_bins = self.evicted_bins.saturating_add(1);
+        }
+
+        let tier = tripped_tier?;
+        self.tripped_bin_events = self.tripped_bin_events.saturating_add(1);
         let (bin_start, bin_end) = self.bin_bounds(bin_id);
         Some(SinkTrip {
             tier,
             bin_id,
             bin_start,
             bin_end,
-            counters: updated,
+            counters,
         })
     }
 }
@@ -450,8 +675,9 @@ mod tests {
     }
 
     #[test]
-    fn m0_default_sink_guard_config_matches_calibration_spec() {
+    fn m0_default_sink_guard_config_matches_calibration_spec_and_validates() {
         let cfg = SinkGuardConfig::default();
+        assert!(cfg.validate().is_ok());
         assert_eq!(cfg.bin_width_bp, 256);
         assert_eq!(cfg.mq_threshold, 5);
         assert_eq!(cfg.crai_max_ov_slices_1kb, 128);
@@ -464,6 +690,58 @@ mod tests {
         assert_eq!(cfg.tier2_min_frac_mq_le5, 0.20);
         assert_eq!(cfg.tier3_min_raw_reads, 250_000);
         assert_eq!(cfg.tier3_min_frac_mq_le5, 0.05);
+
+        // `SinkGuardConfig::validate()` rejects invalid zero counts, inverted MQ>raw, and NaN/Inf/out-of-range fracs.
+        assert!(SinkGuardConfig {
+            bin_width_bp: 0,
+            ..cfg
+        }
+        .validate()
+        .is_err());
+        assert!(SinkGuardConfig {
+            crai_probe_reads: 0,
+            ..cfg
+        }
+        .validate()
+        .is_err());
+        assert!(SinkGuardConfig {
+            tier2_min_raw_reads: 0,
+            ..cfg
+        }
+        .validate()
+        .is_err());
+        assert!(SinkGuardConfig {
+            tier3_min_raw_reads: 0,
+            ..cfg
+        }
+        .validate()
+        .is_err());
+        assert!(SinkGuardConfig {
+            tier2_min_mq_le5_reads: 30_000,
+            ..cfg
+        }
+        .validate()
+        .is_err());
+        for bad_frac in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            assert!(SinkGuardConfig {
+                crai_probe_min_frac_mq_le5: bad_frac,
+                ..cfg
+            }
+            .validate()
+            .is_err());
+            assert!(SinkGuardConfig {
+                tier2_min_frac_mq_le5: bad_frac,
+                ..cfg
+            }
+            .validate()
+            .is_err());
+            assert!(SinkGuardConfig {
+                tier3_min_frac_mq_le5: bad_frac,
+                ..cfg
+            }
+            .validate()
+            .is_err());
+        }
     }
 
     /// Real-data provenance:
@@ -680,13 +958,15 @@ mod tests {
     ///   Deletion TP read tuples (`MAPQ = 70`);
     /// - `C08-D3 NOTCH1` / `chr9:136496000` deepest clinical capture target (`75,797` raw,
     ///   `422` `MAPQ <= 5` = `0.5568%` [`0.56%`], max CRAI `26` slices / `7,062,615` bytes);
-    /// - `C06-D4 CALR 52D` / `ETV6` deepest clinical AmpliSeq targets (`26,037` raw, `0.04%`
-    ///   `MAPQ <= 5` [`10` reads], `91.9%` improper pairs; `CALR` peak `11,270` raw, `4` `MAPQ <= 5`,
-    ///   `44.2%` soft-clipped; max CRAI `7` slices / `1,521,161` bytes);
-    /// - `HG008 chr1:99200-99500` clipped subtelomeric window (`1` CRAI slice, `446` raw / `259`
-    ///   peak-256bp raw, `111` `MAPQ <= 5` = `42.86%`).
+    /// - `C06-D4` deepest clinical AmpliSeq targets: `ETV6` `chr12:11884288-11884543` (`26,037`
+    ///   raw, `1` `MAPQ <= 5` = `0.004%`, `91.9%` improper pairs) and `CALR 52D` `chr19:12943751`
+    ///   (`11,270` raw, `4` `MAPQ <= 5` = `0.04%`, `44.2%` soft-clipped; cohort max CRAI `7`
+    ///   slices / `1,521,161` bytes);
+    /// - `HG008 chr1:99200-99500` clipped subtelomeric window (`C03-D1_HG008_N_D_169x.cram`,
+    ///   `crai_overlapping_slices = 1` [`chr1:97776-108408` = `182,824` bytes in `.crai`], `446`
+    ///   raw / `259` peak-256bp raw, `111` `MAPQ <= 5` = `42.86%`).
     #[test]
-    fn zero_false_trips_on_hg002_trf_c08_d3_notch1_c06_d4_calr_52d_and_chr1_99k() {
+    fn zero_false_trips_on_hg002_trf_c08_d3_notch1_c06_d4_etv6_calr_and_chr1_99k() {
         const HG002_TRF_TP_READS: [RealSinkReadTuple; 10] = [
             RealSinkReadTuple {
                 pos1: 45_108_372,
@@ -782,6 +1062,7 @@ mod tests {
 
         let cfg = SinkGuardConfig::default();
         let mut tracker = BinDensityTracker::default();
+        assert_eq!(tracker.config(), &cfg);
 
         // 1. HG002 v5.0q TRF hottest bin (309 raw, 30 MQ<=5) + verbatim chr21:45108716 TP tuples.
         assert!(tracker.observe_batch(Pos1(31_784_631), 309, 30).is_none());
@@ -810,22 +1091,26 @@ mod tests {
             .observe_batch(Pos1(136_496_245), 75_797, 422)
             .is_none());
 
-        // 3. C06-D4 CALR 52D / ETV6 (26,037 raw, 0.04% MQ<=5 [10 reads] & 11,270 raw, 4 MQ<=5;
-        // max CRAI 7 slices / 1,521,161 bytes).
+        // 3. C06-D4 ETV6 (`chr12:11884288`, `26,037` raw, `1` MQ<=5 = `0.004%`) and CALR 52D
+        // (`chr19:12943751`, `11,270` raw, `4` MQ<=5 = `0.04%`; max CRAI `7` slices / `1,521,161` bytes).
         assert!(!should_hard_skip_sv_rescan(&cfg, 7));
         assert_eq!(
             check_crai_pre_decode(&cfg, 7, 1_521_161, None),
             CraiPreDecodeVerdict::Allow
         );
-        assert!(tracker
-            .observe_batch(Pos1(12_943_751), 26_037, 10)
-            .is_none());
-        assert!(tracker.observe_batch(Pos1(12_943_696), 11_270, 4).is_none());
+        assert!(tracker.observe_batch(Pos1(11_884_288), 26_037, 1).is_none());
+        assert!(tracker.observe_batch(Pos1(12_943_751), 11_270, 4).is_none());
 
-        // 4. HG008 chr1:99200-99500 low-depth high-MQ0 subtelomeric window (1 slice, 259 peak-256bp raw).
+        // 4. HG008 chr1:99200-99500 low-depth high-MQ0 subtelomeric window (`1` overlapping CRAI
+        // slice `chr1:97776-108408` = `182,824` bytes in `C03-D1_HG008_N_D_169x.cram.crai`;
+        // `259` peak-256bp raw, `111` MQ<=5).
         assert!(!should_hard_skip_sv_rescan(&cfg, 1));
         assert_eq!(
-            check_crai_pre_decode(&cfg, 1, 312_000, None),
+            check_crai_pre_decode(&cfg, 1, 0, None),
+            CraiPreDecodeVerdict::Allow
+        );
+        assert_eq!(
+            check_crai_pre_decode(&cfg, 1, 182_824, None),
             CraiPreDecodeVerdict::Allow
         );
         for r in &HG008_CHR1_99K_READS {
@@ -851,7 +1136,7 @@ mod tests {
         assert_eq!(tracker.active_bin_count(), MAX_ACTIVE_BINS);
         assert_eq!(tracker.evicted_bins(), 1024 - (MAX_ACTIVE_BINS as u64));
 
-        // Bins 0..768 were evicted; bins 768..1024 remain active with count == 1.
+        // Bins 0..768 were evicted; bins 768..1024 remain active with count == 1 in sorted order.
         assert!(tracker.counters_at(Pos1(767 * 256 + 1)).is_none());
         assert_eq!(
             tracker.counters_at(Pos1(768 * 256 + 1)),
@@ -861,6 +1146,15 @@ mod tests {
             tracker.counters_at(Pos1(1023 * 256 + 255)),
             Some(BinCounters::new(1, 0))
         );
+        let active_ids: Vec<u32> = tracker.iter_bins().map(|(id, _)| id).collect();
+        assert_eq!(active_ids.len(), MAX_ACTIVE_BINS);
+        assert_eq!(active_ids.first().copied(), Some(768));
+        assert_eq!(active_ids.last().copied(), Some(1023));
+
+        tracker.clear();
+        assert_eq!(tracker.active_bin_count(), 0);
+        assert_eq!(tracker.evicted_bins(), 0);
+        assert_eq!(tracker.tripped_bin_events(), 0);
     }
 
     #[test]
@@ -878,6 +1172,10 @@ mod tests {
         );
         assert!(check_crai_pre_decode(&cfg, 128, 0, None).needs_probe());
         assert!(check_crai_pre_decode(&cfg, 0, 32 * 1024 * 1024, None).needs_probe());
+        assert_eq!(
+            check_crai_pre_decode(&cfg, 128, 0, Some(CraiProbeCounters::new(0, 0))),
+            CraiPreDecodeVerdict::Allow
+        );
 
         // Tier 1 probe fraction boundary: 49/1000 = 0.049 -> Allow; 50/1000 = 0.050 -> TripTier1.
         assert_eq!(
@@ -899,6 +1197,9 @@ mod tests {
         );
 
         // Tier 2 boundaries (`raw >= 25_000 && mq_le5 >= 2_500 && frac >= 0.20`):
+        assert_eq!(BinCounters::new(0, 0).evaluate_streaming_tier(&cfg), None);
+        assert_eq!(BinCounters::new(0, 0).frac_mq_le5(), 0.0);
+        assert_eq!(CraiProbeCounters::new(0, 0).frac_mq_le5(), 0.0);
         assert_eq!(
             BinCounters::new(24_999, 5_000).evaluate_streaming_tier(&cfg),
             None
@@ -936,6 +1237,167 @@ mod tests {
         );
         assert_eq!(
             BinCounters::new(250_000, 12_500).evaluate_streaming_tier(&cfg),
+            Some(SinkTier::Tier3CentromericValve)
+        );
+    }
+
+    /// Real-data provenance:
+    /// Uses `Issue #229` collapsed-repeat sink coordinates (`chr2:32916253`, `32915968`, `32916224`,
+    /// `HG008 C03-D1_HG008_T_195x.cram` from `m0_sink_dup.json`) to verify:
+    /// 1. `observe_batch(pos, 0, 0)` early-return with zero eviction;
+    /// 2. Out-of-order ping-pong LRU survival across 257 bins;
+    /// 3. Post-65.5 kbp tripped-bin retention + oldest-tripped fallback when all 256 active bins trip;
+    /// 4. `u64` `BinCounters` exact fraction beyond `u32::MAX` (no `u32::MAX` saturation skew);
+    /// 5. Clamped `CraiProbeCounters::new` / `BinCounters::new` & `frac_mq_le5() <= 1.0`; and
+    /// 6. `crai_probe_reads = 0` (`max_probe_reads = 1`), `crai_probe_min_frac_mq_le5 <= 0.0`
+    ///    short-circuit `TripTier1`, and fail-closed `NaN`/`±Inf` threshold sanitization.
+    #[test]
+    fn sink_guard_lru_tripped_retention_u64_clamping_and_nonfinite_guards() {
+        // 1. `observe_batch(pos, 0, 0)` on a full 256-bin tracker must NOT evict any live bin,
+        // and on a tripped bin returns `self.check_pos(pos)`.
+        let mut full_tracker = BinDensityTracker::default();
+        for idx in 0u32..256 {
+            let _ = full_tracker.observe_read(Pos1(32_916_224 + idx * 256), 60);
+        }
+        assert_eq!(full_tracker.active_bin_count(), MAX_ACTIVE_BINS);
+        assert_eq!(full_tracker.evicted_bins(), 0);
+        assert!(full_tracker.observe_batch(Pos1(33_900_000), 0, 0).is_none());
+        assert_eq!(full_tracker.evicted_bins(), 0);
+        assert!(full_tracker.counters_at(Pos1(33_900_000)).is_none());
+
+        // 2. Out-of-order ping-pong across 257 bins: pre-fill 255 downstream single-read bins, then
+        // alternate low-MQ reads between two `#229`-adjacent bins (`32_915_968` and `32_916_224`).
+        let mut ping_pong = BinDensityTracker::default();
+        for idx in 2u32..=256 {
+            let _ = ping_pong.observe_read(Pos1(32_915_968 + idx * 256), 60);
+        }
+        let mut tripped_a = false;
+        let mut tripped_b = false;
+        for _ in 0..25_000 {
+            if ping_pong.observe_read(Pos1(32_915_968), 0).is_some() {
+                tripped_a = true;
+            }
+            if ping_pong.observe_read(Pos1(32_916_224), 0).is_some() {
+                tripped_b = true;
+            }
+        }
+        assert!(
+            tripped_a && tripped_b,
+            "ping-pong hot sink bins must not thrash"
+        );
+
+        // 3. Post-65.5 kbp sink retention + all-256-tripped oldest-tripped fallback eviction (<16 KiB RAM).
+        let mut tile_tracker = BinDensityTracker::default();
+        assert!(tile_tracker
+            .observe_batch(Pos1(32_916_253), 10_969_210, 7_569_537)
+            .is_some());
+        assert!(tile_tracker.observe_batch(Pos1(32_916_253), 0, 0).is_some());
+        assert_eq!(tile_tracker.tripped_bin_events(), 1);
+        for idx in 1u32..=512 {
+            assert!(tile_tracker
+                .observe_read(Pos1(32_916_253 + idx * 256), 60)
+                .is_none());
+            assert!(tile_tracker.approx_ram_bytes() < 16 * 1024);
+        }
+        assert!(
+            tile_tracker.check_pos(Pos1(32_916_253)).is_some(),
+            "tripped sink bin must not suffer amnesia across >256 untripped downstream bins"
+        );
+        let _ = tile_tracker.observe_read(Pos1(32_916_253), 0);
+        assert_eq!(tile_tracker.tripped_bin_events(), 1);
+
+        // Now trip 256 additional distinct bins: once all 256 slots are tripped, the oldest tripped
+        // bin is evicted cleanly while keeping active_bin_count() == 256 and approx_ram_bytes() < 16 KiB.
+        for idx in 1u32..=256 {
+            assert!(tile_tracker
+                .observe_batch(Pos1(40_000_000 + idx * 256), 30_000, 10_000)
+                .is_some());
+            assert_eq!(tile_tracker.active_bin_count(), MAX_ACTIVE_BINS);
+            assert!(tile_tracker.approx_ram_bytes() < 16 * 1024);
+        }
+        assert!(tile_tracker.check_pos(Pos1(32_916_253)).is_none());
+        assert!(tile_tracker
+            .check_pos(Pos1(40_000_000 + 256 * 256))
+            .is_some());
+
+        // 4. `u64` BinCounters prevent `u32::MAX` saturation skew (`6B` MAPQ=60 + `250M` MAPQ=0 = 4.0% < 5.0%!).
+        let mut huge_tracker = BinDensityTracker::default();
+        assert!(huge_tracker
+            .observe_batch(Pos1(32_916_253), 6_000_000_000, 0)
+            .is_none());
+        assert!(
+            huge_tracker
+                .observe_batch(Pos1(32_916_253), 250_000_000, 250_000_000)
+                .is_none(),
+            "250M / 6.25B = 4.0% (< 5.0% Tier 3) must not false-trip from u32::MAX saturation"
+        );
+
+        // 5. Clamping `mq_le5_reads <= total` in constructors and `frac_mq_le5()`.
+        let clamped_probe = CraiProbeCounters::new(12, 50);
+        assert_eq!(clamped_probe.mq_le5_reads, 12);
+        assert_eq!(clamped_probe.frac_mq_le5(), 1.0);
+        assert_eq!(
+            (CraiProbeCounters {
+                probed_reads: 12,
+                mq_le5_reads: 50
+            })
+            .frac_mq_le5(),
+            1.0
+        );
+        let clamped_bin = BinCounters::new(12, 50);
+        assert_eq!(clamped_bin.mq_le5_reads, 12);
+        assert_eq!(clamped_bin.frac_mq_le5(), 1.0);
+        assert_eq!(
+            (BinCounters {
+                raw_reads: 12,
+                mq_le5_reads: 50
+            })
+            .frac_mq_le5(),
+            1.0
+        );
+
+        // 6. `crai_probe_reads = 0` clamps `max_probe_reads` to 1; `crai_probe_min_frac_mq_le5 <= 0.0`
+        // short-circuits `TripTier1` (with or without probe); `NaN`/`Inf` thresholds still trip `#229`.
+        let zero_probe_cfg = SinkGuardConfig {
+            crai_probe_reads: 0,
+            ..SinkGuardConfig::default()
+        };
+        assert_eq!(
+            check_crai_pre_decode(&zero_probe_cfg, 1_318, 603_396_584, None),
+            CraiPreDecodeVerdict::ProbeFirstSlice { max_probe_reads: 1 }
+        );
+        let zero_frac_cfg = SinkGuardConfig {
+            crai_probe_min_frac_mq_le5: 0.0,
+            ..SinkGuardConfig::default()
+        };
+        assert!(check_crai_pre_decode(&zero_frac_cfg, 1_318, 603_396_584, None).is_tripped());
+        assert!(check_crai_pre_decode(
+            &zero_frac_cfg,
+            1_318,
+            603_396_584,
+            Some(CraiProbeCounters::new(12, 0))
+        )
+        .is_tripped());
+
+        let nan_cfg = SinkGuardConfig {
+            crai_probe_min_frac_mq_le5: f64::NAN,
+            tier2_min_frac_mq_le5: f64::NAN,
+            tier3_min_frac_mq_le5: f64::INFINITY,
+            ..SinkGuardConfig::default()
+        };
+        assert!(check_crai_pre_decode(
+            &nan_cfg,
+            1_318,
+            603_396_584,
+            Some(CraiProbeCounters::new(4096, 2836))
+        )
+        .is_tripped());
+        assert_eq!(
+            BinCounters::new(10_969_210, 7_569_537).evaluate_streaming_tier(&nan_cfg),
+            Some(SinkTier::Tier2StreamingComposite)
+        );
+        assert_eq!(
+            BinCounters::new(300_000, 28_110).evaluate_streaming_tier(&nan_cfg),
             Some(SinkTier::Tier3CentromericValve)
         );
     }

@@ -1,6 +1,8 @@
-//! 2-bit packed 192-bit k-mer encoding (`k <= 95`), quality-aware rolling iteration,
-//! adaptive multi-`k` ladder selection, and `FiLT3r`-style reference k-mer jump scanning
-//! for structural variant and internal tandem duplication (`FLT3-ITD`, `CALR`) detection.
+//! Packed 192-bit DNA k-mer indexing and `FiLT3r`-style SV jump scanning.
+//!
+//! Provides 2-bit encoding (`k <= 95`), quality-aware rolling iteration, adaptive
+//! multi-`k` ladder selection, and local reference jump clustering for structural
+//! variants and internal tandem duplications (`FLT3-ITD`, `CALR`).
 //!
 //! # References
 //! - Boudry A et al. *Frugal alignment-free identification of FLT3-internal tandem duplications
@@ -8,9 +10,10 @@
 //! - Narzisi G et al. *Genome-wide somatic variant calling using localized colored de Bruijn
 //!   graphs (Lancet).* Communications Biology 1, 20 (2018). `doi:10.1038/s42003-018-0023-9`
 
-use crate::reference::{base_2bit, BASE_2BIT_LUT};
-use crate::types::Pos1;
+use crate::reference::base_2bit;
+use crate::types::{Pos1, VardictError};
 use std::collections::BTreeMap;
+use std::iter::FusedIterator;
 
 /// Maximum supported k-mer length (`95 bp` = `190` bits across three `u64` words).
 ///
@@ -18,6 +21,13 @@ use std::collections::BTreeMap;
 /// self-reverse-complement palindromes across the adaptive ladder while leaving two spare
 /// MSBs in word `0` so 2-bit rolling shifts never overflow `192` bits prior to masking.
 pub const MAX_KMER_LEN: usize = 95;
+
+/// Maximum reference window length (`1,048,576 bp` = `1 Mbp`) accepted by [`RefKmerIndex::build`].
+///
+/// Covers `DEFAULT_TILE_SIZE` (`100 kbp`) plus dual long-read split-tile seam halos
+/// (`2 * 163,840 bp`) with generous margin while bounding per-tile `BTreeMap` memory (`§10`)
+/// and rejecting accidental whole-chromosome invocations.
+pub const MAX_REF_KMER_WINDOW_BP: usize = 1_048_576;
 
 /// Default minimum raw Phred base quality (`Q >= 10`) for k-mer extraction.
 ///
@@ -48,6 +58,7 @@ pub const LONG_READ_K_LADDER: [usize; 4] = [31, 55, 75, 95];
 /// - `median_read_len <= 125` -> `&[31, 45, 55]`
 /// - `median_read_len > 125`  -> `&[31, 55, 75, 95]` (`k = 31` is always retained).
 #[inline]
+#[must_use]
 pub const fn adaptive_k_ladder(median_read_len: usize) -> &'static [usize] {
     if median_read_len <= 125 {
         &SHORT_READ_K_LADDER
@@ -81,11 +92,7 @@ const fn kmer_mask(k: usize) -> Option<[u64; 3]> {
 
 #[inline]
 fn encode_acgt_base(b: u8) -> Option<u8> {
-    let upper = b.to_ascii_uppercase();
-    let code = BASE_2BIT_LUT
-        .get(usize::from(upper))
-        .copied()
-        .unwrap_or(base_2bit(upper));
+    let code = base_2bit(b.to_ascii_uppercase());
     (code < 4).then_some(code)
 }
 
@@ -122,6 +129,7 @@ impl Kmer192 {
 
     /// Returns the underlying big-endian `[w0, w1, w2]` 64-bit words.
     #[inline]
+    #[must_use]
     pub const fn words(self) -> [u64; 3] {
         self.0
     }
@@ -131,6 +139,7 @@ impl Kmer192 {
     /// Returns `None` if `seq.is_empty()`, `seq.len() > MAX_KMER_LEN`, or any byte is
     /// ambiguous/non-ACGT (such as `'N'`).
     #[inline]
+    #[must_use]
     pub fn from_slice(seq: &[u8]) -> Option<Self> {
         let k = seq.len();
         if k == 0 || k > MAX_KMER_LEN {
@@ -153,6 +162,7 @@ impl Kmer192 {
     ///
     /// Returns `None` if `k == 0`, `k > MAX_KMER_LEN`, or `base` is not `A/C/G/T`.
     #[inline]
+    #[must_use]
     pub fn push_base(self, base: u8, k: usize) -> Option<Self> {
         let [m0, m1, m2] = kmer_mask(k)?;
         let bits = encode_acgt_base(base)?;
@@ -174,6 +184,7 @@ impl Kmer192 {
     ///
     /// Returns `None` if `k == 0 || k > MAX_KMER_LEN`.
     #[inline]
+    #[must_use]
     pub fn revcomp(self, k: usize) -> Option<Self> {
         let [m0, m1, m2] = kmer_mask(k)?;
         let [w0, w1, w2] = self.0;
@@ -210,6 +221,7 @@ impl Kmer192 {
     ///
     /// Returns `None` if `k == 0 || k > MAX_KMER_LEN`.
     #[inline]
+    #[must_use]
     pub fn canonical(self, k: usize) -> Option<Self> {
         let [m0, m1, m2] = kmer_mask(k)?;
         let [w0, w1, w2] = self.0;
@@ -220,6 +232,7 @@ impl Kmer192 {
 
     /// Returns the 3'-most (last) ASCII base (`A/C/G/T`) of `self`.
     #[inline]
+    #[must_use]
     pub const fn last_base(self) -> u8 {
         let [_, _, w2] = self.0;
         decode_2bit_base(w2)
@@ -228,6 +241,7 @@ impl Kmer192 {
     /// Decodes a `k`-mer back into an uppercase ASCII `Vec<u8>` of length `k`.
     ///
     /// Returns `None` if `k == 0 || k > MAX_KMER_LEN`.
+    #[must_use]
     pub fn to_bytes(self, k: usize) -> Option<Vec<u8>> {
         let [m0, m1, m2] = kmer_mask(k)?;
         let [s0, s1, s2] = self.0;
@@ -245,20 +259,59 @@ impl Kmer192 {
     }
 }
 
+/// Zero-allocation base-quality slice wrapper distinguishing raw numeric Phred scores
+/// (`0..=93`, e.g. binary BAM/CRAM `noodles` `QualityScores`) from ASCII Phred+33 bytes
+/// (`'!'..='~'`, e.g. `SamRecord::quality_scores` and SAM/FASTQ records).
+///
+/// An empty slice (`&[]`, representing missing `QUAL = *` in SAM/BAM/CRAM) is treated by
+/// [`KmerIter::new`] and [`scan_read_kmer_jumps`] as unmasked (equivalent to `None`), whereas
+/// a non-empty truncated quality slice (`0 < q.len() < seq.len()`) masks trailing bases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualSlice<'a> {
+    /// Raw numeric Phred quality scores (`0..=93`).
+    Raw(&'a [u8]),
+    /// ASCII Phred+33 quality bytes (`'!'..='~'`), decoded in-register via `b.saturating_sub(33)`.
+    Phred33(&'a [u8]),
+}
+
+impl<'a> QualSlice<'a> {
+    /// Underlying byte slice length.
+    #[inline]
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self {
+            Self::Raw(q) | Self::Phred33(q) => q.len(),
+        }
+    }
+
+    /// Returns `true` when the underlying slice is empty (`QUAL = *`).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the decoded raw Phred score at 0-based `idx`, or `None` if out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn phred_at(self, idx: usize) -> Option<u8> {
+        match self {
+            Self::Raw(q) => q.get(idx).copied(),
+            Self::Phred33(q) => q.get(idx).map(|&b| b.saturating_sub(33)),
+        }
+    }
+}
+
 /// Rolling `O(1)`-per-base k-mer iterator yielding `(0_based_read_offset, Kmer192)`.
 ///
-/// # Quality Score Encoding (`raw_qual`)
-/// `raw_qual` MUST contain **raw numeric Phred scores in `0..=93`** (as stored natively in
-/// binary BAM/CRAM records and `noodles` `QualityScores`), **NOT** ASCII Phred+33 (`'!'..='~'`)
-/// characters. Callers holding SAM/FASTQ ASCII Phred+33 quality strings must subtract `33`
-/// first (see [`decode_phred33`]).
-///
-/// Any non-ACGT base (such as `'N'`) or base with `raw_qual < min_base_q` resets the rolling
-/// window so no yielded `k`-mer ever spans an ambiguous or low-quality base.
+/// Base quality scores are supplied via [`QualSlice::Raw`] (`0..=93`) or [`QualSlice::Phred33`]
+/// (`'!'..='~'`) with zero heap allocation; empty `&[]` (`QUAL = *`) is treated as unmasked
+/// like `None`. Any non-ACGT base (such as `'N'`) or base with decoded Phred `< min_base_q`
+/// resets the rolling window so no yielded `k`-mer ever spans an ambiguous or low-quality base.
 #[derive(Clone, Debug)]
 pub struct KmerIter<'a> {
     seq: &'a [u8],
-    raw_qual: Option<&'a [u8]>,
+    qual: Option<QualSlice<'a>>,
     k: usize,
     min_base_q: u8,
     mask: [u64; 3],
@@ -268,16 +321,18 @@ pub struct KmerIter<'a> {
 }
 
 impl<'a> KmerIter<'a> {
-    /// Creates a rolling `k`-mer iterator over `seq` filtering bases with `raw_qual < min_base_q`.
+    /// Creates a rolling `k`-mer iterator over `seq` filtering bases below `min_base_q`.
     ///
-    /// `raw_qual` expects raw numeric Phred values (`0..=93`), not ASCII Phred+33. If `k == 0`,
-    /// `k > MAX_KMER_LEN`, or `seq.len() < k`, the returned iterator is empty.
+    /// Passing `Some(QualSlice::Raw(&[]))` or `Some(QualSlice::Phred33(&[]))` (`QUAL = *`) is
+    /// treated as unmasked (`None`). If `k == 0`, `k > MAX_KMER_LEN`, or `seq.len() < k`, the
+    /// returned iterator is empty.
     #[inline]
-    pub fn new(seq: &'a [u8], raw_qual: Option<&'a [u8]>, k: usize, min_base_q: u8) -> Self {
+    #[must_use]
+    pub fn new(seq: &'a [u8], qual: Option<QualSlice<'a>>, k: usize, min_base_q: u8) -> Self {
         let Some(mask) = kmer_mask(k).filter(|_| seq.len() >= k) else {
             return Self {
                 seq: &[],
-                raw_qual: None,
+                qual: None,
                 k: 0,
                 min_base_q,
                 mask: [0, 0, 0],
@@ -286,9 +341,10 @@ impl<'a> KmerIter<'a> {
                 current: Kmer192::ZERO,
             };
         };
+        let normalized_qual = qual.filter(|q| !q.is_empty());
         Self {
             seq,
-            raw_qual,
+            qual: normalized_qual,
             k,
             min_base_q,
             mask,
@@ -301,6 +357,7 @@ impl<'a> KmerIter<'a> {
     /// Creates a rolling `k`-mer iterator over `seq` without base-quality filtering
     /// (for example, when indexing a reference FASTA slice).
     #[inline]
+    #[must_use]
     pub fn without_qual(seq: &'a [u8], k: usize) -> Self {
         Self::new(seq, None, k, 0)
     }
@@ -315,9 +372,11 @@ impl Iterator for KmerIter<'_> {
             let idx = self.pos;
             self.pos += 1;
 
-            let qual_ok = match self.raw_qual {
+            let qual_ok = match self.qual {
                 None => true,
-                Some(q) => q.get(idx).copied().unwrap_or(0) >= self.min_base_q,
+                Some(q) => q
+                    .phred_at(idx)
+                    .is_some_and(|score| score >= self.min_base_q),
             };
             let Some(bits) = qual_ok.then(|| encode_acgt_base(base)).flatten() else {
                 self.valid_run = 0;
@@ -334,11 +393,26 @@ impl Iterator for KmerIter<'_> {
         }
         None
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.k == 0 {
+            return (0, Some(0));
+        }
+        let rem_bases = self.seq.len().saturating_sub(self.pos);
+        let warmup = self.k.saturating_sub(self.valid_run).saturating_sub(1);
+        (0, Some(rem_bases.saturating_sub(warmup)))
+    }
 }
 
+impl FusedIterator for KmerIter<'_> {}
+
 /// Converts a SAM/FASTQ ASCII Phred+33 quality slice (`'!'..='~'`) into raw numeric Phred
-/// bytes (`0..=93`) suitable for [`KmerIter::new`].
+/// bytes (`0..=93`) suitable for [`QualSlice::Raw`].
+///
+/// Prefer [`QualSlice::Phred33`] on hot read-scanning paths to avoid allocating a `Vec<u8>`.
 #[inline]
+#[must_use]
 pub fn decode_phred33(ascii_qual: &[u8]) -> Vec<u8> {
     ascii_qual.iter().map(|&b| b.saturating_sub(33)).collect()
 }
@@ -373,9 +447,9 @@ pub enum RefKmerHit {
 /// `FiLT3r`-style deterministic local reference k-mer index backed strictly by [`BTreeMap`].
 ///
 /// Repeated forward k-mers are marked [`RefKmerPos::Ambiguous`], and [`Self::lookup_stranded`]
-/// additionally treats inverted-repeat collisions (where both `kmer` and `kmer.revcomp(k)` exist
-/// in the reference window, such as subtelomeric inverted `Alu` pairs in Issue `#234`) as
-/// [`RefKmerHit::Ambiguous`].
+/// additionally treats inverted-repeat and self-palindrome collisions (where both `kmer` and
+/// `kmer.revcomp(k)` exist in the reference window, such as subtelomeric inverted `Alu` pairs in
+/// Issue `#234`) as [`RefKmerHit::Ambiguous`].
 #[derive(Clone, Debug)]
 pub struct RefKmerIndex {
     k: usize,
@@ -387,27 +461,50 @@ pub struct RefKmerIndex {
 impl RefKmerIndex {
     /// Indexes all contiguous `ACGT` `k`-mers of `ref_seq` anchored at 1-based `ref_start`.
     ///
-    /// Returns `None` if `k == 0`, `k > MAX_KMER_LEN`, `ref_start.0 == 0`, or the slice end
-    /// overflows `u32`.
-    pub fn build(ref_seq: &[u8], ref_start: Pos1, k: usize) -> Option<Self> {
-        if k == 0 || k > MAX_KMER_LEN || ref_start.0 == 0 {
-            return None;
+    /// # Errors
+    /// Returns [`VardictError::Parse`] if:
+    /// - `k == 0` or `k > MAX_KMER_LEN` (`95`);
+    /// - `ref_start.0 == 0` (1-based genomic coordinates must be `>= 1`);
+    /// - `ref_seq.len() > MAX_REF_KMER_WINDOW_BP` (`1,048,576 bp`); or
+    /// - `ref_start.0 + (ref_seq.len() - 1)` overflows `u32`.
+    pub fn build(ref_seq: &[u8], ref_start: Pos1, k: usize) -> Result<Self, VardictError> {
+        if k == 0 || k > MAX_KMER_LEN {
+            return Err(VardictError::Parse(format!(
+                "RefKmerIndex k must be in 1..={MAX_KMER_LEN} (got {k})"
+            )));
         }
-        let max_offset = u32::try_from(ref_seq.len().saturating_sub(1)).ok()?;
-        let _ = ref_start.0.checked_add(max_offset)?;
+        if ref_start.0 == 0 {
+            return Err(VardictError::Parse(
+                "RefKmerIndex ref_start must be >= 1 (got Pos1(0))".to_string(),
+            ));
+        }
+        if ref_seq.len() > MAX_REF_KMER_WINDOW_BP {
+            return Err(VardictError::Parse(format!(
+                "RefKmerIndex reference window ({} bp) exceeds MAX_REF_KMER_WINDOW_BP ({MAX_REF_KMER_WINDOW_BP} bp)",
+                ref_seq.len()
+            )));
+        }
+        let end_ok = u32::try_from(ref_seq.len().saturating_sub(1))
+            .ok()
+            .and_then(|max_off| ref_start.0.checked_add(max_off));
+        if end_ok.is_none() {
+            return Err(VardictError::Parse(format!(
+                "RefKmerIndex reference window end overflows u32 (ref_start={}, len={})",
+                ref_start.0,
+                ref_seq.len()
+            )));
+        }
 
         let mut table: BTreeMap<Kmer192, RefKmerPos> = BTreeMap::new();
         for (offset, kmer) in KmerIter::without_qual(ref_seq, k) {
-            let Ok(off_u32) = u32::try_from(offset) else {
-                continue;
-            };
-            let pos = Pos1(ref_start.0 + off_u32);
+            let off_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+            let pos = Pos1(ref_start.0.saturating_add(off_u32));
             table
                 .entry(kmer)
                 .and_modify(|e| *e = RefKmerPos::Ambiguous)
                 .or_insert(RefKmerPos::Unique(pos));
         }
-        Some(Self {
+        Ok(Self {
             k,
             ref_start,
             ref_len: ref_seq.len(),
@@ -417,42 +514,49 @@ impl RefKmerIndex {
 
     /// Indexed k-mer size (`1..=MAX_KMER_LEN`).
     #[inline]
+    #[must_use]
     pub const fn k(&self) -> usize {
         self.k
     }
 
     /// 1-based genomic start coordinate of the indexed reference slice.
     #[inline]
+    #[must_use]
     pub const fn ref_start(&self) -> Pos1 {
         self.ref_start
     }
 
     /// Length in base pairs of the indexed reference slice.
     #[inline]
+    #[must_use]
     pub const fn ref_len(&self) -> usize {
         self.ref_len
     }
 
     /// Total distinct forward `k`-mers stored in the index (unique + ambiguous).
     #[inline]
+    #[must_use]
     pub fn len(&self) -> usize {
         self.table.len()
     }
 
     /// Returns `true` when the index contains zero valid `k`-mers.
     #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
     }
 
     /// Returns the underlying ordered `BTreeMap<Kmer192, RefKmerPos>`.
     #[inline]
-    pub fn map(&self) -> &BTreeMap<Kmer192, RefKmerPos> {
+    #[must_use]
+    pub const fn map(&self) -> &BTreeMap<Kmer192, RefKmerPos> {
         &self.table
     }
 
     /// Looks up `kmer` strictly on the forward (`+`) reference strand.
     #[inline]
+    #[must_use]
     pub fn lookup(&self, kmer: Kmer192) -> Option<RefKmerPos> {
         self.table.get(&kmer).copied()
     }
@@ -460,6 +564,7 @@ impl RefKmerIndex {
     /// Looks up `kmer` across both `+` and `-` reference strands, marking direct repeats,
     /// palindromes, and inverted-repeat collisions as [`RefKmerHit::Ambiguous`].
     #[inline]
+    #[must_use]
     pub fn lookup_stranded(&self, kmer: Kmer192) -> Option<RefKmerHit> {
         let fwd = self.table.get(&kmer).copied();
         let rev = kmer
@@ -555,6 +660,17 @@ impl AnchorRun {
 }
 
 #[inline]
+const fn classify_same_strand_jump(bp_left: Pos1, bp_right: Pos1, len_delta_bp: i64) -> JumpKind {
+    if len_delta_bp < 0 {
+        JumpKind::Deletion
+    } else if bp_right.0 <= bp_left.0 {
+        JumpKind::TandemDuplication
+    } else {
+        JumpKind::Insertion
+    }
+}
+
+#[inline]
 fn build_jump_between_runs(left: AnchorRun, right: AnchorRun, k: usize) -> Option<KmerJump> {
     let k_u32 = u32::try_from(k).ok()?;
     let k_minus_1 = k_u32.saturating_sub(1);
@@ -562,7 +678,7 @@ fn build_jump_between_runs(left: AnchorRun, right: AnchorRun, k: usize) -> Optio
         (right.first_read_offset as i64) - (left.last_read_offset.saturating_add(k) as i64);
     let delta_q = (right.first_read_offset as i64) - (left.last_read_offset as i64);
 
-    match (left.strand, right.strand) {
+    let (kind, bp_left, bp_right, len_delta_bp) = match (left.strand, right.strand) {
         (KmerStrand::Forward, KmerStrand::Forward) => {
             let delta_ref = i64::from(right.first_ref_pos.0) - i64::from(left.last_ref_pos.0);
             let len_delta_bp = delta_q - delta_ref;
@@ -571,26 +687,12 @@ fn build_jump_between_runs(left: AnchorRun, right: AnchorRun, k: usize) -> Optio
             }
             let bp_left = Pos1(left.last_ref_pos.0.saturating_add(k_minus_1));
             let bp_right = right.first_ref_pos;
-            let kind = if len_delta_bp < 0 {
-                JumpKind::Deletion
-            } else if bp_right.0 <= bp_left.0 {
-                JumpKind::TandemDuplication
-            } else {
-                JumpKind::Insertion
-            };
-            Some(KmerJump {
-                kind,
+            (
+                classify_same_strand_jump(bp_left, bp_right, len_delta_bp),
                 bp_left,
                 bp_right,
                 len_delta_bp,
-                query_gap_bp,
-                left_read_offset: left.last_read_offset,
-                right_read_offset: right.first_read_offset,
-                left_kmer_count: left.kmer_count,
-                right_kmer_count: right.kmer_count,
-                left_strand: left.strand,
-                right_strand: right.strand,
-            })
+            )
         }
         (KmerStrand::Reverse, KmerStrand::Reverse) => {
             // Canonicalize a reverse-complemented read to `+`-strand genomic endpoint order so
@@ -603,66 +705,42 @@ fn build_jump_between_runs(left: AnchorRun, right: AnchorRun, k: usize) -> Optio
             }
             let bp_left = Pos1(right.first_ref_pos.0.saturating_add(k_minus_1));
             let bp_right = left.last_ref_pos;
-            let kind = if len_delta_bp < 0 {
-                JumpKind::Deletion
-            } else if bp_right.0 <= bp_left.0 {
-                JumpKind::TandemDuplication
-            } else {
-                JumpKind::Insertion
-            };
-            Some(KmerJump {
-                kind,
+            (
+                classify_same_strand_jump(bp_left, bp_right, len_delta_bp),
                 bp_left,
                 bp_right,
                 len_delta_bp,
-                query_gap_bp,
-                left_read_offset: left.last_read_offset,
-                right_read_offset: right.first_read_offset,
-                left_kmer_count: left.kmer_count,
-                right_kmer_count: right.kmer_count,
-                left_strand: left.strand,
-                right_strand: right.strand,
-            })
+            )
         }
         (KmerStrand::Forward, KmerStrand::Reverse) => {
             let bp1 = Pos1(left.last_ref_pos.0.saturating_add(k_minus_1));
             let bp2 = Pos1(right.first_ref_pos.0.saturating_add(k_minus_1));
             let (bp_left, bp_right) = (bp1.min(bp2), bp1.max(bp2));
             let len_delta_bp = i64::from(bp_right.0) - i64::from(bp_left.0);
-            Some(KmerJump {
-                kind: JumpKind::Inversion,
-                bp_left,
-                bp_right,
-                len_delta_bp,
-                query_gap_bp,
-                left_read_offset: left.last_read_offset,
-                right_read_offset: right.first_read_offset,
-                left_kmer_count: left.kmer_count,
-                right_kmer_count: right.kmer_count,
-                left_strand: left.strand,
-                right_strand: right.strand,
-            })
+            (JumpKind::Inversion, bp_left, bp_right, len_delta_bp)
         }
         (KmerStrand::Reverse, KmerStrand::Forward) => {
             let bp1 = left.last_ref_pos;
             let bp2 = right.first_ref_pos;
             let (bp_left, bp_right) = (bp1.min(bp2), bp1.max(bp2));
             let len_delta_bp = i64::from(bp_right.0) - i64::from(bp_left.0);
-            Some(KmerJump {
-                kind: JumpKind::Inversion,
-                bp_left,
-                bp_right,
-                len_delta_bp,
-                query_gap_bp,
-                left_read_offset: left.last_read_offset,
-                right_read_offset: right.first_read_offset,
-                left_kmer_count: left.kmer_count,
-                right_kmer_count: right.kmer_count,
-                left_strand: left.strand,
-                right_strand: right.strand,
-            })
+            (JumpKind::Inversion, bp_left, bp_right, len_delta_bp)
         }
-    }
+    };
+
+    Some(KmerJump {
+        kind,
+        bp_left,
+        bp_right,
+        len_delta_bp,
+        query_gap_bp,
+        left_read_offset: left.last_read_offset,
+        right_read_offset: right.first_read_offset,
+        left_kmer_count: left.kmer_count,
+        right_kmer_count: right.kmer_count,
+        left_strand: left.strand,
+        right_strand: right.strand,
+    })
 }
 
 /// Scans a single read against `index`, returning any `FiLT3r`-style reference k-mer jumps.
@@ -670,17 +748,19 @@ fn build_jump_between_runs(left: AnchorRun, right: AnchorRun, k: usize) -> Optio
 /// Co-linear reads (including wildtype reads carrying isolated SNVs, MNVs, or `Q < min_base_q`
 /// masked bases) perform **zero heap allocations** and return an empty `Vec`.
 ///
-/// `raw_qual` expects raw numeric Phred scores (`0..=93`), not ASCII Phred+33.
+/// `qual` accepts [`QualSlice::Raw`] (`0..=93`) or [`QualSlice::Phred33`] (`'!'..='~'`) with
+/// zero allocation; empty `&[]` (`QUAL = *`) is treated as unmasked like `None`.
+#[must_use]
 pub fn scan_read_kmer_jumps(
     seq: &[u8],
-    raw_qual: Option<&[u8]>,
+    qual: Option<QualSlice<'_>>,
     min_base_q: u8,
     index: &RefKmerIndex,
 ) -> Vec<KmerJump> {
     let mut first_run: Option<AnchorRun> = None;
     let mut extra_runs: Vec<AnchorRun> = Vec::new();
 
-    for (read_offset, kmer) in KmerIter::new(seq, raw_qual, index.k(), min_base_q) {
+    for (read_offset, kmer) in KmerIter::new(seq, qual, index.k(), min_base_q) {
         let Some(RefKmerHit::Unique { pos, strand }) = index.lookup_stranded(kmer) else {
             continue;
         };
@@ -775,14 +855,22 @@ struct ExactBucket {
     max_min_flank_kmers: u32,
 }
 
+#[derive(Clone, Debug)]
+struct WorkingCluster {
+    cluster: JumpCluster,
+    rep_support: u32,
+}
+
 /// Aggregates read-level [`KmerJump`] observations into deterministic breakpoint clusters
-/// using **only** [`BTreeMap`] (zero `HashMap` iteration).
+/// without any `HashMap` iteration.
 ///
-/// Jumps that share an identical `(JumpKind, len_delta_bp)` and whose `(bp_left, bp_right)`
-/// both lie within `<= max_bp_jitter` bp (e.g. when a nearby SNV backs off one flanking k-mer
-/// while keeping `len_delta_bp` invariant) are merged into the modal/tightest-gap representative,
-/// while co-occurring subclones with distinct `len_delta_bp` (such as `75 bp`, `126 bp`, and
-/// `213 bp` ITDs in `SRR15006376`) never collide.
+/// Same-strand jumps sharing `(JumpKind, len_delta_bp)` — and [`JumpKind::Inversion`] jumps
+/// regardless of anchor-backoff span delta — whose `(bp_left, bp_right)` both lie within
+/// `<= max_bp_jitter` bp are merged into the tightest signed `query_gap_bp` representative
+/// (tie-broken by the representative bucket's own `rep_support`), while co-occurring subclones
+/// with distinct `len_delta_bp` (such as `75 bp`, `126 bp`, and `213 bp` ITDs in `SRR15006376`)
+/// never collide.
+#[must_use]
 pub fn aggregate_jump_clusters(jumps: &[KmerJump], max_bp_jitter: u32) -> Vec<JumpCluster> {
     if jumps.is_empty() {
         return Vec::new();
@@ -808,7 +896,7 @@ pub fn aggregate_jump_clusters(jumps: &[KmerJump], max_bp_jitter: u32) -> Vec<Ju
                 } else {
                     b.rev_jumps = b.rev_jumps.saturating_add(1);
                 }
-                if j.query_gap_bp.unsigned_abs() < b.query_gap_bp.unsigned_abs() {
+                if j.query_gap_bp < b.query_gap_bp {
                     b.query_gap_bp = j.query_gap_bp;
                 }
                 b.max_min_flank_kmers = b.max_min_flank_kmers.max(min_flank);
@@ -822,56 +910,77 @@ pub fn aggregate_jump_clusters(jumps: &[KmerJump], max_bp_jitter: u32) -> Vec<Ju
             });
     }
 
-    // Pass 2: group by `(kind, len_delta_bp)` in a `BTreeMap` and merge jittered coordinates
-    // within `max_bp_jitter`, preferring tighter `|query_gap_bp|` then higher support.
-    let mut by_event: BTreeMap<(JumpKind, i64), Vec<JumpCluster>> = BTreeMap::new();
+    // Pass 2: group by `(kind, len_delta_bp)` (with `Inversion` grouped under `0` so anchor
+    // backoff shifting `bp_right - bp_left` still merges within `max_bp_jitter`), preferring
+    // smaller signed `query_gap_bp` then higher representative-bucket `rep_support`.
+    let mut by_event: BTreeMap<(JumpKind, i64), Vec<WorkingCluster>> = BTreeMap::new();
     for (key, bucket) in exact {
-        let clusters = by_event.entry((key.kind, key.len_delta_bp)).or_default();
+        let group_delta = if key.kind == JumpKind::Inversion {
+            0
+        } else {
+            key.len_delta_bp
+        };
+        let clusters = by_event.entry((key.kind, group_delta)).or_default();
 
-        let merged_into_existing = clusters.iter_mut().find(|c| {
-            c.bp_left.0.abs_diff(key.bp_left.0) <= max_bp_jitter
-                && c.bp_right.0.abs_diff(key.bp_right.0) <= max_bp_jitter
+        let merged_into_existing = clusters.iter_mut().find(|w| {
+            w.cluster.bp_left.0.abs_diff(key.bp_left.0) <= max_bp_jitter
+                && w.cluster.bp_right.0.abs_diff(key.bp_right.0) <= max_bp_jitter
         });
 
-        if let Some(c) = merged_into_existing {
-            let candidate_tighter = bucket.query_gap_bp.unsigned_abs()
-                < c.query_gap_bp.unsigned_abs()
-                || (bucket.query_gap_bp.unsigned_abs() == c.query_gap_bp.unsigned_abs()
-                    && bucket.support_jumps > c.support_jumps);
+        if let Some(w) = merged_into_existing {
+            let candidate_tighter = bucket.query_gap_bp < w.cluster.query_gap_bp
+                || (bucket.query_gap_bp == w.cluster.query_gap_bp
+                    && bucket.support_jumps > w.rep_support);
             if candidate_tighter {
-                c.bp_left = key.bp_left;
-                c.bp_right = key.bp_right;
-                c.query_gap_bp = bucket.query_gap_bp;
+                w.cluster.bp_left = key.bp_left;
+                w.cluster.bp_right = key.bp_right;
+                w.cluster.len_delta_bp = key.len_delta_bp;
+                w.cluster.query_gap_bp = bucket.query_gap_bp;
+                w.rep_support = bucket.support_jumps;
             }
-            c.support_jumps = c.support_jumps.saturating_add(bucket.support_jumps);
-            c.fwd_jumps = c.fwd_jumps.saturating_add(bucket.fwd_jumps);
-            c.rev_jumps = c.rev_jumps.saturating_add(bucket.rev_jumps);
-            c.max_min_flank_kmers = c.max_min_flank_kmers.max(bucket.max_min_flank_kmers);
+            w.cluster.support_jumps = w.cluster.support_jumps.saturating_add(bucket.support_jumps);
+            w.cluster.fwd_jumps = w.cluster.fwd_jumps.saturating_add(bucket.fwd_jumps);
+            w.cluster.rev_jumps = w.cluster.rev_jumps.saturating_add(bucket.rev_jumps);
+            w.cluster.max_min_flank_kmers = w
+                .cluster
+                .max_min_flank_kmers
+                .max(bucket.max_min_flank_kmers);
         } else {
-            clusters.push(JumpCluster {
-                kind: key.kind,
-                bp_left: key.bp_left,
-                bp_right: key.bp_right,
-                len_delta_bp: key.len_delta_bp,
-                query_gap_bp: bucket.query_gap_bp,
-                support_jumps: bucket.support_jumps,
-                fwd_jumps: bucket.fwd_jumps,
-                rev_jumps: bucket.rev_jumps,
-                max_min_flank_kmers: bucket.max_min_flank_kmers,
+            clusters.push(WorkingCluster {
+                cluster: JumpCluster {
+                    kind: key.kind,
+                    bp_left: key.bp_left,
+                    bp_right: key.bp_right,
+                    len_delta_bp: key.len_delta_bp,
+                    query_gap_bp: bucket.query_gap_bp,
+                    support_jumps: bucket.support_jumps,
+                    fwd_jumps: bucket.fwd_jumps,
+                    rev_jumps: bucket.rev_jumps,
+                    max_min_flank_kmers: bucket.max_min_flank_kmers,
+                },
+                rep_support: bucket.support_jumps,
             });
         }
     }
 
-    // Pass 3: deterministic coordinate-ordered emission via `BTreeMap`.
-    let mut ordered: BTreeMap<(Pos1, Pos1, JumpKind, i64), JumpCluster> = BTreeMap::new();
+    // Pass 3: deterministic coordinate-ordered emission via pre-sized `Vec` + `sort_by_key`
+    // (preserving swapped-endpoint clusters that share `(min, max, kind, len_delta_bp)`).
+    let total_clusters = by_event.values().map(Vec::len).sum();
+    let mut ordered = Vec::with_capacity(total_clusters);
     for (_, clusters) in by_event {
-        for c in clusters {
-            let low = c.bp_left.min(c.bp_right);
-            let high = c.bp_left.max(c.bp_right);
-            ordered.insert((low, high, c.kind, c.len_delta_bp), c);
-        }
+        ordered.extend(clusters.into_iter().map(|w| w.cluster));
     }
-    ordered.into_values().collect()
+    ordered.sort_by_key(|c| {
+        (
+            c.bp_left.min(c.bp_right),
+            c.bp_left.max(c.bp_right),
+            c.bp_left,
+            c.bp_right,
+            c.kind,
+            c.len_delta_bp,
+        )
+    });
+    ordered
 }
 
 #[cfg(test)]
@@ -904,8 +1013,7 @@ mod tests {
                 b'A' => b'T',
                 b'C' => b'G',
                 b'G' => b'C',
-                b'T' => b'A',
-                other => other,
+                _ => b'A',
             })
             .collect()
     }
@@ -925,19 +1033,22 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// Exercises `Kmer192` round-trip, rolling `push_base`, `revcomp`, `canonical`, and
-    /// lexicographical `Ord` on subsequences of `FLT3_EX14_15_SEQ` (`chr13:28033853-28034320`,
-    /// `GRCh38.d1.vd1.fa`) across all word-boundary edge lengths (`k = 1, 31, 32, 33, 64, 65, 95`)
-    /// plus `k = 0` and `k = 96` rejection.
+    /// Exercises `Kmer192` round-trip (`words()`, `from_slice`, `push_base`, `revcomp`,
+    /// `canonical`, `last_base`, `to_bytes`), `KmerIter` `size_hint` + `FusedIterator`, and
+    /// `RefKmerIndex` bounds/cap checks (`MAX_REF_KMER_WINDOW_BP`, `Pos1(0)`, `u32` overflow, and
+    /// all accessors) on subsequences of `FLT3_EX14_15_SEQ` (`chr13:28033853-28034320`, `GRCh38.d1.vd1.fa`).
     #[test]
-    fn kmer192_word_boundaries_k1_k32_k64_k95_and_k96_rejected() {
+    fn kmer192_word_boundaries_accessors_size_hint_fused_and_window_cap() {
         assert_eq!(MAX_KMER_LEN, 95);
+        assert_eq!(MAX_REF_KMER_WINDOW_BP, 1_048_576);
         assert_eq!(DEFAULT_MIN_BASE_Q, 10);
+        assert_eq!(Kmer192::ZERO.words(), [0, 0, 0]);
 
-        // Reject k == 0 and k == 96 (> MAX_KMER_LEN).
+        // Reject k == 0 and k == 96 (> MAX_KMER_LEN), Pos1(0), u32 end overflow, and > MAX_REF_KMER_WINDOW_BP.
         assert!(Kmer192::from_slice(b"").is_none());
         assert!(Kmer192::from_slice(&FLT3_EX14_15_SEQ[..96]).is_none());
         let seed1 = Kmer192::from_slice(b"A").unwrap();
+        assert_eq!(seed1.words(), [0, 0, 0]);
         assert!(seed1.push_base(b'C', 0).is_none());
         assert!(seed1.push_base(b'C', 96).is_none());
         assert!(seed1.revcomp(0).is_none());
@@ -946,23 +1057,86 @@ mod tests {
         assert!(seed1.canonical(96).is_none());
         assert!(seed1.to_bytes(0).is_none());
         assert!(seed1.to_bytes(96).is_none());
-        assert_eq!(KmerIter::without_qual(FLT3_EX14_15_SEQ, 0).count(), 0);
-        assert_eq!(KmerIter::without_qual(FLT3_EX14_15_SEQ, 96).count(), 0);
-        assert!(RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 0).is_none());
-        assert!(RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 96).is_none());
 
-        // Exhaustively verify k = 1, 31, 32, 33, 64, 65, 95 on real FLT3 exon 14-15 sequence.
+        let mut empty_iter = KmerIter::without_qual(FLT3_EX14_15_SEQ, 0);
+        assert_eq!(empty_iter.size_hint(), (0, Some(0)));
+        assert_eq!(empty_iter.next(), None);
+        assert_eq!(empty_iter.next(), None);
+        assert_eq!(KmerIter::without_qual(FLT3_EX14_15_SEQ, 96).count(), 0);
+        assert_eq!(
+            KmerIter::without_qual(&FLT3_EX14_15_SEQ[..10], 31).size_hint(),
+            (0, Some(0))
+        );
+
+        assert!(RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 0).is_err());
+        assert!(RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 96).is_err());
+        assert!(RefKmerIndex::build(FLT3_EX14_15_SEQ, Pos1(0), 31).is_err());
+        assert!(RefKmerIndex::build(&FLT3_EX14_15_SEQ[..10], Pos1(u32::MAX - 4), 5).is_err());
+        let oversized_flt3: Vec<u8> = FLT3_EX14_15_SEQ
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_REF_KMER_WINDOW_BP + 1)
+            .collect();
+        assert!(RefKmerIndex::build(&oversized_flt3, FLT3_EX14_15_START1, 31).is_err());
+
+        // Verify RefKmerIndex accessors on both empty (< k) and populated real FLT3 slices.
+        let short_idx =
+            RefKmerIndex::build(&FLT3_EX14_15_SEQ[..16], FLT3_EX14_15_START1, 31).unwrap();
+        assert_eq!(short_idx.k(), 31);
+        assert_eq!(short_idx.ref_start(), FLT3_EX14_15_START1);
+        assert_eq!(short_idx.ref_len(), 16);
+        assert_eq!(short_idx.len(), 0);
+        assert!(short_idx.is_empty());
+        assert!(short_idx.map().is_empty());
+
+        let flt3_idx = RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 31).unwrap();
+        assert_eq!(flt3_idx.k(), 31);
+        assert_eq!(flt3_idx.ref_start(), FLT3_EX14_15_START1);
+        assert_eq!(flt3_idx.ref_len(), FLT3_EX14_15_SEQ.len());
+        assert_eq!(flt3_idx.len(), flt3_idx.map().len());
+        assert!(!flt3_idx.is_empty());
+
+        // Exhaustively verify k = 1, 31, 32, 33, 64, 65, 95 on real FLT3 exon 14-15 sequence,
+        // including exact `size_hint` monotonic upper bounds and `FusedIterator` post-end behavior.
         let window = &FLT3_EX14_15_SEQ[..160];
         for k in [1usize, 31, 32, 33, 64, 65, 95] {
-            let iter_kmers: Vec<(usize, Kmer192)> = KmerIter::without_qual(window, k).collect();
-            assert_eq!(iter_kmers.len(), window.len() - k + 1, "k={k}");
+            let expected_total = window.len() - k + 1;
+            let mut it = KmerIter::without_qual(window, k);
+            assert_eq!(
+                it.size_hint(),
+                (0, Some(expected_total)),
+                "initial size_hint k={k}"
+            );
+            let mut iter_kmers = Vec::new();
+            while let Some(item) = it.next() {
+                iter_kmers.push(item);
+                let (_, upper) = it.size_hint();
+                assert_eq!(
+                    upper,
+                    Some(expected_total - iter_kmers.len()),
+                    "mid size_hint k={k}"
+                );
+            }
+            assert_eq!(it.size_hint(), (0, Some(0)));
+            assert_eq!(
+                it.next(),
+                None,
+                "FusedIterator must stay None after exhaustion"
+            );
+            assert_eq!(it.next(), None);
+            assert_eq!(iter_kmers.len(), expected_total, "k={k}");
 
             let mut rolling = Kmer192::from_slice(&window[..k]).unwrap();
             for (offset, &(iter_off, iter_kmer)) in iter_kmers.iter().enumerate() {
                 assert_eq!(iter_off, offset, "k={k}");
                 let slice = &window[offset..offset + k];
                 let direct = Kmer192::from_slice(slice).unwrap();
-                assert_eq!(iter_kmer, direct, "k={k} offset={offset}");
+                assert_eq!(
+                    iter_kmer.words(),
+                    direct.words(),
+                    "words k={k} offset={offset}"
+                );
                 assert_eq!(rolling, direct, "rolling mismatch at k={k} offset={offset}");
                 assert_eq!(direct.to_bytes(k).unwrap(), slice, "to_bytes k={k}");
                 assert_eq!(direct.last_base(), slice[k - 1]);
@@ -995,50 +1169,105 @@ mod tests {
     /// Real-data provenance:
     /// Uses verbatim `C08-D3 SRR15006504.2540460` (`40S110M`, `69 bp` *FLT3*-ITD, Illumina
     /// 6-level binned QUAL `{2, 14, 21, 27, 32, 36}` where `'/'` = Phred `14`) from
-    /// `m0_itd_calr.json` to prove `Q = 14` is preserved at `DEFAULT_MIN_BASE_Q = 10` (and
-    /// shattered if `min_base_q = 15`), while `Q = 2` (`'#'`) and ambiguous `'N'` bases are
-    /// cleanly masked without false jumps.
+    /// `m0_itd_calr.json` to verify:
+    /// - zero-alloc `QualSlice::Phred33` vs `QualSlice::Raw` equivalence;
+    /// - `QUAL = *` empty `&[]` (`Some(QualSlice::Raw(&[]))` and `Some(QualSlice::Phred33(&[]))`)
+    ///   treated as unmasked identically to `None`;
+    /// - type-level Phred+33 vs raw Phred safety (ASCII `'#'` = byte `35` is masked as `Q = 2`
+    ///   under `QualSlice::Phred33` but kept as `Q = 35` under `QualSlice::Raw`);
+    /// - truncated non-empty `0 < q.len() < seq.len()` masking trailing bases; and
+    /// - `Q = 14` retention at `DEFAULT_MIN_BASE_Q = 10` vs `Q = 2` / `'N'` masking.
     #[test]
-    fn kmer_iter_keeps_q14_masks_q2_and_rejects_ambiguous_n() {
+    fn kmer_iter_qual_slice_modes_star_empty_unmasked_q14_kept_and_n_masked() {
         let seq = b"CGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTGGGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATG";
         let ascii_qual = b"</AA//E/EEAEAE/<<///A<EEEAE//EAEAE/AA/A<EEAE/EEEEEEEEEEEEEEEEEEEAEE/EEEEEEEEAEEEEE/EEEEEEEEEEEEEE/E/EEEEEEEEEEEEEEEEE6EEEEE6EEAEEEEEEEEEEAEEEEEEEAAAAA";
         let raw_qual = decode_phred33(ascii_qual);
+
+        let qs_raw = QualSlice::Raw(&raw_qual);
+        let qs_phred33 = QualSlice::Phred33(ascii_qual);
+        assert_eq!(qs_raw.len(), seq.len());
+        assert_eq!(qs_phred33.len(), seq.len());
+        assert!(!qs_raw.is_empty());
+        assert!((QualSlice::Raw(&[])).is_empty());
+        assert!((QualSlice::Phred33(&[])).is_empty());
+        assert_eq!(qs_raw.phred_at(1), Some(14));
+        assert_eq!(qs_phred33.phred_at(1), Some(14));
+        assert_eq!(qs_phred33.phred_at(seq.len()), None);
 
         // Confirm real read contains Q=14 ('/' -> 47 - 33 = 14) and zero bases < 10.
         assert!(raw_qual.contains(&14));
         assert!(raw_qual.iter().all(|&q| q >= DEFAULT_MIN_BASE_Q));
 
-        // At DEFAULT_MIN_BASE_Q = 10, every 31-mer across the 150 bp read is retained (120 31-mers).
-        let kmers_q10: Vec<_> =
-            KmerIter::new(seq, Some(&raw_qual), 31, DEFAULT_MIN_BASE_Q).collect();
-        assert_eq!(kmers_q10.len(), seq.len() - 31 + 1);
+        // Zero-alloc `QualSlice::Phred33`, `QualSlice::Raw`, `None`, and empty `QUAL = *` (`&[]`)
+        // must all yield the exact same 120 31-mers and exact same +69 bp ITD jump!
+        let kmers_raw: Vec<_> = KmerIter::new(seq, Some(qs_raw), 31, DEFAULT_MIN_BASE_Q).collect();
+        let kmers_p33: Vec<_> =
+            KmerIter::new(seq, Some(qs_phred33), 31, DEFAULT_MIN_BASE_Q).collect();
+        let kmers_star_raw: Vec<_> =
+            KmerIter::new(seq, Some(QualSlice::Raw(&[])), 31, DEFAULT_MIN_BASE_Q).collect();
+        let kmers_star_p33: Vec<_> =
+            KmerIter::new(seq, Some(QualSlice::Phred33(&[])), 31, DEFAULT_MIN_BASE_Q).collect();
+        assert_eq!(kmers_raw.len(), seq.len() - 31 + 1);
+        assert_eq!(kmers_raw, kmers_p33);
+        assert_eq!(kmers_raw, kmers_star_raw);
+        assert_eq!(kmers_raw, kmers_star_p33);
 
         let idx = RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 31).unwrap();
-        let jumps_q10 = scan_read_kmer_jumps(seq, Some(&raw_qual), DEFAULT_MIN_BASE_Q, &idx);
+        let jumps_q10 = scan_read_kmer_jumps(seq, Some(qs_phred33), DEFAULT_MIN_BASE_Q, &idx);
         assert_eq!(jumps_q10.len(), 1);
         assert_eq!(jumps_q10[0].len_delta_bp, 69);
+        assert_eq!(
+            jumps_q10,
+            scan_read_kmer_jumps(seq, Some(QualSlice::Phred33(&[])), DEFAULT_MIN_BASE_Q, &idx)
+        );
 
         // At min_base_q = 15 (forbidden threshold), Q=14 bases shatter the 40S soft-clip anchor completely!
-        let jumps_q15 = scan_read_kmer_jumps(seq, Some(&raw_qual), 15, &idx);
+        let jumps_q15 = scan_read_kmer_jumps(seq, Some(qs_phred33), 15, &idx);
         assert!(
             jumps_q15.is_empty(),
             "Q>=15 shatters Illumina 6-level Q=14 junction anchor on SRR15006504.2540460"
         );
 
-        // Inject a Q=2 base at index 60 of a wildtype FLT3 segment: all 31 k-mers overlapping
-        // index 60 (starts 30..=60) are masked, and co-linearity produces 0 false jumps.
+        // Verify Phred+33 vs Raw distinction on byte 35 ('#' = Phred+33 Q=2 vs Raw Q=35)
+        // and verify non-empty truncated quality slice (`0 < q.len() < seq.len()`) masks tail bases.
         let wt_seq = &FLT3_EX14_15_SEQ[..120];
-        let mut q_with_q2 = vec![36u8; wt_seq.len()];
-        q_with_q2[60] = 2;
-        let masked_kmers: Vec<_> =
-            KmerIter::new(wt_seq, Some(&q_with_q2), 31, DEFAULT_MIN_BASE_Q).collect();
-        assert_eq!(masked_kmers.len(), (120 - 31 + 1) - 31);
-        assert!(masked_kmers
+        let mut bytes_35_at_60 = vec![b'E'; wt_seq.len()];
+        bytes_35_at_60[60] = b'#'; // ASCII 35 -> Phred+33 Q=2 (<10), Raw Q=35 (>=10)
+        let p33_masked: Vec<_> = KmerIter::new(
+            wt_seq,
+            Some(QualSlice::Phred33(&bytes_35_at_60)),
+            31,
+            DEFAULT_MIN_BASE_Q,
+        )
+        .collect();
+        let raw_unmasked: Vec<_> = KmerIter::new(
+            wt_seq,
+            Some(QualSlice::Raw(&bytes_35_at_60)),
+            31,
+            DEFAULT_MIN_BASE_Q,
+        )
+        .collect();
+        assert_eq!(p33_masked.len(), (120 - 31 + 1) - 31);
+        assert_eq!(raw_unmasked.len(), 120 - 31 + 1);
+        assert!(p33_masked
             .iter()
             .all(|&(off, _)| off + 31 <= 60 || off > 60));
-        assert!(
-            scan_read_kmer_jumps(wt_seq, Some(&q_with_q2), DEFAULT_MIN_BASE_Q, &idx).is_empty()
-        );
+        assert!(scan_read_kmer_jumps(
+            wt_seq,
+            Some(QualSlice::Phred33(&bytes_35_at_60)),
+            DEFAULT_MIN_BASE_Q,
+            &idx
+        )
+        .is_empty());
+
+        let truncated_p33: Vec<_> = KmerIter::new(
+            wt_seq,
+            Some(QualSlice::Phred33(&bytes_35_at_60[..40])),
+            31,
+            0,
+        )
+        .collect();
+        assert_eq!(truncated_p33.len(), 40 - 31 + 1);
 
         // Ambiguous 'N' / 'n' rejected by Kmer192 and resets KmerIter cleanly.
         let mut seq_with_n = wt_seq.to_vec();
@@ -1052,12 +1281,12 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// Verbatim subtelomeric inverted *Alu* breakpoint slices from Issue `#234`
-    /// (`P5_C12D4_FFG_IL_N_6h`, `chr1:33944-34144` BP1 + `chr1:35266-35466` BP2, `GRCh38.d1.vd1.fa`,
-    /// `m0_sink_dup.json` `task3_issue_234_inv_forensics`), verifying that both direct repeats and
-    /// inverted *Alu* repeats are marked `Ambiguous` and cannot emit false `<INV>` jumps.
+    /// - Subtelomeric inverted *Alu* breakpoint slices from Issue `#234` (`P5_C12D4_FFG_IL_N_6h`,
+    ///   `chr1:33944-34144` BP1 + `chr1:35266-35466` BP2, `GRCh38.d1.vd1.fa`, `m0_sink_dup.json`);
+    /// - Unique even-`k` (`k = 8`) Watson-Crick self-palindrome `TCTGCAGA` occurring natively at
+    ///   offset `402..410` (`chr13:28034255-28034262`) of `FLT3_EX14_15_SEQ` (`GRCh38.d1.vd1.fa`).
     #[test]
-    fn ref_kmer_index_marks_direct_and_inverted_alu_repeats_ambiguous() {
+    fn ref_kmer_index_marks_direct_inverted_alu_and_even_k_palindromes_ambiguous() {
         const BP1_ALU_REF: &[u8] = b"GGTTCAAAGTCTTTGCTATTGTGAATACTGCCACAATAAACATACATGTGCATGTGTCTTTATAGTAGCACGATTTATAATCCTTTGGGTATATACCCTAAGACCTGGGACGCATTTAAAGCAGTGTGTAAAGAGACATTTATAGCACTAAATGCCCACAAGAGACCTCTGCCTGAGAACGTGGGTTTCAGCCTAAGAGTT";
         const BP2_ALU_REF: &[u8] = b"TTAATACTTACAAGAATTTGGTGGGGAAAATATTACCATCTTTCCCTTTTGTGATTGGAGAAAAATGAGGCTTTGAAGGGTTTAAGAACTTGCCCAAGGTCGGCCAGGTGCAGTGGCTCATGTCTATAATCCCAACACTTTGGGAGGCTGAGGTGGGAGGATCGCTTGAGGCCAGGAGTTCAAGACCAGCCTGAGCAACAT";
         // Verbatim clipped read at chr1:34045 (`19S84M`, K00139:400:HT3MKBBXX:6:1118:0:4288925)
@@ -1087,6 +1316,23 @@ mod tests {
         let inv_idx = RefKmerIndex::build(&inv_repeat_ref, Pos1(33_944), 17).unwrap();
         assert_eq!(
             inv_idx.lookup_stranded(clip_kmer),
+            Some(RefKmerHit::Ambiguous)
+        );
+
+        // 3. Even-`k` (`k = 8`) self-reverse-complement palindrome `TCTGCAGA` in real GRCh38 FLT3
+        // (`chr13:28034255-28034262`, unique on `+` strand) MUST return `RefKmerHit::Ambiguous`
+        // under `lookup_stranded` because `pal == pal.revcomp(8)`.
+        let pal_slice = &FLT3_EX14_15_SEQ[402..410];
+        assert_eq!(pal_slice, b"TCTGCAGA");
+        let pal_kmer = Kmer192::from_slice(pal_slice).unwrap();
+        assert_eq!(pal_kmer.revcomp(8), Some(pal_kmer));
+        let flt3_idx8 = RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 8).unwrap();
+        assert_eq!(
+            flt3_idx8.lookup(pal_kmer),
+            Some(RefKmerPos::Unique(Pos1(28_034_255)))
+        );
+        assert_eq!(
+            flt3_idx8.lookup_stranded(pal_kmer),
             Some(RefKmerHit::Ambiguous)
         );
     }
@@ -1158,8 +1404,12 @@ mod tests {
 
         let mut all_jumps = Vec::new();
         for r in &MUT_READS {
-            let q = decode_phred33(r.ascii_qual);
-            let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index);
+            let jumps = scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index,
+            );
             assert_eq!(jumps.len(), 1, "expected 1 ITD jump on {}", r.qname);
             assert_eq!(jumps[0].kind, JumpKind::TandemDuplication);
             assert_eq!(jumps[0].len_delta_bp, 57);
@@ -1179,8 +1429,12 @@ mod tests {
         assert_eq!(rc_jumps[0].bp_right, Pos1(28_034_125));
 
         for r in &WT_READS {
-            let q = decode_phred33(r.ascii_qual);
-            let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index);
+            let jumps = scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index,
+            );
             assert!(jumps.is_empty(), "WT read {} must emit 0 jumps", r.qname);
         }
 
@@ -1196,9 +1450,11 @@ mod tests {
     /// Real-data provenance:
     /// Verbatim `C08-D3 SRR15006504` `69 bp` *FLT3*-ITD (`67 bp` ref dup `chr13:28034116-28034182`
     /// plus `2 bp` non-templated spacer `'GG'`, `AR = 0.22`) mutant (`6`) and wildtype (`4`) read
-    /// tuples from `C08-D3_AML_ITDpos_bwa_SRR15006504.cram` (`m0_itd_calr.json`).
+    /// tuples from `C08-D3_AML_ITDpos_bwa_SRR15006504.cram` (`m0_itd_calr.json`), including
+    /// `k = 35`, `max_bp_jitter = 32` real-SNV anchor-jitter merging (`SRR15006504.1202898`),
+    /// reverse-complemented `MUT_READS` (`rev_jumps`), and empty `aggregate_jump_clusters(&[], 31)`.
     #[test]
-    fn real_c08_d3_srr15006504_69bp_itd_with_2bp_spacer_and_wt_controls() {
+    fn real_c08_d3_srr15006504_69bp_itd_with_2bp_spacer_jitter_merge_and_wt_controls() {
         const MUT_READS: [RealReadTuple; 6] = [
             RealReadTuple {
                 qname: "SRR15006504.2540460",
@@ -1254,11 +1510,17 @@ mod tests {
             },
         ];
 
+        assert!(aggregate_jump_clusters(&[], 31).is_empty());
+
         let index = RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 31).unwrap();
         let mut all_jumps = Vec::new();
         for r in &MUT_READS {
-            let q = decode_phred33(r.ascii_qual);
-            let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index);
+            let jumps = scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index,
+            );
             assert_eq!(jumps.len(), 1, "expected 1 ITD jump on {}", r.qname);
             assert_eq!(jumps[0].kind, JumpKind::TandemDuplication);
             assert_eq!(jumps[0].len_delta_bp, 69);
@@ -1267,16 +1529,67 @@ mod tests {
             assert_eq!(jumps[0].query_gap_bp, 2); // 2 bp non-templated 'GG' spacer
             all_jumps.extend(jumps);
         }
+        // Add reverse-complement observations of two real MUT_READS to verify `rev_jumps` tallying.
+        for r in &MUT_READS[..2] {
+            let rc_seq = naive_revcomp_bytes(r.seq);
+            let mut rc_qual = r.ascii_qual.to_vec();
+            rc_qual.reverse();
+            let rc_jumps = scan_read_kmer_jumps(
+                &rc_seq,
+                Some(QualSlice::Phred33(&rc_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index,
+            );
+            assert_eq!(rc_jumps.len(), 1);
+            assert_eq!(rc_jumps[0].left_strand, KmerStrand::Reverse);
+            all_jumps.extend(rc_jumps);
+        }
         for r in &WT_READS {
-            let q = decode_phred33(r.ascii_qual);
-            assert!(scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index).is_empty());
+            assert!(scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index
+            )
+            .is_empty());
         }
 
         let clusters = aggregate_jump_clusters(&all_jumps, 31);
         assert_eq!(clusters.len(), 1);
         assert_eq!(clusters[0].len_delta_bp, 69);
         assert_eq!(clusters[0].query_gap_bp, 2);
-        assert_eq!(clusters[0].support_jumps, 6);
+        assert_eq!(clusters[0].support_jumps, 8);
+        assert_eq!(clusters[0].fwd_jumps, 6);
+        assert_eq!(clusters[0].rev_jumps, 2);
+
+        // At k = 35, the real A>C base substitution in `SRR15006504.1202898` shifts its left
+        // anchor from 28_034_182 to 28_034_150 (32 bp jitter, query_gap_bp = 34) while keeping
+        // len_delta_bp = 69 invariant; `aggregate_jump_clusters(..., 32)` merges both into 1 cluster
+        // regardless of input order (exercising both tighter-after-looser and looser-after-tighter).
+        let index35 = RefKmerIndex::build(FLT3_EX14_15_SEQ, FLT3_EX14_15_START1, 35).unwrap();
+        let j_snv = scan_read_kmer_jumps(
+            MUT_READS[2].seq,
+            Some(QualSlice::Phred33(MUT_READS[2].ascii_qual)),
+            DEFAULT_MIN_BASE_Q,
+            &index35,
+        );
+        let j_clean = scan_read_kmer_jumps(
+            MUT_READS[0].seq,
+            Some(QualSlice::Phred33(MUT_READS[0].ascii_qual)),
+            DEFAULT_MIN_BASE_Q,
+            &index35,
+        );
+        assert_eq!(j_snv.len(), 1);
+        assert_eq!(j_clean.len(), 1);
+        assert_eq!(j_snv[0].bp_left, Pos1(28_034_150));
+        assert_eq!(j_snv[0].query_gap_bp, 34);
+        assert_eq!(j_clean[0].bp_left, Pos1(28_034_182));
+        assert_eq!(j_clean[0].query_gap_bp, 2);
+        let merged35 = aggregate_jump_clusters(&[j_snv[0], j_clean[0]], 32);
+        assert_eq!(merged35.len(), 1);
+        assert_eq!(merged35[0].bp_left, Pos1(28_034_182));
+        assert_eq!(merged35[0].query_gap_bp, 2);
+        assert_eq!(merged35[0].support_jumps, 2);
     }
 
     /// Real-data provenance:
@@ -1411,8 +1724,12 @@ mod tests {
 
         // 1. All 6/6 75 bp ITD reads jump +75 (3 bp 'CAT' spacer).
         for r in &MUT_75 {
-            let q = decode_phred33(r.ascii_qual);
-            let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index31);
+            let jumps = scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index31,
+            );
             assert_eq!(jumps.len(), 1, "75bp read {}", r.qname);
             assert_eq!(jumps[0].len_delta_bp, 75);
             assert_eq!(jumps[0].bp_left, Pos1(28_034_153));
@@ -1425,8 +1742,12 @@ mod tests {
         // and non-ref junction 31-mers across the 6 short-flank reads achieve bottleneck depth 3
         // at k=31 (dropping to 1 at k=55), proving empirically why k=31 MUST stay in the RL=150 ladder.
         for r in &MUT_126 {
-            let q = decode_phred33(r.ascii_qual);
-            let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index31);
+            let jumps = scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index31,
+            );
             if r.qname == "SRR15006376.1141173" {
                 assert_eq!(jumps.len(), 1);
                 assert_eq!(jumps[0].len_delta_bp, 126);
@@ -1438,8 +1759,12 @@ mod tests {
         }
         let mut nonref_counts_k31: BTreeMap<Kmer192, u32> = BTreeMap::new();
         for r in &MUT_126 {
-            let q = decode_phred33(r.ascii_qual);
-            for (_, km) in KmerIter::new(r.seq, Some(&q), 31, DEFAULT_MIN_BASE_Q) {
+            for (_, km) in KmerIter::new(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                31,
+                DEFAULT_MIN_BASE_Q,
+            ) {
                 if index31.lookup_stranded(km).is_none() {
                     *nonref_counts_k31.entry(km).or_insert(0) += 1;
                 }
@@ -1461,8 +1786,12 @@ mod tests {
 
         // 3. All 6/6 213 bp ITD reads jump +213 (7 bp 'CGGGGGT' spacer).
         for r in &MUT_213 {
-            let q = decode_phred33(r.ascii_qual);
-            let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index31);
+            let jumps = scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index31,
+            );
             assert_eq!(jumps.len(), 1, "213bp read {}", r.qname);
             assert_eq!(jumps[0].len_delta_bp, 213);
             assert_eq!(jumps[0].bp_left, Pos1(28_034_152));
@@ -1472,8 +1801,13 @@ mod tests {
         }
 
         for r in &WT_READS {
-            let q = decode_phred33(r.ascii_qual);
-            assert!(scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index31).is_empty());
+            assert!(scan_read_kmer_jumps(
+                r.seq,
+                Some(QualSlice::Phred33(r.ascii_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index31
+            )
+            .is_empty());
         }
 
         // Pooling all 3 subclones into `aggregate_jump_clusters` preserves all 3 distinct ITDs
@@ -1497,9 +1831,10 @@ mod tests {
     /// Real-data provenance:
     /// Verbatim `C06-D4 SRR30868984` *CALR* Type-1 `52 bp` deletion (`chr19:12943751-12943802`,
     /// `55M52D95M`, `7 bp` microhomology) mutant (`6`) and wildtype (`4`) AmpliSeq reads (`RL = 151`)
-    /// from `C06-D4_MPN_CALRpos_SRR30868984.cram` (`m0_itd_calr.json`).
+    /// from `C06-D4_MPN_CALRpos_SRR30868984.cram` (`m0_itd_calr.json`), including reverse-complement
+    /// `MUT_52D[0]` (`KmerStrand::Reverse` `Deletion` canonicalization).
     #[test]
-    fn real_c06_d4_srr30868984_calr_52d_and_wt_controls() {
+    fn real_c06_d4_srr30868984_calr_52d_fwd_revcomp_and_wt_controls() {
         const MUT_52D: [RealReadTuple; 6] = [
             RealReadTuple {
                 qname: "SRR30868984.322329",
@@ -1557,38 +1892,321 @@ mod tests {
 
         assert_eq!(adaptive_k_ladder(151), &[31, 55, 75, 95]);
         // At k=31 and k=55 (present in the RL=151 ladder), all 6/6 AmpliSeq reads (55 bp 5' flank
-        // + 7 bp microhomology = 62 bp left ref match) detect the exact -52 bp deletion!
+        // + 7 bp microhomology = 62 bp left ref match) and reverse-complement `MUT_52D[0]` detect
+        // the exact -52 bp deletion with identical canonical `(bp_left, bp_right)`!
+        let rc0_seq = naive_revcomp_bytes(MUT_52D[0].seq);
+        let mut rc0_qual = MUT_52D[0].ascii_qual.to_vec();
+        rc0_qual.reverse();
         for k in [31usize, 55] {
             let index = RefKmerIndex::build(CALR_EX9_SEQ, CALR_EX9_START1, k).unwrap();
             let mut jumps_all = Vec::new();
             for r in &MUT_52D {
-                let q = decode_phred33(r.ascii_qual);
-                let jumps = scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index);
+                let jumps = scan_read_kmer_jumps(
+                    r.seq,
+                    Some(QualSlice::Phred33(r.ascii_qual)),
+                    DEFAULT_MIN_BASE_Q,
+                    &index,
+                );
                 assert_eq!(jumps.len(), 1, "CALR 52D read {} at k={k}", r.qname);
                 assert_eq!(jumps[0].kind, JumpKind::Deletion);
                 assert_eq!(jumps[0].len_delta_bp, -52);
                 jumps_all.extend(jumps);
             }
+            let rc_jumps = scan_read_kmer_jumps(
+                &rc0_seq,
+                Some(QualSlice::Phred33(&rc0_qual)),
+                DEFAULT_MIN_BASE_Q,
+                &index,
+            );
+            assert_eq!(rc_jumps.len(), 1);
+            assert_eq!(rc_jumps[0].kind, JumpKind::Deletion);
+            assert_eq!(rc_jumps[0].len_delta_bp, -52);
+            assert_eq!(rc_jumps[0].left_strand, KmerStrand::Reverse);
+            assert_eq!(rc_jumps[0].bp_left, jumps_all[0].bp_left);
+            assert_eq!(rc_jumps[0].bp_right, jumps_all[0].bp_right);
+            jumps_all.extend(rc_jumps);
+
             for r in &WT_READS {
-                let q = decode_phred33(r.ascii_qual);
-                assert!(
-                    scan_read_kmer_jumps(r.seq, Some(&q), DEFAULT_MIN_BASE_Q, &index).is_empty()
-                );
+                assert!(scan_read_kmer_jumps(
+                    r.seq,
+                    Some(QualSlice::Phred33(r.ascii_qual)),
+                    DEFAULT_MIN_BASE_Q,
+                    &index
+                )
+                .is_empty());
             }
             let clusters = aggregate_jump_clusters(&jumps_all, 31);
             assert_eq!(clusters.len(), 1);
             assert_eq!(clusters[0].kind, JumpKind::Deletion);
             assert_eq!(clusters[0].len_delta_bp, -52);
-            assert_eq!(clusters[0].support_jumps, 6);
+            assert_eq!(clusters[0].support_jumps, 7);
+            assert_eq!(clusters[0].fwd_jumps, 6);
+            assert_eq!(clusters[0].rev_jumps, 1);
         }
 
         // At k=75 (exceeding the 62 bp AmpliSeq 5' flank), left anchor vanishes — confirming why
         // adaptive_k_ladder(151) MUST retain k=31 and k=55.
         let index75 = RefKmerIndex::build(CALR_EX9_SEQ, CALR_EX9_START1, 75).unwrap();
-        let q0 = decode_phred33(MUT_52D[0].ascii_qual);
-        assert!(
-            scan_read_kmer_jumps(MUT_52D[0].seq, Some(&q0), DEFAULT_MIN_BASE_Q, &index75)
-                .is_empty()
+        assert!(scan_read_kmer_jumps(
+            MUT_52D[0].seq,
+            Some(QualSlice::Phred33(MUT_52D[0].ascii_qual)),
+            DEFAULT_MIN_BASE_Q,
+            &index75
+        )
+        .is_empty());
+    }
+
+    /// Real-data provenance:
+    /// - Verbatim subtelomeric inverted *Alu* breakpoint slices (`chr1:33944-34144` BP1 +
+    ///   `chr1:35266-35466` BP2, `GRCh38.d1.vd1.fa`) and verbatim `bp2_reads[0]`
+    ///   (`K00139:400:HT3MKBBXX:1:2210:0:1909742`, `20S118M`) + revcomp + `bp2_reads[1]`
+    ///   (`K00139:400:HT3MKBBXX:8:1226:0:356019`, `30S114M`, carrying real `Q = 11` bases `,` near
+    ///   the junction) from `P5_C12D4_FFG_IL_N_6h` (`m0_sink_dup.json` `issue_234_inv_P5_C12D4_FFG_IL_N_6h`);
+    /// - Verbatim `HG008 SV_1` (`t]p]`, `chr1:23272528-23272728` + `chr5:52747259-52747459`)
+    ///   right-clipped split read `A00433:815:HM22JDSX7:2:1367:14425:29982` (`85M66S`,
+    ///   `C03-D1_HG008_T_195x.cram`, `m0_bnd_ont.json`) exercising `(Forward, Reverse)` orientation.
+    #[test]
+    fn real_issue_234_and_hg008_sv1_inversion_jumps_and_jittered_anchor_merge() {
+        const BP1_ALU_REF: &[u8] = b"GGTTCAAAGTCTTTGCTATTGTGAATACTGCCACAATAAACATACATGTGCATGTGTCTTTATAGTAGCACGATTTATAATCCTTTGGGTATATACCCTAAGACCTGGGACGCATTTAAAGCAGTGTGTAAAGAGACATTTATAGCACTAAATGCCCACAAGAGACCTCTGCCTGAGAACGTGGGTTTCAGCCTAAGAGTT";
+        const BP2_ALU_REF: &[u8] = b"TTAATACTTACAAGAATTTGGTGGGGAAAATATTACCATCTTTCCCTTTTGTGATTGGAGAAAAATGAGGCTTTGAAGGGTTTAAGAACTTGCCCAAGGTCGGCCAGGTGCAGTGGCTCATGTCTATAATCCCAACACTTTGGGAGGCTGAGGTGGGAGGATCGCTTGAGGCCAGGAGTTCAAGACCAGCCTGAGCAACAT";
+        const BP2_READ0_SEQ: &[u8] = b"CACTGCTTTAAATGCGTCCCAGGTCGGCCAGGTGCAGTGGCTCATGCCTATAATCCCAACACTTTGGGAGGCTAAGGTGGGAGGATCGCTTGAGGCCAGGAGTTCAAGACCAGCCTGAGCAACATAGTGAGACTTTGA";
+        const BP2_READ0_QUAL: &[u8] = b"AAFFFKKFKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKFKKFKKKAFKKFAKKKKKKKFKKKKKKKKKKKKKKKKAFKKKKKKKAKKK<FAFKKKKKKKKKKKKKFKKKKF";
+        const BP2_READ1_SEQ: &[u8] = b"TCTCTTTACACACTGCTTTAAATGCGTCCCAGGTCGGCCAGGTGCAGTGGCTCATGCCTATAATCCCAACACTTTGGGAGGCTAAGGTGGGAGGATCGCTTGAGGCCAGGAGTTCATGACCAGCCTGAGCAACATAGTGAGACT";
+        const BP2_READ1_QUAL: &[u8] = b"AAFFFKKKKKKKKKKKKKFKKKKFFKKKKKKKKK,7AFFKKFK<,FFKKKFKKKKKKKKKKKKKKFKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKFKKKKKKFKKKKFKKKKKKKKKKKKKKKKKKKKKKKKKK";
+
+        let mut inv_ref = Vec::with_capacity(BP1_ALU_REF.len() + 20 + BP2_ALU_REF.len());
+        inv_ref.extend_from_slice(BP1_ALU_REF);
+        inv_ref.extend_from_slice(&[b'N'; 20]);
+        inv_ref.extend_from_slice(BP2_ALU_REF);
+        let index17 = RefKmerIndex::build(&inv_ref, Pos1(33_944), 17).unwrap();
+
+        let jumps_r0 = scan_read_kmer_jumps(
+            BP2_READ0_SEQ,
+            Some(QualSlice::Phred33(BP2_READ0_QUAL)),
+            DEFAULT_MIN_BASE_Q,
+            &index17,
         );
+        assert_eq!(jumps_r0.len(), 1);
+        assert_eq!(jumps_r0[0].kind, JumpKind::Inversion);
+        assert_eq!(jumps_r0[0].left_strand, KmerStrand::Reverse);
+        assert_eq!(jumps_r0[0].right_strand, KmerStrand::Forward);
+        assert_eq!(jumps_r0[0].bp_left, Pos1(34_045));
+        assert_eq!(jumps_r0[0].bp_right, Pos1(34_261));
+        assert_eq!(jumps_r0[0].len_delta_bp, 216);
+        assert_eq!(jumps_r0[0].query_gap_bp, -5);
+
+        // Reverse complement of `BP2_READ0_SEQ` against `BP1_ALU_REF + N*20 + revcomp(BP2_ALU_REF)`
+        // exercises `(Forward, Reverse)` orientation, AND against `inv_ref` exercises `revcomp` on
+        // `bp2_reads[0]` at `k = 17`; we ALSO test verbatim `HG008 SV_1` `(Forward, Reverse)` below!
+        let rc0_seq = naive_revcomp_bytes(BP2_READ0_SEQ);
+        let mut rc0_qual = BP2_READ0_QUAL.to_vec();
+        rc0_qual.reverse();
+        let jumps_r0_rc = scan_read_kmer_jumps(
+            &rc0_seq,
+            Some(QualSlice::Phred33(&rc0_qual)),
+            DEFAULT_MIN_BASE_Q,
+            &index17,
+        );
+        assert_eq!(jumps_r0_rc.len(), 1);
+        assert_eq!(jumps_r0_rc[0].kind, JumpKind::Inversion);
+
+        // At min_base_q = 15, real Q=11 (',') bases in BP2_READ1 naturally back off its anchors
+        // to (34_046, 34_288) with shifted len_delta_bp = 242 (vs 216) and query_gap_bp = +23.
+        let jumps_jittered = scan_read_kmer_jumps(
+            BP2_READ1_SEQ,
+            Some(QualSlice::Phred33(BP2_READ1_QUAL)),
+            15,
+            &index17,
+        );
+        assert_eq!(jumps_jittered.len(), 1);
+        assert_eq!(jumps_jittered[0].kind, JumpKind::Inversion);
+        assert_eq!(jumps_jittered[0].bp_left, Pos1(34_046));
+        assert_eq!(jumps_jittered[0].bp_right, Pos1(34_288));
+        assert_eq!(jumps_jittered[0].len_delta_bp, 242);
+        assert_eq!(jumps_jittered[0].query_gap_bp, 23);
+
+        let clusters = aggregate_jump_clusters(&[jumps_jittered[0], jumps_r0[0]], 31);
+        assert_eq!(
+            clusters.len(),
+            1,
+            "jittered Inversion anchors within max_bp_jitter=31 must merge despite shifted len_delta_bp"
+        );
+        assert_eq!(clusters[0].bp_left, Pos1(34_045));
+        assert_eq!(clusters[0].bp_right, Pos1(34_261));
+        assert_eq!(clusters[0].len_delta_bp, 216);
+        assert_eq!(clusters[0].query_gap_bp, -5);
+        assert_eq!(clusters[0].support_jumps, 2);
+
+        // Verbatim `HG008 SV_1` `t]p]` right-clipped split read (`85M66S`, `(Forward, Reverse)`):
+        const SV1_BP1_REF: &[u8] = b"TGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGAT";
+        const SV1_BP2_REF: &[u8] = b"GCGTTAATATTTCAATACATTTTCACTATACCAATTTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAATGACCTTTAAAAGATACCACAAACATGAGAACATTCCTAAGTCCATGCCAGGATTTCTGAATCCAATTCTGATACGAGAAGTTTAAGAAATTTCTTGACCA";
+        const SV1_SR_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const SV1_SR_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let mut sv1_ref = Vec::with_capacity(SV1_BP1_REF.len() + 20 + SV1_BP2_REF.len());
+        sv1_ref.extend_from_slice(SV1_BP1_REF);
+        sv1_ref.extend_from_slice(&[b'N'; 20]);
+        sv1_ref.extend_from_slice(SV1_BP2_REF);
+        let sv1_idx31 = RefKmerIndex::build(&sv1_ref, Pos1(23_272_528), 31).unwrap();
+        let sv1_jumps = scan_read_kmer_jumps(
+            SV1_SR_SEQ,
+            Some(QualSlice::Phred33(SV1_SR_QUAL)),
+            DEFAULT_MIN_BASE_Q,
+            &sv1_idx31,
+        );
+        assert_eq!(sv1_jumps.len(), 1);
+        assert_eq!(sv1_jumps[0].kind, JumpKind::Inversion);
+        assert_eq!(sv1_jumps[0].left_strand, KmerStrand::Forward);
+        assert_eq!(sv1_jumps[0].right_strand, KmerStrand::Reverse);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim PacBio Revio HiFi `HG008` `SV_88` (`1,333 bp` truth insertion at `chr11:42923973`,
+    /// `ref_window_seq` `chr11:42923723-42924223`, `501 bp`) and read window
+    /// `m84101_240226_232018_s3/201856588/ccs` (`47M1D22M1I113M1I18M1I50M1375I250M`, `1,878 bp`)
+    /// plus its reverse complement at `k = 31` from `C15-D3_HG008_Revio_HiFi_T_106x.cram`
+    /// (`m0_bnd_ont.json` `hifi_hg008_sv88_ins_1333bp_fits_cap`).
+    #[test]
+    fn real_hifi_hg008_sv88_insertion_forward_and_revcomp_k31() {
+        const SV88_REF_START1: Pos1 = Pos1(42_923_723);
+        const SV88_REF_SEQ: &[u8] = b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT";
+        const CCS_SEQ: &[u8] = b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACTTTTGGGCCAAGACTATGGGGTTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAAATGCTATGTTGAATAGGAAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAATACATGTTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT";
+        const CCS_QUAL: &[u8] = b"DD7IID+DDD7I2D+II77II7<DDDIDDID+IIDD<DI<D+<D72<+7III+ID7I<I+D<DDD2IID+DDDD<+DD<D<D<<+ID<DD+D<DD<DD<+727DDDDDDDD<II7+7DI7ID<D<DI<D<+<+DDDID2II<+IID<II<<II<D<+DD7IDDDDID<D<D7I+DD$I<I7<$+IDDD<<DDDDIDDID<7I+IDD7IDDDD7I<DDI<DDDD<DIDD<D7ID<+I2<+DDDDD7ID7I++22DDI<$DDDDDDDDDDDDDDDDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIID<22DIIIIIIIIIIIIIIIIIIIIIIIIIIID2<D7ID+D<DDD<D+77DDI<DD<II7IDI<IDD<IIDDD<IID<<I+DD+<7IIDDD+DDI2III<+DD<D+2<<<ID<D+II2IIIIDDI<+III7+IIID<2D<D+D<+7I<+7IDID<D+IID++<DDD<D<2I222222<2D+D<DDD72<IDDDDDID2D7I2ID7D22<DDDI7I27+7<D<IDD7I2D<D$I2DD7I<D7+<<D7+$+IDD7<$7<7<DDID+I<D+IIDDI<+IIII<7<DD<DI+ID$D$72D<2<2+DD27+++2<DDIDDDD7IDDD2II<+I+7DDID7IDDDDI<7IIDDDDIDD<<ID$II7++<+<D<$++DDDDD++DDDID7IIID<D<II<D7I<II<DD+<<+2$DI<+777+IDD+III<IDDDI<ID<D<+D<+DII+DDDDD+IIDDDD7D7ID<2DDI2DD+IDDI<IIDDD<DDDIDD<<+II<DIDDD<D<7D<DDDD+ID<77<+++2772DDDDDDDD+IID727DII7$D2+I7I+I+<2272+$DIID2227D<+DDD2DDD<7IIID+DDD7D777DDDD7IDD<<+DDDDDIDD+I2++7DI2+IID7+<<D<<I+IIIID<+IDDD<7IID<IID<DDI<7D2D+D<II<$DDDD7IID+IIIID2DI<D<2+7$7<DD2IDD227DD2DD7I27ID$IDD7IDD+IIDD<<I<D$2DID<IID<D7I72+2+7<DD2I<7<+<DDD<D<7IDDD<D+IDD<D<<ID<D<22ID7IDI2DDD<DD2IID2IIDD<D+D$D27<2$IIDI<7<<+III7<D<7ID+D7I2DD+III2II<IDDDI7DD7IDD2II<IDI<DIDI<I+I2+<D+<D<D<D+<2772+D+27IDDD7IDDD2D7I2D27D7IDDD2IDD+IIDDI<D<<IID+DDDDD<27D7IIID7IIIDDI<DD2IIDD+IDDD<2D+<DD<DI7I<D$ID<2<<ID<DDID72II<D$I7IIID7ID++DDDD7I$IIIIID2II<D7<I<DD+<I<DDD<D<DDDD<II<77I<D7IIDD<II<D+II+DD7IDDDDDD<D<DD<D$DD<+ID+<<I2II<7IDI777D2II22IDD+DD7IDDD<D<2D<D7I+I<<IDD<D++<DIDDD7ID<DD+<+2II+IID7+7D2D7DIID<+27DDDI2ID2D++I7<72$77+2+7DD7+DIID<DIDD<D7I<D7IIID2IID7I<D27+77+277I2IIID2I<<<DI<DDDI2DDDDIDI<DD7IIDDI2DD<IIDDDD<D<DIDDI<DI<IDD7D<2DDDD7ID$ID7IDID7I<+<DD+I7IIDDDID7ID+<DDI<<IDD7I+IDDDDDDD<DDDD<<ID<2D2III2D<DD++<D7IID72DDD<DDIDDDD+<ID<DD+DDDID<2DD7I+ID<7+7+77++27DD7I<I7ID$DDI<DDDD<DD7I<DD+DDD2IID<+D27IID+D<2DI<+<DDD<DD2D7D<<27<DDIDDD72+D2IID+D<+II<DDD2DD<DDID7IDI<DI";
+
+        let index31 = RefKmerIndex::build(SV88_REF_SEQ, SV88_REF_START1, 31).unwrap();
+
+        // Unfiltered (`None` qual) and quality-filtered (`QualSlice::Phred33`) both detect the
+        // +2 bp upstream homopolymer indel and the +1,375 bp primary Alu insertion (`JumpKind::Insertion`).
+        let unfiltered = scan_read_kmer_jumps(CCS_SEQ, None, DEFAULT_MIN_BASE_Q, &index31);
+        assert!(unfiltered.iter().any(|j| {
+            j.kind == JumpKind::Insertion
+                && j.len_delta_bp == 2
+                && j.bp_left == Pos1(42_923_907)
+                && j.bp_right == Pos1(42_923_924)
+        }));
+        let jumps_fwd = scan_read_kmer_jumps(
+            CCS_SEQ,
+            Some(QualSlice::Phred33(CCS_QUAL)),
+            DEFAULT_MIN_BASE_Q,
+            &index31,
+        );
+        assert_eq!(jumps_fwd.len(), 2);
+        assert!(jumps_fwd
+            .iter()
+            .all(|j| j.kind == JumpKind::Insertion && j.left_strand == KmerStrand::Forward));
+        assert_eq!(jumps_fwd[1].len_delta_bp, 1_375);
+        assert_eq!(jumps_fwd[1].bp_left, Pos1(42_923_977));
+        assert_eq!(jumps_fwd[1].bp_right, Pos1(42_923_996));
+
+        let rc_seq = naive_revcomp_bytes(CCS_SEQ);
+        let mut rc_qual = CCS_QUAL.to_vec();
+        rc_qual.reverse();
+        let jumps_rc = scan_read_kmer_jumps(
+            &rc_seq,
+            Some(QualSlice::Phred33(&rc_qual)),
+            DEFAULT_MIN_BASE_Q,
+            &index31,
+        );
+        assert_eq!(jumps_rc.len(), 2);
+        assert!(jumps_rc
+            .iter()
+            .all(|j| j.kind == JumpKind::Insertion && j.left_strand == KmerStrand::Reverse));
+        assert_eq!(jumps_rc[0].len_delta_bp, 1_375);
+        assert_eq!(jumps_rc[0].bp_left, Pos1(42_923_977));
+        assert_eq!(jumps_rc[0].bp_right, Pos1(42_923_996));
+    }
+
+    /// Real-data provenance:
+    /// Derived from `C06-D4 SRR30868984.322329` *CALR* `52D` (`chr19:12943751-12943802`,
+    /// `query_gap_bp = -7` microhomology, `GRCh38.d1.vd1.fa` `CALR_EX9_SEQ` from `m0_itd_calr.json`),
+    /// testing: (1) signed `query_gap_bp` preference (`-7` clean microhomology beats `0` backed-off
+    /// read in both Pass 1 and Pass 2), (2) modal `rep_support` tie-break (`5` modal jumps beat two
+    /// earlier `3`-jump jittered buckets summing to `6`), and (3) Pass 3 retention of
+    /// swapped-endpoint `Deletion` clusters.
+    #[test]
+    fn aggregate_jump_clusters_signed_microhomology_modal_tiebreak_and_swapped_endpoints() {
+        const CALR_MUT0_SEQ: &[u8] = b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC";
+        let index31 = RefKmerIndex::build(CALR_EX9_SEQ, CALR_EX9_START1, 31).unwrap();
+        let clean = scan_read_kmer_jumps(CALR_MUT0_SEQ, None, DEFAULT_MIN_BASE_Q, &index31);
+        assert_eq!(clean.len(), 1);
+        let clean_j = clean[0];
+        assert_eq!(clean_j.kind, JumpKind::Deletion);
+        assert_eq!(clean_j.len_delta_bp, -52);
+        assert_eq!(clean_j.query_gap_bp, -7);
+
+        // Masking base 60 (Q=2) backs off the right anchor past the junction on the exact same
+        // real CALR read, moving `query_gap_bp` from `-7` to `+1` (`|+1| < |-7|`)!
+        let mut q_backoff7 = vec![37u8; CALR_MUT0_SEQ.len()];
+        q_backoff7[60] = 2;
+        let noisy = scan_read_kmer_jumps(
+            CALR_MUT0_SEQ,
+            Some(QualSlice::Raw(&q_backoff7)),
+            DEFAULT_MIN_BASE_Q,
+            &index31,
+        );
+        assert_eq!(noisy.len(), 1);
+        let noisy_j = noisy[0];
+        assert_eq!(noisy_j.len_delta_bp, -52);
+        assert_eq!(noisy_j.query_gap_bp, 1);
+
+        // 1a. Pass 2: 10 clean reads (`query_gap_bp = -7`) + 1 noisy read (`query_gap_bp = +1`)
+        // MUST keep the tight `-7` microhomology breakpoint, not `+1`!
+        let mut mh_pool = vec![noisy_j];
+        mh_pool.extend(std::iter::repeat_n(clean_j, 10));
+        let mh_clusters = aggregate_jump_clusters(&mh_pool, 15);
+        assert_eq!(mh_clusters.len(), 1);
+        assert_eq!(mh_clusters[0].query_gap_bp, -7);
+        assert_eq!(mh_clusters[0].bp_left, clean_j.bp_left);
+        assert_eq!(mh_clusters[0].bp_right, clean_j.bp_right);
+        assert_eq!(mh_clusters[0].support_jumps, 11);
+
+        // 1b. Pass 1 exact-key signed `query_gap_bp`: if two jumps share `(kind, len_delta_bp, bp_left, bp_right)`,
+        // smaller signed `query_gap_bp` (`-7 < 0`) wins regardless of arrival order.
+        let mut same_key_noisy = clean_j;
+        same_key_noisy.query_gap_bp = 0;
+        let pass1_clusters = aggregate_jump_clusters(&[same_key_noisy, clean_j], 0);
+        assert_eq!(pass1_clusters.len(), 1);
+        assert_eq!(pass1_clusters[0].query_gap_bp, -7);
+
+        // 2. Modal `rep_support` tie-break on equal `query_gap_bp`: two smaller upstream buckets
+        // (3 + 3 = 6 cumulative) within `max_bp_jitter = 10` must NOT block a 5-read modal bucket!
+        let mut b1 = clean_j;
+        b1.bp_left = Pos1(clean_j.bp_left.0 - 4);
+        b1.bp_right = Pos1(clean_j.bp_right.0 - 4);
+        let mut b2 = clean_j;
+        b2.bp_left = Pos1(clean_j.bp_left.0 - 2);
+        b2.bp_right = Pos1(clean_j.bp_right.0 - 2);
+        let mut modal_pool = Vec::new();
+        modal_pool.extend(std::iter::repeat_n(b1, 3));
+        modal_pool.extend(std::iter::repeat_n(b2, 3));
+        modal_pool.extend(std::iter::repeat_n(clean_j, 5));
+        let modal_clusters = aggregate_jump_clusters(&modal_pool, 10);
+        assert_eq!(modal_clusters.len(), 1);
+        assert_eq!(modal_clusters[0].support_jumps, 11);
+        assert_eq!(
+            modal_clusters[0].bp_left, clean_j.bp_left,
+            "5-read modal bucket must beat two 3-read jittered buckets"
+        );
+        assert_eq!(modal_clusters[0].bp_right, clean_j.bp_right);
+
+        // 3. Pass 3 swapped-endpoint preservation: two distinct Deletion clusters sharing
+        // `(min(bp_left,bp_right), max(bp_left,bp_right), Deletion, len_delta_bp)` with swapped
+        // `(bp_left, bp_right)` beyond `max_bp_jitter` must BOTH survive Pass 3!
+        let mut swap_a = clean_j;
+        swap_a.len_delta_bp = -5;
+        swap_a.bp_left = Pos1(12_943_780);
+        swap_a.bp_right = Pos1(12_943_760);
+        swap_a.query_gap_bp = -26;
+        let mut swap_b = swap_a;
+        swap_b.bp_left = Pos1(12_943_760);
+        swap_b.bp_right = Pos1(12_943_780);
+        swap_b.query_gap_bp = 14;
+        let swapped = aggregate_jump_clusters(&[swap_a, swap_b], 10);
+        assert_eq!(
+            swapped.len(),
+            2,
+            "Pass 3 must not overwrite swapped-endpoint clusters sharing (min, max, kind, len_delta_bp)"
+        );
+        assert_eq!(swapped[0].bp_left, Pos1(12_943_760));
+        assert_eq!(swapped[1].bp_left, Pos1(12_943_780));
     }
 }
