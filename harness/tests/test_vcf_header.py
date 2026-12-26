@@ -294,6 +294,113 @@ class TestVcfHeaderParity(unittest.TestCase):
             if os.path.exists(hs_path):
                 os.remove(hs_path)
 
+    def test_sv_mode_header_metadata_ordering_and_absence(self):
+        # Real-data provenance (AGENTS.md §0c): git-tracked COLO829 paired-end sequencing alignments
+        # (Colo829-18_S3-sort.bam tumor & Colo829-19_S4-sort.bam normal on hg19.fa + harness/slices/s3.bed).
+        vdr = self._resolve_vdr_bin()
+        droot = _resolve_vardictjava_data_root()
+        ref = str(droot / "VarDictJava" / "testdata" / "fastas" / "hg19.fa")
+        vj_bams = (
+            droot
+            / "VarDictJava"
+            / "src"
+            / "test"
+            / "resources"
+            / "com"
+            / "astrazeneca"
+            / "vardict"
+            / "integrationtests"
+        )
+        tumor_bam = str(vj_bams / "Colo829-18_S3-sort.bam")
+        normal_bam = str(vj_bams / "Colo829-19_S4-sort.bam")
+        bed = str(REPO_ROOT / "harness" / "slices" / "s3.bed")
+
+        def run_hdrs(extra_args, bam_arg=tumor_bam):
+            out = subprocess.check_output(
+                [
+                    vdr,
+                    "-G",
+                    ref,
+                    "-b",
+                    bam_arg,
+                    "-N",
+                    ("T|N" if "|" in bam_arg else "COLO829"),
+                    "-c",
+                    "1",
+                    "-S",
+                    "2",
+                    "-E",
+                    "3",
+                    "-g",
+                    "4",
+                    "-z",
+                    *extra_args,
+                    bed,
+                ],
+                text=True,
+            )
+            return [ln for ln in out.splitlines() if ln.startswith("#")]
+
+        # 1. Legacy (no --sv) and --sv=off MUST NEVER emit ##VarDictRustSv
+        for extra in (
+            [],
+            ["--compat=off"],
+            ["--sv=off"],
+            ["--compat=off", "--sv=off"],
+            ["--preset", "wes"],
+            ["--preset", "wes", "--sv=off"],
+        ):
+            hdrs = run_hdrs(extra)
+            self.assertFalse(
+                any(h.startswith("##VarDictRustSv") for h in hdrs),
+                f"Expected no ##VarDictRustSv header for {extra!r}, got {hdrs[:8]}",
+            )
+
+        # 2. Active --sv modes under --compat=off emit ##VarDictRustSv=mode={local|graph|full}
+        # immediately after ##VarDictRustCompat=off and before ##reference=
+        for flag_arg, expected_mode in (
+            ("--sv=local", "local"),
+            ("--sv=graph", "graph"),
+            ("--sv=full", "full"),
+            ("--sv", "full"),
+        ):
+            hdrs = run_hdrs(["--compat=off", flag_arg])
+            self.assertEqual(hdrs[2], "##VarDictRustCompat=off")
+            self.assertEqual(hdrs[3], f"##VarDictRustSv=mode={expected_mode}")
+            self.assertTrue(
+                hdrs[4].startswith("##reference="),
+                f"Expected ##reference= immediately after ##VarDictRustSv for {flag_arg!r}: {hdrs[:6]}",
+            )
+
+        # 3. With learned orientation bias (--preset wes), ##VarDictRustSv=mode=... MUST be emitted
+        # immediately after ##VarDictRustOrientationPrior=... (both single-sample and paired somatic)
+        for bam_spec, extra_base in (
+            (tumor_bam, ["--preset", "wes"]),
+            (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"]),
+        ):
+            for flag_arg, expected_mode in (
+                ("--sv=local", "local"),
+                ("--sv=graph", "graph"),
+                ("--sv=full", "full"),
+                ("--sv", "full"),
+            ):
+                hdrs = run_hdrs([*extra_base, flag_arg], bam_arg=bam_spec)
+                self.assertEqual(hdrs[2], "##VarDictRustCompat=off")
+                self.assertEqual(hdrs[3], "##VarDictRustPreset=wes")
+                self.assertTrue(
+                    hdrs[4].startswith("##VarDictRustOrientationPrior=model=NetAsym12;iters="),
+                    f"Expected ##VarDictRustOrientationPrior at index 4: {hdrs[:7]}",
+                )
+                self.assertEqual(
+                    hdrs[5],
+                    f"##VarDictRustSv=mode={expected_mode}",
+                    f"Expected ##VarDictRustSv immediately after ##VarDictRustOrientationPrior: {hdrs[:7]}",
+                )
+                self.assertTrue(
+                    hdrs[6].startswith("##reference="),
+                    f"Expected ##reference= immediately after ##VarDictRustSv: {hdrs[:8]}",
+                )
+
     def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):
         self.assertIsNone(detect_ob_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
         # First-wins matching cli.rs Commons-CLI duplicate semantics

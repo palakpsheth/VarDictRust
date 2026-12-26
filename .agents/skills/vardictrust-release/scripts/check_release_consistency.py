@@ -408,7 +408,7 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 97
+EXPECTED_CLI_FLAG_COUNT = 98
 EXPECTED_COMPAT_SWITCH_COUNT = 57
 
 
@@ -427,8 +427,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/cli-reference.md",
-        r"`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "docs/cli-reference.md stale 87–95 CLI flags or 6 functional groups",
+        r"`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|6 functional groups",
+        "docs/cli-reference.md stale 87–97 CLI flags or 6 functional groups",
         errors,
     )
 
@@ -540,8 +540,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "ROADMAP.md",
-        r"`(?:87|88|89|90|91|92|93|94|95)`-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95)` total CLI flags|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "ROADMAP.md stale 87–95-flag CLI surface or 6 functional groups",
+        r"`(?:87|88|89|90|91|92|93|94|95|96|97)`-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95|96|97)` total CLI flags|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|6 functional groups",
+        "ROADMAP.md stale 87–97-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -584,8 +584,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/ecosystem-survey.md",
-        r"\b(?:87|88|89|90|91|92|93|94|95)-flag|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|6 functional groups",
-        "docs/ecosystem-survey.md stale 87–95-flag or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|6 functional groups",
+        "docs/ecosystem-survey.md stale 87–97-flag or 6 functional groups",
         errors,
     )
 
@@ -599,8 +599,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"\b(?:87|88|89|90|91|92|93|94|95)-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "test-matrix-and-ci-audit.md stale 87–95-flag CLI surface or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|6 functional groups",
+        "test-matrix-and-ci-audit.md stale 87–97-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -614,8 +614,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"\b(?:87|88|89|90|91|92|93|94|95)-flag|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|6 functional groups",
-        "wiki/Home.md stale 87–95-flag or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|6 functional groups",
+        "wiki/Home.md stale 87–97-flag or 6 functional groups",
         errors,
     )
 
@@ -1415,7 +1415,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 97-flag / 7-group, 57-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 98-flag / 7-group, 57-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
