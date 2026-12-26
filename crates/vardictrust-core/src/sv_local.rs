@@ -82,7 +82,7 @@ pub(crate) struct LocalSvContext {
     pub(crate) sink_tracker: BinDensityTracker,
 }
 
-/// Summary counters returned by [`run_local_sv_single`] and [`run_local_sv_somatic`].
+/// Summary counters returned by `run_local_sv_single` and `run_local_sv_somatic`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LocalSvSummary {
     /// Non-empty genomic windows inspected.
