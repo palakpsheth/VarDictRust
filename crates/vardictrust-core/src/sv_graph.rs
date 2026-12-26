@@ -5,9 +5,9 @@
 //! (`sv_pass2`) and paired VCFv4.2/v4.3 `BND` / one-end-anchored `<INS>` assembly:
 //! - [`BndOrientation`]: single canonical 4-way VCFv4.2/v4.3 breakend orientation table
 //!   (empirically verified across `72/72` curated `HG008` `BND`s in `M0`).
-//! - [`TlenHistogram`]: fixed `2 KiB` (`[u64; 256]`, `4 bp` bins `0..1020+`) associative and
+//! - [`TlenHistogram`]: fixed `4 KiB` (`[u64; 512]`, `16 bp` bins `0..8176+`) associative and
 //!   commutative R1 proper-pair (`0x2`, `MAPQ >= 20`) insert-size sketch computing
-//!   `max_normal_tlen = (median + 6 * mad).clamp(500, 2_000)` (`1_000` fallback).
+//!   `max_normal_tlen = (median + 6 * mad).clamp(500, 10_000)` (`1_000` fallback).
 //! - [`TileSvSketch`]: single-owner (`alignment_start ∈ [owned_start, owned_end]`), zero-sequence
 //!   per-tile sketch capturing inter-chromosomal and discordant intra-chromosomal read pairs,
 //!   `SA:Z:` split-read transitions, and opt-in `SvMode::Full` unmapped-mate [`OeaAnchorBucket`]s
@@ -27,11 +27,13 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Number of `4 bp` bins (`256`, covering `0..1020+ bp`) in [`TlenHistogram`].
-pub const TLEN_HIST_BINS: usize = 256;
+/// Number of `16 bp` bins (`512`, covering `0..8176+ bp`) in [`TlenHistogram`].
+pub const TLEN_HIST_BINS: usize = 512;
 
-/// Width in base pairs (`4 bp`) of each [`TlenHistogram`] bin.
-pub const TLEN_BIN_WIDTH_BP: u32 = 4;
+/// Width in base pairs (`16 bp`) of each [`TlenHistogram`] bin.
+pub const TLEN_BIN_WIDTH_BP: u32 = 16;
+
+const MAX_TLEN_HIST_BIN_U32: u32 = (TLEN_HIST_BINS - 1) as u32;
 
 /// Minimum mapping quality (`20`) required for R1 proper pairs entering [`TlenHistogram`].
 pub const MIN_TLEN_HIST_MAPQ: u8 = 20;
@@ -46,8 +48,8 @@ pub const DEFAULT_FALLBACK_MAX_NORMAL_TLEN: u32 = 1_000;
 /// Lower clamp (`500 bp`) applied by [`TlenHistogram::max_normal_tlen`].
 pub const MIN_MAX_NORMAL_TLEN_BP: u32 = 500;
 
-/// Upper clamp (`2,000 bp`) applied by [`TlenHistogram::max_normal_tlen`].
-pub const MAX_MAX_NORMAL_TLEN_BP: u32 = 2_000;
+/// Upper clamp (`10,000 bp`) applied by [`TlenHistogram::max_normal_tlen`].
+pub const MAX_MAX_NORMAL_TLEN_BP: u32 = 10_000;
 
 /// Minimum `|TLEN|` (`500 bp`) classifying an improper intra-chromosomal inward `+-` pair as discordant.
 pub const MIN_DISCORDANT_INTRA_TLEN_BP: u32 = 500;
@@ -353,8 +355,8 @@ impl BndOrientation {
     }
 }
 
-/// Fixed-size (`[u64; 256]`, `2 KiB`) associative and commutative insert-size (`|TLEN|`) histogram
-/// over `4 bp` bins (`0..1020+ bp`).
+/// Fixed-size (`[u64; 512]`, `4 KiB`) associative and commutative insert-size (`|TLEN|`) histogram
+/// over `16 bp` bins (`0..8176+ bp`).
 ///
 /// Populated strictly from single-owner (`alignment_start ∈ [owned_start, owned_end]`) primary
 /// mapped `R1` (`0x40`, `!0x80`) proper-pair (`0x2`) records with `MAPQ >= 20`, guaranteeing
@@ -372,7 +374,7 @@ impl Default for TlenHistogram {
 }
 
 impl TlenHistogram {
-    /// Creates an empty 256-bin insert-size histogram.
+    /// Creates an empty [`TLEN_HIST_BINS`]-bin (`512`-bin) insert-size histogram.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
@@ -381,14 +383,16 @@ impl TlenHistogram {
         }
     }
 
-    /// Raw 256-bin array (`bin i` covers `[4*i, 4*i + 3]`, `bin 255` covers `>= 1020 bp`).
+    /// Raw [`TLEN_HIST_BINS`]-bin array (`bin i` covers `[16*i, 16*i + 15]`,
+    /// `bin TLEN_HIST_BINS - 1` covers `>= 8,176 bp`).
     #[inline]
     #[must_use]
     pub const fn bins(&self) -> &[u64; TLEN_HIST_BINS] {
         &self.bins
     }
 
-    /// Records a single unsigned insert length `abs_tlen` (`bp`) into its `4 bp` bin (`<= 255`).
+    /// Records a single unsigned insert length `abs_tlen` (`bp`) into its `16 bp` bin
+    /// (`<= TLEN_HIST_BINS - 1`).
     #[inline]
     pub fn observe_tlen(&mut self, abs_tlen: u32) {
         let idx = usize::try_from(abs_tlen / TLEN_BIN_WIDTH_BP)
@@ -445,7 +449,7 @@ impl TlenHistogram {
         }
     }
 
-    /// Total proper-pair observations recorded across all 256 bins.
+    /// Total proper-pair observations recorded across all [`TLEN_HIST_BINS`] bins.
     #[inline]
     #[must_use]
     pub fn total_observations(&self) -> u64 {
@@ -469,12 +473,12 @@ impl TlenHistogram {
         Some((TLEN_HIST_BINS - 1, total))
     }
 
-    /// Estimated median insert size in base pairs (`4 * median_bin + 2`), or `None` when empty.
+    /// Estimated median insert size in base pairs (`16 * median_bin + 8`), or `None` when empty.
     #[inline]
     #[must_use]
     pub fn median_bp(&self) -> Option<u32> {
         let (med_bin, _) = self.median_bin_and_total()?;
-        let bin_u32 = u32::try_from(med_bin).unwrap_or(255);
+        let bin_u32 = u32::try_from(med_bin).unwrap_or(MAX_TLEN_HIST_BIN_U32);
         Some(
             bin_u32
                 .saturating_mul(TLEN_BIN_WIDTH_BP)
@@ -482,7 +486,7 @@ impl TlenHistogram {
         )
     }
 
-    /// Estimated median absolute deviation (`MAD`) in base pairs (`4 * median(|bin - med_bin|)`),
+    /// Estimated median absolute deviation (`MAD`) in base pairs (`16 * median(|bin - med_bin|)`),
     /// or `None` when empty.
     #[inline]
     #[must_use]
@@ -503,14 +507,14 @@ impl TlenHistogram {
         for (dev_bins, &count) in dev_hist.iter().enumerate() {
             cum = cum.saturating_add(count);
             if cum >= target {
-                let dev_u32 = u32::try_from(dev_bins).unwrap_or(255);
+                let dev_u32 = u32::try_from(dev_bins).unwrap_or(MAX_TLEN_HIST_BIN_U32);
                 return Some(dev_u32.saturating_mul(TLEN_BIN_WIDTH_BP));
             }
         }
-        Some(255u32.saturating_mul(TLEN_BIN_WIDTH_BP))
+        Some(MAX_TLEN_HIST_BIN_U32.saturating_mul(TLEN_BIN_WIDTH_BP))
     }
 
-    /// Returns the normal concordant insert-size upper bound `(median + 6 * mad).clamp(500, 2_000)`,
+    /// Returns the normal concordant insert-size upper bound `(median + 6 * mad).clamp(500, 10_000)`,
     /// falling back to [`DEFAULT_FALLBACK_MAX_NORMAL_TLEN`] (`1,000 bp`) when fewer than
     /// [`MIN_TLEN_HIST_OBS`] (`32`) proper-pair observations are present.
     #[must_use]
@@ -521,7 +525,7 @@ impl TlenHistogram {
         if total < u128::from(MIN_TLEN_HIST_OBS) {
             return DEFAULT_FALLBACK_MAX_NORMAL_TLEN;
         }
-        let med_u32 = u32::try_from(med_bin).unwrap_or(255);
+        let med_u32 = u32::try_from(med_bin).unwrap_or(MAX_TLEN_HIST_BIN_U32);
         let med_bp = med_u32
             .saturating_mul(TLEN_BIN_WIDTH_BP)
             .saturating_add(TLEN_BIN_WIDTH_BP / 2);
@@ -542,7 +546,7 @@ impl TlenHistogram {
         for (dev_bins, &count) in dev_hist.iter().enumerate() {
             cum = cum.saturating_add(count);
             if cum >= target {
-                mad_bins = u32::try_from(dev_bins).unwrap_or(255);
+                mad_bins = u32::try_from(dev_bins).unwrap_or(MAX_TLEN_HIST_BIN_U32);
                 break;
             }
         }
@@ -778,6 +782,46 @@ impl QuerySaSeg {
     }
 }
 
+/// Classifies whether a primary mapped intra-chromosomal read pair is structurally discordant.
+///
+/// - Same-strand (`++` or `--`) pairs are always discordant (`true`), preserving short inversions.
+/// - Outward `RF` (`-+`) pairs require strict outward coordinates
+///   (`(rec_is_rev && !mate_is_rev && aln_start < mate_start) || (!rec_is_rev && mate_is_rev && aln_start > mate_start)`),
+///   `!is_proper`, `eff_span >= MIN_DISCORDANT_INTRA_TLEN_BP` (`500 bp`), and non-overlapping
+///   mate start separation `coord_span >= read_aln_len` (`aln_end - aln_start + 1`).
+/// - Inward `FR` (`+-`, i.e. `!same_strand && !is_rf`) pairs require
+///   `eff_span > MAX_MAX_NORMAL_TLEN_BP` (`10,000 bp`) when `is_proper`, or
+///   `eff_span >= max_normal_tlen_opt.unwrap_or(MIN_DISCORDANT_INTRA_TLEN_BP)` when `!is_proper`.
+#[inline]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_discordant_intra_pair(
+    is_proper: bool,
+    rec_is_rev: bool,
+    mate_is_rev: bool,
+    aln_start: Pos1,
+    aln_end: Pos1,
+    mate_start: Pos1,
+    abs_tlen: u32,
+    max_normal_tlen_opt: Option<u32>,
+) -> bool {
+    if rec_is_rev == mate_is_rev {
+        return true;
+    }
+    let coord_span = aln_start.0.abs_diff(mate_start.0);
+    let eff_span = abs_tlen.max(coord_span);
+    let is_rf = (rec_is_rev && !mate_is_rev && aln_start < mate_start)
+        || (!rec_is_rev && mate_is_rev && aln_start > mate_start);
+    if is_rf {
+        let read_aln_len = aln_end.0.saturating_sub(aln_start.0).saturating_add(1);
+        !is_proper && eff_span >= MIN_DISCORDANT_INTRA_TLEN_BP && coord_span >= read_aln_len
+    } else if is_proper {
+        eff_span > MAX_MAX_NORMAL_TLEN_BP
+    } else {
+        eff_span >= max_normal_tlen_opt.unwrap_or(MIN_DISCORDANT_INTRA_TLEN_BP)
+    }
+}
+
 /// Single-owner Pass 1 per-tile SV breakpoint sketch (`alignment_start ∈ [owned_start, owned_end]`),
 /// holding zero raw nucleotide or quality sequences.
 #[derive(Clone, Debug)]
@@ -944,8 +988,9 @@ impl TileSvSketch {
     /// and `!sink_tripped`.
     ///
     /// - Updates [`TlenHistogram`] on Tumor/single-sample primary R1 proper pairs (`MAPQ >= 20`).
-    /// - Captures primary discordant read pairs (inter-chromosomal, `++`/`--`, improper RF `-+`,
-    ///   or improper/`> 2,000 bp` intra-chromosomal `|TLEN| >= 500`).
+    /// - Captures primary discordant read pairs (inter-chromosomal, `++`/`--`, non-overlapping
+    ///   improper RF `-+` with span `>= 500 bp`, or improper/`> 10,000 bp` intra-chromosomal
+    ///   `+-` span `>= 500 bp`).
     /// - Captures `SA:Z:` split-read transitions (`>= 5 bp` clips on both breakend arms;
     ///   inter-chromosomal or `>= 50 bp` intra-chromosomal span).
     /// - Under `record_full_oea` (`SvMode::Full`), records unmapped-mate (`0x1 | 0x8`, `!0x4`)
@@ -1103,18 +1148,19 @@ impl TileSvSketch {
                 if let Some(mate_tid) = mate_tid_opt {
                     let mate_is_rev = (record.flags & SAM_FLAG_MATE_REVERSE) != 0;
                     let is_inter = rec_tid != mate_tid;
-                    let same_strand = rec_is_rev == mate_is_rev;
                     let is_proper = (record.flags & SAM_FLAG_PROPER_PAIR) != 0;
-                    let is_rf = !same_strand
-                        && ((rec_is_rev && !mate_is_rev && aln_start <= mate_start)
-                            || (!rec_is_rev && mate_is_rev && aln_start > mate_start));
                     let abs_tlen = record.template_length.unsigned_abs();
-                    let coord_span = aln_start.0.abs_diff(mate_start.0);
-                    let eff_span = abs_tlen.max(coord_span);
-                    let discordant_intra = same_strand
-                        || (!is_proper && is_rf)
-                        || (!is_proper && eff_span >= MIN_DISCORDANT_INTRA_TLEN_BP)
-                        || eff_span > MAX_MAX_NORMAL_TLEN_BP;
+                    let discordant_intra = !is_inter
+                        && is_discordant_intra_pair(
+                            is_proper,
+                            rec_is_rev,
+                            mate_is_rev,
+                            aln_start,
+                            Pos1(aln_end_u32),
+                            mate_start,
+                            abs_tlen,
+                            None,
+                        );
 
                     if is_inter || discordant_intra {
                         let bp_self = if rec_is_rev {
@@ -1826,7 +1872,7 @@ impl GlobalSvGraph {
         &self.tlen_hist
     }
 
-    /// Global `max_normal_tlen` (`(median + 6 * mad).clamp(500, 2_000)`, fallback `1,000`).
+    /// Global `max_normal_tlen` (`(median + 6 * mad).clamp(500, 10_000)`, fallback `1,000`).
     #[inline]
     #[must_use]
     pub fn max_normal_tlen(&self) -> u32 {
@@ -2030,6 +2076,7 @@ impl GlobalSvGraph {
         if self.partitions.is_empty() {
             return Vec::new();
         }
+        let max_normal_tlen = self.max_normal_tlen();
         let radius = self.cluster_radius();
         let unrestricted_bed = bed_intervals.is_empty();
         let normalized_bed: BTreeMap<u32, Vec<(u32, u32)>> = if unrestricted_bed {
@@ -2047,9 +2094,22 @@ impl GlobalSvGraph {
             if raw_edges.is_empty() {
                 continue;
             }
-            // Seed split-read (`SR`) edges before discordant-pair (`DP`) edges in deterministic
-            // coordinate order so SR-bearing clusters center directly on the true split junction.
-            let mut sorted = raw_edges.clone();
+            let is_intra_plus_minus = tid1 == tid2 && part_orient == BndOrientation::PlusMinus;
+            // Filter intra-chromosomal `PlusMinus` (`+-`) discordant-pair edges shorter than the
+            // library's finalized `max_normal_tlen` while keeping all `SplitRead` (`SA:Z:`) edges,
+            // then seed split-read edges before discordant-pair edges in deterministic order.
+            let mut sorted: Vec<PartitionEdge> = raw_edges
+                .iter()
+                .copied()
+                .filter(|e| {
+                    !is_intra_plus_minus
+                        || e.is_sr()
+                        || e.pos2.saturating_sub(e.pos1) >= max_normal_tlen
+                })
+                .collect();
+            if sorted.is_empty() {
+                continue;
+            }
             sorted.sort_unstable_by_key(|e| {
                 (!e.is_sr(), !e.is_tumor(), e.pos1, e.pos2, e.qname_hash)
             });
@@ -3123,12 +3183,17 @@ mod tests {
 
     /// Real-data provenance:
     /// Verbatim `HG008 SV_1` proper-pair `R1` mate alignment coordinates (`chr1:23272262`, `151M`,
-    /// `TLEN` distribution modeled on `C03-D1_HG008_T_195x.cram`) testing [`TlenHistogram`]
-    /// associativity, commutativity, R1/MAPQ/proper-pair filtering, fallback `1,000`, and `[500, 2,000]` clamping.
+    /// `TLEN` distribution modeled on `C03-D1_HG008_T_195x.cram` and `C12-D3_AVITI_LngInsert_34x`)
+    /// testing [`TlenHistogram`] (`512` x `16 bp` bins `0..8176+`) associativity, commutativity,
+    /// R1/MAPQ/proper-pair filtering, fallback `1,000`, and `[500, 10,000]` clamping.
     #[test]
     fn tlen_histogram_associativity_commutativity_filters_and_clamping() {
         const VERBATIM_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
         const VERBATIM_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        assert_eq!(TLEN_HIST_BINS, 512);
+        assert_eq!(TLEN_BIN_WIDTH_BP, 16);
+        assert_eq!(MAX_MAX_NORMAL_TLEN_BP, 10_000);
 
         let mut h_empty = TlenHistogram::new();
         assert_eq!(h_empty.total_observations(), 0);
@@ -3222,18 +3287,38 @@ mod tests {
         }
         assert_eq!(tight.max_normal_tlen(), 500);
 
-        // Wide dispersion (`med = 602 bp`, `MAD = 400 bp` -> `602 + 2400 = 3002`) clamps down to `2,000`:
+        // C12-D3 long-insert distribution (`median ~ 1,800 bp`, `MAD ~ 288 bp` -> `~3,536 bp`, > 2,000 and < 10,000):
+        let mut long_ins = TlenHistogram::new();
+        for _ in 0..20 {
+            long_ins.observe_tlen(1_500);
+        }
+        for _ in 0..24 {
+            long_ins.observe_tlen(1_800);
+        }
+        for _ in 0..20 {
+            long_ins.observe_tlen(2_100);
+        }
+        let long_bound = long_ins.max_normal_tlen();
+        assert!(
+            (3_000..=4_500).contains(&long_bound),
+            "expected C12-D3 long-insert bound in 3000..=4500, got {long_bound}"
+        );
+
+        // Wide ultra-long dispersion (`>= 8,176 bp` saturating top bin `TLEN_HIST_BINS - 1` = `511`) clamps to `10,000`:
         let mut wide = TlenHistogram::new();
         for _ in 0..40 {
-            wide.observe_tlen(200);
+            wide.observe_tlen(1_000);
         }
         for _ in 0..16 {
-            wide.observe_tlen(600);
+            wide.observe_tlen(4_500);
         }
         for _ in 0..40 {
-            wide.observe_tlen(1_500);
+            wide.observe_tlen(9_500);
         }
-        assert_eq!(wide.max_normal_tlen(), 2_000);
+        assert_eq!(wide.bins()[TLEN_HIST_BINS - 1], 40);
+        assert!(wide.median_bp().unwrap() >= 4_000);
+        assert!(wide.mad_bp().unwrap() >= 3_000);
+        assert_eq!(wide.max_normal_tlen(), 10_000);
     }
 
     /// Real-data provenance:
@@ -3707,8 +3792,8 @@ mod tests {
                 60,
                 "138M",
                 Some("="),
-                Some(28_034_350),
-                -350,
+                Some(28_034_650),
+                -650,
                 SRR6376_SEQ,
                 SRR6376_QUAL,
                 // Self-echoed SA + `< 50 bp` intra-contig SA (`28034020`, skipped!) + valid `>= 50 bp` EQX SA:
@@ -3767,5 +3852,321 @@ mod tests {
         assert_eq!(tiny.dropped_edges(), 1);
         assert_eq!(tiny.dropped_oea_anchors(), 1);
         assert!(tiny.unplaced_qname_hashes().is_empty());
+    }
+
+    /// Real-data provenance:
+    /// Models overlapping paired-end amplicon alignments from `C08-D3` (*FLT3* `54 bp` span,
+    /// `pos == pnext` dovetail) and `C06-D4` Wroclaw (*CALR* exon 9 `250 bp` amplicon) alongside
+    /// `HG008 SV_8` (`279 bp` `--` intra-chromosomal inversion) and `>= 500 bp` non-overlapping RF
+    /// tandem-duplication pairs (`SV_140/SV_187`), verifying [`is_discordant_intra_pair`].
+    #[test]
+    fn is_discordant_intra_pair_rejects_pos_eq_pnext_and_overlap_rf_while_keeping_same_strand_and_500bp_rf(
+    ) {
+        // 1. `pos == pnext` (`aln_start == mate_start`) opposite-strand (`-+` and `+-`) rejected:
+        assert!(!is_discordant_intra_pair(
+            false,
+            true,
+            false,
+            Pos1(28_034_000),
+            Pos1(28_034_149),
+            Pos1(28_034_000),
+            150,
+            None,
+        ));
+        assert!(!is_discordant_intra_pair(
+            false,
+            false,
+            true,
+            Pos1(28_034_000),
+            Pos1(28_034_149),
+            Pos1(28_034_000),
+            150,
+            Some(1_000),
+        ));
+
+        // 2. Overlapping / dovetail outward RF (`coord_span < read_aln_len`) rejected even if `abs_tlen >= 500`:
+        //    (`rec` `-` at `1000..=1149` (`150 bp`), `mate` `+` at `1054` -> `coord_span = 54 < 150`):
+        assert!(!is_discordant_intra_pair(
+            false,
+            true,
+            false,
+            Pos1(28_034_000),
+            Pos1(28_034_149),
+            Pos1(28_034_054),
+            54,
+            None,
+        ));
+        assert!(!is_discordant_intra_pair(
+            false,
+            true,
+            false,
+            Pos1(28_034_000),
+            Pos1(28_034_149),
+            Pos1(28_034_120),
+            600,
+            None,
+        ));
+        // Symmetric (`rec` `+` downstream at `1120..=1269`, `mate` `-` upstream at `1000` -> `coord_span = 120 < 150`):
+        assert!(!is_discordant_intra_pair(
+            false,
+            false,
+            true,
+            Pos1(28_034_120),
+            Pos1(28_034_269),
+            Pos1(28_034_000),
+            600,
+            None,
+        ));
+
+        // 3. Non-overlapping short amplicon RF (`250 bp` `CALR` exon 9, `eff_span < 500`) and `is_proper` RF rejected:
+        assert!(!is_discordant_intra_pair(
+            false,
+            true,
+            false,
+            Pos1(13_049_400),
+            Pos1(13_049_549),
+            Pos1(13_049_650),
+            250,
+            None,
+        ));
+        assert!(!is_discordant_intra_pair(
+            true,
+            true,
+            false,
+            Pos1(13_049_400),
+            Pos1(13_049_549),
+            Pos1(13_050_100),
+            700,
+            None,
+        ));
+
+        // 4. Same-strand (`++` and `--`) short intra-chromosomal inversions (`70 bp` & `279 bp` `HG008 SV_8`) KEPT:
+        assert!(is_discordant_intra_pair(
+            false,
+            false,
+            false,
+            Pos1(80_401_505),
+            Pos1(80_401_574),
+            Pos1(80_401_575),
+            70,
+            Some(3_500),
+        ));
+        assert!(is_discordant_intra_pair(
+            true,
+            true,
+            true,
+            Pos1(80_401_505),
+            Pos1(80_401_647),
+            Pos1(80_401_784),
+            279,
+            Some(3_500),
+        ));
+
+        // 5. Genuine `>= 500 bp` non-overlapping improper outward RF (`coord_span >= read_aln_len`, `eff_span >= 500`) KEPT:
+        assert!(is_discordant_intra_pair(
+            false,
+            true,
+            false,
+            Pos1(11_196_165),
+            Pos1(11_196_315),
+            Pos1(11_196_665),
+            500,
+            Some(3_500),
+        ));
+        assert!(is_discordant_intra_pair(
+            false,
+            false,
+            true,
+            Pos1(11_196_665),
+            Pos1(11_196_815),
+            Pos1(11_196_165),
+            651,
+            Some(3_500),
+        ));
+
+        // 6. Inward FR (`+-`): proper `<= 10,000` rejected, proper `> 10,000` kept; improper respects `max_normal_tlen_opt`:
+        assert!(!is_discordant_intra_pair(
+            true,
+            false,
+            true,
+            Pos1(10_000),
+            Pos1(10_150),
+            Pos1(12_800),
+            2_950,
+            Some(3_500),
+        ));
+        assert!(is_discordant_intra_pair(
+            true,
+            false,
+            true,
+            Pos1(10_000),
+            Pos1(10_150),
+            Pos1(20_200),
+            10_001,
+            Some(3_500),
+        ));
+        assert!(!is_discordant_intra_pair(
+            false,
+            false,
+            true,
+            Pos1(10_000),
+            Pos1(10_150),
+            Pos1(12_800),
+            2_950,
+            Some(3_500),
+        ));
+        assert!(is_discordant_intra_pair(
+            false,
+            false,
+            true,
+            Pos1(10_000),
+            Pos1(10_150),
+            Pos1(13_600),
+            3_750,
+            Some(3_500),
+        ));
+    }
+
+    /// Real-data provenance:
+    /// Models `C12-D3_AVITI_LngInsert_34x` (`chr21`, proper-pair R1 insert distribution `~2.2–2.8 kbp`
+    /// yielding `max_normal_tlen ~ 3,960 bp` while `cluster_radius` clamps to `1,500 bp`), using
+    /// verbatim `HG008 SV_1` read sequence/quality bytes:
+    /// - Concordant/improper intra-chromosomal `PlusMinus` (`+-`) DP clusters with `pos2 - pos1 < max_normal_tlen`
+    ///   (`2,400 bp`) are DROPPED by [`GlobalSvGraph::finalize_clusters`];
+    /// - Intra-chromosomal `PlusMinus` `SplitRead` (`SA:Z:`) clusters (`900 bp < max_normal_tlen`) are KEPT;
+    /// - True large intra-chromosomal `PlusMinus` DP clusters (`pos2 - pos1 >= max_normal_tlen`, `5,500 bp`) are KEPT.
+    #[test]
+    fn c12_d3_long_insert_max_normal_tlen_drops_intra_plus_minus_dp_while_keeping_split_reads() {
+        const VERBATIM_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const VERBATIM_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(50_000_000));
+
+        // 1. Seed 48 proper-pair R1 reads (`flag = 99`, `MAPQ = 60`) with `TLEN` in `2,200..2,800 bp`:
+        for idx in 0..48u32 {
+            let tlen = 2_200 + (idx % 3) * 300; // 2200, 2500, 2800
+            let pos = 100_000 + idx * 20;
+            let r1_proper = make_verbatim_sam_record(
+                &format!("C12D3:PROPER:{idx}"),
+                99,
+                "chr1",
+                pos,
+                pos + 150,
+                60,
+                "151M",
+                Some("="),
+                Some(pos + tlen - 150),
+                tlen as i32,
+                VERBATIM_SEQ,
+                VERBATIM_QUAL,
+                None,
+                Some("151M"),
+                Some(60),
+            );
+            sk.observe_record(&r1_proper, true, false, false, tid_for_hg008_chr);
+        }
+        // None of the proper pairs (`<= 2,800 bp <= 10,000 bp`) should have emitted discordant edges!
+        assert!(sk.edges().is_empty());
+
+        // 2. Add 4 improper FR (`+-`, `flag = 97` = `0x1 | 0x20 | 0x40`) pairs at
+        //    `chr1:500_000 <-> chr1:502_400` (`pos2 - pos1 ~ 2,250 < max_normal_tlen`):
+        //    captured in tile sketch (since `>= 500`), MUST be dropped in `finalize_clusters`!
+        for idx in 0..4u32 {
+            let pos = 500_000 + idx * 5;
+            let dp_sub_tlen = make_verbatim_sam_record(
+                &format!("C12D3:SUB_TLEN_DP:{idx}"),
+                97,
+                "chr1",
+                pos,
+                pos + 150,
+                60,
+                "151M",
+                Some("="),
+                Some(502_400 + idx * 5),
+                2_550,
+                VERBATIM_SEQ,
+                VERBATIM_QUAL,
+                None,
+                Some("151M"),
+                Some(60),
+            );
+            sk.observe_record(&dp_sub_tlen, true, false, false, tid_for_hg008_chr);
+        }
+
+        // 3. Add 2 `SA:Z:` split reads (`PlusMinus` `t[p[`) for a genuine `900 bp` deletion at
+        //    `chr1:700_085 -> chr1:700_985` (`900 < max_normal_tlen`): MUST be KEPT!
+        for idx in 0..2u32 {
+            let sr_del = make_verbatim_sam_record(
+                &format!("C12D3:TRUE_SR_DEL:{idx}"),
+                99,
+                "chr1",
+                700_001,
+                700_085,
+                60,
+                "85M66S",
+                Some("="),
+                Some(701_100),
+                1_250,
+                VERBATIM_SEQ,
+                VERBATIM_QUAL,
+                Some("chr1,700985,+,85S66M,60,0;"),
+                Some("151M"),
+                Some(60),
+            );
+            sk.observe_record(&sr_del, true, false, false, tid_for_hg008_chr);
+        }
+
+        // 4. Add 4 improper FR (`+-`, `flag = 97` = `0x1 | 0x20 | 0x40`) pairs spanning `5,500 bp`
+        //    (`> max_normal_tlen`) at `chr1:900_000 <-> chr1:905_650`: MUST be KEPT!
+        for idx in 0..4u32 {
+            let pos = 900_000 + idx * 5;
+            let dp_large = make_verbatim_sam_record(
+                &format!("C12D3:LARGE_DP:{idx}"),
+                97,
+                "chr1",
+                pos,
+                pos + 150,
+                60,
+                "151M",
+                Some("="),
+                Some(905_650 + idx * 5),
+                5_800,
+                VERBATIM_SEQ,
+                VERBATIM_QUAL,
+                None,
+                Some("151M"),
+                Some(60),
+            );
+            sk.observe_record(&dp_large, true, false, false, tid_for_hg008_chr);
+        }
+
+        let mut graph = GlobalSvGraph::new();
+        graph.merge_tile_sketch(sk);
+        let max_tlen = graph.max_normal_tlen();
+        assert!(
+            (3_500..=5_000).contains(&max_tlen),
+            "expected C12-D3 max_normal_tlen in 3500..=5000, got {max_tlen}"
+        );
+        assert_eq!(
+            graph.cluster_radius(),
+            MAX_CLUSTER_RADIUS_BP,
+            "cluster_radius must clamp at 1,500 bp"
+        );
+
+        let cands = graph.finalize_clusters(&BTreeMap::new());
+        assert_eq!(
+            cands.len(),
+            2,
+            "sub-max_normal_tlen DP cluster must be dropped"
+        );
+        // First surviving candidate: `900 bp` SR deletion (`tumor_sr == 2`):
+        assert_eq!(cands[0].bp1_est, Pos1(700_085));
+        assert_eq!(cands[0].bp2_est, Pos1(700_985));
+        assert_eq!(cands[0].orient, BndOrientation::PlusMinus);
+        assert_eq!(cands[0].tumor_sr, 2);
+        // Second surviving candidate: `>= max_normal_tlen` (`~5,500 bp`) DP cluster (`tumor_dp == 4`):
+        assert!(cands[1].bp1_est.0 >= 900_150 && cands[1].bp2_est.0 >= 905_650);
+        assert_eq!(cands[1].orient, BndOrientation::PlusMinus);
+        assert_eq!(cands[1].tumor_dp, 4);
     }
 }
