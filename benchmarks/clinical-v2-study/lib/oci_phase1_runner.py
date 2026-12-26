@@ -756,6 +756,14 @@ def _summarize_oci_service_error(exc: Exception) -> str:
     return f"{raw[:200]} ... {raw[-240:]}"
 
 
+def _lifecycle_from_instance_get_error(exc: RuntimeError) -> str:
+    """Return ``TERMINATED`` only for 404/NotFound instance-get errors; ``UNKNOWN`` for transient blips."""
+    msg = str(exc)
+    if "NotAuthorizedOrNotFound" in msg or '"status": 404' in msg or "status=404" in msg:
+        return "TERMINATED"
+    return "UNKNOWN"
+
+
 def _audit_only_head_is_on_demand_with_instances(
     oci_runner: OciCliRunner,
     compartment_ocid: str,
@@ -4166,8 +4174,8 @@ def supervise_phase1_once(
                 ).get("lifecycle-state")
                 or ""
             ).upper()
-        except RuntimeError:
-            _p_lc = "TERMINATED"
+        except RuntimeError as exc:
+            _p_lc = _lifecycle_from_instance_get_error(exc)
         prepolled_inst_lc_by_ocid[_p_ocid] = _p_lc
         if _p_lc in _TERMINATED_STATES:
             _pop_post_guard_worker_launch(state, _p_wid)
@@ -4382,8 +4390,8 @@ def supervise_phase1_once(
                         ).get("lifecycle-state")
                         or ""
                     ).upper()
-                except RuntimeError:
-                    inst_lc = "TERMINATED"
+                except RuntimeError as exc:
+                    inst_lc = _lifecycle_from_instance_get_error(exc)
 
         remote_st = (
             _poll_remote_worker_status(pub_ip, infra.ssh_private_key_path, subprocess_runner=subprocess_runner)

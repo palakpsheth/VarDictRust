@@ -5601,6 +5601,147 @@ def test_wgs_only_recovery_band_priority_concurrency_cap_parked_local_and_rung_s
     assert launched_workers == [("vardictrust-p1-w05_p7", "VM.Standard.E3.Flex", 16, 128)]
 
 
+def test_transient_instance_get_error_preserves_running_worker_and_wgs_cap(phase1_tmp_dir: Path) -> None:
+    """Transient OCI instance-get failures must NOT evict a RUNNING worker or free a cap=2 WGS slot."""
+    import time as _time
+
+    from lib.oci_phase1_runner import _lifecycle_from_instance_get_error, load_phase1_state
+
+    assert _lifecycle_from_instance_get_error(RuntimeError("ServiceError: 404 NotAuthorizedOrNotFound")) == "TERMINATED"
+    assert _lifecycle_from_instance_get_error(RuntimeError('ServiceError: {"status": 404}')) == "TERMINATED"
+    assert _lifecycle_from_instance_get_error(RuntimeError("status=404")) == "TERMINATED"
+    assert _lifecycle_from_instance_get_error(RuntimeError("ConnectTimeout")) == "UNKNOWN"
+
+    infra = _make_infra(phase1_tmp_dir)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    launched_workers: list[str] = []
+    vpu_calls: list[list[str]] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            iid = cmd[cmd.index("--instance-id") + 1]
+            if iid == "ocid1.instance.oc1.phx.w04_running":
+                raise RuntimeError("oci timed out: ConnectTimeoutError")
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            launched_workers.append(cmd[cmd.index("--display-name") + 1])
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.unexpected"}}))
+        if "bv volume update" in joined:
+            vpu_calls.append(cmd)
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_ssh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "phase1_worker_status.json" in joined:
+            return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane1_running"}))
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+    now_ep = round(_time.time(), 2)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_transient_get.jsonl", max_budget_usd=287.0)
+    ledger.anchor_oci_usage_spend(258.0, note="anchor_transient_258")
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "last_zero_spend_guard_epoch": now_ep,
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 268.0,
+                "live_usage_usd": 258.0,
+                "active_hourly_burn_usd": 0.376,
+                "post_guard_launched_workers": {},
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["SPAWN_CUTOFF"],
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "wave": 0, "pods": ["P0"], "state": "COMPLETED"},
+                "w04_p6": {
+                    "worker_id": "w04_p6",
+                    "wave": 1,
+                    "pods": ["P6a", "P6b"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w04_running",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.w04_att",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w04",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "public_ip": "144.24.20.4",
+                    "private_ip": "10.42.2.4",
+                    "volume_gbs": 1600,
+                    "volume_vpus_per_gb": 10,
+                    "hourly_usd": 0.076951,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+                "w05_p7": {
+                    "worker_id": "w05_p7",
+                    "wave": 1,
+                    "pods": ["P7"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w05_running",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.w05_att",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w05",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "public_ip": "144.24.20.5",
+                    "private_ip": "10.42.2.5",
+                    "volume_gbs": 700,
+                    "volume_vpus_per_gb": 0,
+                    "hourly_usd": 0.299,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+                "w08_p8c": {
+                    "worker_id": "w08_p8c",
+                    "wave": 1,
+                    "pods": ["P8c"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w08",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "volume_gbs": 750,
+                    "volume_vpus_per_gb": 0,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                },
+            },
+        },
+    )
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 700.0,
+    )
+    assert rep["ok"] is True
+    assert launched_workers == []
+    assert vpu_calls == []
+    assert "preempted_recovery_blocked:w08_p8c" in rep["actions"]
+
+    after = load_phase1_state(state_p)
+    w04 = after["workers"]["w04_p6"]
+    assert w04["state"] == "RUNNING"
+    assert w04["instance_ocid"] == "ocid1.instance.oc1.phx.w04_running"
+    assert w04["attachment_ocid"] == "ocid1.volumeattachment.oc1.phx.w04_att"
+    assert w04["volume_vpus_per_gb"] == 10
+    assert after["workers"]["w08_p8c"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+
+
 
 
 
