@@ -65,6 +65,8 @@ CDN_CACHE_DIR = REPO_ROOT / ".cache" / "docs_ui_cdn"
 EXCLUDED_DIRS = (
     ".git/",
     ".superpowers/",
+    ".swarm/",
+    ".swarm-worktrees/",
     "docs/superpowers/",
     ".docs_staged/",
     "site/",
