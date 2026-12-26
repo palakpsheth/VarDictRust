@@ -82,6 +82,7 @@ pub mod sv_align;
 pub mod sv_asm;
 pub mod sv_collect;
 pub mod sv_kmer;
+pub mod sv_local;
 pub mod sv_score;
 pub mod sv_sink;
 pub mod tovars;
