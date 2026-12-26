@@ -159,63 +159,45 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
         "--sv=off must suppress <INV> on INV5Disc"
     );
 
-    // 3. --sv=local, --sv=graph, --sv=full, and bare --sv emit exact ##VarDictRustSv=mode=<label>
-    //    immediately after ##VarDictRustOrientationPrior (when present) and before ##reference=.
-    for (sv_flag, expected_label) in [
-        ("--sv=local", "local"),
-        ("--sv=graph", "graph"),
-        ("--sv=full", "full"),
-        ("--sv", "full"),
-    ] {
-        let out = vardictrust_bin()
-            .arg("-G")
-            .arg(&ref_hg19)
-            .arg("-b")
-            .arg(&l861q_bam)
-            .args([
-                "-R",
-                "chr7:55259400-55259600",
-                "-f",
-                "0.005",
-                "--preset",
-                "wes",
-                sv_flag,
-                "--threads=1",
-            ])
-            .output()
-            .unwrap_or_else(|e| panic!("spawn {sv_flag}: {e}"));
-        assert!(
-            out.status.success(),
-            "{sv_flag} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let vcf = String::from_utf8(out.stdout).expect("utf8 vcf");
-        let headers: Vec<&str> = vcf.lines().filter(|l| l.starts_with("##")).collect();
-        let ob_idx = headers
-            .iter()
-            .position(|l| l.starts_with("##VarDictRustOrientationPrior="))
-            .expect("expected ##VarDictRustOrientationPrior under --preset wes");
-        let sv_idx = headers
-            .iter()
-            .position(|l| *l == format!("##VarDictRustSv=mode={expected_label}"))
-            .unwrap_or_else(|| panic!("missing ##VarDictRustSv=mode={expected_label}:\n{vcf}"));
-        let ref_idx = headers
-            .iter()
-            .position(|l| l.starts_with("##reference="))
-            .expect("expected ##reference=");
-        assert_eq!(
-            sv_idx,
-            ob_idx + 1,
-            "{sv_flag}: must follow OrientationPrior"
-        );
-        assert_eq!(ref_idx, sv_idx + 1, "{sv_flag}: must precede ##reference=");
-        assert!(
-            vcf.lines().any(|l| !l.starts_with('#') && !l.is_empty()),
-            "{sv_flag}: expected variant records on L861Q.bam"
-        );
+    // 3. --sv=local, --sv=graph, --sv=full, and bare --sv under --compat=off or --preset wes
+    //    fail fast with "not yet wired" and emit zero VCF / ##VarDictRustSv lines on stdout.
+    for compat_args in [&["--compat=off"][..], &["--preset", "wes"][..]] {
+        for (sv_flag, expected_label) in [
+            ("--sv=local", "local"),
+            ("--sv=graph", "graph"),
+            ("--sv=full", "full"),
+            ("--sv", "full"),
+        ] {
+            let out = vardictrust_bin()
+                .arg("-G")
+                .arg(&ref_hg19)
+                .arg("-b")
+                .arg(&l861q_bam)
+                .args(["-R", "chr7:55259400-55259600", "-f", "0.005"])
+                .args(compat_args)
+                .args([sv_flag, "--threads=1"])
+                .output()
+                .unwrap_or_else(|e| panic!("spawn {compat_args:?} {sv_flag}: {e}"));
+            assert!(
+                !out.status.success(),
+                "{compat_args:?} {sv_flag} must fail fast until wired; stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("--sv={expected_label}"))
+                    && stderr.contains("not yet wired"),
+                "{compat_args:?} {sv_flag}: expected '--sv={expected_label}' and 'not yet wired' on stderr, got: {stderr}"
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.is_empty() && !stdout.contains("##VarDictRustSv"),
+                "{compat_args:?} {sv_flag}: must not emit VCF output or ##VarDictRustSv on stdout, got: {stdout}"
+            );
+        }
     }
 
-    // 4. Error exit guards via CLI binary.
+    // 4. Error exit guards via CLI binary (must fire before the not-yet-wired check).
     for (extra_args, expected_stderr) in [
         (&["-sv"][..], "did you mean '--sv'?"),
         (
@@ -256,6 +238,10 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
             stderr.contains(expected_stderr),
             "expected '{expected_stderr}' in stderr for {extra_args:?}, got: {stderr}"
         );
+        assert!(
+            !stderr.contains("not yet wired"),
+            "specific guard for {extra_args:?} must precede not-yet-wired check, got: {stderr}"
+        );
     }
 }
 
@@ -274,8 +260,8 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
     let l861q_bam = bam_dir.join("L861Q.bam");
     let amp_bed = bam_dir.join("beds/correct_8columns_amplicon.bed");
 
-    // Auto-detected 8-column amplicon BED (no -a, no --preset, no -R) must reject
-    // --sv=graph, --sv=full, and bare --sv with guidance mentioning 8-column amplicon BED.
+    // Auto-detected 8-column amplicon BED (no -a, no --preset, no -R) must still reject
+    // --sv=graph, --sv=full, and bare --sv with the amplicon-mode guard before not-yet-wired.
     for sv_flag in ["--sv=graph", "--sv=full", "--sv"] {
         let out = vardictrust_bin()
             .arg("-G")
@@ -293,12 +279,19 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("8-column amplicon BED") && stderr.contains("use --sv=local"),
-            "expected 8-column amplicon BED guidance for {sv_flag}, got: {stderr}"
+            stderr.contains("not supported in amplicon mode")
+                && stderr.contains("8-column amplicon BED")
+                && stderr.contains("use --sv=local"),
+            "expected amplicon-mode guard for {sv_flag}, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("not yet wired"),
+            "amplicon-mode guard must precede not-yet-wired for {sv_flag}, got: {stderr}"
         );
     }
 
-    // --sv=local remains supported with auto-detected 8-column amplicon BED under --compat=off.
+    // --sv=local passes the amplicon-mode guard on an 8-column amplicon BED and then fails fast
+    // with "not yet wired" without emitting any VCF header.
     let out_local = vardictrust_bin()
         .arg("-G")
         .arg(&ref_hg19)
@@ -309,19 +302,22 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
         .output()
         .expect("run --sv=local on 8-col amplicon BED");
     assert!(
-        out_local.status.success(),
-        "--sv=local on 8-column amplicon BED failed: {}",
-        String::from_utf8_lossy(&out_local.stderr)
+        !out_local.status.success(),
+        "--sv=local on 8-column amplicon BED must fail fast until wired; stdout={}",
+        String::from_utf8_lossy(&out_local.stdout)
     );
-    let local_vcf = String::from_utf8(out_local.stdout).expect("utf8 local vcf");
+    let stderr = String::from_utf8_lossy(&out_local.stderr);
     assert!(
-        local_vcf.contains("##VarDictRustSv=mode=local\n"),
-        "expected ##VarDictRustSv=mode=local in VCF header:\n{local_vcf}"
+        stderr.contains("--sv=local") && stderr.contains("not yet wired"),
+        "expected --sv=local 'not yet wired' on 8-column amplicon BED, got: {stderr}"
     );
     assert!(
-        local_vcf
-            .lines()
-            .any(|l| !l.starts_with('#') && !l.is_empty()),
-        "expected variant calls on L861Q.bam + correct_8columns_amplicon.bed under --sv=local"
+        !stderr.contains("not supported in amplicon mode"),
+        "--sv=local must not trigger the amplicon-mode guard, got: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out_local.stdout);
+    assert!(
+        stdout.is_empty() && !stdout.contains("##VarDictRustSv"),
+        "--sv=local failure must emit zero stdout / ##VarDictRustSv, got: {stdout}"
     );
 }

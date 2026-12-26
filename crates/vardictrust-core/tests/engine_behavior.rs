@@ -25547,8 +25547,8 @@ fn sv_mode_real_bam_header_off_equivalence_and_guards() {
         "SvMode::Off must suppress <INV> calling"
     );
 
-    // 3. Local, Graph, Full emit ##VarDictRustSv=mode=<label> immediately after
-    //    ##VarDictRustOrientationPrior=... and before ##reference= on real BAM L861Q.bam.
+    // 3. Local, Graph, Full fail fast with VardictError::Unsupported ("not yet wired")
+    //    and emit zero VCF output (never claiming ##VarDictRustSv=mode=...) on real BAM L861Q.bam.
     let ref_hg19 = droot
         .join("VarDictJava/testdata/fastas/hg19.fa")
         .to_string_lossy()
@@ -25573,80 +25573,101 @@ fn sv_mode_real_bam_header_off_equivalence_and_guards() {
             threads: 1,
             ..Config::default()
         };
-        let vcf = run_core_vcf(&cfg).unwrap_or_else(|e| panic!("L861Q --sv={label} failed: {e}"));
-        let header_lines: Vec<&str> = vcf.lines().filter(|l| l.starts_with("##")).collect();
-        let ob_idx = header_lines
-            .iter()
-            .position(|l| l.starts_with("##VarDictRustOrientationPrior="))
-            .expect("expected ##VarDictRustOrientationPrior header");
-        let sv_idx = header_lines
-            .iter()
-            .position(|l| *l == format!("##VarDictRustSv=mode={label}"))
-            .unwrap_or_else(|| panic!("missing ##VarDictRustSv=mode={label} in header:\n{vcf}"));
-        let ref_idx = header_lines
-            .iter()
-            .position(|l| l.starts_with("##reference="))
-            .expect("expected ##reference= header");
-        assert_eq!(
-            sv_idx,
-            ob_idx + 1,
-            "VarDictRustSv must follow OrientationPrior"
-        );
-        assert_eq!(
-            ref_idx,
-            sv_idx + 1,
-            "VarDictRustSv must precede ##reference="
-        );
+        let mut sink = Vec::new();
+        let err = vardictrust_core::run_with_writer(&cfg, &mut sink)
+            .expect_err(&format!("L861Q --sv={label} must fail fast until wired"));
+        match err {
+            VardictError::Unsupported(msg) => {
+                assert!(
+                    msg.contains(&format!("--sv={label}")) && msg.contains("not yet wired"),
+                    "expected --sv={label} 'not yet wired' error, got: {msg}"
+                );
+            }
+            other => panic!("expected VardictError::Unsupported for --sv={label}, got {other:?}"),
+        }
         assert!(
-            !extract_variants(&vcf).is_empty(),
-            "L861Q.bam under --sv={label} must still emit variants"
+            sink.is_empty(),
+            "failed --sv={label} run must not emit VCF output or ##VarDictRustSv: {}",
+            String::from_utf8_lossy(&sink)
         );
     }
 
-    // 4. Programmatic Config guards run inside vardictrust_core::run (resolve_effective_config).
-    for bad_cfg in [
-        Config {
-            compat: COMPAT_VARDICTJAVA_1_8_3,
-            sv_mode: SvMode::Full,
-            ..base_inv5.clone()
-        },
-        Config {
-            compat: COMPAT_V1_3,
-            sv_mode: SvMode::Local,
-            ..base_inv5.clone()
-        },
-        Config {
-            no_sv: true,
-            sv_mode: SvMode::Local,
-            ..base_inv5.clone()
-        },
-        Config {
-            pileup: true,
-            sv_mode: SvMode::Local,
-            ..base_inv5.clone()
-        },
-        Config {
-            splice: true,
-            sv_mode: SvMode::Local,
-            ..base_inv5.clone()
-        },
-        Config {
-            amplicon: Some("10:0.95".to_string()),
-            sv_mode: SvMode::Graph,
-            ..base_inv5.clone()
-        },
-        Config {
-            emit_intermediate: true,
-            sv_mode: SvMode::Full,
-            ..base_inv5.clone()
-        },
+    // 4. Specific programmatic Config guards run inside vardictrust_core::run (resolve_effective_config)
+    //    before the not-yet-wired check.
+    for (bad_cfg, expected_substr) in [
+        (
+            Config {
+                compat: COMPAT_VARDICTJAVA_1_8_3,
+                sv_mode: SvMode::Full,
+                ..base_inv5.clone()
+            },
+            "requires --compat=off",
+        ),
+        (
+            Config {
+                compat: COMPAT_V1_3,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "requires --compat=off",
+        ),
+        (
+            Config {
+                no_sv: true,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "--nosv",
+        ),
+        (
+            Config {
+                pileup: true,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "--pileup",
+        ),
+        (
+            Config {
+                splice: true,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "--splice",
+        ),
+        (
+            Config {
+                amplicon: Some("10:0.95".to_string()),
+                sv_mode: SvMode::Graph,
+                ..base_inv5.clone()
+            },
+            "not supported in amplicon mode",
+        ),
+        (
+            Config {
+                emit_intermediate: true,
+                sv_mode: SvMode::Full,
+                ..base_inv5.clone()
+            },
+            "--emit-intermediate",
+        ),
     ] {
         let mut sink = Vec::new();
         let err = vardictrust_core::run_with_writer(&bad_cfg, &mut sink)
             .expect_err("invalid sv_mode Config must fail in resolve_effective_config");
-        assert!(
-            matches!(err, VardictError::Unsupported(_)),
-            "expected VardictError::Unsupported, got {err:?}"
-        );
+        match err {
+            VardictError::Unsupported(msg) => {
+                assert!(
+                    msg.contains(expected_substr),
+                    "expected '{expected_substr}' in Unsupported error, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("not yet wired"),
+                    "specific guard '{expected_substr}' must precede not-yet-wired check, got: {msg}"
+                );
+            }
+            other => panic!("expected VardictError::Unsupported, got {other:?}"),
+        }
+        assert!(sink.is_empty());
     }
 }

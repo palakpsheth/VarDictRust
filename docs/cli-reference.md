@@ -131,7 +131,7 @@ The CLI surface (`98` CLI flags across 7 functional groups) combines full VarDic
 | Short | Long | Description | Default | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | `-U` | `--nosv` | Disable structural variant calling | off | `corpus` |
-| — | `--sv` | Opt-in unified structural-variant engine mode via `--sv[=local\|graph\|full\|off]` (bare `--sv` defaults to `full`; `--sv=local\|graph\|full` requires `--compat=off` or a `--preset` enabling `--compat=off`, stamps `##VarDictRustSv=mode={local\|graph\|full}` in VCF headers, and rejects `-U`/`--nosv`, `-p`/`--pileup-sort`, `-i`/`--splice`, and [for `graph`/`full`] `-a`/`--amplicon` and `--emit-intermediate`; `--sv=off` disables SV calling; omitting `--sv` preserves legacy VarDictJava SV behavior) | legacy | `parity-exempt` |
+| — | `--sv` | Opt-in unified structural-variant engine mode via `--sv[=local\|graph\|full\|off]` (bare `--sv` defaults to `full`; `--sv=local\|graph\|full` requires `--compat=off` or a `--preset` enabling `--compat=off`, reserves `##VarDictRustSv=mode={local\|graph\|full}` in VCF headers, and rejects `-U`/`--nosv`, `-p`/`--pileup-sort`, `-i`/`--splice`, and [for `graph`/`full`] `-a`/`--amplicon` and `--emit-intermediate`). Omitted (`legacy`) and `--sv=off` are active today, while `local\|graph\|full` fail fast with `Unsupported` until PR 2b/3 wire the calling stages. | legacy | `parity-exempt` |
 | `-L` | — | SV minimum length in bp | `1000` | `corpus` |
 | `-w` | `--insert-size` | Mean insert size (bp) for discordant SV cutoff (`insert_size + multiplier * insert_std`) | `300` | `corpus` |
 | `-W` | `--insert-std` | Insert-size standard deviation (bp) for discordant SV cutoff | `100` | `corpus` |

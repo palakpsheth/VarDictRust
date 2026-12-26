@@ -315,8 +315,8 @@ class TestVcfHeaderParity(unittest.TestCase):
         normal_bam = str(vj_bams / "Colo829-19_S4-sort.bam")
         bed = str(REPO_ROOT / "harness" / "slices" / "s3.bed")
 
-        def run_hdrs(extra_args, bam_arg=tumor_bam):
-            out = subprocess.check_output(
+        def run_cmd(extra_args, bam_arg=tumor_bam):
+            return subprocess.run(
                 [
                     vdr,
                     "-G",
@@ -337,11 +337,11 @@ class TestVcfHeaderParity(unittest.TestCase):
                     *extra_args,
                     bed,
                 ],
+                capture_output=True,
                 text=True,
             )
-            return [ln for ln in out.splitlines() if ln.startswith("#")]
 
-        # 1. Legacy (no --sv) and --sv=off MUST NEVER emit ##VarDictRustSv
+        # 1. Legacy (no --sv) and --sv=off MUST exit 0 and NEVER emit ##VarDictRustSv
         for extra in (
             [],
             ["--compat=off"],
@@ -350,31 +350,23 @@ class TestVcfHeaderParity(unittest.TestCase):
             ["--preset", "wes"],
             ["--preset", "wes", "--sv=off"],
         ):
-            hdrs = run_hdrs(extra)
+            proc = run_cmd(extra)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected exit 0 for {extra!r}, stderr={proc.stderr}",
+            )
+            hdrs = [ln for ln in proc.stdout.splitlines() if ln.startswith("#")]
             self.assertFalse(
                 any(h.startswith("##VarDictRustSv") for h in hdrs),
                 f"Expected no ##VarDictRustSv header for {extra!r}, got {hdrs[:8]}",
             )
 
-        # 2. Active --sv modes under --compat=off emit ##VarDictRustSv=mode={local|graph|full}
-        # immediately after ##VarDictRustCompat=off and before ##reference=
-        for flag_arg, expected_mode in (
-            ("--sv=local", "local"),
-            ("--sv=graph", "graph"),
-            ("--sv=full", "full"),
-            ("--sv", "full"),
-        ):
-            hdrs = run_hdrs(["--compat=off", flag_arg])
-            self.assertEqual(hdrs[2], "##VarDictRustCompat=off")
-            self.assertEqual(hdrs[3], f"##VarDictRustSv=mode={expected_mode}")
-            self.assertTrue(
-                hdrs[4].startswith("##reference="),
-                f"Expected ##reference= immediately after ##VarDictRustSv for {flag_arg!r}: {hdrs[:6]}",
-            )
-
-        # 3. With learned orientation bias (--preset wes), ##VarDictRustSv=mode=... MUST be emitted
-        # immediately after ##VarDictRustOrientationPrior=... (both single-sample and paired somatic)
+        # 2. Unwired --sv modes under --compat=off or --preset wes (single-sample and paired
+        #    somatic) MUST fail fast with "not yet wired" on stderr and emit zero ##VarDictRustSv
+        #    lines on stdout.
         for bam_spec, extra_base in (
+            (tumor_bam, ["--compat=off"]),
             (tumor_bam, ["--preset", "wes"]),
             (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"]),
         ):
@@ -384,21 +376,28 @@ class TestVcfHeaderParity(unittest.TestCase):
                 ("--sv=full", "full"),
                 ("--sv", "full"),
             ):
-                hdrs = run_hdrs([*extra_base, flag_arg], bam_arg=bam_spec)
-                self.assertEqual(hdrs[2], "##VarDictRustCompat=off")
-                self.assertEqual(hdrs[3], "##VarDictRustPreset=wes")
-                self.assertTrue(
-                    hdrs[4].startswith("##VarDictRustOrientationPrior=model=NetAsym12;iters="),
-                    f"Expected ##VarDictRustOrientationPrior at index 4: {hdrs[:7]}",
+                proc = run_cmd([*extra_base, flag_arg], bam_arg=bam_spec)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"Expected non-zero exit for {extra_base + [flag_arg]!r}, stdout={proc.stdout[:200]}",
                 )
-                self.assertEqual(
-                    hdrs[5],
-                    f"##VarDictRustSv=mode={expected_mode}",
-                    f"Expected ##VarDictRustSv immediately after ##VarDictRustOrientationPrior: {hdrs[:7]}",
+                self.assertIn(
+                    f"--sv={expected_mode}",
+                    proc.stderr,
+                    f"Expected --sv={expected_mode} in stderr for {extra_base + [flag_arg]!r}: {proc.stderr}",
                 )
-                self.assertTrue(
-                    hdrs[6].startswith("##reference="),
-                    f"Expected ##reference= immediately after ##VarDictRustSv: {hdrs[:8]}",
+                self.assertIn(
+                    "not yet wired",
+                    proc.stderr,
+                    f"Expected 'not yet wired' in stderr for {extra_base + [flag_arg]!r}: {proc.stderr}",
+                )
+                self.assertFalse(
+                    any(
+                        ln.startswith("##VarDictRustSv")
+                        for ln in proc.stdout.splitlines()
+                    ),
+                    f"Expected zero ##VarDictRustSv lines on stdout for {extra_base + [flag_arg]!r}: {proc.stdout}",
                 )
 
     def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):
