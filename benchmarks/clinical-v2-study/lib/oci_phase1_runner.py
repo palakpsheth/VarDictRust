@@ -3231,6 +3231,13 @@ def union_merge_checkpoint_ledgers(
             os.close(fd)
 
 
+HARVEST_RUNS_RSYNC_EXCLUDES: tuple[str, ...] = (
+    "checkpoint_ledger.jsonl",
+    "engine_capabilities.json",
+    ".eval_prep/",
+)
+
+
 def _sync_remote_dir_to_local(
     vm_ip: str,
     ssh_key_path: Path,
@@ -4590,7 +4597,7 @@ def supervise_phase1_once(
                         infra.ssh_private_key_path,
                         f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
                         cache_root / "runs" / engine_tag,
-                        excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+                        excludes=HARVEST_RUNS_RSYNC_EXCLUDES,
                         subprocess_runner=subprocess_runner,
                     )
                     _pull_and_merge_worker_checkpoint_ledger(
@@ -5081,7 +5088,7 @@ def supervise_phase1_once(
                     infra.ssh_private_key_path,
                     f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
                     cache_root / "runs" / engine_tag,
-                    excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+                    excludes=HARVEST_RUNS_RSYNC_EXCLUDES,
                     subprocess_runner=subprocess_runner,
                 )
             except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:

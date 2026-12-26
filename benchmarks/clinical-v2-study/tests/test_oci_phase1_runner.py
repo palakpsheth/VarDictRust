@@ -5742,6 +5742,130 @@ def test_transient_instance_get_error_preserves_running_worker_and_wgs_cap(phase
     assert after["workers"]["w08_p8c"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
 
 
+def test_harvest_runs_rsync_excludes_eval_prep_scratch(phase1_tmp_dir: Path) -> None:
+    """Supervisor harvest rsync must exclude disposable `.eval_prep/` scratch directories."""
+    import time as _time
+
+    from lib.oci_phase1_runner import (
+        HARVEST_RUNS_RSYNC_EXCLUDES,
+        _sync_remote_dir_to_local,
+    )
+
+    assert "checkpoint_ledger.jsonl" in HARVEST_RUNS_RSYNC_EXCLUDES
+    assert "engine_capabilities.json" in HARVEST_RUNS_RSYNC_EXCLUDES
+    assert ".eval_prep/" in HARVEST_RUNS_RSYNC_EXCLUDES
+
+    def _has_exclude_pair(cmd: list[str], value: str) -> bool:
+        return any(cmd[i] == "--exclude" and cmd[i + 1] == value for i in range(len(cmd) - 1))
+
+    identity_file = phase1_tmp_dir / "id_ed25519"
+    identity_file.write_text("dummy\n", encoding="utf-8")
+    direct_cmds: list[list[str]] = []
+
+    def _capture_rsync(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        direct_cmds.append(list(cmd))
+        return _ok_proc("")
+
+    _sync_remote_dir_to_local(
+        "144.24.20.5",
+        identity_file,
+        "/mnt/media_backups/remote/runs/v1.3.x-baseline",
+        phase1_tmp_dir / "local_runs",
+        excludes=HARVEST_RUNS_RSYNC_EXCLUDES,
+        subprocess_runner=_capture_rsync,
+    )
+    assert len(direct_cmds) == 1
+    for ex in ("checkpoint_ledger.jsonl", "engine_capabilities.json", ".eval_prep/"):
+        assert _has_exclude_pair(direct_cmds[0], ex)
+
+    # Also prove the real supervise_phase1_once completion handoff passes `.eval_prep/`
+    infra = _make_infra(phase1_tmp_dir)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    handoff_rsync_cmds: list[list[str]] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_ssh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd_s = [str(c) for c in cmd]
+        joined = " ".join(cmd_s)
+        if cmd_s and cmd_s[0] == "rsync":
+            handoff_rsync_cmds.append(cmd_s)
+            if "/goldens" in joined:
+                return subprocess.CompletedProcess(cmd_s, 1, stdout="", stderr="stop after runs rsync")
+            return _ok_proc("")
+        if "phase1_worker_status.json" in joined:
+            return _ok_proc(json.dumps({"state": "COMPLETED", "detail": "pods_completed:P7"}))
+        return _ok_proc("")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+    now_ep = round(_time.time(), 2)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_eval_prep_ex.jsonl", max_budget_usd=287.0)
+    ledger.anchor_oci_usage_spend(258.0, note="anchor_eval_prep_258")
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "last_zero_spend_guard_epoch": now_ep,
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 268.0,
+                "live_usage_usd": 258.0,
+                "active_hourly_burn_usd": 0.299,
+                "post_guard_launched_workers": {},
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["SPAWN_CUTOFF"],
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "wave": 0, "pods": ["P0"], "state": "COMPLETED"},
+                "w05_p7": {
+                    "worker_id": "w05_p7",
+                    "wave": 1,
+                    "pods": ["P7"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w05_done",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.w05_att",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w05",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "public_ip": "144.24.20.5",
+                    "private_ip": "10.42.2.5",
+                    "volume_gbs": 700,
+                    "volume_vpus_per_gb": 0,
+                    "hourly_usd": 0.299,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+            },
+        },
+    )
+
+    supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 800.0,
+    )
+    runs_cmds = [c for c in handoff_rsync_cmds if "runs/v1.3.x-baseline" in " ".join(c)]
+    assert runs_cmds, f"expected runs/v1.3.x-baseline rsync command, got: {handoff_rsync_cmds}"
+    for ex in ("checkpoint_ledger.jsonl", "engine_capabilities.json", ".eval_prep/"):
+        assert _has_exclude_pair(runs_cmds[0], ex)
+
+
 
 
 
