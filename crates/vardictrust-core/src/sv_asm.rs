@@ -29,6 +29,7 @@ use crate::sv_kmer::{
     MAX_REF_KMER_WINDOW_BP,
 };
 use crate::types::{Pos1, VardictError};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
@@ -353,10 +354,13 @@ pub fn assemble_local_contigs(
     }
 
     let ladder = adaptive_k_ladder(med_rl);
+    let dedup_reads = deduplicate_asm_reads(reads, config.min_base_q);
     let mut merged: BTreeMap<(Pos1, Pos1, Vec<u8>), MergedCandidate> = BTreeMap::new();
 
     for &k in ladder {
-        for cand in assemble_single_k_with_meta(ref_seq, ref_start, reads, k, config).0 {
+        for cand in
+            assemble_single_k_dedup(ref_seq, ref_start, &dedup_reads, reads.len(), k, config).0
+        {
             let key = (
                 cand.contig.ref_anchor_left,
                 cand.contig.ref_anchor_right,
@@ -734,18 +738,70 @@ fn find_longest_acgt_segment(ref_seq: &[u8], min_len: usize) -> Option<(usize, u
     best
 }
 
-/// Extracts contiguous `Q >= min_base_q` `ACGT` `k`-mer edge runs from `read`.
+type DedupReadKey = (bool, bool, Vec<u8>);
+
+#[derive(Clone, Debug)]
+struct DedupAsmRead {
+    q_masked_seq: Vec<u8>,
+    is_tumor: bool,
+    is_placed_oea: bool,
+    weight: u32,
+}
+
+/// Collapses reads sharing identical `(is_tumor, is_placed_oea, q_masked_seq)` tuples into a
+/// deterministic `Vec<DedupAsmRead>` with `weight: u32` using a lookup-only [`FxHashMap`].
+fn deduplicate_asm_reads(reads: &[AsmRead<'_>], min_base_q: u8) -> Vec<DedupAsmRead> {
+    let mut unique: Vec<DedupAsmRead> = Vec::with_capacity(reads.len());
+    let mut lookup: FxHashMap<DedupReadKey, usize> = FxHashMap::default();
+    for read in reads {
+        let has_qual = !read.qual.is_empty();
+        let mut q_masked_seq = Vec::with_capacity(read.seq.len());
+        for (idx, &base) in read.seq.iter().enumerate() {
+            let qual_ok = !has_qual
+                || read
+                    .qual
+                    .phred_at(idx)
+                    .is_some_and(|score| score >= min_base_q);
+            let up = base.to_ascii_uppercase();
+            if qual_ok && matches!(up, b'A' | b'C' | b'G' | b'T') {
+                q_masked_seq.push(up);
+            } else {
+                q_masked_seq.push(b'N');
+            }
+        }
+        match lookup.entry((read.is_tumor, read.is_placed_oea, q_masked_seq)) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                if let Some(slot) = unique.get_mut(*occ.get()) {
+                    slot.weight = slot.weight.saturating_add(1);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let idx = unique.len();
+                let seq_copy = vac.key().2.clone();
+                vac.insert(idx);
+                unique.push(DedupAsmRead {
+                    q_masked_seq: seq_copy,
+                    is_tumor: read.is_tumor,
+                    is_placed_oea: read.is_placed_oea,
+                    weight: 1,
+                });
+            }
+        }
+    }
+    unique
+}
+
+/// Extracts contiguous `Q >= min_base_q` `ACGT` `k`-mer edge runs from pre-masked `read`.
 ///
 /// Only unmapped placed OEA mates (`read.is_placed_oea == true`) are eligible for `-`-strand
 /// auto-orientation, comparing strand-unique hits (`in_fwd && !in_rev` vs `in_rev && !in_fwd`)
 /// so mapped `+`-strand local-inversion junction reads are never flipped back to wildtype and
 /// shared inverted-repeat `k`-mers cannot block orienting a `-`-strand OEA read.
-fn extract_oriented_read_runs(
-    read: &AsmRead<'_>,
+fn extract_oriented_read_runs_dedup(
+    read: &DedupAsmRead,
     k: usize,
-    min_base_q: u8,
-    ref_fwd_edges: &BTreeSet<Kmer192>,
-    ref_rev_edges: &BTreeSet<Kmer192>,
+    ref_fwd_edges: &FxHashSet<Kmer192>,
+    ref_rev_edges: &FxHashSet<Kmer192>,
     steps_buf: &mut Vec<ReadEdgeStep>,
     run_bounds_buf: &mut Vec<(usize, usize)>,
 ) {
@@ -753,7 +809,7 @@ fn extract_oriented_read_runs(
     run_bounds_buf.clear();
     let Some(node_k) = k
         .checked_sub(1)
-        .filter(|&nk| nk >= 1 && read.seq.len() >= k)
+        .filter(|&nk| nk >= 1 && read.q_masked_seq.len() >= k)
     else {
         return;
     };
@@ -761,7 +817,7 @@ fn extract_oriented_read_runs(
     let mut prev: Option<(usize, Kmer192)> = None;
     let mut cur_run_start: usize = 0;
 
-    for (pos, node_kmer) in KmerIter::new(read.seq, Some(read.qual), node_k, min_base_q) {
+    for (pos, node_kmer) in KmerIter::without_qual(&read.q_masked_seq, node_k) {
         if let Some((prev_pos, prev_node)) = prev {
             if pos == prev_pos.saturating_add(1) {
                 if let Some(edge) = prev_node.push_base(node_kmer.last_base(), k) {
@@ -906,9 +962,10 @@ struct ReferenceSpine {
     sink_kmer: Kmer192,
     source_bytes: Vec<u8>,
     ref_node_bounds: BTreeMap<Kmer192, (usize, usize)>,
-    ref_fwd_edges: BTreeSet<Kmer192>,
-    ref_rev_edges: BTreeSet<Kmer192>,
-    edge_tallies: BTreeMap<Kmer192, EdgeTally>,
+    ref_fwd_edges: FxHashSet<Kmer192>,
+    ref_rev_edges: FxHashSet<Kmer192>,
+    edge_tallies: FxHashMap<Kmer192, EdgeTally>,
+    edge_keys: Vec<Kmer192>,
 }
 
 /// Trims `ref_seq` to its longest contiguous `ACGT` run and outermost unique `(k - 1)`-mer
@@ -979,9 +1036,10 @@ fn seed_reference_spine(
         trim_unique_ref_anchors(ref_seq, ref_start, k, node_k)?;
 
     let mut ref_node_bounds: BTreeMap<Kmer192, (usize, usize)> = BTreeMap::new();
-    let mut ref_fwd_edges: BTreeSet<Kmer192> = BTreeSet::new();
-    let mut ref_rev_edges: BTreeSet<Kmer192> = BTreeSet::new();
-    let mut edge_tallies: BTreeMap<Kmer192, EdgeTally> = BTreeMap::new();
+    let mut ref_fwd_edges: FxHashSet<Kmer192> = FxHashSet::default();
+    let mut ref_rev_edges: FxHashSet<Kmer192> = FxHashSet::default();
+    let mut edge_tallies: FxHashMap<Kmer192, EdgeTally> = FxHashMap::default();
+    let mut edge_keys: Vec<Kmer192> = Vec::with_capacity(active_ref_upper.len());
 
     let mut source_kmer_opt: Option<Kmer192> = None;
     let mut sink_kmer_opt: Option<Kmer192> = None;
@@ -999,18 +1057,22 @@ fn seed_reference_spine(
 
         if let Some(u) = prev_ref_node {
             let edge_kmer = u.push_base(node_kmer.last_base(), k)?;
-            if !edge_tallies.contains_key(&edge_kmer)
-                && edge_tallies.len() >= config.max_graph_kmers
-            {
-                return None;
+            if !edge_tallies.contains_key(&edge_kmer) {
+                if edge_tallies.len() >= config.max_graph_kmers {
+                    return None;
+                }
+                edge_keys.push(edge_kmer);
+                edge_tallies.insert(
+                    edge_kmer,
+                    EdgeTally {
+                        u,
+                        v: node_kmer,
+                        tumor_count: 0,
+                        normal_count: 0,
+                        is_ref: true,
+                    },
+                );
             }
-            edge_tallies.entry(edge_kmer).or_insert(EdgeTally {
-                u,
-                v: node_kmer,
-                tumor_count: 0,
-                normal_count: 0,
-                is_ref: true,
-            });
             ref_fwd_edges.insert(edge_kmer);
             if need_rev_edges {
                 if let Some(rc) = edge_kmer.revcomp(k) {
@@ -1038,24 +1100,23 @@ fn seed_reference_spine(
         ref_fwd_edges,
         ref_rev_edges,
         edge_tallies,
+        edge_keys,
     })
 }
 
-fn collect_per_read_distinct_edges(
-    read: &AsmRead<'_>,
+fn collect_per_read_distinct_edges_dedup(
+    read: &DedupAsmRead,
     k: usize,
-    min_base_q: u8,
-    ref_fwd_edges: &BTreeSet<Kmer192>,
-    ref_rev_edges: &BTreeSet<Kmer192>,
+    ref_fwd_edges: &FxHashSet<Kmer192>,
+    ref_rev_edges: &FxHashSet<Kmer192>,
     steps_buf: &mut Vec<ReadEdgeStep>,
     run_bounds_buf: &mut Vec<(usize, usize)>,
     per_read_distinct: &mut Vec<(Kmer192, Kmer192, Kmer192)>,
 ) {
     per_read_distinct.clear();
-    extract_oriented_read_runs(
+    extract_oriented_read_runs_dedup(
         read,
         k,
-        min_base_q,
         ref_fwd_edges,
         ref_rev_edges,
         steps_buf,
@@ -1071,22 +1132,23 @@ fn collect_per_read_distinct_edges(
     per_read_distinct.dedup_by_key(|&mut (e, _, _)| e);
 }
 
-/// Step 2: Tally distinct per-read tumor/normal `k`-mer edges with optional 2-bit singleton
-/// pre-filtering (`min_edge_support >= 2`) and wildtype fast-return.
-fn tally_read_edges(
+/// Step 2: Tally distinct per-read tumor/normal `k`-mer edges across deduplicated weighted reads
+/// with optional 2-bit singleton pre-filtering (`min_edge_support >= 2`) and wildtype fast-return.
+fn tally_read_edges_dedup(
     spine: &mut ReferenceSpine,
-    reads: &[AsmRead<'_>],
+    dedup_reads: &[DedupAsmRead],
+    raw_reads_len: usize,
     k: usize,
     config: &SvAssemblerConfig,
 ) -> bool {
     let min_sup_usize = usize::try_from(config.min_edge_support).unwrap_or(usize::MAX);
-    if reads.len() < min_sup_usize {
+    if raw_reads_len < min_sup_usize {
         return false;
     }
     let node_k = k.saturating_sub(1);
-    let max_possible_read_kmers = reads
+    let max_possible_read_kmers = dedup_reads
         .iter()
-        .map(|r| r.seq.len().saturating_sub(node_k))
+        .map(|r| r.q_masked_seq.len().saturating_sub(node_k))
         .fold(0usize, usize::saturating_add);
     let use_sketch = config.min_edge_support >= 2
         && spine
@@ -1101,11 +1163,10 @@ fn tally_read_edges(
 
     let sketch = if use_sketch {
         let mut sk = TwoBitSketch::new();
-        for read in reads {
-            collect_per_read_distinct_edges(
+        for read in dedup_reads {
+            collect_per_read_distinct_edges_dedup(
                 read,
                 k,
-                config.min_base_q,
                 &spine.ref_fwd_edges,
                 &spine.ref_rev_edges,
                 &mut steps_buf,
@@ -1115,6 +1176,9 @@ fn tally_read_edges(
             for &(edge_kmer, _, _) in &per_read_distinct {
                 if !spine.ref_fwd_edges.contains(&edge_kmer) {
                     sk.increment(edge_kmer);
+                    if read.weight >= 2 {
+                        sk.increment(edge_kmer);
+                    }
                 }
             }
         }
@@ -1123,23 +1187,23 @@ fn tally_read_edges(
         None
     };
 
-    for read in reads {
-        collect_per_read_distinct_edges(
+    for read in dedup_reads {
+        collect_per_read_distinct_edges_dedup(
             read,
             k,
-            config.min_base_q,
             &spine.ref_fwd_edges,
             &spine.ref_rev_edges,
             &mut steps_buf,
             &mut run_bounds_buf,
             &mut per_read_distinct,
         );
+        let w = read.weight;
         for &(edge_kmer, u, v) in &per_read_distinct {
             if let Some(tally) = spine.edge_tallies.get_mut(&edge_kmer) {
                 if read.is_tumor {
-                    tally.tumor_count = tally.tumor_count.saturating_add(1);
+                    tally.tumor_count = tally.tumor_count.saturating_add(w);
                 } else {
-                    tally.normal_count = tally.normal_count.saturating_add(1);
+                    tally.normal_count = tally.normal_count.saturating_add(w);
                 }
             } else {
                 if let Some(ref sk) = sketch {
@@ -1150,13 +1214,14 @@ fn tally_read_edges(
                 if spine.edge_tallies.len() >= config.max_graph_kmers {
                     return false;
                 }
+                spine.edge_keys.push(edge_kmer);
                 spine.edge_tallies.insert(
                     edge_kmer,
                     EdgeTally {
                         u,
                         v,
-                        tumor_count: u32::from(read.is_tumor),
-                        normal_count: u32::from(!read.is_tumor),
+                        tumor_count: if read.is_tumor { w } else { 0 },
+                        normal_count: if read.is_tumor { 0 } else { w },
                         is_ref: false,
                     },
                 );
@@ -1164,10 +1229,23 @@ fn tally_read_edges(
         }
     }
 
-    spine
-        .edge_tallies
-        .values()
-        .any(|t| !t.is_ref && t.total_count() >= config.min_edge_support)
+    spine.edge_keys.iter().any(|ek| {
+        spine
+            .edge_tallies
+            .get(ek)
+            .is_some_and(|t| !t.is_ref && t.total_count() >= config.min_edge_support)
+    })
+}
+
+#[cfg(test)]
+fn tally_read_edges(
+    spine: &mut ReferenceSpine,
+    reads: &[AsmRead<'_>],
+    k: usize,
+    config: &SvAssemblerConfig,
+) -> bool {
+    let dedup = deduplicate_asm_reads(reads, config.min_base_q);
+    tally_read_edges_dedup(spine, &dedup, reads.len(), k, config)
 }
 
 struct PrunedGraph {
@@ -1245,10 +1323,16 @@ fn build_pruned_graph(spine: &ReferenceSpine, config: &SvAssemblerConfig) -> Opt
     let min_edge_support = config.min_edge_support;
     let prune_ratio = config.nonref_branch_prune_ratio;
 
+    let mut sorted_edge_keys: Vec<Kmer192> = spine.edge_keys.clone();
+    sorted_edge_keys.sort_unstable();
+
     let mut node_intern: BTreeMap<Kmer192, usize> = BTreeMap::new();
     node_intern.insert(spine.source_kmer, 0);
     node_intern.insert(spine.sink_kmer, 0);
-    for tally in spine.edge_tallies.values() {
+    for &edge_kmer in &sorted_edge_keys {
+        let Some(tally) = spine.edge_tallies.get(&edge_kmer) else {
+            continue;
+        };
         if tally.is_ref || tally.total_count() >= min_edge_support {
             node_intern.insert(tally.u, 0);
             node_intern.insert(tally.v, 0);
@@ -1271,7 +1355,10 @@ fn build_pruned_graph(spine: &ReferenceSpine, config: &SvAssemblerConfig) -> Opt
     let sink_node = *node_intern.get(&spine.sink_kmer)?;
 
     let mut raw_out: Vec<Vec<NodeEdge>> = vec![Vec::new(); num_nodes];
-    for (&edge_kmer, tally) in &spine.edge_tallies {
+    for &edge_kmer in &sorted_edge_keys {
+        let Some(tally) = spine.edge_tallies.get(&edge_kmer) else {
+            continue;
+        };
         if !tally.is_ref && tally.total_count() < min_edge_support {
             continue;
         }
@@ -1334,7 +1421,7 @@ fn build_pruned_graph(spine: &ReferenceSpine, config: &SvAssemblerConfig) -> Opt
 struct CompactedUnitigs {
     unitigs: Vec<Unitig>,
     branch_unitigs: Vec<Vec<usize>>,
-    edge_to_unitig: BTreeMap<Kmer192, u32>,
+    edge_to_unitig: FxHashMap<Kmer192, u32>,
 }
 
 /// Step 4: Compact 1-in / 1-out linear chains into deterministic unitigs and fast-return
@@ -1356,7 +1443,7 @@ fn compact_unitigs(graph: &PrunedGraph) -> Option<CompactedUnitigs> {
 
     let mut unitigs: Vec<Unitig> = Vec::new();
     let mut branch_unitigs: Vec<Vec<usize>> = vec![Vec::new(); graph.num_nodes];
-    let mut edge_to_unitig: BTreeMap<Kmer192, u32> = BTreeMap::new();
+    let mut edge_to_unitig: FxHashMap<Kmer192, u32> = FxHashMap::default();
 
     for u_id in 0..graph.num_nodes {
         if !is_branch.get(u_id).copied().unwrap_or(false) {
@@ -1426,12 +1513,11 @@ struct ReadThreadLinks {
     co_threaded_nonref: BTreeSet<(u32, u32)>,
 }
 
-/// Step 5: Thread reads onto compacted unitigs, flushing `uwalk_buf` across pruned (`None`)
-/// edges while keeping full-run `nr_walk_buf` pairs for `co_threaded_nonref`.
-fn thread_reads_onto_unitigs(
-    reads: &[AsmRead<'_>],
+/// Step 5: Thread deduplicated unique reads onto compacted unitigs, flushing `uwalk_buf` across
+/// pruned (`None`) edges while keeping full-run `nr_walk_buf` pairs for `co_threaded_nonref`.
+fn thread_reads_onto_unitigs_dedup(
+    dedup_reads: &[DedupAsmRead],
     k: usize,
-    min_base_q: u8,
     spine: &ReferenceSpine,
     compacted: &CompactedUnitigs,
 ) -> ReadThreadLinks {
@@ -1442,11 +1528,10 @@ fn thread_reads_onto_unitigs(
     let mut uwalk_buf: Vec<u32> = Vec::new();
     let mut nr_walk_buf: Vec<u32> = Vec::new();
 
-    for read in reads {
-        extract_oriented_read_runs(
+    for read in dedup_reads {
+        extract_oriented_read_runs_dedup(
             read,
             k,
-            min_base_q,
             &spine.ref_fwd_edges,
             &spine.ref_rev_edges,
             &mut steps_buf,
@@ -1498,6 +1583,18 @@ fn thread_reads_onto_unitigs(
         direct_unitig_links,
         co_threaded_nonref,
     }
+}
+
+#[cfg(test)]
+fn thread_reads_onto_unitigs(
+    reads: &[AsmRead<'_>],
+    k: usize,
+    min_base_q: u8,
+    spine: &ReferenceSpine,
+    compacted: &CompactedUnitigs,
+) -> ReadThreadLinks {
+    let dedup = deduplicate_asm_reads(reads, min_base_q);
+    thread_reads_onto_unitigs_dedup(&dedup, k, spine, compacted)
 }
 
 struct ChildPushCtx<'a> {
@@ -1933,6 +2030,35 @@ fn search_candidate_paths(
     (out_candidates, expansions)
 }
 
+fn assemble_single_k_dedup(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    dedup_reads: &[DedupAsmRead],
+    raw_reads_len: usize,
+    k: usize,
+    config: &SvAssemblerConfig,
+) -> (Vec<SingleKCandidate>, usize) {
+    if dedup_reads.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let need_rev_edges = dedup_reads.iter().any(|r| r.is_placed_oea);
+    let Some(mut spine) = seed_reference_spine(ref_seq, ref_start, k, need_rev_edges, config)
+    else {
+        return (Vec::new(), 0);
+    };
+    if !tally_read_edges_dedup(&mut spine, dedup_reads, raw_reads_len, k, config) {
+        return (Vec::new(), 0);
+    }
+    let Some(graph) = build_pruned_graph(&spine, config) else {
+        return (Vec::new(), 0);
+    };
+    let Some(compacted) = compact_unitigs(&graph) else {
+        return (Vec::new(), 0);
+    };
+    let links = thread_reads_onto_unitigs_dedup(dedup_reads, k, &spine, &compacted);
+    search_candidate_paths(&spine, &graph, &compacted, &links, k, config)
+}
+
 fn assemble_single_k_with_meta(
     ref_seq: &[u8],
     ref_start: Pos1,
@@ -1943,22 +2069,8 @@ fn assemble_single_k_with_meta(
     if reads.is_empty() {
         return (Vec::new(), 0);
     }
-    let need_rev_edges = reads.iter().any(|r| r.is_placed_oea);
-    let Some(mut spine) = seed_reference_spine(ref_seq, ref_start, k, need_rev_edges, config)
-    else {
-        return (Vec::new(), 0);
-    };
-    if !tally_read_edges(&mut spine, reads, k, config) {
-        return (Vec::new(), 0);
-    }
-    let Some(graph) = build_pruned_graph(&spine, config) else {
-        return (Vec::new(), 0);
-    };
-    let Some(compacted) = compact_unitigs(&graph) else {
-        return (Vec::new(), 0);
-    };
-    let links = thread_reads_onto_unitigs(reads, k, config.min_base_q, &spine, &compacted);
-    search_candidate_paths(&spine, &graph, &compacted, &links, k, config)
+    let dedup_reads = deduplicate_asm_reads(reads, config.min_base_q);
+    assemble_single_k_dedup(ref_seq, ref_start, &dedup_reads, reads.len(), k, config)
 }
 
 #[cfg(test)]
@@ -3466,5 +3578,118 @@ mod tests {
             !multi_k.iter().any(|c| c.seq.len() == chimera_288_len),
             "multi-k ladder must emit zero +288bp trans-chimera"
         );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `FLT3_REF_SEQ` (`chr13:28033853-28034320`), `CALR_REF_SEQ`
+    /// (`chr19:12943650-12943938`), `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD, and `C06-D4 SRR30868984`
+    /// *CALR* `52D` reads (`m0_itd_calr.json`).
+    ///
+    /// Verifies weighted `(is_tumor, is_placed_oea, q_masked_seq)` read deduplication:
+    /// - Identical `q_masked_seq` reads (even with distinct `< min_base_q` low-Q Phred bytes)
+    ///   collapse into one `DedupAsmRead` with summed `weight: u32`, while Tumor/Normal and
+    ///   mapped/placed-OEA remain separated;
+    /// - `tumor_count += w`, `normal_count += w`, `-`-strand OEA auto-orientation, and
+    ///   `TwoBitSketch` (`w == 1` bumped once vs `w >= 2` bumped twice) preserve exact counts.
+    #[test]
+    fn weighted_read_dedup_preserves_counts_sketch_filtering_and_oea_orientation() {
+        let base_r = SRR15006484_57BP_READS[0];
+        let mut q_low_a = base_r.qual.to_vec();
+        let mut q_low_b = base_r.qual.to_vec();
+        // Both `'#'` (`Q = 2 < 10`) and `'&'` (`Q = 5 < 10`) mask position `0` to `b'N'`,
+        // producing the exact same `q_masked_seq`.
+        q_low_a[0] = b'#';
+        q_low_b[0] = b'&';
+
+        let mut raw_reads: Vec<AsmRead<'_>> = Vec::new();
+        for i in 0..500usize {
+            let q = if i % 2 == 0 {
+                q_low_a.as_slice()
+            } else {
+                q_low_b.as_slice()
+            };
+            raw_reads.push(AsmRead::tumor(base_r.seq, QualSlice::Phred33(q)));
+        }
+        for _ in 0..200 {
+            raw_reads.push(AsmRead::normal(base_r.seq, QualSlice::Phred33(&q_low_a)));
+        }
+        // Add supporting staggered `57 bp` ITD reads (`500` Tumor + `200` Normal) so all junction
+        // 31-mers have exact `500` Tumor and `200` Normal support.
+        for r in &SRR15006484_57BP_READS[1..6] {
+            for _ in 0..100 {
+                raw_reads.push(r.as_tumor());
+            }
+            for _ in 0..40 {
+                raw_reads.push(r.as_normal());
+            }
+        }
+
+        let dedup = deduplicate_asm_reads(&raw_reads, DEFAULT_MIN_BASE_Q);
+        // 1 masked-pos0 tumor + 1 masked-pos0 normal + 5*2 (note [0],[2],[3],[5] share identical
+        // seq, differing only where Q < 10) -> strictly `<< raw_reads.len()` unique entries!
+        assert!(
+            dedup.len() <= 12,
+            "expected <= 12 unique reads, got {}",
+            dedup.len()
+        );
+        let total_weight: u32 = dedup.iter().map(|d| d.weight).sum();
+        assert_eq!(total_weight as usize, raw_reads.len());
+
+        let contigs = assemble_local_contigs(
+            FLT3_REF_SEQ,
+            FLT3_START1,
+            &raw_reads,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .unwrap();
+        let exp_57 = expected_flt3_itd_haplotype(28_034_126, 28_034_182, b"");
+        assert_eq!(contigs.len(), 1);
+        assert_eq!(contigs[0].seq, exp_57);
+        assert_eq!(contigs[0].tumor_support, 1_000);
+        assert_eq!(contigs[0].normal_support, 400);
+        assert_eq!(contigs[0].min_edge_support, 1_400);
+
+        // Exercise `TwoBitSketch` (`max_graph_kmers = 480 < spine + unique_kmers`) where a `w >= 2`
+        // duplicate read (`2` identical copies of `-`-strand placed-OEA `CALR 52D` read) bumps the
+        // sketch twice and survives, whereas `w == 1` noisy singletons are filtered out.
+        let mut rc_calr = SRR30868984_CALR_52D_READS[0].seq.to_vec();
+        reverse_complement(&mut rc_calr);
+        let mut rq_calr = SRR30868984_CALR_52D_READS[0].qual.to_vec();
+        rq_calr.reverse();
+
+        const ALT_BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        let wt_tpl = SRR30868984_CALR_52D_READS[7];
+        let mut singletons: Vec<Vec<u8>> = Vec::with_capacity(30);
+        for idx in 0..30usize {
+            let mut s = wt_tpl.seq.to_vec();
+            let p = 15 + idx * 3;
+            s[p] = ALT_BASES[((base_2bit(s[p]) as usize) + 1) & 3];
+            singletons.push(s);
+        }
+        let mut sketch_reads: Vec<AsmRead<'_>> = singletons
+            .iter()
+            .map(|s| AsmRead::tumor(s, QualSlice::Phred33(wt_tpl.qual)))
+            .collect();
+        // `w == 2` identical `-`-strand OEA copies:
+        sketch_reads.push(AsmRead::tumor_oea(&rc_calr, QualSlice::Phred33(&rq_calr)));
+        sketch_reads.push(AsmRead::tumor_oea(&rc_calr, QualSlice::Phred33(&rq_calr)));
+
+        let tight_sketch_cfg = SvAssemblerConfig {
+            min_edge_support: 2,
+            max_graph_kmers: 480,
+            ..DEFAULT_SV_ASSEMBLER_CONFIG
+        };
+        let sketch_contigs = assemble_local_contigs_at_k(
+            CALR_REF_SEQ,
+            CALR_START1,
+            &sketch_reads,
+            31,
+            &tight_sketch_cfg,
+        )
+        .unwrap();
+        let exp_calr = expected_deletion_haplotype(CALR_REF_SEQ, CALR_START1, 12_943_751, 52);
+        assert_eq!(sketch_contigs.len(), 1);
+        assert_eq!(sketch_contigs[0].seq, exp_calr);
+        assert_eq!(sketch_contigs[0].tumor_support, 2);
     }
 }
