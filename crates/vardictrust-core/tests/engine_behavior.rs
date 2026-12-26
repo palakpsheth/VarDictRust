@@ -27140,3 +27140,323 @@ fn sv_local_wiring_combine_bypass_sink_q10_somatic_amplicon_dedup_tiling_and_til
         "expected VardictError::Parse on oversized --preset hifi --tile-size, got {err_hifi:?}"
     );
 }
+
+/// Real-data provenance:
+/// - `C06-D4_MPN_CALRpos_SRR30868984.cram` verbatim *CALR* exon 9 Type-1 `52 bp` deletion
+///   (`55M52D95M`) and wild-type (`151M`) reads on `GRCh38.d1.vd1.fa` `chr19:12943650-12943938`
+///   (`289 bp`, `m0_itd_calr.json`).
+///
+/// Regression for PR #238 Copilot review comment `5062009871`:
+/// When `local_sv_active == false` (`--sv=off` or `--sv` omitted) under `-F 0 -t --compat=off`,
+/// placed unmapped (`0x0004`) records MUST NOT short-circuit past `dedup_hydrator` and
+/// `preprocess_record`, so duplicate accounting, `VD`, `DUPRATE`, and `Tiled == Untiled` match
+/// `RecordPreprocessor` directly. Conversely, when `local_sv_active == true` (`--sv=local`),
+/// placed-OEA `0x0004` records short-circuit cleanly into `sv_local` without altering mapped
+/// duplicate accounting or `DUPRATE`.
+#[test]
+fn unmapped_flag_filter_zero_preserves_preprocess_and_duprate_when_sv_off() {
+    use noodles::core::Position;
+    use noodles::sam::alignment::{
+        record::{
+            cigar::{op::Kind, Op},
+            data::field::Tag,
+            Flags, MappingQuality,
+        },
+        record_buf::{
+            data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
+        },
+    };
+    use vardictrust_core::bam::{
+        query_region_iter_with_prefilter, BamPreFilter, RecordPreprocessor, SamRecord,
+    };
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+    use vardictrust_core::types::Pos0;
+
+    let dir = TempDir::new().expect("tempdir");
+    let (calr_fa, _, _, _) = build_real_calr_52d_sv_local_fixture(dir.path());
+    let to_q = |ascii: &[u8]| -> QualityScores {
+        ascii
+            .iter()
+            .map(|b| b.saturating_sub(33))
+            .collect::<Vec<u8>>()
+            .into()
+    };
+    let mq_nm_data = |mq_val: i32, nm_val: Option<i32>| -> Data {
+        let mut fields = vec![(Tag::MATE_MAPPING_QUALITY, DataValue::from(mq_val))];
+        if let Some(nm) = nm_val {
+            fields.push((Tag::EDIT_DISTANCE, DataValue::from(nm)));
+        }
+        fields.into_iter().collect()
+    };
+
+    let mut recs: Vec<RecordBuf> = Vec::new();
+
+    // 1. At `pos = 47` (`< seam 116`), place an unmapped (`0x0004`, `PNEXT = 0`) record FIRST,
+    //    immediately followed by a mapped seam-crossing `55M52D95M` record (`end = 248 >= 116`)
+    //    with the exact same `DupKey::MatePos(47, Unmapped, 0, None)`. Under `--sv=off -F 0 -t`,
+    //    both untiled (main loop) and tiled (`dedup_hydrator` -> `handle_record`) MUST feed the
+    //    unmapped record into `preprocess_record` first, deduplicating the mapped record.
+    recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.f0.00_unmapped_dup_key")
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .build(),
+    );
+    recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.f0.01_mapped_same_dup_key")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 55),
+                Op::new(Kind::Deletion, 52),
+                Op::new(Kind::Match, 95),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(52)))
+            .build(),
+    );
+
+    // 2. Add 3 placed-OEA (`0x0045`, `pos = 47`, `mate_pos = 47`) records: under `-F 0 -t` with
+    //    `--sv=off` these increment `total_reads` (+3) without adding duplicates (`DupKey = None`),
+    //    whereas under `--sv=local` they short-circuit into `sv_local` before `preprocess_record`.
+    for idx in 0..3usize {
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.oea_{idx}"))
+                .set_flags(Flags::from(0x0045u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(CALR_EX9_MUT_READS[5].0.to_vec()))
+                .set_quality_scores(to_q(CALR_EX9_MUT_READS[5].1))
+                .set_data(mq_nm_data(60, None))
+                .build(),
+        );
+    }
+
+    // 3. Add 4 paired inline `55M52D95M` CALR 52D reads (`mate_pos = 161 >= 10`, unkeyed) so the
+    //    52D variant is called under `--sv=off` (`VD = 4` when #1 deduplicates, `VD = 5` if not).
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..4].iter().enumerate() {
+        let flags = if idx % 2 == 0 {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::MATE_REVERSE_COMPLEMENTED
+                | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::REVERSE_COMPLEMENTED
+                | Flags::LAST_SEGMENT
+        };
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.inline52d_{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 55),
+                    Op::new(Kind::Deletion, 52),
+                    Op::new(Kind::Match, 95),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(52)))
+                .build(),
+        );
+    }
+
+    // 4. Add 4 paired WT reads (`pos = 56`, unkeyed) + 2 SE WT reads (`pos = 56`, 1 duplicate)
+    //    so mapped-only `DUPRATE = 1/11 = 0.09` is distinct from `-F 0` `DUPRATE = 2/15 = 0.13`.
+    for (idx, &(seq, qual)) in CALR_EX9_WT_READS.iter().enumerate() {
+        let flags = if idx % 2 == 0 {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::MATE_REVERSE_COMPLEMENTED
+                | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::REVERSE_COMPLEMENTED
+                | Flags::LAST_SEGMENT
+        };
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.wt_pe_{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(56).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_WT_READS.iter().take(2).enumerate() {
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.wt_se_{idx}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+
+    let bam_path = dir.path().join("calr_f0_unmapped_dedup.bam");
+    write_indexed_calr_ex9_bam(&bam_path, recs);
+
+    let parse_calr_vd_and_duprate = |vcf: &str| -> (u32, String) {
+        let row = extract_variants(vcf)
+            .into_iter()
+            .find(|r| {
+                let cols: Vec<&str> = r.split('\t').collect();
+                cols.len() >= 8 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+            })
+            .unwrap_or_else(|| panic!("expected CALR 52D VCF row, got:\n{vcf}"));
+        let info = row.split('\t').nth(7).expect("INFO");
+        let vd = info
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("VD="))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("missing INFO/VD in {row}"));
+        let duprate = info
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("DUPRATE="))
+            .unwrap_or_else(|| panic!("missing INFO/DUPRATE in {row}"))
+            .to_string();
+        (vd, duprate)
+    };
+
+    let base_off_f0 = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: bam_path.to_string_lossy().into_owned(),
+        sample: "CALR_F0".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        flag_filter: 0, // -F 0
+        dedup: true,    // -t
+        fisher: true,
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Off,
+        threads: 2,
+        ..Config::default()
+    };
+
+    // Direct `RecordPreprocessor` oracle for `-F 0 -t` (`15` total reads, `2` duplicates -> `0.13`):
+    let mut oracle_prep = RecordPreprocessor::new();
+    let mut feed = query_region_iter_with_prefilter(
+        &bam_path,
+        "chr19",
+        Pos0(0),
+        Pos0(289),
+        &base_off_f0,
+        BamPreFilter::from_config(&base_off_f0),
+    )
+    .expect("query bam");
+    let mut rec = SamRecord::new();
+    while feed.next_into(&mut rec).expect("next_into") {
+        let _ = oracle_prep.preprocess_record(&rec, &base_off_f0);
+    }
+    assert_eq!(
+        (oracle_prep.total_reads, oracle_prep.duplicate_reads),
+        (15, 2)
+    );
+
+    // 1. `--sv=off -F 0 -t --compat=off`: untiled AND tiled (`tile_size = 115`, exercising
+    //    `dedup_hydrator` -> `handle_record` at pos 47) MUST match `RecordPreprocessor` (`VD = 4`,
+    //    `DUPRATE = 0.13`) and be byte-identical to each other.
+    let vcf_off_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..base_off_f0.clone()
+        },
+        "calr_f0_off_untiled",
+        false,
+    );
+    let vcf_off_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..base_off_f0.clone()
+        },
+        "calr_f0_off_tiled",
+        false,
+    );
+    assert_eq!(
+        parse_calr_vd_and_duprate(&vcf_off_untiled),
+        (4, "0.13".to_string()),
+        "untiled --sv=off -F 0 -t must run preprocess_record on 0x0004 records:\n{vcf_off_untiled}"
+    );
+    assert_eq!(
+        vcf_off_tiled, vcf_off_untiled,
+        "tiled --sv=off -F 0 -t must match untiled byte-for-byte across seam-hydrated 0x0004 records"
+    );
+
+    // 2. Contrast with default `-F 0x504` under `--sv=off -t --compat=off`:
+    //    `0x0004` records are filtered by `flag_filter` -> `VD = 5`, `DUPRATE = 0.09` (`1/11`).
+    let vcf_default_ff = run_via_core_run(
+        dir.path(),
+        &Config {
+            flag_filter: 0x504,
+            tile_size: Some(10_000_000),
+            ..base_off_f0.clone()
+        },
+        "calr_f504_off",
+        false,
+    );
+    assert_eq!(
+        parse_calr_vd_and_duprate(&vcf_default_ff),
+        (5, "0.09".to_string()),
+        "--sv=off -F 0x504 -t must filter 0x0004 records:\n{vcf_default_ff}"
+    );
+
+    // 3. Contrast with `--sv=local -F 0 -t --compat=off` (`local_sv_active == true`):
+    //    `0x0004` short-circuits into `sv_local` BEFORE `preprocess_record`, leaving mapped
+    //    duplicate accounting untouched (`DUPRATE = 0.09`, `1/11`) while still rescuing placed OEA.
+    let vcf_local_f0 = run_via_core_run(
+        dir.path(),
+        &Config {
+            sv_mode: SvMode::Local,
+            tile_size: Some(10_000_000),
+            ..base_off_f0
+        },
+        "calr_f0_local",
+        false,
+    );
+    let (local_vd, local_duprate) = parse_calr_vd_and_duprate(&vcf_local_f0);
+    assert_eq!(
+        local_duprate, "0.09",
+        "--sv=local -F 0 -t must keep mapped DUPRATE untouched by placed 0x0004 OEA:\n{vcf_local_f0}"
+    );
+    assert!(
+        local_vd >= 5,
+        "--sv=local -F 0 -t must preserve non-deduplicated mapped 52D + rescued OEA VD >= 5, got {local_vd}:\n{vcf_local_f0}"
+    );
+}

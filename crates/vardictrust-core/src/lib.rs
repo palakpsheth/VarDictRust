@@ -1899,7 +1899,7 @@ fn run_pipeline_on_records_ext_with_sa(
                                  owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
                                  ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
          -> Result<(), VardictError> {
-            if (r.flags & 0x0004) != 0 {
+            if local_sv_active && (r.flags & 0x0004) != 0 {
                 if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
                     if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                         crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
@@ -1997,10 +1997,10 @@ fn run_pipeline_on_records_ext_with_sa(
             // groups crossing `pileup_region.start > orig_start` are replayed identically.
             let mut dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
             loop {
-                // Placed OEA (`0x0004`) short-circuits directly into `sv_local` BEFORE
-                // `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`, and `parse_cigar`,
-                // leaving mapped pileup, depth, and duplicate statistics untouched.
-                if (r.flags & 0x0004) != 0 {
+                // When local SV is active, placed OEA (`0x0004`) short-circuits directly into
+                // `sv_local` BEFORE `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`,
+                // and `parse_cigar`, leaving mapped pileup, depth, and duplicate statistics untouched.
+                if local_sv_active && (r.flags & 0x0004) != 0 {
                     if record_passes_amplicon_sv_gate(&r, pileup_region, amp_sv_params, config) {
                         if let Some(sv_ctx) =
                             active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)

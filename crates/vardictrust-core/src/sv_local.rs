@@ -1836,20 +1836,39 @@ fn build_sample_alt_accums(
         let q_bits = read_q.to_bits();
 
         if scored.class == ReadSupportClass::Ref {
+            let is_ref_rev = if r.is_placed_oea() {
+                *eff_rev
+            } else {
+                r.is_rev()
+            };
             if r.color().is_tumor() {
                 let mq_i32 = if r.is_placed_oea() {
                     r.mate_mapq().map_or(tumor_fallback_mq, i32::from)
                 } else {
                     i32::from(r.mapq())
                 };
-                tumor_ref.observe(*eff_rev, read_rp, read_q, q_bits, mq_i32, config.base_qual);
+                tumor_ref.observe(
+                    is_ref_rev,
+                    read_rp,
+                    read_q,
+                    q_bits,
+                    mq_i32,
+                    config.base_qual,
+                );
             } else {
                 let mq_i32 = if r.is_placed_oea() {
                     r.mate_mapq().map_or(normal_fallback_mq, i32::from)
                 } else {
                     i32::from(r.mapq())
                 };
-                normal_ref.observe(*eff_rev, read_rp, read_q, q_bits, mq_i32, config.base_qual);
+                normal_ref.observe(
+                    is_ref_rev,
+                    read_rp,
+                    read_q,
+                    q_bits,
+                    mq_i32,
+                    config.base_qual,
+                );
             }
             continue;
         }
@@ -7393,6 +7412,173 @@ mod tests {
         assert!(
             cand_norm.normal_passes_intrinsic(2, 10.0, &cfg),
             "normal_passes_intrinsic must accept median_margin == LOCAL_SV_MIN_SCORE_MARGIN = 12"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` `FLT3_REF_SEQ` (`chr13:28033853-28034320`), `C08-D3 SRR15006376`
+    /// `75 bp` *FLT3*-ITD (`SRR15006376_75BP_MUT`), and verbatim reverse-mapped *FLT3* read
+    /// `SRR15006376.189522` (`flags = 83`) plus placed-OEA forward/RC copies of
+    /// `SRR15006376.189522` (`m0_itd_calr.json`).
+    ///
+    /// Regression for PR #238 Copilot review comment `5062009846`:
+    /// `build_sample_alt_accums` must pass `r.is_rev()` for mapped `Ref` reads (NOT `*eff_rev`,
+    /// which is `used_rc` and always `false` for mapped reads) while still passing `*eff_rev`
+    /// for placed-OEA `Ref` reads, in BOTH `tumor_ref` and `normal_ref`.
+    #[test]
+    fn ref_support_strand_uses_mapped_is_rev_and_placed_oea_used_rc() {
+        let mut cfg = compat_off_config();
+        cfg.bam = "tumor.cram|normal.cram".to_string();
+        let flt3_region = Region {
+            chr: "chr13".to_string(),
+            start: FLT3_START1,
+            end: FLT3_END1,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let mut flt3_lens = HashMap::new();
+        flt3_lens.insert("chr13".to_string(), 114_364_328usize);
+        let mut flt3_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+
+        let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+        for t in SRR15006376_75BP_MUT {
+            observe_record_for_local_sv(
+                &mut ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+
+        // Construct asymmetric Ref cohort for BOTH Tumor and Normal from verbatim
+        // `SRR15006376.189522` (`flags = 83`, `pos = 28_034_052`, `128M12S`, which spans both
+        // ends of the `75 bp` ITD `28_034_082..28_034_153` and scores strongly `Ref`):
+        // - 3 reverse-mapped Ref reads (`flags = 83`; `is_rev = true`, `used_rc = false`)
+        //   -> MUST count in `ref_rev` (+3)
+        // - 1 forward-matching placed-OEA Ref read (`flags = 0x0055`, anchor `0x10` set, `used_rc = false`)
+        //   -> MUST count in `ref_fwd` (+1), proving OEA uses `*eff_rev` rather than `r.is_rev()`
+        // - 2 RC-rescued placed-OEA Ref reads (`flags = 0x0045`, anchor `0x10` clear, `used_rc = true`)
+        //   -> MUST count in `ref_rev` (+2), proving OEA uses `*eff_rev` rather than `r.is_rev()`
+        // Expected totals per sample: `fwd == 1, rev == 5` (distinct from buggy `*eff_rev` `(4, 2)`
+        // and naive `r.is_rev()` `(2, 4)`).
+        let ref_tuple = &SRR15006376_126BP_MUT[5]; // SRR15006376.189522 (flags = 83)
+        let mut rc_ref_seq = ref_tuple.seq.to_vec();
+        reverse_complement(&mut rc_ref_seq);
+        let rc_ref_qual: Vec<u8> = ref_tuple.qual.iter().rev().copied().collect();
+
+        for (color, prefix) in [(SampleColor::Tumor, "tum"), (SampleColor::Normal, "norm")] {
+            for idx in 0..3usize {
+                let mut rec = tuple_to_sam_record("chr13", ref_tuple);
+                rec.name = format!("{prefix}_{}_{idx}", ref_tuple.qname).into_bytes();
+                observe_record_for_local_sv(&mut ctx, &rec, color, &cfg);
+            }
+
+            let oea_fwd = SamRecord {
+                name: format!("{prefix}_oea_ref_fwd").into_bytes(),
+                flags: 0x0055, // paired + unmapped + 0x10 anchor rev + R1
+                reference_name: Some("chr13".to_string()),
+                alignment_start: Some(Pos1(ref_tuple.pos)),
+                alignment_end: Some(Pos1(ref_tuple.pos)),
+                mapping_quality: Some(0),
+                cigar: Vec::new(),
+                sequence: ref_tuple.seq.to_vec(),
+                quality_scores: ref_tuple.qual.to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(ref_tuple.pos)),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut ctx, &oea_fwd, color, &cfg);
+
+            for idx in 0..2usize {
+                let oea_rc = SamRecord {
+                    name: format!("{prefix}_oea_ref_rc_{idx}").into_bytes(),
+                    flags: 0x0045, // paired + unmapped + 0x10 clear + R1
+                    reference_name: Some("chr13".to_string()),
+                    alignment_start: Some(Pos1(ref_tuple.pos)),
+                    alignment_end: Some(Pos1(ref_tuple.pos)),
+                    mapping_quality: Some(0),
+                    cigar: Vec::new(),
+                    sequence: rc_ref_seq.clone(),
+                    quality_scores: rc_ref_qual.clone(),
+                    mate_reference_name: Some("=".to_string()),
+                    mate_alignment_start: Some(Pos1(ref_tuple.pos)),
+                    mq: Some(60),
+                    ..SamRecord::default()
+                };
+                observe_record_for_local_sv(&mut ctx, &oea_rc, color, &cfg);
+            }
+        }
+
+        let (_, deduped) = discover_candidates(
+            &ctx,
+            &mut flt3_ref,
+            "chr13",
+            114_364_328,
+            TileDiscoveryBounds {
+                tile_max_rl: 150,
+                min_owned_pos: Some(1),
+            },
+            true,
+            &cfg,
+        )
+        .unwrap();
+        let cand = deduped
+            .values()
+            .find(|c| c.event.sv_len == 75)
+            .expect("75bp FLT3-ITD candidate");
+        assert_eq!(
+            (cand.tumor_ref_var.fwd, cand.tumor_ref_var.rev),
+            (1, 5),
+            "tumor_ref_var must count 3 reverse-mapped + 2 RC-OEA in rev (5) and 1 fwd-OEA in fwd (1)"
+        );
+        assert_eq!(
+            (cand.normal_ref_var.fwd, cand.normal_ref_var.rev),
+            (1, 5),
+            "normal_ref_var must count 3 reverse-mapped + 2 RC-OEA in rev (5) and 1 fwd-OEA in fwd (1)"
+        );
+
+        // End-to-end fallback REFBIAS propagation in `run_local_sv_somatic`:
+        let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+            rustc_hash::FxHashMap::default();
+        let mut aligned1: JavaHashMap<i32, Vars> = JavaHashMap::new();
+        let mut vd2 = VariationData::new();
+        let sum = run_local_sv_somatic(
+            &ctx,
+            &empty_ref1,
+            &mut aligned1,
+            &mut vd2,
+            &mut flt3_ref,
+            &flt3_region,
+            &flt3_lens,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(sum.events_planted_tumor, 1);
+
+        let spec = resolve_plant_spec(&cand.event, &mut flt3_ref, "chr13", 114_364_328, &cfg)
+            .unwrap()
+            .unwrap();
+        let t_var = &aligned1
+            .get(&spec.target_pos)
+            .expect("planted tumor 75bp ITD")
+            .variants[0];
+        assert_eq!(
+            (t_var.ref_fwd_cov, t_var.ref_rev_cov),
+            (1, 5),
+            "fallback Tumor REFBIAS must preserve (ref_fwd=1, ref_rev=5)"
+        );
+        let rb_u8 = FLT3_REF_SEQ[(spec.target_pos as u32 - FLT3_START1.0) as usize];
+        let rk = std::str::from_utf8(std::slice::from_ref(&rb_u8)).unwrap();
+        let n_ref_v = vd2
+            .non_insertion_variants
+            .get(&spec.target_pos)
+            .and_then(|vm| vm.map.get(rk))
+            .expect("fallback Normal ref variation");
+        assert_eq!(
+            (n_ref_v.fwd, n_ref_v.rev),
+            (1, 5),
+            "fallback Normal REFBIAS must preserve (fwd=1, rev=5)"
         );
     }
 }
