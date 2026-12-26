@@ -9,7 +9,8 @@ Design invariants:
 - Live `infra_manifest.json` schema (`public_subnet_ocid`, nested `budget.budget_ocid`,
   `ssh_private_key_path`/`ssh_public_key_path`, Phoenix Ubuntu 24.04 image OCID defaults)
   enforced under `chmod 0600`.
-- Strict `$0.00` card-charge guardrails: `$215.00` spawn cutoff, `$287.00` hard trial budget
+- Strict `$215/$303/$308` card-charge guardrails (max `$10.00` user-approved out-of-pocket above
+  `$300` promo credit): `$215.00` spawn cutoff, `$303.00` hard Stage-1 compute budget
   cap, `8.5 TiB` monthly outbound egress ceiling (`< 10 TiB` Always Free), and monotonic
   persisted `ANCHOR` rows surviving process restarts.
 - Safe orphan reaping: terminates `STOPPED` and expired paid VMs with
@@ -51,8 +52,8 @@ DEFAULT_OCI_MANIFEST_PATH: Path = Path(DEFAULT_CACHE_DIR) / "xdg_config" / "oci"
 DEFAULT_OCI_SPEND_LEDGER_REL: str = "logs/oci_spend_ledger.jsonl"
 
 # Hard trial budget & Always-Free egress ceilings ($0.00 card-charge guarantee)
-MAX_OCI_BUDGET_USD: float = 287.00
-STORAGE_EMERGENCY_PURGE_BUDGET_USD: float = 295.0
+MAX_OCI_BUDGET_USD: float = 303.00
+STORAGE_EMERGENCY_PURGE_BUDGET_USD: float = 308.0
 SPAWN_CUTOFF_OCI_USD: float = 215.00
 OCI_BUDGET_ALERT_USD: float = 200.00
 OCI_TRIAL_CREDIT_USD: float = 300.00
@@ -402,7 +403,7 @@ class OciSpendLedger:
     """
     Flock+fsync append-only JSONL ledger tracking OCI trial spend, persisted Usage-API
     anchors (`ANCHOR` rows surviving process restarts), and monthly outbound egress
-    strictly beneath `$215` spawn cutoff, `$287` hard cap, and `8.5 TiB` egress guard.
+    strictly beneath `$215` spawn cutoff, `$303` hard cap, and `8.5 TiB` egress guard.
     """
 
     def __init__(
@@ -2236,12 +2237,12 @@ def enforce_zero_true_spend_guard(
     3. Immediately terminates any rogue non-Head paid On-Demand VM (`--force`).
     4. Writes atomic `logs/oci_emergency_halt.flag` whenever `trigger_reasons` is non-empty and
        triggers immediate paid-resource teardown (`run_day27_paid_teardown`) on ANY paid footprint:
-       - Stage 1 (`guarded_spend_usd >= spend_ledger.max_budget_usd` [$287.00] below
-         `STORAGE_EMERGENCY_PURGE_BUDGET_USD` [$295.00], before hard deadline & under egress cap):
+       - Stage 1 (`guarded_spend_usd >= spend_ledger.max_budget_usd` [$303.00] below
+         `STORAGE_EMERGENCY_PURGE_BUDGET_USD` [$308.00], before hard deadline & under egress cap):
          terminates all paid compute VMs while preserving undrained study block volumes
          (`force_delete_undrained=False`, auto-downgraded to `0 VPU`) for Always-Free drain.
        - Stage 2 (`guarded_spend_usd >= max(spend_ledger.max_budget_usd, STORAGE_EMERGENCY_PURGE_BUDGET_USD)`
-         [$295.00], outbound egress >= `spend_ledger.max_monthly_egress_bytes` [8.5 TiB < 10 TiB free],
+         [$308.00], outbound egress >= `spend_ledger.max_monthly_egress_bytes` [8.5 TiB < 10 TiB free],
          OR `now_epoch` >= `hard_deadline_utc` [Day 27 = `2027-01-13T00:00:00Z`, 72h before Promo expiry]):
          executes full purge (`force_delete_undrained=True`) guaranteeing `$0.00` card spend.
     5. Otherwise auto-loads active `oci_phase1_state.json` OCIDs as `protected_ocids` into

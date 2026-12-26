@@ -295,7 +295,7 @@ def test_spend_ledger_post_anchor_delta_egress_and_hard_caps(oci_tmp_dir):
     # Laggy usage API report must not move effective spend backward
     assert reloaded.anchor_oci_usage_spend(62.0) == pytest.approx(75.0)
     assert reloaded.can_spawn(20.0, active_in_flight_max_usd=170.0) is True
-    assert reloaded.can_spawn(26.0, active_in_flight_max_usd=187.0) is False  # 75 + 187 + 26 = 288 > 287
+    assert reloaded.can_spawn(26.0, active_in_flight_max_usd=203.0) is False  # 75 + 203 + 26 = 304 > 303
 
     # Egress tracking persists across reload and enforces 8.5 TiB cap
     tot_egress = reloaded.record_outbound_egress(4 * (1024**4), resource_id="a1-drain-1", note="P1+P2")
@@ -1696,9 +1696,9 @@ def test_two_stage_budget_guard_preserves_undrained_volumes_at_270_and_purges_at
         enforce_zero_true_spend_guard,
     )
 
-    assert MAX_OCI_BUDGET_USD == pytest.approx(287.0)
+    assert MAX_OCI_BUDGET_USD == pytest.approx(303.0)
     assert SPAWN_CUTOFF_OCI_USD == pytest.approx(215.0)
-    assert STORAGE_EMERGENCY_PURGE_BUDGET_USD == pytest.approx(295.0)
+    assert STORAGE_EMERGENCY_PURGE_BUDGET_USD == pytest.approx(308.0)
 
     monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
     monkeypatch.setattr(
@@ -1907,17 +1907,17 @@ def test_two_stage_budget_guard_preserves_undrained_volumes_at_270_and_purges_at
         "ocid1.vol.w00_p1_none_vpu",
     }
 
-    # Stage 1: $287.00 <= guarded_spend_usd < $295.00 on Day 8 (before Day-27)
+    # Stage 1: $303.00 <= guarded_spend_usd < $308.00 on Day 8 (before Day-27)
     rep_s1, dir_s1, obs_s1 = _run_scenario(
         "stage1_compute_kill_preserve_vols",
-        usage_usd=276.0,  # + 16h lag burn (~$14.67) puts guarded_spend_usd in [$287, $295)
+        usage_usd=290.5,  # + 16h lag burn (~$14.67) puts guarded_spend_usd in [$303, $308)
         now_iso="2026-12-25T17:00:00Z",
     )
-    assert 287.0 <= rep_s1["guarded_spend_usd"] < 295.0
+    assert 303.0 <= rep_s1["guarded_spend_usd"] < 308.0
     assert rep_s1["emergency_teardown_triggered"] is True
     assert rep_s1["ok"] is False
     assert rep_s1["force_delete_undrained"] is False
-    assert rep_s1["storage_emergency_purge_budget_usd"] == pytest.approx(295.0)
+    assert rep_s1["storage_emergency_purge_budget_usd"] == pytest.approx(308.0)
     assert any(r.startswith("budget_cap_reached:") for r in rep_s1["trigger_reasons"])
     assert (dir_s1 / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
     # Paid compute VMs terminated; Always-Free drain_a1 preserved with its attached undrained volume untouched!
@@ -1934,16 +1934,16 @@ def test_two_stage_budget_guard_preserves_undrained_volumes_at_270_and_purges_at
         ("ocid1.vol.w03_p5_20vpu", "0"),
     ]
 
-    # Stage 2a: guarded_spend_usd >= $295.00 -> force_delete_undrained=True purges all volumes ($0.00 card spend)
+    # Stage 2a: guarded_spend_usd >= $308.00 -> force_delete_undrained=True purges all volumes
     rep_s2a, dir_s2a, obs_s2a = _run_scenario(
-        "stage2a_295_storage_purge",
-        usage_usd=293.0,  # + 16h lag burn puts guarded_spend_usd >= $295.00
+        "stage2a_308_storage_purge",
+        usage_usd=296.0,  # + 16h lag burn puts guarded_spend_usd >= $308.00
         now_iso="2026-12-25T17:00:00Z",
     )
-    assert rep_s2a["guarded_spend_usd"] >= 295.0
+    assert rep_s2a["guarded_spend_usd"] >= 308.0
     assert rep_s2a["emergency_teardown_triggered"] is True
     assert rep_s2a["force_delete_undrained"] is True
-    assert rep_s2a["storage_emergency_purge_budget_usd"] == pytest.approx(295.0)
+    assert rep_s2a["storage_emergency_purge_budget_usd"] == pytest.approx(308.0)
     assert (dir_s2a / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
     assert set(obs_s2a["terminated_vms"]) == {"ocid1.instance.e5_worker", "ocid1.instance.s3_worker"}
     assert set(obs_s2a["detached_atts"]) == {"ocid1.volatt.a1_drain", "ocid1.volatt.e5_worker"}
@@ -1951,26 +1951,26 @@ def test_two_stage_budget_guard_preserves_undrained_volumes_at_270_and_purges_at
     assert set(rep_s2a["teardown_report"]["deleted_volume_ocids"]) == all_vol_ids
     assert rep_s2a["teardown_report"]["refused_undrained_volume_ocids"] == ()
 
-    # Stage 2b: Day-27 promo_hard_deadline_reached -> force_delete_undrained=True even below $287
+    # Stage 2b: Day-27 promo_hard_deadline_reached -> force_delete_undrained=True even below $303
     rep_s2b, _dir_s2b, obs_s2b = _run_scenario(
         "stage2b_day27_deadline_purge",
         usage_usd=150.0,
         now_iso="2027-01-13T00:01:00Z",
     )
-    assert rep_s2b["guarded_spend_usd"] < 287.0
+    assert rep_s2b["guarded_spend_usd"] < 303.0
     assert rep_s2b["emergency_teardown_triggered"] is True
     assert any(r.startswith("promo_hard_deadline_reached:") for r in rep_s2b["trigger_reasons"])
     assert rep_s2b["force_delete_undrained"] is True
     assert set(obs_s2b["deleted_vols"]) == all_vol_ids
 
-    # Stage 2c: egress_cap_reached -> force_delete_undrained=True even below $287 and before Day-27
+    # Stage 2c: egress_cap_reached -> force_delete_undrained=True even below $303 and before Day-27
     rep_s2c, _dir_s2c, obs_s2c = _run_scenario(
         "stage2c_egress_cap_purge",
         usage_usd=150.0,
         now_iso="2026-12-25T17:00:00Z",
         egress_bytes=MAX_OCI_MONTHLY_EGRESS_BYTES,
     )
-    assert rep_s2c["guarded_spend_usd"] < 287.0
+    assert rep_s2c["guarded_spend_usd"] < 303.0
     assert rep_s2c["emergency_teardown_triggered"] is True
     assert any(r.startswith("egress_cap_reached:") for r in rep_s2c["trigger_reasons"])
     assert rep_s2c["force_delete_undrained"] is True

@@ -15,7 +15,7 @@ Supports 12 subcommands:
   smoke-live.
 
 Emits structured JSON receipts to stdout with secret redaction, enforces
-`--confirm-oci-budget-usd <= 287.00` (rc=2 on violation), and defaults to
+`--confirm-oci-budget-usd <= 303.00` (rc=2 on violation), and defaults to
 `--mode always-free-sentinel` and `gcp_burst="off"`.
 """
 
@@ -41,7 +41,7 @@ from lib.resource_governor import CheckpointLedger
 
 STUDY_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST_PATH = STUDY_DIR / "config" / "plane0_pods_manifest.json"
-DEFAULT_OCI_BUDGET_CAP_USD = 287.00
+DEFAULT_OCI_BUDGET_CAP_USD = 303.00
 DEFAULT_BASELINE_TAG = "v1.3.x-baseline"
 DEFAULT_TEARDOWN_MODE = "always-free-sentinel"
 
@@ -242,7 +242,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--confirm-oci-budget-usd",
         default=None,
-        help="Explicit OCI budget ceiling <= 287.00 USD (required for paid burst runs)",
+        help="Explicit OCI budget ceiling <= 303.00 USD (required for paid burst runs)",
     )
     parser.add_argument(
         "--mode",
@@ -280,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
         "plan": "Side-effect-free Phase-1 retention-affinity wave and P0 bootstrap plan.",
         "bootstrap-a1": "Render zero-secret Always-Free A1.Flex cloud-init and home 40m OAuth timer.",
         "bootstrap-p0": "Plan/bootstrap Day 0-1 P0 references, 350 truths, and scratch/g4 fixtures.",
-        "run-phase1": "Run/plan Phase-1 retention-affinity chains under <= $287.00 trial budget.",
+        "run-phase1": "Run/plan Phase-1 retention-affinity chains under <= $303.00 trial budget.",
         "run-global-plane2a": "Run/plan single global post-Plane-1 Plane 2A 18-claim shard pass.",
         "drain-loop": "Run coordinated Always-Free A1.Flex Drive drain cycle (<= 620 GiB/24h).",
         "cross-arch-verify": "Verify bitwise x86_64 vs aarch64 VCF determinism via harness/compare_vcf.py.",
@@ -754,7 +754,7 @@ def _handle_bootstrap_p0(
     live_receipt: dict[str, Any] | None = None
     if not args.dry_run:
         if args.confirm_oci_budget_usd is None:
-            _emit_error("bootstrap-p0 requires explicit --confirm-oci-budget-usd <= 287.00")
+            _emit_error("bootstrap-p0 requires explicit --confirm-oci-budget-usd <= 303.00")
             return 2
         infra, infra_path, _ = _load_optional_infra_manifest(cache_dir)
         if infra is None:
@@ -810,7 +810,7 @@ def _handle_run_phase1(
     from lib.oci_vm_bootstrap import assert_cloud_init_has_no_secrets, render_worker_cloud_init
 
     if not args.dry_run and args.confirm_oci_budget_usd is None:
-        _emit_error("run-phase1 requires explicit --confirm-oci-budget-usd <= 287.00")
+        _emit_error("run-phase1 requires explicit --confirm-oci-budget-usd <= 303.00")
         return 2
 
     spend_ledger = OciSpendLedger(cache_dir / "logs" / "oci_spend_ledger.jsonl", max_budget_usd=budget_usd)
@@ -1329,7 +1329,7 @@ def _handle_run_rerun(
         _emit_error("run-rerun cannot combine --execute with --dry-run")
         return 2
     if not args.dry_run and args.confirm_oci_budget_usd is None:
-        _emit_error("run-rerun requires explicit --confirm-oci-budget-usd <= 287.00")
+        _emit_error("run-rerun requires explicit --confirm-oci-budget-usd <= 303.00")
         return 2
 
     rc2_gate_usd = float(getattr(args, "rc2_headroom_gate_usd", RC2_HEADROOM_GATE_USD))
@@ -1608,7 +1608,7 @@ def _handle_smoke_live(args: argparse.Namespace, cache_dir: Path, budget_usd: fl
     from lib.oci_smoke_runner import resolve_object_storage_config, run_oci_live_smoke_suite
 
     if not args.dry_run and args.confirm_oci_budget_usd is None:
-        _emit_error("smoke-live requires explicit --confirm-oci-budget-usd <= 287.00")
+        _emit_error("smoke-live requires explicit --confirm-oci-budget-usd <= 303.00")
         return 2
 
     infra, infra_path, warnings = _load_optional_infra_manifest(cache_dir)

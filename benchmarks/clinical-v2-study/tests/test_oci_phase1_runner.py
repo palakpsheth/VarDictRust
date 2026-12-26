@@ -3580,13 +3580,13 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
     launched_names.clear()
     created_vols.clear()
     bind_scripts.clear()
-    ledger_265 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_265.jsonl", max_budget_usd=287.0)
-    ledger_265.anchor_oci_usage_spend(282.0, note="test_anchor_282")
+    ledger_265 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_265.jsonl", max_budget_usd=303.0)
+    ledger_265.anchor_oci_usage_spend(298.0, note="test_anchor_298")
     monkeypatch.setattr(
         "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
         lambda *a, **kw: {
             "ok": True,
-            "guarded_spend_usd": 282.0,
+            "guarded_spend_usd": 298.0,
             "spawn_allowed": False,
             "emergency_teardown_triggered": False,
             "trigger_reasons": [],
@@ -3722,18 +3722,18 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
         assert st_sub["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY", label
         assert st_sub["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY", label
 
-    # Preserve $287.00 hard teardown unchanged
+    # Preserve $303.00 hard teardown unchanged
     launched_names.clear()
-    ledger_270 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_270.jsonl", max_budget_usd=287.0)
-    ledger_270.anchor_oci_usage_spend(287.0, note="test_anchor_287")
+    ledger_270 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_270.jsonl", max_budget_usd=303.0)
+    ledger_270.anchor_oci_usage_spend(303.0, note="test_anchor_303")
     monkeypatch.setattr(
         "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
         lambda *a, **kw: {
             "ok": False,
-            "guarded_spend_usd": 287.0,
+            "guarded_spend_usd": 303.0,
             "spawn_allowed": False,
             "emergency_teardown_triggered": True,
-            "trigger_reasons": ["budget_cap_reached:$287.00>=$287.00"],
+            "trigger_reasons": ["budget_cap_reached:$303.00>=$303.00"],
         },
     )
     save_phase1_state(
@@ -4859,11 +4859,11 @@ def test_wgs_only_recovery_band_priority_concurrency_cap_parked_local_and_rung_s
         load_phase1_state,
     )
 
-    assert MAX_OCI_BUDGET_USD == 287.0
-    assert STORAGE_EMERGENCY_PURGE_BUDGET_USD == 295.0
+    assert MAX_OCI_BUDGET_USD == 303.0
+    assert STORAGE_EMERGENCY_PURGE_BUDGET_USD == 308.0
     assert SPAWN_CUTOFF_OCI_USD == 215.0
     assert CORE_RECOVERY_SPEND_CUTOFF_USD == 255.0
-    assert WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD == 282.0
+    assert WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD == 298.0
     assert WGS_ONLY_RECOVERY_MAX_ACTIVE_WORKERS == 2
     assert WGS_ONLY_RECOVERY_PRIORITY == ("w05_p7", "w08_p8c", "w11_p10b", "w04_p6")
     assert WGS_ONLY_RECOVERY_WORKERS == frozenset({"w05_p7", "w08_p8c", "w11_p10b", "w04_p6"})
@@ -5271,11 +5271,11 @@ def test_wgs_only_recovery_band_priority_concurrency_cap_parked_local_and_rung_s
     ]
 
     # -----------------------------------------------------------------------
-    # (D) >= $282.00: even WGS-only workers are strictly blocked in BOTH supervisor AND launcher
+    # (D) >= $298.00: even WGS-only workers are strictly blocked in BOTH supervisor AND launcher
     # -----------------------------------------------------------------------
     launched_workers.clear()
-    ledger_265 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_wgs_265.jsonl", max_budget_usd=287.0)
-    ledger_265.anchor_oci_usage_spend(282.0, note="anchor_282_wgs")
+    ledger_265 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_wgs_265.jsonl", max_budget_usd=303.0)
+    ledger_265.anchor_oci_usage_spend(298.0, note="anchor_298_wgs")
     save_phase1_state(
         state_p,
         {
@@ -5285,8 +5285,8 @@ def test_wgs_only_recovery_band_priority_concurrency_cap_parked_local_and_rung_s
             "last_zero_spend_guard_epoch": now_ep,
             "last_zero_spend_guard_summary": {
                 "ok": True,
-                "guarded_spend_usd": 282.00,
-                "live_usage_usd": 277.824,
+                "guarded_spend_usd": 298.00,
+                "live_usage_usd": 293.824,
                 "active_hourly_burn_usd": 0.261,
                 "post_guard_launched_workers": {},
                 "spawn_allowed": False,
@@ -5645,7 +5645,7 @@ def test_transient_instance_get_error_preserves_running_worker_and_wgs_cap(phase
 
     runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
     now_ep = round(_time.time(), 2)
-    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_transient_get.jsonl", max_budget_usd=287.0)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_transient_get.jsonl", max_budget_usd=303.0)
     ledger.anchor_oci_usage_spend(258.0, note="anchor_transient_258")
     save_phase1_state(
         state_p,
@@ -5805,7 +5805,7 @@ def test_harvest_runs_rsync_excludes_eval_prep_scratch(phase1_tmp_dir: Path) -> 
 
     runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
     now_ep = round(_time.time(), 2)
-    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_eval_prep_ex.jsonl", max_budget_usd=287.0)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_eval_prep_ex.jsonl", max_budget_usd=303.0)
     ledger.anchor_oci_usage_spend(258.0, note="anchor_eval_prep_258")
     save_phase1_state(
         state_p,
