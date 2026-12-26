@@ -730,7 +730,7 @@ const BASE_2BIT_LUT: [u8; 256] = {
 };
 
 #[inline]
-fn base_2bit(b: u8) -> u8 {
+pub(crate) fn base_2bit(b: u8) -> u8 {
     BASE_2BIT_LUT.get(usize::from(b)).copied().unwrap_or(0xFF)
 }
 

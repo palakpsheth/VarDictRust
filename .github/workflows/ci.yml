@@ -75,7 +75,7 @@ jobs:
         id: unit-tests
         run: |
           t0=$SECONDS
-          echo "[$(date '+%H:%M:%S')] [Step 3/9] Running unit tests (764 vardictrust-core --lib + 41 vardictrust --bins)..."
+          echo "[$(date '+%H:%M:%S')] [Step 3/9] Running unit tests (783 vardictrust-core --lib + 43 vardictrust --bins)..."
           cargo llvm-cov --no-report --workspace --lib --bins -- --test-threads=2
           echo "STEP3_S=$((SECONDS - t0))" >> "$GITHUB_ENV"
           echo "STEP3_STATUS=PASS" >> "$GITHUB_ENV"
@@ -85,7 +85,7 @@ jobs:
           t0=$SECONDS
           echo "[$(date '+%H:%M:%S')] [Step 4/9] Running integration and hostile-input test suites..."
           cargo llvm-cov --no-report -p vardictrust-core --test engine_behavior --test amplicon_stream_mem --test cram_stack --test audit_alloc --test audit_bam_alloc --test audit_fisher_mem --test cram_tls_mem -- --test-threads=2
-          cargo llvm-cov --no-report -p vardictrust --test robustness --test profile_smoke --test version -- --test-threads=2
+          cargo llvm-cov --no-report -p vardictrust --test cli_integration --test robustness --test profile_smoke --test version -- --test-threads=2
           echo "STEP4_S=$((SECONDS - t0))" >> "$GITHUB_ENV"
           echo "STEP4_STATUS=PASS" >> "$GITHUB_ENV"
       - name: 5. Corpus & Modality Parity Tests (110 Golden & Modality Cases)
@@ -189,8 +189,8 @@ jobs:
             echo "| :--- | :--- | :---: | :---: |"
             echo "| **1** | Format & Lint Gate (\`rustfmt\` & \`clippy -D warnings\`) | \`${STEP1_STATUS:-FAIL}\` | \`${STEP1_S:-0}s\` |"
             echo "| **2** | Build Instrumented Workspace & Test Targets | \`${STEP2_STATUS:-FAIL}\` | \`${STEP2_S:-0}s\` |"
-            echo "| **3** | Unit Tests (\`764 vardictrust-core\` + \`41 vardictrust\`) | \`${STEP3_STATUS:-FAIL}\` | \`${STEP3_S:-0}s\` |"
-            echo "| **4** | Integration & Hostile-Input Tests (\`125\` tests) | \`${STEP4_STATUS:-FAIL}\` | \`${STEP4_S:-0}s\` |"
+            echo "| **3** | Unit Tests (\`783 vardictrust-core\` + \`43 vardictrust\`) | \`${STEP3_STATUS:-FAIL}\` | \`${STEP3_S:-0}s\` |"
+            echo "| **4** | Integration & Hostile-Input Tests (\`128\` tests) | \`${STEP4_STATUS:-FAIL}\` | \`${STEP4_S:-0}s\` |"
             echo "| **5** | Corpus & Modality Parity Tests (\`110\` cases) | \`${STEP5_STATUS:-FAIL}\` | \`${STEP5_S:-0}s\` |"
             echo "| **6** | Code Coverage Gate (\`cargo-llvm-cov >= 90%\` Lines) | \`${STEP6_STATUS:-FAIL}\` | \`${STEP6_S:-0}s\` |"
             echo "| **7** | Harness Diagnostic Self-Tests (Zero-Conda Suites) | \`${STEP7_STATUS:-FAIL}\` | \`${STEP7_S:-0}s\` |"

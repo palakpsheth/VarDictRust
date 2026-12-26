@@ -618,8 +618,8 @@ class TestPaperReproducibility(unittest.TestCase):
         ]
         self.assertEqual(
             ref_nums,
-            list(range(1, 64)),
-            f"Expected sequential references 1..63, got {ref_nums}",
+            list(range(1, 68)),
+            f"Expected sequential references 1..67, got {ref_nums}",
         )
 
         def _extract_citations(doc: str, ref_marker: str) -> set[int]:
@@ -643,7 +643,7 @@ class TestPaperReproducibility(unittest.TestCase):
                         cited.add(int(part))
             return cited
 
-        expected = set(range(1, 64))
+        expected = set(range(1, 68))
         for name, doc, marker in (
             ("manuscript.md", ms_text, "\n## References\n"),
             ("supplement.md", sup_text, "\n## 6. References\n"),

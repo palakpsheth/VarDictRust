@@ -78,6 +78,8 @@ pub mod regions;
 pub mod runner;
 pub mod stats;
 pub mod sv;
+pub mod sv_kmer;
+pub mod sv_sink;
 pub mod tovars;
 pub mod types;
 pub mod util;
@@ -6313,6 +6315,7 @@ fn resolve_effective_config(
                     effective.zero_based_defined = true;
                 }
             }
+            effective.validate_sv_mode()?;
         }
     }
 
@@ -6323,6 +6326,13 @@ fn resolve_effective_config(
             "--amplicon-single-primer (-sp) requires amplicon mode (-a or an 8-column amplicon BED)"
         };
         return Err(VardictError::Parse(msg.to_string()));
+    }
+
+    if effective.sv_mode.is_new_engine() {
+        return Err(VardictError::Unsupported(format!(
+            "--sv={} is not yet wired into the calling pipeline (local assembly lands in PR 2b; two-pass breakpoint graph lands in PR 3). Omit --sv for default VarDictJava v1.8.3 SV calling or pass --sv=off to disable SV calling.",
+            effective.sv_mode
+        )));
     }
 
     let mode = resolve_mode(

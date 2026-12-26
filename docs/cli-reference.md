@@ -4,7 +4,7 @@ Complete command-line reference for `vardictrust`. The binary's `--help`, `--com
 
 ## CLI Parameter Reference
 
-The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDictJava v1.8.3 [`CmdParser.java`](https://github.com/AstraZeneca-NGS/VarDictJava/blob/0886261/src/main/java/com/astrazeneca/vardict/CmdParser.java) flag parity with governed opt-in capabilities (compatibility profiles, clinical presets, and native compressed VCF/index/telemetry options), all documented in the tables below. Differential testing verifies this surface; the [Migration Guide](migration.md) has side-by-side pipeline translation:
+The CLI surface (`98` CLI flags across 7 functional groups) combines full VarDictJava v1.8.3 [`CmdParser.java`](https://github.com/AstraZeneca-NGS/VarDictJava/blob/0886261/src/main/java/com/astrazeneca/vardict/CmdParser.java) flag parity with governed opt-in capabilities (compatibility profiles, clinical presets, and native compressed VCF/index/telemetry options), all documented in the tables below. Differential testing verifies this surface; the [Migration Guide](migration.md) has side-by-side pipeline translation:
 
 *Evidence Status Vocabulary:*
 - `corpus` — Verified against integration corpus test cases or [Tier-2](testing/test-matrix-and-ci-audit.md#tier-2) oracle sweeps.
@@ -131,6 +131,7 @@ The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDic
 | Short | Long | Description | Default | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | `-U` | `--nosv` | Disable structural variant calling | off | `corpus` |
+| — | `--sv` | Opt-in unified structural-variant engine mode via `--sv[=local\|graph\|full\|off]` (bare `--sv` defaults to `full`; `--sv=local\|graph\|full` requires `--compat=off` or a `--preset` enabling `--compat=off`, reserves `##VarDictRustSv=mode={local\|graph\|full}` in VCF headers, and rejects `-U`/`--nosv`, `-p`/`--pileup-sort`, `-i`/`--splice`, and [for `graph`/`full`] `-a`/`--amplicon` and `--emit-intermediate`). Omitted (`legacy`) and `--sv=off` are active today, while `local\|graph\|full` fail fast with `Unsupported` until PR 2b/3 wire the calling stages. | legacy | `parity-exempt` |
 | `-L` | — | SV minimum length in bp | `1000` | `corpus` |
 | `-w` | `--insert-size` | Mean insert size (bp) for discordant SV cutoff (`insert_size + multiplier * insert_std`) | `300` | `corpus` |
 | `-W` | `--insert-std` | Insert-size standard deviation (bp) for discordant SV cutoff | `100` | `corpus` |
@@ -210,7 +211,8 @@ The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDic
 | `-VS STRICT` | `VardictError::Unsupported` |
 | paired `-b "tumor\|normal"` + `-a` in default `--compat=vardictjava` VCF mode | `VardictError::Unsupported`; supported under `--compat=off` / `--preset amplicon` (`AstraZeneca-NGS/VarDictJava#378`) |
 | unknown `--compat` target | `VardictError::Unsupported` |
-| unknown `--preset`, or conflicting `--compat` / `--parity` / `--preset` | `VardictError::Parse` |
+| `--sv=local\|graph\|full` without `--compat=off`, or combined with `-U`/`--nosv`, `-p`/`--pileup-sort`, `-i`/`--splice`, or (for `graph`/`full`) `-a`/`--amplicon` or `--emit-intermediate` | `VardictError::Unsupported` |
+| unknown `--preset`, unknown `--sv` mode, or conflicting `--compat` / `--parity` / `--preset` | `VardictError::Parse` |
 
 ### Profiling hooks
 
@@ -227,6 +229,7 @@ Driven via [`harness/profile.sh`](../harness/README.md).
 | Header / tag | Type | Meaning |
 | :--- | :--- | :--- |
 | `##VarDictRustOrientationPrior` | header metadata | learned orientation-bias runs (`--orientation-bias=learn`, including `--preset wes\|ctdna`): `model=NetAsym12;iters=8;n=<N>;A>C=<f1>:<f2>;...` (12 directional SNV channels) |
+| `##VarDictRustSv` | header metadata | opt-in unified SV engine runs (`--sv[=local\|graph\|full]`, emitted immediately after `##VarDictRustOrientationPrior` when active; omitted for default legacy SV mode and `--sv=off`): `mode={local\|graph\|full}` |
 | `FORMAT/GT`, `FORMAT/PS` | phased genotype, phase-set ID | `--preset hifi\|ont`: `GT` `1\|0`, `0\|1`, `1\|1`; `PS` `Number=1,Type=Integer`, `.` when unphased |
 | `INFO/HAP` | `Number=2,Type=Integer` | phased ALT counts on `HP:i:1,HP:i:2` |
 | `INFO/HPS` | `Number=1,Type=Integer` | dominant `PS:i` phase-set ID |

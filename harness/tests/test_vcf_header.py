@@ -294,6 +294,112 @@ class TestVcfHeaderParity(unittest.TestCase):
             if os.path.exists(hs_path):
                 os.remove(hs_path)
 
+    def test_sv_mode_header_metadata_ordering_and_absence(self):
+        # Real-data provenance (AGENTS.md §0c): git-tracked COLO829 paired-end sequencing alignments
+        # (Colo829-18_S3-sort.bam tumor & Colo829-19_S4-sort.bam normal on hg19.fa + harness/slices/s3.bed).
+        vdr = self._resolve_vdr_bin()
+        droot = _resolve_vardictjava_data_root()
+        ref = str(droot / "VarDictJava" / "testdata" / "fastas" / "hg19.fa")
+        vj_bams = (
+            droot
+            / "VarDictJava"
+            / "src"
+            / "test"
+            / "resources"
+            / "com"
+            / "astrazeneca"
+            / "vardict"
+            / "integrationtests"
+        )
+        tumor_bam = str(vj_bams / "Colo829-18_S3-sort.bam")
+        normal_bam = str(vj_bams / "Colo829-19_S4-sort.bam")
+        bed = str(REPO_ROOT / "harness" / "slices" / "s3.bed")
+
+        def run_cmd(extra_args, bam_arg=tumor_bam):
+            return subprocess.run(
+                [
+                    vdr,
+                    "-G",
+                    ref,
+                    "-b",
+                    bam_arg,
+                    "-N",
+                    ("T|N" if "|" in bam_arg else "COLO829"),
+                    "-c",
+                    "1",
+                    "-S",
+                    "2",
+                    "-E",
+                    "3",
+                    "-g",
+                    "4",
+                    "-z",
+                    *extra_args,
+                    bed,
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+        # 1. Legacy (no --sv) and --sv=off MUST exit 0 and NEVER emit ##VarDictRustSv
+        for extra in (
+            [],
+            ["--compat=off"],
+            ["--sv=off"],
+            ["--compat=off", "--sv=off"],
+            ["--preset", "wes"],
+            ["--preset", "wes", "--sv=off"],
+        ):
+            proc = run_cmd(extra)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected exit 0 for {extra!r}, stderr={proc.stderr}",
+            )
+            hdrs = [ln for ln in proc.stdout.splitlines() if ln.startswith("#")]
+            self.assertFalse(
+                any(h.startswith("##VarDictRustSv") for h in hdrs),
+                f"Expected no ##VarDictRustSv header for {extra!r}, got {hdrs[:8]}",
+            )
+
+        # 2. Unwired --sv modes under --compat=off or --preset wes (single-sample and paired
+        #    somatic) MUST fail fast with "not yet wired" on stderr and emit zero ##VarDictRustSv
+        #    lines on stdout.
+        for bam_spec, extra_base in (
+            (tumor_bam, ["--compat=off"]),
+            (tumor_bam, ["--preset", "wes"]),
+            (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"]),
+        ):
+            for flag_arg, expected_mode in (
+                ("--sv=local", "local"),
+                ("--sv=graph", "graph"),
+                ("--sv=full", "full"),
+                ("--sv", "full"),
+            ):
+                proc = run_cmd([*extra_base, flag_arg], bam_arg=bam_spec)
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"Expected non-zero exit for {extra_base + [flag_arg]!r}, stdout={proc.stdout[:200]}",
+                )
+                self.assertIn(
+                    f"--sv={expected_mode}",
+                    proc.stderr,
+                    f"Expected --sv={expected_mode} in stderr for {extra_base + [flag_arg]!r}: {proc.stderr}",
+                )
+                self.assertIn(
+                    "not yet wired",
+                    proc.stderr,
+                    f"Expected 'not yet wired' in stderr for {extra_base + [flag_arg]!r}: {proc.stderr}",
+                )
+                self.assertFalse(
+                    any(
+                        ln.startswith("##VarDictRustSv")
+                        for ln in proc.stdout.splitlines()
+                    ),
+                    f"Expected zero ##VarDictRustSv lines on stdout for {extra_base + [flag_arg]!r}: {proc.stdout}",
+                )
+
     def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):
         self.assertIsNone(detect_ob_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
         # First-wins matching cli.rs Commons-CLI duplicate semantics

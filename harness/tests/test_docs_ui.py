@@ -65,6 +65,8 @@ CDN_CACHE_DIR = REPO_ROOT / ".cache" / "docs_ui_cdn"
 EXCLUDED_DIRS = (
     ".git/",
     ".superpowers/",
+    ".swarm/",
+    ".swarm-worktrees/",
     "docs/superpowers/",
     ".docs_staged/",
     "site/",
@@ -1653,7 +1655,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 97 CLI flags across 7 groups, 57 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
+        """Verify 98 CLI flags across 7 groups, 57 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --sv, --preset hifi|ont, and fgumi docs."""
         cfg_src = (
             REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs"
         ).read_text(encoding="utf-8")
@@ -1688,8 +1690,8 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         ]
         self.assertEqual(
             len(flag_rows),
-            97,
-            f"Expected 97 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}",
+            98,
+            f"Expected 98 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}",
         )
         self.assertIn(
             r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]",
@@ -1701,6 +1703,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
         self.assertIn(r"--noise-model[=MAX_ERRP\|annotate\|off]", cli_sec)
         self.assertIn("`--methylation`", cli_sec)
+        self.assertIn("`--sv`", cli_sec)
+        self.assertIn(r"--sv[=local\|graph\|full\|off]", cli_sec)
+        self.assertIn("`##VarDictRustSv`", cli_doc)
         self.assertIn("`--preset`", cli_sec)
         for preset_tok in ("wgs", "wes", "amplicon", "ctdna", "hifi", "ont"):
             self.assertIn(preset_tok, cli_sec)
@@ -1719,6 +1724,8 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertIn("--hotspot", roadmap)
         self.assertIn("--hotspot", migration)
         self.assertIn("--hotspot", wiki_home)
+        self.assertIn("--sv[=local|graph|full|off]", roadmap)
+        self.assertIn("--sv[=local|graph|full|off]", wiki_home)
 
         for rel_name, doc_text in (
             ("ROADMAP.md", roadmap),

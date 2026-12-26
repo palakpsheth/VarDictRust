@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (1040 total:
-764 core lib + 110 corpus_parity + 77 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 6 audit integration + 41 CLI bin + 37 CLI integration binary
+Verifies that all version-bearing files, workspace test counts (1064 total:
+783 core lib + 110 corpus_parity + 78 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 6 audit integration + 43 CLI bin + 39 CLI integration binary
 tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
 SHA-256 manifests are synchronized for a target release version and phase.
 """
@@ -30,14 +30,14 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
 
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1040,
-    "core_lib": 764,
+    "total_workspace": 1064,
+    "core_lib": 783,
     "corpus_parity": 110,
-    "engine_behavior": 77,
+    "engine_behavior": 78,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 41,
-    "cli_integration": 37,
+    "cli_bin": 43,
+    "cli_integration": 39,
     "audit_integration": 6,
     "harness_self_tests": 43,
     "harness_self_tests_sh": 26,
@@ -408,7 +408,7 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 97
+EXPECTED_CLI_FLAG_COUNT = 98
 EXPECTED_COMPAT_SWITCH_COUNT = 57
 
 
@@ -427,8 +427,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/cli-reference.md",
-        r"`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "docs/cli-reference.md stale 87–95 CLI flags or 6 functional groups",
+        r"`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|6 functional groups",
+        "docs/cli-reference.md stale 87–97 CLI flags or 6 functional groups",
         errors,
     )
 
@@ -540,8 +540,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "ROADMAP.md",
-        r"`(?:87|88|89|90|91|92|93|94|95)`-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95)` total CLI flags|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "ROADMAP.md stale 87–95-flag CLI surface or 6 functional groups",
+        r"`(?:87|88|89|90|91|92|93|94|95|96|97)`-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95|96|97)` total CLI flags|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|6 functional groups",
+        "ROADMAP.md stale 87–97-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -584,8 +584,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/ecosystem-survey.md",
-        r"\b(?:87|88|89|90|91|92|93|94|95)-flag|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|6 functional groups",
-        "docs/ecosystem-survey.md stale 87–95-flag or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|6 functional groups",
+        "docs/ecosystem-survey.md stale 87–97-flag or 6 functional groups",
         errors,
     )
 
@@ -599,8 +599,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"\b(?:87|88|89|90|91|92|93|94|95)-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "test-matrix-and-ci-audit.md stale 87–95-flag CLI surface or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|6 functional groups",
+        "test-matrix-and-ci-audit.md stale 87–97-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -614,8 +614,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"\b(?:87|88|89|90|91|92|93|94|95)-flag|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|6 functional groups",
-        "wiki/Home.md stale 87–95-flag or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95|96|97)-flag|`(?:87|88|89|90|91|92|93|94|95|96|97)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95|96|97) CLI flags|6 functional groups",
+        "wiki/Home.md stale 87–97-flag or 6 functional groups",
         errors,
     )
 
@@ -1415,7 +1415,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 97-flag / 7-group, 57-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 98-flag / 7-group, 57-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
@@ -1891,7 +1891,7 @@ REGISTERED_INTEGRATION_TESTS: dict[str, tuple[str, ...]] = {
         "audit_fisher_mem",
         "cram_tls_mem",
     ),
-    "vardictrust": ("profile_smoke", "robustness", "version"),
+    "vardictrust": ("cli_integration", "profile_smoke", "robustness", "version"),
 }
 
 

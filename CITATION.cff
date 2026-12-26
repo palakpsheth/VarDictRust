@@ -16,7 +16,8 @@ abstract: >-
   --preset <wgs|wes|amplicon|ctdna|hifi|ont> clinical and long-read workflow
   presets, --hotspot Policy B somatic hotspot rescue, --orientation-bias NetAsym
   MAP EM and F1R2/F2R1 FFPE/8-oxoG filtering, --noise-model polymer-stutter
-  filtering, --methylation cis-CpG annotation, --amplicon-single-primer (-sp),
+  filtering, --methylation cis-CpG annotation, --sv opt-in unified structural-variant
+  calling, --amplicon-single-primer (-sp),
   and --vcf-all-alleles multi-allelic VCF emission. Developed with disclosed AI
   coding assistance (Google DeepMind Gemini / Antigravity CLI, Anthropic Claude
   Code, and Qoder) under human architectural direction, with all outputs
@@ -1569,3 +1570,132 @@ references:
     start: 9029
     year: 2024
     doi: "10.1038/s41467-024-53260-y"
+  - type: article
+    authors:
+      - family-names: "Boudry"
+        given-names: "Augustin"
+      - family-names: "Darmon"
+        given-names: "Sasha"
+      - family-names: "Duployez"
+        given-names: "Nicolas"
+      - family-names: "Figeac"
+        given-names: "Martin"
+      - family-names: "Geffroy"
+        given-names: "Sandrine"
+      - family-names: "Bucci"
+        given-names: "Maxime"
+      - family-names: "Celli-Lebras"
+        given-names: "Karine"
+      - family-names: "Duchmann"
+        given-names: "Matthieu"
+      - family-names: "Joudinaud"
+        given-names: "Romane"
+      - family-names: "Fenwarth"
+        given-names: "Laurène"
+      - family-names: "Nibourel"
+        given-names: "Olivier"
+      - family-names: "Goursaud"
+        given-names: "Laure"
+      - family-names: "Itzykson"
+        given-names: "Raphael"
+      - family-names: "Dombret"
+        given-names: "Hervé"
+      - family-names: "Hunault"
+        given-names: "Mathilde"
+      - family-names: "Preudhomme"
+        given-names: "Claude"
+      - family-names: "Salson"
+        given-names: "Mikaël"
+    title: "Frugal alignment-free identification of FLT3-internal tandem duplications with FiLT3r"
+    journal: "BMC Bioinformatics"
+    volume: 23
+    issue: 1
+    start: 448
+    year: 2022
+    doi: "10.1186/s12859-022-04983-6"
+  - type: article
+    authors:
+      - family-names: "Narzisi"
+        given-names: "Giuseppe"
+      - family-names: "Corvelo"
+        given-names: "André"
+      - family-names: "Arora"
+        given-names: "Kanika"
+      - family-names: "Bergmann"
+        given-names: "Ewa A."
+      - family-names: "Shah"
+        given-names: "Minita"
+      - family-names: "Musunuri"
+        given-names: "Rajeeva"
+      - family-names: "Emde"
+        given-names: "Anne-Katrin"
+      - family-names: "Robine"
+        given-names: "Nicolas"
+      - family-names: "Vacic"
+        given-names: "Vladimir"
+      - family-names: "Zody"
+        given-names: "Michael C."
+    title: "Genome-wide somatic variant calling using localized colored de Bruijn graphs"
+    journal: "Communications Biology"
+    volume: 1
+    issue: 1
+    start: 20
+    year: 2018
+    doi: "10.1038/s42003-018-0023-9"
+  - type: article
+    authors:
+      - family-names: "Marco-Sola"
+        given-names: "Santiago"
+      - family-names: "Moure"
+        given-names: "Juan Carlos"
+      - family-names: "Moreto"
+        given-names: "Miquel"
+      - family-names: "Espinosa"
+        given-names: "Antonio"
+    title: "Fast gap-affine pairwise alignment using the wavefront algorithm"
+    journal: "Bioinformatics"
+    volume: 37
+    issue: 4
+    start: 456
+    end: 463
+    year: 2021
+    doi: "10.1093/bioinformatics/btaa777"
+  - type: article
+    authors:
+      - family-names: "Marco-Sola"
+        given-names: "Santiago"
+      - family-names: "Eizenga"
+        given-names: "Jordan M."
+      - family-names: "Guarracino"
+        given-names: "Andrea"
+      - family-names: "Paten"
+        given-names: "Benedict"
+      - family-names: "Garrison"
+        given-names: "Erik"
+      - family-names: "Moreto"
+        given-names: "Miquel"
+    title: "Optimal gap-affine alignment in O(s) space"
+    journal: "Bioinformatics"
+    volume: 39
+    issue: 2
+    start: "btad074"
+    year: 2023
+    doi: "10.1093/bioinformatics/btad074"
+  - type: article
+    authors:
+      - family-names: "Vaser"
+        given-names: "Robert"
+      - family-names: "Sović"
+        given-names: "Ivan"
+      - family-names: "Nagarajan"
+        given-names: "Niranjan"
+      - family-names: "Šikić"
+        given-names: "Mile"
+    title: "Fast and accurate de novo genome assembly from long uncorrected reads"
+    journal: "Genome Research"
+    volume: 27
+    issue: 5
+    start: 737
+    end: 746
+    year: 2017
+    doi: "10.1101/gr.214270.116"
