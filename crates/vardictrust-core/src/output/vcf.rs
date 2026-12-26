@@ -630,6 +630,9 @@ fn write_common_vcf_header_prefix<W: Write>(
     if let Some(prior) = orientation_prior {
         writeln!(w, "##VarDictRustOrientationPrior={prior}")?;
     }
+    if let Some(sv_label) = config.sv_mode.header_label() {
+        writeln!(w, "##VarDictRustSv=mode={sv_label}")?;
+    }
     writeln!(w, "##reference={}", config.reference)?;
 
     for (name, len) in contigs {
@@ -12002,6 +12005,95 @@ mod tests {
                 &low_f_paired,
             );
             assert!(!rec_vd1.filter_str().split(';').any(|f| f == "HapBias"));
+        }
+    }
+
+    #[test]
+    fn sv_mode_header_metadata_order_and_omission() {
+        use crate::config::{SvMode, WorkflowPreset, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+        let contigs = vec![("chr1".to_string(), Some(1000))];
+        let prior = crate::orientation::LearnedOrientationPriors::neutral();
+
+        let render_headers = |cfg: &Config,
+                              with_prior: Option<&crate::orientation::LearnedOrientationPriors>|
+         -> (String, String) {
+            let mut single = Vec::new();
+            print_vcf_header_with_contigs_and_prior(&mut single, cfg, &contigs, with_prior)
+                .unwrap();
+            let mut paired = Vec::new();
+            print_paired_vcf_header_with_contigs_and_prior(&mut paired, cfg, &contigs, with_prior)
+                .unwrap();
+            (
+                String::from_utf8(single).unwrap(),
+                String::from_utf8(paired).unwrap(),
+            )
+        };
+
+        // Legacy & Off never emit ##VarDictRustSv (under either parity or --compat=off).
+        for (mode, compat) in [
+            (SvMode::Legacy, COMPAT_VARDICTJAVA_1_8_3),
+            (SvMode::Off, COMPAT_VARDICTJAVA_1_8_3),
+            (SvMode::Legacy, COMPAT_OFF),
+            (SvMode::Off, COMPAT_OFF),
+        ] {
+            let cfg = Config {
+                reference: "ref.fa".to_string(),
+                sample: "TUMOR|NORMAL".to_string(),
+                compat,
+                sv_mode: mode,
+                ..Config::default()
+            };
+            let (s_hdr, p_hdr) = render_headers(&cfg, Some(&prior));
+            assert!(
+                !s_hdr.contains("##VarDictRustSv"),
+                "single header must omit ##VarDictRustSv for {mode}: {s_hdr}"
+            );
+            assert!(
+                !p_hdr.contains("##VarDictRustSv"),
+                "paired header must omit ##VarDictRustSv for {mode}: {p_hdr}"
+            );
+        }
+
+        // Local, Graph, Full emit ##VarDictRustSv=mode=<label> immediately after
+        // ##VarDictRustOrientationPrior (when present) and immediately before ##reference=.
+        for (mode, label) in [
+            (SvMode::Local, "local"),
+            (SvMode::Graph, "graph"),
+            (SvMode::Full, "full"),
+        ] {
+            let mut cfg = Config::from_preset(WorkflowPreset::Wes);
+            cfg.reference = "ref.fa".to_string();
+            cfg.sample = "TUMOR|NORMAL".to_string();
+            cfg.sv_mode = mode;
+
+            let expected_with_prior = format!(
+                "##VarDictRustCompat=off\n##VarDictRustPreset=wes\n##VarDictRustOrientationPrior={prior}\n##VarDictRustSv=mode={label}\n##reference=ref.fa\n"
+            );
+            let (s_with, p_with) = render_headers(&cfg, Some(&prior));
+            assert!(
+                s_with.contains(&expected_with_prior),
+                "single header with prior mismatch for {mode}:\n{s_with}"
+            );
+            assert!(
+                p_with.contains(&expected_with_prior),
+                "paired header with prior mismatch for {mode}:\n{p_with}"
+            );
+            assert_eq!(s_with.matches("##VarDictRustSv=").count(), 1);
+            assert_eq!(p_with.matches("##VarDictRustSv=").count(), 1);
+
+            let expected_no_prior = format!(
+                "##VarDictRustCompat=off\n##VarDictRustPreset=wes\n##VarDictRustSv=mode={label}\n##reference=ref.fa\n"
+            );
+            let (s_no, p_no) = render_headers(&cfg, None);
+            assert!(
+                s_no.contains(&expected_no_prior),
+                "single header without prior mismatch for {mode}:\n{s_no}"
+            );
+            assert!(
+                p_no.contains(&expected_no_prior),
+                "paired header without prior mismatch for {mode}:\n{p_no}"
+            );
         }
     }
 }
