@@ -1448,7 +1448,7 @@ impl<'a> CigarParser<'a> {
             );
         }
         if !(paired && mate_unmapped) {
-            if mapping_quality > 10 && !self.config.no_sv {
+            if mapping_quality > 10 && !self.config.no_sv && !self.config.sv_mode.is_new_engine() {
                 self.prepare_sv_structures_for_analysis(
                     record,
                     query_qual,
@@ -5266,6 +5266,7 @@ impl<'a> CigarParser<'a> {
                 // (`|TLEN| <= eff_max_rl`) so adapter/short-fragment read-throughs do not
                 // seed false discordant `<DUP>` clusters in `svfdup`/`svrdup`.
                 if self.config.sv_mode.is_new_engine()
+                    && !self.config.no_sv
                     && ((record.flags & 0x0002) != 0
                         || mlen.saturating_abs() <= i64::from(eff_max_rl))
                 {
@@ -13857,15 +13858,10 @@ mod tests {
         use crate::config::{SvMode, COMPAT_OFF};
 
         const FLT3_REF_468: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAA";
-        // Verbatim 120-bp read + Phred+33 quality scores from `SRR15006484` (`chr13:28033853..`, `RL=120`).
-        const WT_120_SEQ: &[u8] = b"GGCAAACAGTAACCATTAAAAGGATGGAAAAGAGAAGAAGGCATGGGTGGGAAACTGTGCCTCCCATTTTTGGGCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTT";
+        // Verbatim 120-bp Phred+33 quality profile from `SRR15006484` (`chr13:28033853..`, `RL=120`).
         const WT_120_QUAL_ASCII: &[u8] = b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
-        let wt_qual_phred: Vec<u8> = WT_120_QUAL_ASCII
-            .iter()
-            .map(|b| b.saturating_sub(33))
-            .collect();
         // Align onto `FLT3_REF_468[..120]` (`chr13:28033853-28033972`) using exact reference slice at pos 1..=120
-        // and real `SRR15006484` Phred qualities so `NM == 0`.
+        // and real `SRR15006484` Phred+33 qualities so `NM == 0`.
         let aligned_120_seq = FLT3_REF_468[..120].to_vec();
         let aligned_120_hi_seq = FLT3_REF_468[300..420].to_vec();
 
@@ -13882,7 +13878,6 @@ mod tests {
                 sequence_start: 1,
                 sequence_end: FLT3_REF_468.len() as u32,
             });
-        assert_eq!(WT_120_SEQ.len(), 120);
         let region = Region {
             chr: "chr13".to_string(),
             start: Pos1(1),
@@ -13901,7 +13896,7 @@ mod tests {
             mapping_quality: Some(60),
             cigar: vec![(120, CigarKind::Match)],
             sequence: aligned_120_hi_seq.clone(),
-            quality_scores: wt_qual_phred.clone(),
+            quality_scores: WT_120_QUAL_ASCII.to_vec(),
             mate_reference_name: Some("=".to_string()),
             mate_alignment_start: Some(Pos1(1)),
             template_length: tlen,
@@ -13919,7 +13914,7 @@ mod tests {
             mapping_quality: Some(60),
             cigar: vec![(120, CigarKind::Match)],
             sequence: aligned_120_seq.clone(),
-            quality_scores: wt_qual_phred.clone(),
+            quality_scores: WT_120_QUAL_ASCII.to_vec(),
             mate_reference_name: Some("=".to_string()),
             mate_alignment_start: Some(Pos1(301)),
             template_length: tlen,
@@ -13955,15 +13950,29 @@ mod tests {
             );
         }
 
-        // 2. New unified SV engine (`Local`, `Graph`, `Full`): skips `svfdup`/`svrdup` when
-        //    `(flags & 0x0002) != 0` OR `|TLEN| <= eff_max_rl` (`120`), while retaining
-        //    non-proper-pair discordant outward RF pairs with `|TLEN| > eff_max_rl` (`>= 121`).
+        // 2. New unified SV engine (`Local`, `Graph`, `Full`):
+        //    - `parse_cigar` skips `prepare_sv_structures_for_analysis` altogether so dead legacy
+        //      cluster vectors are never allocated on discordant deep panels (`#105 S9`).
+        //    - Direct `prepare_sv_structures_for_analysis` still gates proper-pair (`0x0002`) and
+        //      short `|TLEN| <= eff_max_rl` (`120`) only when `sv_mode.is_new_engine() && !no_sv`.
         for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
             let cfg_new = Config {
                 sv_mode: mode,
                 compat: COMPAT_OFF,
                 ..Config::default()
             };
+            let mut parser_via_parse =
+                CigarParser::new(&reference, &region, &cfg_new, false, 0, 0, 120);
+            parser_via_parse
+                .parse_cigar(&mk_fdup(0x0000, -121))
+                .unwrap();
+            parser_via_parse.parse_cigar(&mk_rdup(0x0000, 420)).unwrap();
+            assert!(
+                parser_via_parse.sv_structures.svfdup.is_empty()
+                    && parser_via_parse.sv_structures.svrdup.is_empty(),
+                "{mode} parse_cigar must skip prepare_sv_structures_for_analysis completely"
+            );
+
             for (flags_extra, f_tlen, r_tlen) in [
                 (0x0002u16, -420, 420),
                 (0x0002u16, -80, 80),
@@ -13971,8 +13980,30 @@ mod tests {
                 (0x0000u16, -80, 80),
             ] {
                 let mut parser = CigarParser::new(&reference, &region, &cfg_new, false, 0, 0, 120);
-                parser.parse_cigar(&mk_fdup(flags_extra, f_tlen)).unwrap();
-                parser.parse_cigar(&mk_rdup(flags_extra, r_tlen)).unwrap();
+                let f_rec = mk_fdup(flags_extra, f_tlen);
+                let r_rec = mk_rdup(flags_extra, r_tlen);
+                parser.prepare_sv_structures_for_analysis(
+                    &f_rec,
+                    &f_rec.quality_scores,
+                    0,
+                    false,
+                    false,
+                    classify_read_orientation(&f_rec, &cfg_new),
+                    301,
+                    120,
+                    &f_rec.cigar,
+                );
+                parser.prepare_sv_structures_for_analysis(
+                    &r_rec,
+                    &r_rec.quality_scores,
+                    0,
+                    true,
+                    true,
+                    classify_read_orientation(&r_rec, &cfg_new),
+                    1,
+                    120,
+                    &r_rec.cigar,
+                );
                 assert!(
                     parser.sv_structures.svfdup.is_empty(),
                     "{mode} must skip svfdup for flags_extra=0x{flags_extra:x}, tlen={f_tlen}"
@@ -13984,8 +14015,30 @@ mod tests {
             }
 
             let mut parser_disc = CigarParser::new(&reference, &region, &cfg_new, false, 0, 0, 120);
-            parser_disc.parse_cigar(&mk_fdup(0x0000, -121)).unwrap();
-            parser_disc.parse_cigar(&mk_rdup(0x0000, 420)).unwrap();
+            let f_disc = mk_fdup(0x0000, -121);
+            let r_disc = mk_rdup(0x0000, 420);
+            parser_disc.prepare_sv_structures_for_analysis(
+                &f_disc,
+                &f_disc.quality_scores,
+                0,
+                false,
+                false,
+                classify_read_orientation(&f_disc, &cfg_new),
+                301,
+                120,
+                &f_disc.cigar,
+            );
+            parser_disc.prepare_sv_structures_for_analysis(
+                &r_disc,
+                &r_disc.quality_scores,
+                0,
+                true,
+                true,
+                classify_read_orientation(&r_disc, &cfg_new),
+                1,
+                120,
+                &r_disc.cigar,
+            );
             assert_eq!(
                 parser_disc.sv_structures.svfdup.len(),
                 1,
@@ -13995,6 +14048,32 @@ mod tests {
                 parser_disc.sv_structures.svrdup.len(),
                 1,
                 "{mode} must retain non-proper-pair |TLEN| > max_rl in svrdup"
+            );
+
+            let cfg_nosv = Config {
+                sv_mode: mode,
+                no_sv: true,
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let mut parser_nosv =
+                CigarParser::new(&reference, &region, &cfg_nosv, false, 0, 0, 120);
+            let f_pp = mk_fdup(0x0002, -420);
+            parser_nosv.prepare_sv_structures_for_analysis(
+                &f_pp,
+                &f_pp.quality_scores,
+                0,
+                false,
+                false,
+                classify_read_orientation(&f_pp, &cfg_nosv),
+                301,
+                120,
+                &f_pp.cigar,
+            );
+            assert_eq!(
+                parser_nosv.sv_structures.svfdup.len(),
+                1,
+                "{mode} with no_sv=true must not activate new-engine svfdup gate"
             );
         }
     }

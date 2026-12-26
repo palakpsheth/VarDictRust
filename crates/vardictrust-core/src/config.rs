@@ -987,9 +987,10 @@ pub const SHORT_READ_TILE_HALO_BP: u32 = 500;
 /// Region tile halo (`25,000 bp`, `M-DOCUMENTED-MAGIC`) for long-read presets (`--preset hifi|ont`).
 pub const LONG_READ_TILE_HALO_BP: u32 = 25_000;
 
-/// Minimum region tile overlap halo (`3,000 bp`, `M-DOCUMENTED-MAGIC`) when the opt-in
-/// unified SV engine (`--sv=local|graph|full`) is active so `1,024 bp` local assembly windows
-/// and flanking read pairs straddling tile seams retain complete breakpoint support.
+/// Minimum region tile halo (`3,000 bp`, `M-DOCUMENTED-MAGIC`) for `--sv=local|graph|full`.
+///
+/// Ensures `1,024 bp` local assembly windows and flanking read pairs straddling tile seams
+/// retain complete breakpoint support.
 pub const SV_LOCAL_TILE_HALO_BP: u32 = 3_000;
 
 /// Split-tile coordinate seam holdback halo (`32,768 bp`, `M-DOCUMENTED-MAGIC`) for short-read

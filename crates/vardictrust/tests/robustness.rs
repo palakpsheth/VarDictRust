@@ -11472,7 +11472,7 @@ fn sv_graph_full_and_bare_sv_fail_fast_with_pr3_and_default_off_byte_identical()
     assert_eq!(out_omitted.stdout, out_vj.stdout);
     assert!(!String::from_utf8_lossy(&out_omitted.stdout).contains("##VarDictRustSv"));
 
-    // 2. --sv=off matches --nosv byte-for-byte underboth default parity and --compat=off.
+    // 2. --sv=off matches --nosv byte-for-byte under both default parity and --compat=off.
     for compat_arg in ["--compat=vardictjava", "--compat=off"] {
         let out_sv_off = base_cmd()
             .arg("-G")
@@ -11633,7 +11633,14 @@ fn sv_local_cli_single_somatic_amplicon_and_intermediate_e2e() {
         "CLI 8-col amplicon --sv=local failed: {}",
         String::from_utf8_lossy(&out_amp.stderr)
     );
-    assert!(String::from_utf8_lossy(&out_amp.stdout).contains("##VarDictRustSv=mode=local\n"));
+    let amp_vcf = String::from_utf8(out_amp.stdout).expect("utf8 amp vcf");
+    assert!(amp_vcf.contains("##VarDictRustSv=mode=local\n"));
+    assert!(
+        amp_vcf
+            .lines()
+            .any(|ln| ln.starts_with("chr7\t55259524\t.\tT\tA\t") && ln.contains("\tPASS\t")),
+        "CLI 8-col amplicon --sv=local must call EGFR L861Q:\n{amp_vcf}"
+    );
 
     // 4. Paired somatic CLI VCF
     let out_som = base_cmd()
@@ -11659,5 +11666,40 @@ fn sv_local_cli_single_somatic_amplicon_and_intermediate_e2e() {
         "CLI somatic --sv=local failed: {}",
         String::from_utf8_lossy(&out_som.stderr)
     );
-    assert!(String::from_utf8_lossy(&out_som.stdout).contains("##VarDictRustSv=mode=local\n"));
+    let som_vcf = String::from_utf8(out_som.stdout).expect("utf8 somatic vcf");
+    assert!(som_vcf.contains("##VarDictRustSv=mode=local\n"));
+    let som_rows: Vec<&str> = som_vcf.lines().filter(|ln| !ln.starts_with('#')).collect();
+    assert!(
+        som_rows
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811747\t.\tT\tC\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "CLI somatic --sv=local must call chrX:7811747 Germline SNV:\n{som_vcf}"
+    );
+    assert!(
+        som_rows
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811810\t.\tGTCA\tCTGTGT\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "CLI somatic --sv=local must call chrX:7811810 Germline Complex:\n{som_vcf}"
+    );
+    assert!(
+        som_rows.iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 8
+                && cols[0] == "chrX"
+                && cols[1] == "7811837"
+                && cols[3].len() == 181
+                && cols[4] == "T"
+                && cols[6] == "PASS"
+                && cols[7].contains("TYPE=Deletion;")
+        }),
+        "CLI somatic --sv=local must call chrX:7811837 180bp Deletion:\n{som_vcf}"
+    );
+    assert!(
+        !som_rows.iter().any(|r| {
+            r.starts_with("chrX\t7811764\t.\tC\tCTGGAGGAACCAGAGGTGGAAGAACCACTGAGTCAGGAGAGCCAGG\t")
+        }),
+        "CLI somatic --sv=local must suppress legacy MQ=0 VNTR +45bp artifact:\n{som_vcf}"
+    );
 }
