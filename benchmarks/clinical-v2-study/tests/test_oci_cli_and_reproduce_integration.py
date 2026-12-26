@@ -8,7 +8,7 @@ Task O6 TDD integration suite covering:
      (`status`, `plan`, `bootstrap-a1`, `bootstrap-p0`, `run-phase1`,
      `run-global-plane2a`, `drain-loop`, `cross-arch-verify`, `run-rerun`,
      `audit-always-free`, `teardown-paid`, `smoke-live`).
-   - Strict `--confirm-oci-budget-usd <= 270.00` enforcement (rc=2 on violation),
+   - Strict `--confirm-oci-budget-usd <= 287.00` enforcement (rc=2 on violation),
      `--mode={always-free-sentinel,zero-footprint}` defaulting to `always-free-sentinel`,
      JSON stdout receipts, secret redaction, and `gcp_burst == "off"`.
    - Real-data `plan` against `config/plane0_pods_manifest.json` and real-data
@@ -202,7 +202,7 @@ def test_oci_burst_cli_parser_covers_all_11_subcommands_and_defaults(oci_tmp_dir
 
 @pytest.mark.parametrize(
     "bad_budget",
-    ["270.01", "271", "300.00", "0", "0.00", "-1", "40.000", "40;id", "NaN", "inf"],
+    ["287.01", "288", "300.00", "0", "0.00", "-1", "40.000", "40;id", "NaN", "inf"],
 )
 def test_oci_burst_cli_rejects_budget_violations_rc2(
     oci_tmp_dir: Path,
@@ -287,7 +287,7 @@ def test_oci_burst_cli_plan_and_all_11_subcommands_dry_run_json_receipts(
     assert oci_cli_main(["status", "--cache-dir", str(oci_tmp_dir), "--dry-run"]) == 0
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["command"] == "status"
-    assert status_out["max_budget_usd"] == pytest.approx(270.0)
+    assert status_out["max_budget_usd"] == pytest.approx(287.0)
     assert status_out["gcp_burst"] == "off"
 
     # 3. bootstrap-a1
@@ -512,8 +512,8 @@ def test_oci_burst_cli_secret_redaction_preserves_valid_json() -> None:
         # Missing --engine-tag on rerun
         ["--oci-burst=rerun", "--confirm-oci-budget-usd", "40.00", "--dry-run"],
         # Budget ceiling & regex violations
-        ["--oci-burst=phase1", "--confirm-oci-budget-usd", "270.01", "--dry-run"],
-        ["--oci-burst=phase1", "--confirm-oci-budget-usd", "271", "--dry-run"],
+        ["--oci-burst=phase1", "--confirm-oci-budget-usd", "287.01", "--dry-run"],
+        ["--oci-burst=phase1", "--confirm-oci-budget-usd", "288", "--dry-run"],
         ["--oci-burst=phase1", "--confirm-oci-budget-usd", "0", "--dry-run"],
         ["--oci-burst=phase1", "--confirm-oci-budget-usd", "0.00", "--dry-run"],
         ["--oci-burst=phase1", "--confirm-oci-budget-usd", "-5", "--dry-run"],
@@ -609,7 +609,7 @@ def test_reproduce_study_sh_forwards_all_rerun_flags_and_accepts_restore_only(
 
     # Also verify phase1, drain, teardown-paid, smoke-live dry-run dispatch and restore-only on drive-sync
     for burst_mode, extra, expected_subcmd in (
-        ("phase1", ["--confirm-oci-budget-usd", "270.00"], "run-phase1"),
+        ("phase1", ["--confirm-oci-budget-usd", "287.00"], "run-phase1"),
         ("drain", [], "drain-loop"),
         ("teardown-paid", [], "teardown-paid"),
         ("smoke-live", ["--confirm-oci-budget-usd", "1.00"], "smoke-live"),

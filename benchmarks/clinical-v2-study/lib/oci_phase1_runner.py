@@ -149,7 +149,7 @@ PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 16
 MAX_PREEMPTION_RECOVERIES: int = 12
 CORE_RECOVERY_SPEND_CUTOFF_USD: float = 255.0
-WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD: float = 265.0
+WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD: float = 282.0
 WGS_ONLY_RECOVERY_MAX_ACTIVE_WORKERS: int = 2
 WGS_ONLY_RECOVERY_PRIORITY: tuple[str, ...] = ("w05_p7", "w08_p8c", "w11_p10b", "w04_p6")
 WGS_ONLY_RECOVERY_WORKERS: frozenset[str] = frozenset(WGS_ONLY_RECOVERY_PRIORITY)
@@ -2311,8 +2311,8 @@ def _can_worker_launch_under_spend_ledger(
     Enforce `OciSpendLedger` budget gate:
     - Default (`allow_core_recovery_cutoff=False`): delegates strictly to `spend_ledger.can_spawn(est_usd)` (`< $215`).
     - Core Wave-1 preemption recovery (`allow_core_recovery_cutoff=True`): permits recovery in `[$215, $255)`
-      (or `[$215, $265)` when `allow_wgs_only_recovery_cutoff=True` for `WGS_ONLY_RECOVERY_WORKERS`)
-      while strictly enforcing `spent < recovery_cutoff`, `spent + est_usd <= max_budget_usd` (`$270`),
+      (or `[$215, $282)` when `allow_wgs_only_recovery_cutoff=True` for `WGS_ONLY_RECOVERY_WORKERS`)
+      while strictly enforcing `spent < recovery_cutoff`, `spent + est_usd <= max_budget_usd` (`$287`),
       and `egress < max_monthly_egress_bytes`.
     """
     if not allow_core_recovery_cutoff:

@@ -5,7 +5,7 @@
 # - Top-level exclusive flock on $CACHE_DIR/study_compute.lock (skipped under --dry-run/--dry-run-only)
 # - Passes --lock-held to child Python workers to prevent self-deadlock
 # - Schedules Stage-1 Gate G (Issue #185) strictly before P1 -> P2 -> P3 -> pilot-audit
-# - Enforces --gcp-burst={off,soc,pods} budget cap <= $50 USD, --oci-burst={off,phase1,rerun,drain,teardown-paid,smoke-live} budget cap <= $270 USD (mutually exclusive), and owner approval on stage-curated-spec
+# - Enforces --gcp-burst={off,soc,pods} budget cap <= $50 USD, --oci-burst={off,phase1,rerun,drain,teardown-paid,smoke-live} budget cap <= $287 USD (mutually exclusive), and owner approval on stage-curated-spec
 
 set -euo pipefail
 
@@ -72,9 +72,9 @@ Options:
   --gcp-burst=<off|soc|pods>      GCP burst mode (default: off). Non-off requires --confirm-gcp-budget-usd <= 50.
   --confirm-gcp-budget-usd <usd>  Explicit GCP budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 50.
   --oci-burst=<off|phase1|rerun|drain|teardown-paid|smoke-live>
-                                  OCI burst mode (default: off). phase1/rerun/smoke-live require --confirm-oci-budget-usd <= 270.00;
+                                  OCI burst mode (default: off). phase1/rerun/smoke-live require --confirm-oci-budget-usd <= 287.00;
                                   rerun also requires --engine-tag; mutually exclusive with non-off --gcp-burst.
-  --confirm-oci-budget-usd <usd>  Explicit OCI budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 270.00.
+  --confirm-oci-budget-usd <usd>  Explicit OCI budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 287.00.
   --confirm-owner-approved        Explicit owner approval for gated stages (e.g. stage-curated-spec).
   --verify | --verify-only        Run read-only manifest and study configuration verification.
   --dry-run | --dry-run-only      Print execution plan without locking or mutating state.
@@ -212,7 +212,7 @@ validate_oci_burst_mode() {
 validate_oci_budget_usd() {
   local raw="$1"
   if [[ ! "${raw}" =~ ^[0-9]+(\.[0-9]{1,2})?$ ]]; then
-    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; must match ^[0-9]+(\\.[0-9]{1,2})?\$ and be <= 270.00"
+    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; must match ^[0-9]+(\\.[0-9]{1,2})?\$ and be <= 287.00"
   fi
   local whole="${raw%%.*}"
   local frac=""
@@ -220,14 +220,14 @@ validate_oci_budget_usd() {
     frac="${raw#*.}"
   fi
   if (( ${#whole} > 6 )); then
-    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; budget exceeds 270.00 USD ceiling"
+    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; budget exceeds 287.00 USD ceiling"
   fi
   while (( ${#frac} < 2 )); do
     frac="${frac}0"
   done
   local cents=$(( 10#${whole} * 100 + 10#${frac} ))
-  if (( cents <= 0 || cents > 27000 )); then
-    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; budget must be > 0 and <= 270.00 USD"
+  if (( cents <= 0 || cents > 28700 )); then
+    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; budget must be > 0 and <= 287.00 USD"
   fi
 }
 
@@ -544,7 +544,7 @@ fi
 
 if [[ "${OCI_BURST}" == "phase1" || "${OCI_BURST}" == "rerun" || "${OCI_BURST}" == "smoke-live" ]]; then
   if [[ -z "${OCI_BUDGET_USD}" ]]; then
-    die_usage "--oci-burst=${OCI_BURST} requires explicit --confirm-oci-budget-usd <= 270.00"
+    die_usage "--oci-burst=${OCI_BURST} requires explicit --confirm-oci-budget-usd <= 287.00"
   fi
   validate_oci_budget_usd "${OCI_BUDGET_USD}"
 fi
