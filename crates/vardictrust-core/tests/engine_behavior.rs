@@ -26031,7 +26031,8 @@ fn sv_local_e2e_single_somatic_amplicon_intermediate_and_placed_oea() {
         "amplicon --sv=local must call EGFR L861Q:\n{vcf_amp}"
     );
 
-    // 4. Paired Somatic VCF on real HCC2218 tumor/normal BAMs stamps ##VarDictRustSv=mode=local.
+    // 4. Paired Somatic VCF on real HCC2218 tumor/normal BAMs stamps ##VarDictRustSv=mode=local,
+    //    preserves real paired variants, and suppresses the legacy MQ=0 VNTR +45bp artifact.
     let hcc_paired = format!(
         "{}|{}",
         bam_dir.join("HCC2218_BL_realigins.bam").display(),
@@ -26052,11 +26053,39 @@ fn sv_local_e2e_single_somatic_amplicon_intermediate_and_placed_oea() {
     })
     .expect("HCC2218 paired somatic --sv=local VCF");
     assert!(vcf_hcc.contains("##VarDictRustSv=mode=local\n"));
+    let hcc_vars = extract_variants(&vcf_hcc);
     assert!(
-        extract_variants(&vcf_hcc).iter().any(|r| {
+        hcc_vars
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811747\t.\tT\tC\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "HCC2218 chrX:7811747 T>C Germline SNV must remain intact under --sv=local:\n{vcf_hcc}"
+    );
+    assert!(
+        hcc_vars
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811810\t.\tGTCA\tCTGTGT\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "HCC2218 chrX:7811810 GTCA>CTGTGT Complex call must remain intact under --sv=local:\n{vcf_hcc}"
+    );
+    assert!(
+        hcc_vars.iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 8
+                && cols[0] == "chrX"
+                && cols[1] == "7811837"
+                && cols[3].len() == 181
+                && cols[4] == "T"
+                && cols[6] == "PASS"
+                && cols[7].contains("TYPE=Deletion;")
+        }),
+        "HCC2218 inline chrX:7811837 180bp deletion must remain intact under --sv=local:\n{vcf_hcc}"
+    );
+    assert!(
+        !hcc_vars.iter().any(|r| {
             r.starts_with("chrX\t7811764\t.\tC\tCTGGAGGAACCAGAGGTGGAAGAACCACTGAGTCAGGAGAGCCAGG\t")
         }),
-        "HCC2218 +45bp insertion must be emitted under paired somatic --sv=local:\n{vcf_hcc}"
+        "HCC2218 legacy MQ=0 VNTR artifact chrX:7811764 +45bp must be suppressed under --sv=local:\n{vcf_hcc}"
     );
 
     // 5. C06-D4 SRR30868984 CALR Type-1 52D (soft-clipped + placed-OEA reads, zero inline 52D CIGAR):

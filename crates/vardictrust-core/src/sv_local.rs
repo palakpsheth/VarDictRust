@@ -14,7 +14,10 @@ use crate::javamap::JavaHashMap;
 use crate::reference::{ensure_overhang_reference_loaded, Reference};
 use crate::regions::Region;
 use crate::sv::MAX_EXPLICIT_SV_SEQ_BP;
-use crate::sv_align::{align_contig_to_ref, AlignedSvEvent, SvEventKind, DEFAULT_SV_ALIGN_CONFIG};
+use crate::sv_align::{
+    align_anchored_contig_to_ref, align_contig_to_ref, AlignedSvEvent, SvAlignConfig, SvEventKind,
+    DEFAULT_SV_ALIGN_CONFIG, MIN_BAND_WIDTH,
+};
 use crate::sv_asm::{
     assemble_local_contigs, assemble_local_contigs_at_k, median_read_length, AsmRead,
     AssembledContig, SvAssemblerConfig, DEFAULT_MIN_EDGE_SUPPORT, DEFAULT_SV_ASSEMBLER_CONFIG,
@@ -25,9 +28,9 @@ use crate::sv_collect::{
 };
 use crate::sv_kmer::QualSlice;
 use crate::sv_score::{
-    aggregate_haplotype_support, score_event_reads_detailed, HaplotypeSupport, ReadHaplotypeScore,
-    ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_MIN_MEAN_MAPQ, DEFAULT_MIN_SCORE_MARGIN,
-    DEFAULT_SV_SCORE_CONFIG,
+    aggregate_haplotype_support, score_event_reads_detailed_cached, HaplotypeSupport,
+    ReadHaplotypeScore, ReadSupportClass, ScoreRead, SvScoreConfig, WindowHapScoreCache,
+    DEFAULT_MIN_MEAN_MAPQ, DEFAULT_MIN_SCORE_MARGIN, DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{BinDensityTracker, DEFAULT_SINK_GUARD_CONFIG};
 use crate::tovars::{CompactRefSite, RefSiteMode, ToVarsBuilder};
@@ -59,6 +62,18 @@ const MAX_INLINE_DEDUP_SCAN_BP: i32 = 256;
 
 /// Fallback Phred base quality (`30.0`, matching `sv.rs::mean_record_phred`) when `QUAL = *`.
 const MISSING_QUAL_DEFAULT_PHRED: f64 = 30.0;
+
+/// Maximum deduplicated candidate SV events scored via Smith-Waterman per active window (`8`),
+/// ranked deterministically by `(best_contig_min_support, best_contig_has_tumor_unique,
+/// event.score, canonical_key)` descending before [`score_event_reads_detailed_cached`].
+const MAX_SCORED_EVENTS_PER_WINDOW: usize = 8;
+
+/// Banded contig-to-reference aligner configuration (`band_width = MIN_BAND_WIDTH = 256 bp`
+/// opposite-direction slack on top of `|contig_len - ref_len|`).
+const SV_LOCAL_ALIGN_CONFIG: SvAlignConfig = SvAlignConfig {
+    band_width: MIN_BAND_WIDTH,
+    ..DEFAULT_SV_ALIGN_CONFIG
+};
 
 /// Per-tile state carried across record streaming for opt-in `--sv=local|graph|full`.
 #[derive(Debug)]
@@ -208,8 +223,20 @@ pub(crate) fn run_local_sv_single(
     }
 
     let tile_max_rl = usize::try_from(var_data.max_read_length.max(0)).unwrap_or(0);
-    let (mut summary, deduped) =
-        discover_candidates(ctx, reference, chr, chr_len, tile_max_rl, false, config)?;
+    let min_owned_pos = min_owned_target_pos(
+        var_data.owning_range,
+        var_data.split_parent_start,
+        ctx.collector.tile_start(),
+    );
+    let (mut summary, deduped) = discover_candidates(
+        ctx,
+        reference,
+        chr,
+        chr_len,
+        (tile_max_rl, min_owned_pos),
+        false,
+        config,
+    )?;
 
     let sv_downsampled = ctx.collector.stats().sv_evicted_or_skipped > 0;
     let eff_min_af = config.freq.max(0.0);
@@ -285,9 +312,21 @@ pub(crate) fn run_local_sv_somatic(
     let chr_len =
         u32::try_from(chromosomes_lengths.get(chr).copied().unwrap_or(0)).unwrap_or(u32::MAX);
     let tile_max_rl = usize::try_from(var_data2.max_read_length.max(0)).unwrap_or(0);
+    let min_owned_pos = min_owned_target_pos(
+        var_data2.owning_range,
+        var_data2.split_parent_start,
+        ctx.collector.tile_start(),
+    );
 
-    let (mut summary, deduped) =
-        discover_candidates(ctx, reference, chr, chr_len, tile_max_rl, true, config)?;
+    let (mut summary, deduped) = discover_candidates(
+        ctx,
+        reference,
+        chr,
+        chr_len,
+        (tile_max_rl, min_owned_pos),
+        true,
+        config,
+    )?;
     if deduped.is_empty() {
         return Ok(summary);
     }
@@ -671,6 +710,274 @@ struct PlantSpec {
 }
 
 type CanonicalEventKey = (Pos1, Vec<u8>, Vec<u8>);
+
+type TrimmedCoreKey = (usize, Box<[u8]>, Box<[u8]>);
+
+#[derive(Clone, Copy)]
+struct NarrowedSubContig<'a> {
+    sub_alt: &'a [u8],
+    anchor_left: Pos1,
+    anchor_right_incl: Pos1,
+    stripped_score: i32,
+    total_flank_score: i32,
+}
+
+enum TrimmedCoreProbe<'a> {
+    Wildtype,
+    Core(TrimmedCoreKey, NarrowedSubContig<'a>),
+    Ungrouped,
+}
+
+#[derive(Clone, Copy)]
+struct ContigCoreGroup<'a> {
+    best_sub: NarrowedSubContig<'a>,
+    best_min_support: u32,
+    any_tumor_unique: bool,
+}
+
+#[inline]
+fn extract_all_acgt_trimmed_core<'a>(
+    asm_ref_start: Pos1,
+    off_lo: usize,
+    contig_ref: &[u8],
+    contig_seq: &'a [u8],
+) -> TrimmedCoreProbe<'a> {
+    const KEEP_ANCHOR_BP: usize = 16;
+    const MIN_OUTER_SNP_LEFT_EQ_BP: usize = 15;
+    const MIN_OUTER_SNP_INNER_EQ_BP: usize = 32;
+
+    if !contig_ref
+        .iter()
+        .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'))
+        || !contig_seq
+            .iter()
+            .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'))
+    {
+        return TrimmedCoreProbe::Ungrouped;
+    }
+
+    let match_score = SV_LOCAL_ALIGN_CONFIG.scoring.match_score;
+    let mismatch_pen = SV_LOCAL_ALIGN_CONFIG.scoring.mismatch_penalty;
+
+    let mut l_off = 0usize;
+    let mut r_trim = 0usize;
+    let mut stripped_score = 0i32;
+
+    if contig_ref.len() != contig_seq.len() {
+        // When `contig_ref.len() != contig_seq.len()`, `has_indel_or_sv` is guaranteed `true` in
+        // `sv_align`, which strips outer isolated 1-bp mismatches (`is_isolated_1bp_mismatch`)
+        // separated by `>= 15 bp` exact-match runs. Step inward past outer isolated 1-bp SNPs
+        // bounded by `>= 15 bp` outer and `>= 32 bp` inner exact matches so distant flanking SNPs
+        // never force `1,500+ bp` Gotoh DPs across unchanged reference spine.
+        loop {
+            let Some(r_end) = contig_ref.len().checked_sub(r_trim) else {
+                return TrimmedCoreProbe::Ungrouped;
+            };
+            let Some(a_end) = contig_seq.len().checked_sub(r_trim) else {
+                return TrimmedCoreProbe::Ungrouped;
+            };
+            let (Some(r_rem), Some(a_rem)) =
+                (contig_ref.get(l_off..r_end), contig_seq.get(l_off..a_end))
+            else {
+                return TrimmedCoreProbe::Ungrouped;
+            };
+            let eq = r_rem
+                .iter()
+                .zip(a_rem.iter())
+                .take_while(|(&r, &a)| r.eq_ignore_ascii_case(&a))
+                .count();
+            let can_strip_1bp = l_off.saturating_add(eq) >= MIN_OUTER_SNP_LEFT_EQ_BP
+                && r_rem.len() > eq.saturating_add(MIN_OUTER_SNP_INNER_EQ_BP)
+                && a_rem.len() > eq.saturating_add(MIN_OUTER_SNP_INNER_EQ_BP)
+                && r_rem
+                    .get(eq + 1..eq + 1 + MIN_OUTER_SNP_INNER_EQ_BP)
+                    .zip(a_rem.get(eq + 1..eq + 1 + MIN_OUTER_SNP_INNER_EQ_BP))
+                    .is_some_and(|(rs, as_)| {
+                        rs.iter()
+                            .zip(as_.iter())
+                            .all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
+                    });
+            if can_strip_1bp {
+                let Ok(eq_i32) = i32::try_from(eq) else {
+                    return TrimmedCoreProbe::Ungrouped;
+                };
+                l_off = l_off.saturating_add(eq).saturating_add(1);
+                stripped_score = stripped_score
+                    .saturating_add(eq_i32.saturating_mul(match_score))
+                    .saturating_sub(mismatch_pen);
+            } else {
+                if eq > KEEP_ANCHOR_BP {
+                    let step = eq - KEEP_ANCHOR_BP;
+                    let Ok(step_i32) = i32::try_from(step) else {
+                        return TrimmedCoreProbe::Ungrouped;
+                    };
+                    l_off = l_off.saturating_add(step);
+                    stripped_score =
+                        stripped_score.saturating_add(step_i32.saturating_mul(match_score));
+                }
+                break;
+            }
+        }
+
+        loop {
+            let Some(r_end) = contig_ref.len().checked_sub(r_trim) else {
+                return TrimmedCoreProbe::Ungrouped;
+            };
+            let Some(a_end) = contig_seq.len().checked_sub(r_trim) else {
+                return TrimmedCoreProbe::Ungrouped;
+            };
+            let (Some(r_rem), Some(a_rem)) =
+                (contig_ref.get(l_off..r_end), contig_seq.get(l_off..a_end))
+            else {
+                return TrimmedCoreProbe::Ungrouped;
+            };
+            let eq = r_rem
+                .iter()
+                .rev()
+                .zip(a_rem.iter().rev())
+                .take_while(|(&r, &a)| r.eq_ignore_ascii_case(&a))
+                .count();
+            let can_strip_1bp = r_trim.saturating_add(eq) >= MIN_OUTER_SNP_LEFT_EQ_BP
+                && r_rem.len() > eq.saturating_add(MIN_OUTER_SNP_INNER_EQ_BP)
+                && a_rem.len() > eq.saturating_add(MIN_OUTER_SNP_INNER_EQ_BP)
+                && {
+                    let r_mm = r_rem.len() - eq - 1;
+                    let a_mm = a_rem.len() - eq - 1;
+                    r_rem
+                        .get(r_mm - MIN_OUTER_SNP_INNER_EQ_BP..r_mm)
+                        .zip(a_rem.get(a_mm - MIN_OUTER_SNP_INNER_EQ_BP..a_mm))
+                        .is_some_and(|(rs, as_)| {
+                            rs.iter()
+                                .zip(as_.iter())
+                                .all(|(&x, &y)| x.eq_ignore_ascii_case(&y))
+                        })
+                };
+            if can_strip_1bp {
+                let Ok(eq_i32) = i32::try_from(eq) else {
+                    return TrimmedCoreProbe::Ungrouped;
+                };
+                r_trim = r_trim.saturating_add(eq).saturating_add(1);
+                stripped_score = stripped_score
+                    .saturating_add(eq_i32.saturating_mul(match_score))
+                    .saturating_sub(mismatch_pen);
+            } else {
+                if eq > KEEP_ANCHOR_BP {
+                    let step = eq - KEEP_ANCHOR_BP;
+                    let Ok(step_i32) = i32::try_from(step) else {
+                        return TrimmedCoreProbe::Ungrouped;
+                    };
+                    r_trim = r_trim.saturating_add(step);
+                    stripped_score =
+                        stripped_score.saturating_add(step_i32.saturating_mul(match_score));
+                }
+                break;
+            }
+        }
+    }
+
+    let Some(sub_r_end) = contig_ref.len().checked_sub(r_trim) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let Some(sub_a_end) = contig_seq.len().checked_sub(r_trim) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let (Some(sub_ref), Some(sub_alt)) = (
+        contig_ref.get(l_off..sub_r_end),
+        contig_seq.get(l_off..sub_a_end),
+    ) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    if sub_ref.is_empty() || sub_alt.is_empty() {
+        return TrimmedCoreProbe::Ungrouped;
+    }
+
+    let prefix = sub_ref
+        .iter()
+        .zip(sub_alt.iter())
+        .take_while(|(&r, &a)| r.eq_ignore_ascii_case(&a))
+        .count();
+    let Some(rem_ref) = sub_ref.get(prefix..) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let Some(rem_alt) = sub_alt.get(prefix..) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let suffix = rem_ref
+        .iter()
+        .rev()
+        .zip(rem_alt.iter().rev())
+        .take_while(|(&r, &a)| r.eq_ignore_ascii_case(&a))
+        .count();
+    if rem_ref.len() == suffix && rem_alt.len() == suffix {
+        return if stripped_score == 0 {
+            TrimmedCoreProbe::Wildtype
+        } else {
+            // Only isolated 1-bp SNPs existed (ineligible SNV-only path).
+            TrimmedCoreProbe::Wildtype
+        };
+    }
+    let flank_matches = prefix.saturating_add(suffix);
+    if flank_matches == 0 {
+        return TrimmedCoreProbe::Ungrouped;
+    }
+    let Some(ref_mid) = rem_ref
+        .len()
+        .checked_sub(suffix)
+        .and_then(|end| rem_ref.get(..end))
+    else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let Some(alt_mid) = rem_alt
+        .len()
+        .checked_sub(suffix)
+        .and_then(|end| rem_alt.get(..end))
+    else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+
+    let sub_off_lo = off_lo.saturating_add(l_off);
+    let Some(sub_off_hi_incl) = sub_off_lo
+        .checked_add(sub_ref.len())
+        .and_then(|x| x.checked_sub(1))
+    else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let (Ok(lo_u32), Ok(hi_u32), Ok(fm_i32)) = (
+        u32::try_from(sub_off_lo),
+        u32::try_from(sub_off_hi_incl),
+        i32::try_from(flank_matches),
+    ) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+    let (Some(anchor_left), Some(anchor_right_incl)) = (
+        asm_ref_start.0.checked_add(lo_u32).map(Pos1),
+        asm_ref_start.0.checked_add(hi_u32).map(Pos1),
+    ) else {
+        return TrimmedCoreProbe::Ungrouped;
+    };
+
+    let ref_up: Box<[u8]> = ref_mid.iter().map(u8::to_ascii_uppercase).collect();
+    let alt_up: Box<[u8]> = alt_mid.iter().map(u8::to_ascii_uppercase).collect();
+    let total_flank_score = stripped_score.saturating_add(fm_i32.saturating_mul(match_score));
+
+    TrimmedCoreProbe::Core(
+        (sub_off_lo.saturating_add(prefix), ref_up, alt_up),
+        NarrowedSubContig {
+            sub_alt,
+            anchor_left,
+            anchor_right_incl,
+            stripped_score,
+            total_flank_score,
+        },
+    )
+}
+
+#[derive(Clone, Debug)]
+struct WindowEventCandidate {
+    event: AlignedSvEvent,
+    best_contig_min_support: u32,
+    best_contig_has_tumor_unique: bool,
+}
 
 #[inline]
 fn effective_min_mapq(config: &Config) -> f64 {
@@ -1148,12 +1455,49 @@ fn assemble_window_contigs(
     Ok(contigs)
 }
 
+#[inline]
+fn min_owned_target_pos(
+    owning_range: Option<(Pos1, Pos1)>,
+    split_parent_start: Option<Pos1>,
+    collector_tile_start: Pos1,
+) -> Option<u32> {
+    let (ts, _) = owning_range?;
+    let os = split_parent_start.unwrap_or(collector_tile_start.min(ts));
+    (ts > os).then_some(ts.0)
+}
+
+/// Fast pre-filter skipping equal-length ACGT contigs with `<= 3` total mismatches against
+/// `contig_ref`, which under [`DEFAULT_SV_ALIGN_CONFIG`] (`match=2, mismatch=4, o1=6, e1=1,
+/// o2=24, e2=0`) provably cannot produce an `Inversion` (`net_rc_score <= 2*L - 24 < fwd_score`)
+/// or an indel of `>= DEFAULT_MIN_INDEL_BP` (`3 bp`).
+#[inline]
+fn is_ineligible_equal_len_few_snps(contig_ref: &[u8], contig_seq: &[u8]) -> bool {
+    if contig_ref.len() != contig_seq.len() {
+        return false;
+    }
+    let mut mismatches = 0usize;
+    for (&r, &a) in contig_ref.iter().zip(contig_seq.iter()) {
+        let ru = r.to_ascii_uppercase();
+        let au = a.to_ascii_uppercase();
+        if !matches!(ru, b'A' | b'C' | b'G' | b'T') || !matches!(au, b'A' | b'C' | b'G' | b'T') {
+            return false;
+        }
+        if ru != au {
+            mismatches = mismatches.saturating_add(1);
+            if mismatches > 3 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn discover_candidates(
     ctx: &LocalSvContext,
     reference: &mut Reference,
     chr: &str,
     chr_len: u32,
-    tile_max_rl: usize,
+    (tile_max_rl, min_owned_pos): (usize, Option<u32>),
     is_somatic: bool,
     config: &Config,
 ) -> Result<
@@ -1187,9 +1531,15 @@ fn discover_candidates(
             summary.windows_sunk = summary.windows_sunk.saturating_add(1);
             continue;
         }
-        summary.windows_assembled = summary.windows_assembled.saturating_add(1);
 
         let (asm_lo, asm_hi) = window_asm_ref_bounds(win, chr_len);
+        if let Some(min_owned) = min_owned_pos {
+            if asm_hi.saturating_add(1) < min_owned {
+                continue;
+            }
+        }
+        summary.windows_assembled = summary.windows_assembled.saturating_add(1);
+
         let Some((asm_ref_seq, asm_ref_start)) = load_contiguous_reference_span(
             reference,
             chr,
@@ -1232,7 +1582,12 @@ fn discover_candidates(
             continue;
         }
 
-        let mut window_events: BTreeMap<CanonicalEventKey, AlignedSvEvent> = BTreeMap::new();
+        // Deduplicate multi-k and distant-1bp-SNP witnesses sharing the exact same trimmed
+        // `(mid_pos, ref_mid, alt_mid)` residual core before running `align_anchored_contig_to_ref`,
+        // retaining the witness with the highest full-contig flank score while aggregating
+        // `best_contig_min_support` and `best_contig_has_tumor_unique`.
+        let mut core_groups: BTreeMap<TrimmedCoreKey, ContigCoreGroup<'_>> = BTreeMap::new();
+        let mut ungrouped_contigs: Vec<(&AssembledContig, &[u8])> = Vec::new();
         for contig in &contigs {
             let Some(off_lo) = contig
                 .ref_anchor_left
@@ -1256,36 +1611,144 @@ fn discover_candidates(
             else {
                 continue;
             };
-            let Some(mut event) = align_contig_to_ref(
+            if is_ineligible_equal_len_few_snps(contig_ref, &contig.seq) {
+                continue;
+            }
+            let contig_min_sup = contig.min_edge_support;
+            let contig_tu = contig.tumor_support > 0 && contig.normal_support == 0;
+            match extract_all_acgt_trimmed_core(asm_ref_start, off_lo, contig_ref, &contig.seq) {
+                TrimmedCoreProbe::Wildtype => continue,
+                TrimmedCoreProbe::Core(core_key, sub) => {
+                    core_groups
+                        .entry(core_key)
+                        .and_modify(|grp| {
+                            grp.best_min_support = grp.best_min_support.max(contig_min_sup);
+                            grp.any_tumor_unique |= contig_tu;
+                            if sub.total_flank_score > grp.best_sub.total_flank_score {
+                                grp.best_sub = sub;
+                            }
+                        })
+                        .or_insert(ContigCoreGroup {
+                            best_sub: sub,
+                            best_min_support: contig_min_sup,
+                            any_tumor_unique: contig_tu,
+                        });
+                }
+                TrimmedCoreProbe::Ungrouped => ungrouped_contigs.push((contig, contig_ref)),
+            }
+        }
+
+        let mut window_events: BTreeMap<CanonicalEventKey, WindowEventCandidate> = BTreeMap::new();
+        let mut record_aligned_event =
+            |events: &mut BTreeMap<CanonicalEventKey, WindowEventCandidate>,
+             mut event: AlignedSvEvent,
+             score_add: i32,
+             contig_min_support: u32,
+             contig_has_tumor_unique: bool|
+             -> Result<(), VardictError> {
+                event.score = event.score.saturating_add(score_add);
+                if !is_eligible_local_sv_event(&event) {
+                    return Ok(());
+                }
+                left_align_event_on_reference(&mut event, reference, chr, chr_len, config)?;
+                let key = (
+                    event.pos,
+                    event.ref_allele.clone(),
+                    event.alt_allele.clone(),
+                );
+                events
+                    .entry(key)
+                    .and_modify(|cur| {
+                        cur.best_contig_min_support =
+                            cur.best_contig_min_support.max(contig_min_support);
+                        cur.best_contig_has_tumor_unique |= contig_has_tumor_unique;
+                        if event.score > cur.event.score {
+                            cur.event = event.clone();
+                        }
+                    })
+                    .or_insert(WindowEventCandidate {
+                        event,
+                        best_contig_min_support: contig_min_support,
+                        best_contig_has_tumor_unique: contig_has_tumor_unique,
+                    });
+                Ok(())
+            };
+
+        let mut sorted_groups: Vec<ContigCoreGroup<'_>> = core_groups.into_values().collect();
+        sorted_groups.sort_by(|a, b| {
+            (b.best_min_support, b.any_tumor_unique).cmp(&(a.best_min_support, a.any_tumor_unique))
+        });
+        let can_early_stop = ungrouped_contigs.is_empty();
+
+        for grp in sorted_groups {
+            if can_early_stop && window_events.len() >= MAX_SCORED_EVENTS_PER_WINDOW {
+                let grp_tier = (grp.best_min_support, grp.any_tumor_unique);
+                let mut tiers: Vec<(u32, bool)> = window_events
+                    .values()
+                    .map(|c| (c.best_contig_min_support, c.best_contig_has_tumor_unique))
+                    .collect();
+                tiers.sort_unstable_by(|a, b| b.cmp(a));
+                if let Some(&tier_k) = tiers.get(MAX_SCORED_EVENTS_PER_WINDOW - 1) {
+                    if tier_k > grp_tier {
+                        break;
+                    }
+                }
+            }
+            if let Some(ev) = align_anchored_contig_to_ref(
+                &asm_ref_seq,
+                asm_ref_start,
+                grp.best_sub.sub_alt,
+                grp.best_sub.anchor_left,
+                grp.best_sub.anchor_right_incl,
+                &SV_LOCAL_ALIGN_CONFIG,
+            ) {
+                record_aligned_event(
+                    &mut window_events,
+                    ev,
+                    grp.best_sub.stripped_score,
+                    grp.best_min_support,
+                    grp.any_tumor_unique,
+                )?;
+            }
+        }
+        for (contig, contig_ref) in ungrouped_contigs {
+            if let Some(ev) = align_contig_to_ref(
                 contig_ref,
                 contig.ref_anchor_left,
                 &contig.seq,
-                &DEFAULT_SV_ALIGN_CONFIG,
-            ) else {
-                continue;
-            };
-            if !is_eligible_local_sv_event(&event) {
-                continue;
+                &SV_LOCAL_ALIGN_CONFIG,
+            ) {
+                record_aligned_event(
+                    &mut window_events,
+                    ev,
+                    0,
+                    contig.min_edge_support,
+                    contig.tumor_support > 0 && contig.normal_support == 0,
+                )?;
             }
-            left_align_event_on_reference(&mut event, reference, chr, chr_len, config)?;
-            let key = (
-                event.pos,
-                event.ref_allele.clone(),
-                event.alt_allele.clone(),
-            );
-            window_events
-                .entry(key)
-                .and_modify(|cur| {
-                    if event.score > cur.score {
-                        *cur = event.clone();
-                    }
-                })
-                .or_insert(event);
         }
 
         if window_events.is_empty() {
             continue;
         }
+
+        let mut ranked_events: Vec<(CanonicalEventKey, WindowEventCandidate)> =
+            window_events.into_iter().collect();
+        ranked_events.sort_by(|(key_a, cand_a), (key_b, cand_b)| {
+            (
+                cand_b.best_contig_min_support,
+                cand_b.best_contig_has_tumor_unique,
+                cand_b.event.score,
+                key_b,
+            )
+                .cmp(&(
+                    cand_a.best_contig_min_support,
+                    cand_a.best_contig_has_tumor_unique,
+                    cand_a.event.score,
+                    key_a,
+                ))
+        });
+        ranked_events.truncate(MAX_SCORED_EVENTS_PER_WINDOW);
 
         let active_ordered: Vec<&CollectedSvRead> = ordered_reads
             .into_iter()
@@ -1313,11 +1776,15 @@ fn discover_candidates(
             HaplotypeSupport,
             Vec<Option<(ReadHaplotypeScore, bool)>>,
         );
+        let mut win_hap_cache = WindowHapScoreCache::default();
         let mut window_scored: Vec<ScoredWindowCandidate> = Vec::new();
-        for (key, event) in window_events {
-            let max_allele = event.ref_allele.len().max(event.alt_allele.len());
-            let flank =
-                u32::try_from(score_cfg.flank_bp.max(max_allele).min(8_192)).unwrap_or(8_192);
+        for (key, cand) in ranked_events {
+            let event = cand.event;
+            let net_ins = event
+                .alt_allele
+                .len()
+                .saturating_sub(event.ref_allele.len());
+            let flank = u32::try_from(score_cfg.flank_bp.max(net_ins).min(8_192)).unwrap_or(8_192);
             let ev_end = event.pos.0.saturating_add(
                 u32::try_from(event.ref_allele.len().saturating_sub(1)).unwrap_or(0),
             );
@@ -1342,12 +1809,13 @@ fn discover_candidates(
                 continue;
             };
 
-            let Some((support, read_scores)) = score_event_reads_detailed(
+            let Some((support, read_scores)) = score_event_reads_detailed_cached(
                 &score_ref_seq,
                 score_ref_start,
                 &event,
                 &score_reads,
                 &score_cfg,
+                Some(&mut win_hap_cache),
             ) else {
                 continue;
             };

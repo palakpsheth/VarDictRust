@@ -23,7 +23,7 @@ use rustc_hash::FxHashMap;
 use crate::reference::base_2bit;
 use crate::sv_align::{
     acgt_upper_or_zero, AlignedSvEvent, ConvexAffineScoring, DEFAULT_CONVEX_AFFINE_SCORING,
-    MAX_SCORE_PARAM, NEG_INF,
+    MAX_SCORE_PARAM,
 };
 use crate::sv_kmer::{QualSlice, DEFAULT_MIN_BASE_Q};
 use crate::types::{Pos1, VardictError};
@@ -36,13 +36,16 @@ const SEED_K: usize = 15;
 const SEED_MASK_30: u32 = (1u32 << (SEED_K * 2)) - 1;
 
 /// Inline hit-position slots stored per 15-mer inside [`HapSeedIndex`].
-const MAX_SEED_HITS_PER_KMER: usize = 8;
+const MAX_SEED_HITS_PER_KMER: usize = 32;
 
-/// Maximum deduplicated candidate diagonals (`3 * 8 = 24`) probed per read.
-const MAX_PROBED_DIAGONALS: usize = 24;
+/// Maximum deduplicated candidate diagonals probed per read on the stack.
+const MAX_PROBED_DIAGONALS: usize = 64;
 
 /// Hard cap on total cached `active_read` entries (`cache_mapped + cache_oea`) per haplotype pair.
 const MAX_HAP_PAIR_CACHE_ENTRIES: usize = 4_096;
+
+/// Hard cap on total `(hap_upper, active_read)` single-haplotype scores cached across one window.
+const MAX_WINDOW_HAP_CACHE_ENTRIES: usize = 16_384;
 
 /// Default minimum strict `Alt - Ref` score margin (`6`, one high-Q substitution).
 pub const DEFAULT_MIN_SCORE_MARGIN: i32 = 6;
@@ -304,35 +307,44 @@ impl SvScoreConfig {
 }
 
 #[derive(Clone, Copy)]
-struct DpCol {
+struct DpCell {
+    rb: u8,
     h: i32,
     d1: i32,
     d2: i32,
 }
 
-const ZERO_DP_COL: DpCol = DpCol {
+const ZERO_DP_CELL: DpCell = DpCell {
+    rb: 0,
     h: 0,
-    d1: NEG_INF,
-    d2: NEG_INF,
+    d1: 0,
+    d2: 0,
 };
+
+type HapReadScoreMap = FxHashMap<Box<[u8]>, Option<i32>>;
+
+/// Bounded, lookup-only per-window single-haplotype score cache (`(hap_upper, active_read) -> score`)
+/// shared across candidate events in one local assembly window (never iterated; `AGENTS.md §8`).
+#[derive(Default)]
+pub(crate) struct WindowHapScoreCache {
+    by_hap: FxHashMap<Box<[u8]>, HapReadScoreMap>,
+    total_entries: usize,
+}
 
 /// Reusable scratch buffers avoiding per-read heap allocations during batch haplotype scoring.
 struct SwScratch {
     /// Active uppercase ACGT byte per read position (`0` when `Q < min_base_q` or non-ACGT).
     active_read: Vec<u8>,
     rc_active: Vec<u8>,
-    prev_cols: Vec<DpCol>,
-    curr_cols: Vec<DpCol>,
+    dp_cells: Vec<DpCell>,
 }
 
 impl SwScratch {
     fn with_capacity(max_read_len: usize) -> Self {
-        let cols = max_read_len.saturating_add(1);
         Self {
             active_read: Vec::with_capacity(max_read_len),
             rc_active: Vec::with_capacity(max_read_len),
-            prev_cols: vec![ZERO_DP_COL; cols],
-            curr_cols: vec![ZERO_DP_COL; cols],
+            dp_cells: vec![ZERO_DP_CELL; max_read_len],
         }
     }
 
@@ -424,10 +436,16 @@ impl HapSeedIndex {
                                 hits.overflowed = true;
                             }
                         })
-                        .or_insert(SeedHits {
-                            positions: [pos_u16, 0, 0, 0, 0, 0, 0, 0],
-                            len: 1,
-                            overflowed: false,
+                        .or_insert_with(|| {
+                            let mut positions = [0u16; MAX_SEED_HITS_PER_KMER];
+                            if let Some(first) = positions.first_mut() {
+                                *first = pos_u16;
+                            }
+                            SeedHits {
+                                positions,
+                                len: 1,
+                                overflowed: false,
+                            }
                         });
                 } else {
                     map.entry(roll)
@@ -644,13 +662,17 @@ fn kadane_diagonal_score(
 
 /// Provably exact 15-mer seeded Kadane gapless short-circuit.
 ///
-/// Probes up to 3 valid 15-mers from `active_read`, deduplicates up to 24 candidate diagonals
-/// `d = hap_pos - read_pos` on the stack, evaluates `O(L)` Kadane max-subarray gapless scores,
-/// and returns `Some(best_gapless)` iff `best_gapless` is guaranteed `>=` both:
-/// 1. `gap_ceiling = active_count * match_score - min(o1 + e1, o2 + e2)` (upper bound on any
-///    alignment containing `>= 1` gap), and
-/// 2. `unvisited_ceiling = active_count * match_score - unvisited_loss` (pigeonhole upper bound
-///    on any gapless diagonal that failed all non-overflowed disjoint 15-mer probes).
+/// Probes up to 3 valid 15-mers from `active_read`, deduplicates up to
+/// [`MAX_PROBED_DIAGONALS`] (`64`) candidate diagonals `d = hap_pos - read_pos` on the stack,
+/// evaluates `O(L)` Kadane max-subarray gapless scores, and returns:
+/// - `Some(max_possible)` whenever `best_gapless == max_possible` (`active_count * match_score`),
+///   **even when `any_overflowed == true`** (exact 0-mismatch upper bound across all gapped and
+///   ungapped alignments); or
+/// - `Some(best_gapless)` iff `!any_overflowed` and `best_gapless` is `>=` both:
+///   1. `gap_ceiling = active_count * match_score - min(o1 + e1, o2 + e2)` (upper bound on any
+///      alignment containing `>= 1` gap), and
+///   2. `unvisited_ceiling = active_count * match_score - unvisited_loss` (pigeonhole upper bound
+///      on any gapless diagonal that failed all non-overflowed disjoint 15-mer probes).
 fn seeded_kadane_exact_score(
     hap_upper: &[u8],
     hap_index: &HapSeedIndex,
@@ -669,11 +691,16 @@ fn seeded_kadane_exact_score(
     let mut diags = [0isize; MAX_PROBED_DIAGONALS];
     let mut num_diags = 0usize;
     let mut disjoint_complete = 0usize;
+    let mut any_overflowed = false;
 
     for probe in probes.get(..probe_count)?.iter().flatten() {
         let r_pos_isize = isize::try_from(probe.read_pos).ok()?;
         match hap_index.map.get(&probe.key) {
             Some(hits) => {
+                if hits.overflowed {
+                    any_overflowed = true;
+                }
+                let mut probe_diag_dropped = false;
                 let slice = hits.positions.get(..usize::from(hits.len))?;
                 for &h_pos_u16 in slice {
                     let h_pos_isize = isize::try_from(usize::from(h_pos_u16)).ok()?;
@@ -683,10 +710,13 @@ fn seeded_kadane_exact_score(
                         if let Some(slot) = diags.get_mut(num_diags) {
                             *slot = d;
                             num_diags = num_diags.saturating_add(1);
+                        } else {
+                            any_overflowed = true;
+                            probe_diag_dropped = true;
                         }
                     }
                 }
-                if probe.is_disjoint && !hits.overflowed {
+                if probe.is_disjoint && !hits.overflowed && !probe_diag_dropped {
                     disjoint_complete = disjoint_complete.saturating_add(1);
                 }
             }
@@ -733,7 +763,6 @@ fn seeded_kadane_exact_score(
         dc_i32.checked_mul(match_score)?
     };
     let unvisited_ceiling = max_possible.checked_sub(unvisited_loss)?;
-    let exact_ceiling = gap_ceiling.max(unvisited_ceiling);
 
     let mut best_gapless = 0i32;
     for &d in diags.get(..num_diags)? {
@@ -746,7 +775,11 @@ fn seeded_kadane_exact_score(
         }
     }
 
-    (best_gapless >= exact_ceiling).then_some(best_gapless)
+    if best_gapless == max_possible {
+        return Some(max_possible);
+    }
+    (!any_overflowed && best_gapless >= gap_ceiling && best_gapless >= unvisited_ceiling)
+        .then_some(best_gapless)
 }
 
 /// `O(N * M)` worst-case (`O(N)` anchor-filtered) exact gapless upper-bound check.
@@ -793,13 +826,12 @@ fn exact_gapless_upper_bound_hit(
 }
 
 /// Full local two-piece convex-affine Smith-Waterman DP against uppercase `hap_upper`
-/// (`0` for non-ACGT `'N'`).
+/// (`0` for non-ACGT `'N'`) using a single in-place rolling row of [`DpCell`]s.
 fn sw_local_2piece_dp(
     hap_upper: &[u8],
     active_read: &[u8],
     config: &SvScoreConfig,
-    prev_cols: &mut Vec<DpCol>,
-    curr_cols: &mut Vec<DpCol>,
+    dp_cells: &mut Vec<DpCell>,
 ) -> Option<i32> {
     let n = hap_upper.len();
     let m = active_read.len();
@@ -813,9 +845,8 @@ fn sw_local_2piece_dp(
     let o2 = config.scoring.gap_open2;
     let e2 = config.scoring.gap_extend2;
 
-    // Enforce score/dimension bounds upfront so every cell's primitive `i32` `+`/`-` stays
-    // strictly inside `[-1_335_885_824, +262_148_000]` (`>> i32::MIN`, `<< i32::MAX`) with
-    // zero per-cell method-call overhead in debug builds.
+    // Enforce score/dimension bounds upfront so every cell's `i32` arithmetic stays strictly
+    // inside `[-1_073_745_824, +262_144_000]` (`>> i32::MIN`, `<< i32::MAX`).
     if n > HARD_MAX_HAPLOTYPE_LEN
         || m > HARD_MAX_SCORE_READ_LEN
         || match_score <= 0
@@ -830,88 +861,261 @@ fn sw_local_2piece_dp(
     }
     let neg_mismatch = -mismatch_penalty;
 
-    let cols = m.checked_add(1)?;
-    if prev_cols.len() < cols {
-        prev_cols.resize(cols, ZERO_DP_COL);
+    if dp_cells.len() < m {
+        dp_cells.resize(m, ZERO_DP_CELL);
     }
-    if curr_cols.len() < cols {
-        curr_cols.resize(cols, ZERO_DP_COL);
+    let cells = dp_cells.get_mut(..m)?;
+    for (cell, &rb) in cells.iter_mut().zip(active_read.iter()) {
+        *cell = DpCell {
+            rb,
+            h: 0,
+            d1: 0,
+            d2: 0,
+        };
     }
-
-    let mut p_row = prev_cols.get_mut(..cols)?;
-    let mut c_row = curr_cols.get_mut(..cols)?;
-    p_row.fill(ZERO_DP_COL);
 
     let mut best = 0i32;
-    for &hb in hap_upper {
-        let (p0, p_tail) = p_row.split_first()?;
-        let (c0, c_tail) = c_row.split_first_mut()?;
-        *c0 = ZERO_DP_COL;
+    let thresh1 = o1 + e1;
 
-        let mut diag_prev = p0.h;
-        let mut run_i1 = NEG_INF;
-        let mut run_i2 = NEG_INF;
-        let mut left_h = 0i32;
-        let hb_valid = hb != 0;
+    if e2 == 0 {
+        // Exact specialization for `e2 == 0` (`DEFAULT_CONVEX_AFFINE_SCORING`): piece-2 gap states
+        // (`d2`, `run_i2`) never decay once opened and only update when `h > o2`, while piece-1
+        // gap states (`d1`, `run_i1`) stay `0` whenever the prior state is `0` and `h <= o1 + e1`.
+        for &hb in hap_upper {
+            let mut diag_prev = 0i32;
+            let mut run_i1 = 0i32;
+            let mut run_i2 = 0i32;
 
-        for (&rb, (up, out)) in active_read.iter().zip(p_tail.iter().zip(c_tail.iter_mut())) {
-            let sub = if hb_valid {
-                if rb == hb {
-                    match_score
-                } else if rb != 0 {
-                    neg_mismatch
-                } else {
-                    0
+            macro_rules! step_e2_zero {
+                ($c:expr, $sub:expr) => {{
+                    let up_h = $c.h;
+                    let diag = diag_prev + $sub;
+                    diag_prev = up_h;
+
+                    if up_h > o2 {
+                        let cand_d2 = up_h - o2;
+                        if cand_d2 > $c.d2 {
+                            $c.d2 = cand_d2;
+                        }
+                    }
+
+                    let mut h = if diag > run_i2 { diag } else { run_i2 };
+                    let d2 = $c.d2;
+                    if d2 > h {
+                        h = d2;
+                    }
+
+                    if $c.d1 > 0 || up_h > thresh1 {
+                        let a = $c.d1 - e1;
+                        let b = up_h - thresh1;
+                        let raw_d1 = if a > b { a } else { b };
+                        let d1 = if raw_d1 > 0 { raw_d1 } else { 0 };
+                        $c.d1 = d1;
+                        if d1 > h {
+                            h = d1;
+                        }
+                    }
+
+                    if run_i1 > h {
+                        h = run_i1;
+                    }
+
+                    $c.h = h;
+                    if run_i1 > 0 || h > thresh1 {
+                        let a = run_i1 - e1;
+                        let b = h - thresh1;
+                        let raw_i1 = if a > b { a } else { b };
+                        run_i1 = if raw_i1 > 0 { raw_i1 } else { 0 };
+                    }
+                    if h > o2 {
+                        let cand_i2 = h - o2;
+                        if cand_i2 > run_i2 {
+                            run_i2 = cand_i2;
+                        }
+                    }
+                    if h > best {
+                        best = h;
+                    }
+                }};
+            }
+
+            if hb != 0 {
+                macro_rules! step_valid_e2_zero {
+                    ($c:expr) => {{
+                        let rb = $c.rb;
+                        let sub = if rb == hb {
+                            match_score
+                        } else if rb != 0 {
+                            neg_mismatch
+                        } else {
+                            0
+                        };
+                        step_e2_zero!($c, sub);
+                    }};
+                }
+                let mut rem: &mut [DpCell] = cells;
+                while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
+                    rem = rest;
+                    step_valid_e2_zero!(c0);
+                    step_valid_e2_zero!(c1);
+                    step_valid_e2_zero!(c2);
+                    step_valid_e2_zero!(c3);
+                    step_valid_e2_zero!(c4);
+                    step_valid_e2_zero!(c5);
+                    step_valid_e2_zero!(c6);
+                    step_valid_e2_zero!(c7);
+                }
+                for cell in rem {
+                    step_valid_e2_zero!(cell);
                 }
             } else {
-                0
-            };
-            let up_h = up.h;
-            let diag = diag_prev + sub;
-            diag_prev = up_h;
-
-            let open_up1 = up_h - o1;
-            let d1 = (if up.d1 > open_up1 { up.d1 } else { open_up1 }) - e1;
-
-            let open_up2 = up_h - o2;
-            let d2 = (if up.d2 > open_up2 { up.d2 } else { open_up2 }) - e2;
-
-            let open_left1 = left_h - o1;
-            run_i1 = (if run_i1 > open_left1 {
-                run_i1
-            } else {
-                open_left1
-            }) - e1;
-
-            let open_left2 = left_h - o2;
-            run_i2 = (if run_i2 > open_left2 {
-                run_i2
-            } else {
-                open_left2
-            }) - e2;
-
-            let mut h = if diag > 0 { diag } else { 0 };
-            if d1 > h {
-                h = d1;
-            }
-            if d2 > h {
-                h = d2;
-            }
-            if run_i1 > h {
-                h = run_i1;
-            }
-            if run_i2 > h {
-                h = run_i2;
-            }
-
-            *out = DpCol { h, d1, d2 };
-            left_h = h;
-            if h > best {
-                best = h;
+                let mut rem: &mut [DpCell] = cells;
+                while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
+                    rem = rest;
+                    step_e2_zero!(c0, 0);
+                    step_e2_zero!(c1, 0);
+                    step_e2_zero!(c2, 0);
+                    step_e2_zero!(c3, 0);
+                    step_e2_zero!(c4, 0);
+                    step_e2_zero!(c5, 0);
+                    step_e2_zero!(c6, 0);
+                    step_e2_zero!(c7, 0);
+                }
+                for cell in rem {
+                    step_e2_zero!(cell, 0);
+                }
             }
         }
+        return Some(best);
+    }
 
-        std::mem::swap(&mut p_row, &mut c_row);
+    for &hb in hap_upper {
+        let mut diag_prev = 0i32;
+        let mut run_i1 = 0i32;
+        let mut run_i2 = 0i32;
+        let mut left_h = 0i32;
+
+        // By induction, clamping affine gap states at `0` (`D_clamped = max(0, D_true)`) is
+        // algebraically identical to `NEG_INF` for all `o >= 0, e >= 0` (`max(0, max(0, X) - e)
+        // == max(0, X - e)` and `H = max(0, diag, D1, D2, I1, I2)`), enabling a 1-check bitwise-OR
+        // fast path across zero-score regions outside active alignment bands.
+        macro_rules! step_dp_cell {
+            ($cell:expr, $sub:expr) => {{
+                let up_h = $cell.h;
+                let diag = diag_prev + $sub;
+                diag_prev = up_h;
+
+                if (up_h | $cell.d1 | $cell.d2 | left_h | run_i1 | run_i2) == 0 {
+                    let h = if diag > 0 { diag } else { 0 };
+                    $cell.h = h;
+                    left_h = h;
+                    if h > best {
+                        best = h;
+                    }
+                } else {
+                    let open_up1 = up_h - o1;
+                    let raw_d1 = (if $cell.d1 > open_up1 {
+                        $cell.d1
+                    } else {
+                        open_up1
+                    }) - e1;
+                    let d1 = if raw_d1 > 0 { raw_d1 } else { 0 };
+
+                    let open_up2 = up_h - o2;
+                    let raw_d2 = (if $cell.d2 > open_up2 {
+                        $cell.d2
+                    } else {
+                        open_up2
+                    }) - e2;
+                    let d2 = if raw_d2 > 0 { raw_d2 } else { 0 };
+
+                    let open_left1 = left_h - o1;
+                    let raw_i1 = (if run_i1 > open_left1 {
+                        run_i1
+                    } else {
+                        open_left1
+                    }) - e1;
+                    run_i1 = if raw_i1 > 0 { raw_i1 } else { 0 };
+
+                    let open_left2 = left_h - o2;
+                    let raw_i2 = (if run_i2 > open_left2 {
+                        run_i2
+                    } else {
+                        open_left2
+                    }) - e2;
+                    run_i2 = if raw_i2 > 0 { raw_i2 } else { 0 };
+
+                    let mut h = if diag > 0 { diag } else { 0 };
+                    if d1 > h {
+                        h = d1;
+                    }
+                    if d2 > h {
+                        h = d2;
+                    }
+                    if run_i1 > h {
+                        h = run_i1;
+                    }
+                    if run_i2 > h {
+                        h = run_i2;
+                    }
+
+                    $cell.h = h;
+                    $cell.d1 = d1;
+                    $cell.d2 = d2;
+                    left_h = h;
+                    if h > best {
+                        best = h;
+                    }
+                }
+            }};
+        }
+
+        if hb != 0 {
+            macro_rules! step_valid {
+                ($c:expr) => {{
+                    let rb = $c.rb;
+                    let sub = if rb == hb {
+                        match_score
+                    } else if rb != 0 {
+                        neg_mismatch
+                    } else {
+                        0
+                    };
+                    step_dp_cell!($c, sub);
+                }};
+            }
+            let mut rem: &mut [DpCell] = cells;
+            while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
+                rem = rest;
+                step_valid!(c0);
+                step_valid!(c1);
+                step_valid!(c2);
+                step_valid!(c3);
+                step_valid!(c4);
+                step_valid!(c5);
+                step_valid!(c6);
+                step_valid!(c7);
+            }
+            for cell in rem {
+                step_valid!(cell);
+            }
+        } else {
+            let mut rem: &mut [DpCell] = cells;
+            while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
+                rem = rest;
+                step_dp_cell!(c0, 0);
+                step_dp_cell!(c1, 0);
+                step_dp_cell!(c2, 0);
+                step_dp_cell!(c3, 0);
+                step_dp_cell!(c4, 0);
+                step_dp_cell!(c5, 0);
+                step_dp_cell!(c6, 0);
+                step_dp_cell!(c7, 0);
+            }
+            for cell in rem {
+                step_dp_cell!(cell, 0);
+            }
+        }
     }
 
     Some(best)
@@ -924,8 +1128,7 @@ fn score_active_read_against_hap(
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
-    prev_cols: &mut Vec<DpCol>,
-    curr_cols: &mut Vec<DpCol>,
+    dp_cells: &mut Vec<DpCell>,
     use_fast_path: bool,
 ) -> Option<i32> {
     if active_count == 0 {
@@ -948,7 +1151,51 @@ fn score_active_read_against_hap(
             return Some(exact);
         }
     }
-    sw_local_2piece_dp(hap_upper, active_read, config, prev_cols, curr_cols)
+    sw_local_2piece_dp(hap_upper, active_read, config, dp_cells)
+}
+
+#[inline]
+fn score_active_read_with_hap_cache(
+    hap: (&[u8], Option<&HapSeedIndex>),
+    active_read: &[u8],
+    active_count: usize,
+    config: &SvScoreConfig,
+    dp_cells: &mut Vec<DpCell>,
+    use_fast_path: bool,
+    hap_cache: Option<&mut WindowHapScoreCache>,
+) -> Option<i32> {
+    if active_count == 0 {
+        return Some(0);
+    }
+    let (hap_upper, hap_index) = hap;
+    if use_fast_path {
+        if let Some(cache) = hap_cache.as_deref() {
+            if let Some(&cached) = cache.by_hap.get(hap_upper).and_then(|m| m.get(active_read)) {
+                return cached;
+            }
+        }
+    }
+    let res = score_active_read_against_hap(
+        hap_upper,
+        hap_index,
+        active_read,
+        active_count,
+        config,
+        dp_cells,
+        use_fast_path,
+    );
+    if use_fast_path {
+        if let Some(cache) = hap_cache {
+            if cache.total_entries < MAX_WINDOW_HAP_CACHE_ENTRIES {
+                let inner = cache.by_hap.entry(hap_upper.into()).or_default();
+                if !inner.contains_key(active_read) {
+                    inner.insert(active_read.into(), res);
+                    cache.total_entries = cache.total_entries.saturating_add(1);
+                }
+            }
+        }
+    }
+    res
 }
 
 #[inline]
@@ -979,15 +1226,14 @@ fn mapped_read_overlaps_window(read: &ScoreRead<'_>, hap_window: Option<(Pos1, P
 
 /// Scores a prepared `scratch.active_read` (`active_count > 0`) against `(ref_upper, alt_upper)`.
 fn score_prepared_active_read(
-    ref_upper: &[u8],
-    alt_upper: &[u8],
-    ref_index: Option<&HapSeedIndex>,
-    alt_index: Option<&HapSeedIndex>,
+    ref_hap: (&[u8], Option<&HapSeedIndex>),
+    alt_hap: (&[u8], Option<&HapSeedIndex>),
     is_placed_oea: bool,
     active_count: usize,
     config: &SvScoreConfig,
     scratch: &mut SwScratch,
     use_fast_path: bool,
+    mut hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(ReadHaplotypeScore, bool)> {
     if active_count == 0 {
         return Some((
@@ -1001,25 +1247,23 @@ fn score_prepared_active_read(
         ));
     }
 
-    let mut ref_score = score_active_read_against_hap(
-        ref_upper,
-        ref_index,
+    let mut ref_score = score_active_read_with_hap_cache(
+        ref_hap,
         &scratch.active_read,
         active_count,
         config,
-        &mut scratch.prev_cols,
-        &mut scratch.curr_cols,
+        &mut scratch.dp_cells,
         use_fast_path,
+        hap_cache.as_deref_mut(),
     )?;
-    let mut alt_score = score_active_read_against_hap(
-        alt_upper,
-        alt_index,
+    let mut alt_score = score_active_read_with_hap_cache(
+        alt_hap,
         &scratch.active_read,
         active_count,
         config,
-        &mut scratch.prev_cols,
-        &mut scratch.curr_cols,
+        &mut scratch.dp_cells,
         use_fast_path,
+        hap_cache.as_deref_mut(),
     )?;
 
     // Reverse-complement rescue ONLY for placed-OEA (`read.is_placed_oea`) reads when NEITHER
@@ -1033,25 +1277,23 @@ fn score_prepared_active_read(
         let best_fwd_2x = i64::from(ref_score.max(alt_score)).checked_mul(2)?;
         if best_fwd_2x < max_possible {
             let rc_count = scratch.prepare_reverse_complement();
-            let rc_ref = score_active_read_against_hap(
-                ref_upper,
-                ref_index,
+            let rc_ref = score_active_read_with_hap_cache(
+                ref_hap,
                 &scratch.rc_active,
                 rc_count,
                 config,
-                &mut scratch.prev_cols,
-                &mut scratch.curr_cols,
+                &mut scratch.dp_cells,
                 use_fast_path,
+                hap_cache.as_deref_mut(),
             )?;
-            let rc_alt = score_active_read_against_hap(
-                alt_upper,
-                alt_index,
+            let rc_alt = score_active_read_with_hap_cache(
+                alt_hap,
                 &scratch.rc_active,
                 rc_count,
                 config,
-                &mut scratch.prev_cols,
-                &mut scratch.curr_cols,
+                &mut scratch.dp_cells,
                 use_fast_path,
+                hap_cache,
             )?;
             if rc_ref.max(rc_alt) > ref_score.max(alt_score) {
                 ref_score = rc_ref;
@@ -1124,11 +1366,14 @@ fn build_haplotype_pair_with_cap(
         return None;
     }
 
-    // Expand effective flank to at least `max(alt_allele.len(), ref_allele.len())` (clamped to
-    // `max_haplotype_len`) so duplicated template spans inside large tandem duplications are
-    // never truncated out of `ref_hap`.
+    // Expand effective flank to at least `alt_allele.len().saturating_sub(ref_allele.len())`
+    // (clamped to `max_haplotype_len`) so duplicated template spans inside large tandem
+    // duplications and net insertions are never truncated out of `ref_hap`, without bloating
+    // flanks around large deletions or net-deletion VNTR replacements whose `ref_allele` is
+    // already included in `ref_hap`.
     let max_side_flank = max_haplotype_len.saturating_sub(max_allele_len) / 2;
-    let effective_flank = flank_bp.max(max_allele_len).min(max_side_flank);
+    let net_ins_len = alt_allele.len().saturating_sub(ref_allele.len());
+    let effective_flank = flank_bp.max(net_ins_len).min(max_side_flank);
 
     let left_start = off.saturating_sub(effective_flank);
     let right_end = end.saturating_add(effective_flank).min(ref_seq.len());
@@ -1165,9 +1410,11 @@ fn build_haplotype_pair_with_cap(
 
 /// Builds bounded `(ref_hap, alt_hap)` windows around `(event_pos, ref_allele, alt_allele)`.
 ///
-/// Expands the flanking window per side to `max_flank_bp.max(alt_allele.len()).max(ref_allele.len())`
-/// (clamped to [`HARD_MAX_HAPLOTYPE_LEN`]) so duplicated template bases are always represented in
-/// `ref_hap`. Returns `None` on out-of-bounds coordinates, `REF` mismatch, or identical alleles.
+/// Expands the flanking window per side to
+/// `max_flank_bp.max(alt_allele.len().saturating_sub(ref_allele.len()))` (clamped to
+/// [`HARD_MAX_HAPLOTYPE_LEN`]) so duplicated template bases in tandem duplications and net
+/// insertions are always represented in `ref_hap`. Returns `None` on out-of-bounds coordinates,
+/// `REF` mismatch, or identical alleles.
 #[must_use]
 pub fn build_haplotype_pair(
     ref_seq: &[u8],
@@ -1224,15 +1471,14 @@ pub fn score_single_read(
     let mut scratch = SwScratch::with_capacity(read.seq.len());
     let active_count = scratch.prepare_active_read(read.seq, read.qual, config.min_base_q);
     score_prepared_active_read(
-        &ref_upper,
-        &alt_upper,
-        Some(&ref_index),
-        Some(&alt_index),
+        (&ref_upper, Some(&ref_index)),
+        (&alt_upper, Some(&alt_index)),
         read.is_placed_oea,
         active_count,
         config,
         &mut scratch,
         true,
+        None,
     )
     .map(|(scored, _)| scored)
 }
@@ -1346,6 +1592,7 @@ fn score_reads_with_optional_window(
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
     hap_window: Option<(Pos1, Pos1)>,
+    mut hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
     if config.validate().is_err()
         || ref_hap.is_empty()
@@ -1422,15 +1669,14 @@ fn score_reads_with_optional_window(
         }
 
         let computed = score_prepared_active_read(
-            &ref_upper,
-            &alt_upper,
-            Some(&ref_index),
-            Some(&alt_index),
+            (&ref_upper, Some(&ref_index)),
+            (&alt_upper, Some(&alt_index)),
             read.is_placed_oea,
             active_count,
             config,
             &mut scratch,
             true,
+            hap_cache.as_deref_mut(),
         );
         if total_cached < MAX_HAP_PAIR_CACHE_ENTRIES {
             cache.insert(scratch.active_read.as_slice().into(), computed);
@@ -1455,19 +1701,21 @@ pub fn score_reads_against_haplotypes(
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
 ) -> Option<HaplotypeSupport> {
-    score_reads_with_optional_window(ref_hap, alt_hap, reads, config, None).map(|(sup, _)| sup)
+    score_reads_with_optional_window(ref_hap, alt_hap, reads, config, None, None)
+        .map(|(sup, _)| sup)
 }
 
-/// Builds bounded `(ref_hap, alt_hap)` windows for `event`, scores overlapping `reads` once,
-/// and returns both the aggregated [`HaplotypeSupport`] and per-read `(ReadHaplotypeScore, used_rc)`
-/// vector aligned 1-to-1 with `reads`.
+/// Builds bounded `(ref_hap, alt_hap)` windows for `event`, scores overlapping `reads` once
+/// (optionally reusing single-haplotype scores from `hap_cache` across co-occurring window
+/// candidates), and returns both [`HaplotypeSupport`] and per-read `(ReadHaplotypeScore, used_rc)`.
 #[must_use]
-pub(crate) fn score_event_reads_detailed(
+pub(crate) fn score_event_reads_detailed_cached(
     ref_seq: &[u8],
     ref_start: Pos1,
     event: &AlignedSvEvent,
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
+    hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
     if config.validate().is_err() {
         return None;
@@ -1487,12 +1735,28 @@ pub(crate) fn score_event_reads_detailed(
         reads,
         config,
         Some((win_start, win_end)),
+        hap_cache,
     )
+}
+
+/// Builds bounded `(ref_hap, alt_hap)` windows for `event`, scores overlapping `reads` once,
+/// and returns both the aggregated [`HaplotypeSupport`] and per-read `(ReadHaplotypeScore, used_rc)`
+/// vector aligned 1-to-1 with `reads`.
+#[must_use]
+pub(crate) fn score_event_reads_detailed(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    event: &AlignedSvEvent,
+    reads: &[ScoreRead<'_>],
+    config: &SvScoreConfig,
+) -> Option<(HaplotypeSupport, DetailedReadScores)> {
+    score_event_reads_detailed_cached(ref_seq, ref_start, event, reads, config, None)
 }
 
 /// Builds bounded `(ref_hap, alt_hap)` windows for `event` and scores overlapping `reads`.
 ///
-/// Expands the flank window to `config.flank_bp.max(alt_len).max(ref_len)` (clamped to
+/// Expands the flank window per side to
+/// `config.flank_bp.max(alt_len.saturating_sub(ref_len))` (clamped to
 /// `config.max_haplotype_len`) and skips mapped reads whose `[pos, end_pos]` span does not
 /// intersect the haplotype window.
 #[must_use]
@@ -2132,8 +2396,7 @@ mod tests {
                 &scratch.active_read,
                 cnt,
                 &DEFAULT_SV_SCORE_CONFIG,
-                &mut scratch.prev_cols,
-                &mut scratch.curr_cols,
+                &mut scratch.dp_cells,
                 true,
             );
             let full_dp = score_active_read_against_hap(
@@ -2142,8 +2405,7 @@ mod tests {
                 &scratch.active_read,
                 cnt,
                 &DEFAULT_SV_SCORE_CONFIG,
-                &mut scratch.prev_cols,
-                &mut scratch.curr_cols,
+                &mut scratch.dp_cells,
                 false,
             );
             assert_eq!(fast, full_dp);
@@ -2658,15 +2920,14 @@ mod tests {
                 }
                 let active_count = scratch.prepare_active_read(rd.seq, rd.qual, config.min_base_q);
                 let res = score_prepared_active_read(
-                    &ref_upper,
-                    &alt_upper,
-                    None,
-                    None,
+                    (&ref_upper, None),
+                    (&alt_upper, None),
                     rd.is_placed_oea,
                     active_count,
                     config,
                     &mut scratch,
                     false,
+                    None,
                 );
                 out.push(res);
             }
@@ -2880,7 +3141,7 @@ mod tests {
                 ),
             ] {
                 let (fast_sup, fast_scores) =
-                    score_reads_with_optional_window(r_hap, a_hap, &flt3_batch, &cfg, None)
+                    score_reads_with_optional_window(r_hap, a_hap, &flt3_batch, &cfg, None, None)
                         .expect(label);
                 let (dp_sup, dp_scores) = direct_dp_oracle(r_hap, a_hap, &flt3_batch, &cfg, None);
                 assert_eq!(
@@ -2914,6 +3175,7 @@ mod tests {
                 &calr_alt_hap,
                 &calr_batch,
                 &cfg,
+                None,
                 None,
             )
             .expect("calr batch");
@@ -2971,5 +3233,232 @@ mod tests {
         assert_eq!(det_scores[0], None);
         assert_eq!(det_scores, ora_scores);
         assert_eq!(det_sup, ora_sup);
+    }
+
+    /// Real-data provenance:
+    /// - Verbatim `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`FLT3_REF_SEQ`) and
+    ///   `chr13:28033501-28034700` (`1,200 bp` *FLT3* exons 13-16);
+    /// - Verbatim `C08-D3` AML CRAM reads (`SRR15006484` `57 bp` ITD, `SRR15006376` `126 bp` ITD,
+    ///   `SRR15006418` `-3 bp` deletion) and `C06-D4 SRR30868984` *CALR* `52D` (`m0_itd_calr.json`).
+    ///
+    /// Verifies:
+    /// (a) Under `> 32`-copy repeat overflow (`SeedHits.overflowed == true`, `any_overflowed == true`)
+    ///     and `> 64`-diagonal stack dedup overflow, exact 0-mismatch alignments still short-circuit
+    ///     via `seeded_kadane_exact_score` (`Some(max_possible)`), non-0-mismatch alignments safely
+    ///     fall back without false ceilings, and every read matches direct `sw_local_2piece_dp`
+    ///     bit-for-bit;
+    /// (b) `build_haplotype_pair` scales flanks by `alt_len.saturating_sub(ref_len)` (keeping
+    ///     deletions compact at `flank_bp` while preserving the `400 bp` tandem dup template span
+    ///     so pure-WT reads maintain `alt_vd == 0`).
+    #[test]
+    fn repeat_overflow_over_32_copies_exact_upper_bound_and_net_ins_flank_scaling() {
+        const EXACT_ITD57: &[u8] = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
+        const EXACT_ITD57_Q: &[u8] = b"EEEEEAEEEEEEEEEEEEEAAEAEEAEEEAAAEEEEEAAE<EEEEEEE<EEEEEEEEEEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+        const EXACT_ITD126: &[u8] = b"AAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCGGAAACATTTGGCACATTCCATTCTTACCA";
+        const EXACT_ITD126_Q: &[u8] = b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEAEEEEEEEAEEEEEEEEEEEEEEEEEEEE<E<EEEEEAEEEEEEEEEEEAEEEEEEEEAEEEEEEE6E";
+        const INTERNAL_MM_126: &[u8] = b"CCATTTGAGAGCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCGGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG";
+        const INTERNAL_MM_126_Q: &[u8] = b"E/AEE/EEEE/E<AAE/EAEAA/EEEEEE<<E/<<AAE<EEAEEAAEAEEEA<E/EEE//EAEAE//EAE/EE6EEEEEEEEEEAEE/EE/E/EEEE//EEEEAEEEEEEEE/AEEA/EEEEEEEEEEEEAAAAA";
+        const GAPPED_DEL3: &[u8] = b"ATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGTCAACGTAGA";
+        const GAPPED_DEL3_Q: &[u8] = b"AAAAAEEEEEEEEEEEEEAEEEEEEEEEEEEEEEAEEEEEEEEEEEEE<EEEEEEEAEAEEE<AAEEEEEEEEEEEEEEAEEEEEEEEEEEEEEAAEEEEE";
+
+        // (a.1) 36-copy (> MAX_SEED_HITS_PER_KMER = 32) tandem repeat of real FLT3 slices:
+        let alt_hap_57 = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
+        let alt_hap_126 = build_flt3_itd_alt_hap(28_034_055, 28_034_179, b"G");
+        let rep36_ref = FLT3_REF_SEQ[200..340].repeat(36);
+        let rep36_alt = alt_hap_57[240..390].repeat(36);
+
+        let rep36_alt_upper: Vec<u8> = rep36_alt.iter().copied().map(acgt_upper_or_zero).collect();
+        let rep36_alt_idx = HapSeedIndex::build(&rep36_alt_upper);
+        let mut scratch = SwScratch::with_capacity(256);
+        let cnt57 = scratch.prepare_active_read(
+            EXACT_ITD57,
+            QualSlice::Phred33(EXACT_ITD57_Q),
+            DEFAULT_MIN_BASE_Q,
+        );
+        let (probes, probe_count, _) = probe_read_15mers(&scratch.active_read);
+        assert_eq!(probe_count, 3);
+        for probe in probes.into_iter().flatten() {
+            let hits = rep36_alt_idx
+                .map
+                .get(&probe.key)
+                .expect("15-mer present in 36-copy repeat");
+            assert_eq!(usize::from(hits.len), MAX_SEED_HITS_PER_KMER);
+            assert!(
+                hits.overflowed,
+                "36-copy repeat must overflow MAX_SEED_HITS_PER_KMER=32"
+            );
+        }
+        let max_possible_57 = (cnt57 as i32) * DEFAULT_SV_SCORE_CONFIG.scoring.match_score;
+        let seeded_57 = seeded_kadane_exact_score(
+            &rep36_alt_upper,
+            &rep36_alt_idx,
+            &scratch.active_read,
+            cnt57,
+            &DEFAULT_SV_SCORE_CONFIG,
+        );
+        assert_eq!(
+            seeded_57,
+            Some(max_possible_57),
+            "exact 0-mismatch read must return Some(max_possible) even when any_overflowed == true"
+        );
+        let dp_57 = sw_local_2piece_dp(
+            &rep36_alt_upper,
+            &scratch.active_read,
+            &DEFAULT_SV_SCORE_CONFIG,
+            &mut scratch.dp_cells,
+        );
+        assert_eq!(seeded_57, dp_57);
+
+        // (a.2) 36-copy repeat where copies 0..34 carry INTERNAL_MM_126 (1 mismatch vs alt_hap_126)
+        //       and copy #35 (past slot 32!) carries the exact alt_hap_126 junction, PLUS a 25-copy
+        //       variable-spacer haplotype generating > 64 distinct diagonals without overflowing 32
+        //       seed hits per k-mer.
+        let mut late_exact_36 = Vec::new();
+        for _ in 0..35 {
+            late_exact_36.extend_from_slice(INTERNAL_MM_126);
+        }
+        late_exact_36.extend_from_slice(&alt_hap_126[180..360]);
+
+        let mut diag_overflow_hap = Vec::new();
+        for k in 0..25usize {
+            diag_overflow_hap.extend_from_slice(&EXACT_ITD126[..30]);
+            diag_overflow_hap.extend_from_slice(&FLT3_REF_SEQ[..k]);
+            diag_overflow_hap.extend_from_slice(&EXACT_ITD126[30..75]);
+            diag_overflow_hap.extend_from_slice(&FLT3_REF_SEQ[10..10 + k]);
+            diag_overflow_hap.extend_from_slice(&EXACT_ITD126[75..]);
+        }
+        // Include exact copy #24 at the tail so 0-mismatch and 1-mismatch paths beyond diag #64 are both tested:
+        diag_overflow_hap.extend_from_slice(EXACT_ITD126);
+
+        let mut rc_57 = EXACT_ITD57.to_vec();
+        reverse_complement(&mut rc_57);
+        let mut rc_57_q = EXACT_ITD57_Q.to_vec();
+        rc_57_q.reverse();
+
+        let batch = [
+            ScoreRead::tumor(EXACT_ITD57, QualSlice::Phred33(EXACT_ITD57_Q), false, 60),
+            ScoreRead::tumor(EXACT_ITD126, QualSlice::Phred33(EXACT_ITD126_Q), false, 60),
+            ScoreRead::tumor(
+                INTERNAL_MM_126,
+                QualSlice::Phred33(INTERNAL_MM_126_Q),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(GAPPED_DEL3, QualSlice::Phred33(GAPPED_DEL3_Q), false, 60),
+            ScoreRead::tumor(&rc_57, QualSlice::Phred33(&rc_57_q), true, 0)
+                .with_placed_oea(true, Some(60)),
+        ];
+
+        let mut win_cache = WindowHapScoreCache::default();
+        for (label, r_hap, a_hap) in [
+            ("rep36_57", rep36_ref.as_slice(), rep36_alt.as_slice()),
+            (
+                "late_exact_36",
+                rep36_ref.as_slice(),
+                late_exact_36.as_slice(),
+            ),
+            (
+                "diag_overflow_64",
+                rep36_ref.as_slice(),
+                diag_overflow_hap.as_slice(),
+            ),
+        ] {
+            let (fast_sup, fast_scores) = score_reads_with_optional_window(
+                r_hap,
+                a_hap,
+                &batch,
+                &DEFAULT_SV_SCORE_CONFIG,
+                None,
+                Some(&mut win_cache),
+            )
+            .expect(label);
+
+            let r_up: Vec<u8> = r_hap.iter().copied().map(acgt_upper_or_zero).collect();
+            let a_up: Vec<u8> = a_hap.iter().copied().map(acgt_upper_or_zero).collect();
+            let mut dp_scratch = SwScratch::with_capacity(256);
+            let mut dp_scores = Vec::with_capacity(batch.len());
+            for rd in &batch {
+                let cnt = dp_scratch.prepare_active_read(
+                    rd.seq,
+                    rd.qual,
+                    DEFAULT_SV_SCORE_CONFIG.min_base_q,
+                );
+                dp_scores.push(score_prepared_active_read(
+                    (&r_up, None),
+                    (&a_up, None),
+                    rd.is_placed_oea,
+                    cnt,
+                    &DEFAULT_SV_SCORE_CONFIG,
+                    &mut dp_scratch,
+                    false,
+                    None,
+                ));
+            }
+            let dp_sup = aggregate_haplotype_support(&batch, &dp_scores, &DEFAULT_SV_SCORE_CONFIG);
+            assert_eq!(
+                fast_scores, dp_scores,
+                "{label}: fast seeded+overflow path must match direct sw_local_2piece_dp bit-for-bit"
+            );
+            assert_eq!(
+                fast_sup, dp_sup,
+                "{label}: aggregated support must match DP"
+            );
+        }
+
+        // (b) Effective flank scales by `alt_len.saturating_sub(ref_len)`:
+        //     - 400 bp deletion (`ref_len = 401`, `alt_len = 1`) keeps `effective_flank = 300`;
+        //     - 400 bp tandem duplication (`ref_len = 1`, `alt_len = 401`) expands `effective_flank = 400`
+        //       so pure-WT reads maintain `alt_vd == 0`.
+        const FLT3_1200_START1: Pos1 = Pos1(28_033_501);
+        const FLT3_1200_REF: &[u8] = b"CAAAAATAAAAAACTTAGCTGAGCGTGGTGGTGCACGCCTGTAGCCCCAGCTGCTGAGGAGCCTGAGCCCAGGGGGTGGAGGCTGCAGTGAGCCATGATCACACTACTGTACTCCAGCCTAGGTGACAGAGTGAGACCCTGTCTCAAAAAAATAAAAGAAAATAAAAATAAACAAAGAGAGAAGTGGAAGAAGAGGTGGAGTTTTGTATTTATGACTTGAATTTTGTATTCATGACTGGGTTGACACCCCAATCCACTCCATTTTTAGCCTTGAAACATGGCAAACAGTAACCATTAAAAGGATGGAAAAGAGAAGAAGGCATGGGTGGGAAACTGTGCCTCCCATTTTTGTGCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAATTAGCAGGGTTAAAACGACAATGAAGAGGAGACAAACACCAATTGTTGCATAGAATGAGATGTTGTCTTGGATGAAAGGGAAGGGGCCTGCAACAAAAGAGTGTCACTCAGCGATGAAACAGAATTCCTGTGTGACATTATAAATAGTGGACAACTCATTATAATCTCTCACATCCTGTTTCAGTAATAATCATTTTCAGTCCTAACAACCACTCTACATATACTCTACTCCCCACAGACAATCAGGCAATGTCCCTGTAAAGGATACATTTCCTCCCTAGAAAATTGCGGATTATTCTCAATCCATTCTTTAAAACCATTTACTAGGGTAAATTTACAAGAATTACATCTGGTCCAGGCACGATGGCTCACGCCTGTAG";
+
+        let (del400_ref_hap, del400_alt_hap) = build_haplotype_pair(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            Pos1(FLT3_1200_START1.0 + 399),
+            &FLT3_1200_REF[399..800],
+            &FLT3_1200_REF[399..400],
+            DEFAULT_HAPLOTYPE_FLANK_BP,
+        )
+        .expect("400bp deletion haplotypes");
+        assert_eq!(del400_ref_hap.len(), 300 + 401 + 300);
+        assert_eq!(del400_alt_hap.len(), 300 + 1 + 300);
+
+        let mut dup400_contig = Vec::with_capacity(FLT3_1200_REF.len() + 400);
+        dup400_contig.extend_from_slice(&FLT3_1200_REF[..800]);
+        dup400_contig.extend_from_slice(&FLT3_1200_REF[400..800]);
+        dup400_contig.extend_from_slice(&FLT3_1200_REF[800..]);
+        let dup400_ev = align_contig_to_ref(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            &dup400_contig,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("400bp tandem dup event");
+        let mut wt_reads: Vec<ScoreRead<'_>> = Vec::new();
+        let mut start = 0usize;
+        while start + 100 <= FLT3_1200_REF.len() {
+            let p1 = Pos1(FLT3_1200_START1.0 + (start as u32));
+            wt_reads.push(
+                ScoreRead::tumor(
+                    &FLT3_1200_REF[start..start + 100],
+                    QualSlice::Raw(&[]),
+                    false,
+                    60,
+                )
+                .with_span(p1, Pos1(p1.0 + 99)),
+            );
+            start += 25;
+        }
+        let wt_sup = score_event_reads(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            &dup400_ev,
+            &wt_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("400bp dup pure-WT batch");
+        assert_eq!(wt_sup.alt_vd, 0);
+        assert!(!wt_sup.passes_margin_gate);
     }
 }
