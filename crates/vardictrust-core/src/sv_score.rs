@@ -1,4 +1,4 @@
-//! Alt-versus-Ref haplotype read-margin scorer for local SV contigs (`PR 2a`).
+//! Alt-versus-Ref haplotype read-margin scorer for local SV contigs.
 //!
 //! Scores candidate reads against `Ref` and `Alt` haplotype windows using quality-masked
 //! (`min_base_q = DEFAULT_MIN_BASE_Q = 10`) two-piece convex-affine local Smith-Waterman
@@ -18,38 +18,43 @@
 //!    substitution delta `+2 - (-4) = +6`) preserves genuine cis-phased germline/somatic MNVs
 //!    (`92.1%` of `HG002` `Complex`/`MNV` calls decompose into real phased `v4.2.1` truth SNVs).
 
-use crate::sv_align::AlignedSvEvent;
+use crate::sv_align::{
+    acgt_upper_or_zero, AlignedSvEvent, ConvexAffineScoring, DEFAULT_CONVEX_AFFINE_SCORING,
+    MAX_SCORE_PARAM, NEG_INF,
+};
 use crate::sv_kmer::{QualSlice, DEFAULT_MIN_BASE_Q};
 use crate::types::{Pos1, VardictError};
-use crate::util::reverse_complement;
+use crate::util::complement;
 
-/// Default minimum strict `Alt - Ref` score margin (`6` = one full high-Q base substitution
-/// `+2 - (-4)` under `match = 2, mismatch = 4`), preserving cis-phased MNVs (`+12` for 2 SNVs)
-/// and small indels (`+7` for 1 bp, `+9` for 3 bp) while rejecting ties and noise.
+/// Default minimum strict `Alt - Ref` score margin (`6`, one high-Q substitution).
 pub const DEFAULT_MIN_SCORE_MARGIN: i32 = 6;
 
 /// Default minimum `Alt`-supporting primary/tumor read count required by `passes_margin_gate`.
 pub const DEFAULT_MIN_ALT_READS: u32 = 2;
 
-/// Default minimum mean `MAPQ` across primary/tumor `Alt`-supporting reads (`10.0`), rejecting
-/// `MAPQ = 0` multi-mapping subtelomeric/segdup artifacts (`Issue #234`).
+/// Default minimum mean `MAPQ` (`10.0`) across primary/tumor `Alt`-supporting reads.
 pub const DEFAULT_MIN_MEAN_MAPQ: f64 = 10.0;
 
-/// Default flanking reference context (`300 bp` on each side of the variant) extracted by
-/// [`build_haplotype_pair`].
+/// Default flanking reference context (`300 bp` per side) extracted by [`build_haplotype_pair`].
 pub const DEFAULT_HAPLOTYPE_FLANK_BP: usize = 300;
 
 /// Default hard cap on `ref_hap` or `alt_hap` length (`16,384 bp`).
 pub const DEFAULT_MAX_HAPLOTYPE_LEN: usize = 16_384;
 
+/// Absolute upper ceiling (`32,768 bp`) on `max_haplotype_len` enforced by [`SvScoreConfig::validate`].
+pub const HARD_MAX_HAPLOTYPE_LEN: usize = 32_768;
+
 /// Default hard cap on individual scored read length (`8,192 bp`).
 pub const DEFAULT_MAX_SCORE_READ_LEN: usize = 8_192;
+
+/// Absolute upper ceiling (`65,536 bp`) on `max_read_len` enforced by [`SvScoreConfig::validate`].
+pub const HARD_MAX_SCORE_READ_LEN: usize = 65_536;
 
 /// Default hard cap on per-read Smith-Waterman DP cells (`4,194,304` cells).
 pub const DEFAULT_MAX_SCORE_DP_CELLS: usize = 4_194_304;
 
-const MAX_SCORE_PARAM: i32 = 10_000;
-const NEG_INF: i32 = i32::MIN / 4;
+/// Absolute upper ceiling (`16,777,216` cells) on `max_dp_cells` enforced by [`SvScoreConfig::validate`].
+pub const HARD_MAX_SCORE_DP_CELLS: usize = 16_777_216;
 
 /// Self-contained read view scored against `Ref` and `Alt` haplotype windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +66,75 @@ pub struct ScoreRead<'a> {
     pub qual: QualSlice<'a>,
     /// `true` for primary/tumor sample reads (and single-sample runs); `false` for matched normal.
     pub is_tumor: bool,
-    /// `true` when the read aligned to (or originated from) the reverse strand (`FLAG & 0x10 != 0`).
+    /// `true` when aligned to the reverse strand (`FLAG & 0x10 != 0`).
     pub is_rev: bool,
-    /// Read mapping quality (`0..=255`).
+    /// Read mapping quality (`0..=255`; `0` for unmapped placed OEA reads).
     pub mapq: u8,
+    /// `true` iff this read is an unmapped placed one-end-anchored (`0x4`, mate mapped) read.
+    pub is_placed_oea: bool,
+    /// Optional anchor mate mapping quality (`MQ` tag) for placed OEA reads.
+    pub mate_mapq: Option<u8>,
+    /// Optional 1-based inclusive alignment (or placed-OEA mate anchor) start coordinate.
+    pub pos: Option<Pos1>,
+    /// Optional 1-based inclusive alignment end coordinate.
+    pub end_pos: Option<Pos1>,
+}
+
+impl<'a> ScoreRead<'a> {
+    /// Constructs a mapped [`ScoreRead`] with explicit sample origin, strand, and `MAPQ`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        seq: &'a [u8],
+        qual: QualSlice<'a>,
+        is_tumor: bool,
+        is_rev: bool,
+        mapq: u8,
+    ) -> Self {
+        Self {
+            seq,
+            qual,
+            is_tumor,
+            is_rev,
+            mapq,
+            is_placed_oea: false,
+            mate_mapq: None,
+            pos: None,
+            end_pos: None,
+        }
+    }
+
+    /// Constructs a primary/tumor-sample (`is_tumor = true`) mapped [`ScoreRead`].
+    #[inline]
+    #[must_use]
+    pub const fn tumor(seq: &'a [u8], qual: QualSlice<'a>, is_rev: bool, mapq: u8) -> Self {
+        Self::new(seq, qual, true, is_rev, mapq)
+    }
+
+    /// Constructs a matched-normal (`is_tumor = false`) mapped [`ScoreRead`].
+    #[inline]
+    #[must_use]
+    pub const fn normal(seq: &'a [u8], qual: QualSlice<'a>, is_rev: bool, mapq: u8) -> Self {
+        Self::new(seq, qual, false, is_rev, mapq)
+    }
+
+    /// Marks this read as a placed one-end-anchored (`0x4`) read with optional mate `MAPQ`.
+    #[inline]
+    #[must_use]
+    pub const fn with_placed_oea(mut self, is_placed_oea: bool, mate_mapq: Option<u8>) -> Self {
+        self.is_placed_oea = is_placed_oea;
+        self.mate_mapq = mate_mapq;
+        self
+    }
+
+    /// Attaches 1-based inclusive `[pos, end_pos]` alignment span coordinates to this read.
+    #[inline]
+    #[must_use]
+    pub const fn with_span(mut self, pos: Pos1, end_pos: Pos1) -> Self {
+        self.pos = Some(pos);
+        self.end_pos = Some(end_pos);
+        self
+    }
 }
 
 /// Per-read haplotype assignment produced by [`score_single_read`].
@@ -79,6 +149,7 @@ pub enum ReadSupportClass {
 }
 
 /// Detailed `Ref` vs `Alt` alignment scores for a single [`ScoreRead`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadHaplotypeScore {
     /// Local two-piece convex-affine Smith-Waterman score against `ref_hap`.
@@ -91,7 +162,8 @@ pub struct ReadHaplotypeScore {
     pub class: ReadSupportClass,
 }
 
-/// Aggregated tumor/normal read-margin support summary across a candidate `Ref` vs `Alt` haplotype pair.
+/// Aggregated tumor/normal read-margin support summary across a candidate haplotype pair.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HaplotypeSupport {
     /// Tumor/primary reads assigned to [`ReadSupportClass::Alt`].
@@ -120,36 +192,24 @@ pub struct HaplotypeSupport {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SvScoreConfig {
     /// Minimum raw Phred base quality (`M0` default: `DEFAULT_MIN_BASE_Q = 10`).
-    /// Bases with `Q < min_base_q` receive neutral `0` substitution score on both haplotypes.
     pub min_base_q: u8,
-    /// Minimum strict score delta (`>= 1`, default: `6`) required to assign `Alt` or `Ref`.
+    /// Minimum strict score delta (`1..=MAX_SCORE_PARAM`, default: `6`) required for `Alt` or `Ref`.
     pub min_score_margin: i32,
     /// Minimum tumor/primary `alt_vd` required for `passes_margin_gate` (`default: 2`).
     pub min_alt_reads: u32,
     /// Minimum `mean_mapq` across tumor/primary `Alt` reads for `passes_margin_gate` (`default: 10.0`).
     pub min_mean_mapq: f64,
-    /// Nucleotide match reward (`default: 2`).
-    pub match_score: i32,
-    /// Nucleotide mismatch penalty (`default: 4`).
-    pub mismatch_penalty: i32,
-    /// Piece-1 short-indel gap-open penalty `o1` (`default: 6`).
-    pub gap_open1: i32,
-    /// Piece-1 short-indel gap-extension penalty `e1` (`default: 1`).
-    pub gap_extend1: i32,
-    /// Piece-2 long-SV convex gap-open penalty `o2` (`default: 24`).
-    pub gap_open2: i32,
-    /// Piece-2 long-SV convex gap-extension penalty `e2` (`default: 0`).
-    pub gap_extend2: i32,
-    /// Flanking reference window size on each side of an event for [`score_event_reads`] (`default: 300`).
+    /// Shared two-piece convex-affine match, mismatch, and gap penalties.
+    pub scoring: ConvexAffineScoring,
+    /// Minimum flanking reference window size per side for [`score_event_reads`] (`default: 300`).
     pub flank_bp: usize,
-    /// Hard cap on haplotype window length (`default: 16_384`).
+    /// Hard cap on haplotype window length (`1..=HARD_MAX_HAPLOTYPE_LEN`, `default: 16_384`).
     pub max_haplotype_len: usize,
-    /// Hard cap on scored read length (`default: 8_192`).
+    /// Hard cap on scored read length (`1..=HARD_MAX_SCORE_READ_LEN`, `default: 8_192`).
     pub max_read_len: usize,
-    /// Hard cap on `(hap_len + 1) * (read_len + 1)` DP cells (`default: 4_194_304`).
+    /// Hard cap on `(hap_len + 1) * (read_len + 1)` DP cells (`1..=HARD_MAX_SCORE_DP_CELLS`, `default: 4_194_304`).
     pub max_dp_cells: usize,
-    /// Rescue unmapped reverse-complemented OEA reads when forward alignment fails to match
-    /// `< 50%` of active read bases on both `Ref` and `Alt` (`default: true`).
+    /// Rescue unmapped reverse-complemented placed-OEA reads when forward alignment matches `< 50%`.
     pub rescue_reverse_complement_oea: bool,
 }
 
@@ -159,12 +219,7 @@ pub const DEFAULT_SV_SCORE_CONFIG: SvScoreConfig = SvScoreConfig {
     min_score_margin: DEFAULT_MIN_SCORE_MARGIN,
     min_alt_reads: DEFAULT_MIN_ALT_READS,
     min_mean_mapq: DEFAULT_MIN_MEAN_MAPQ,
-    match_score: 2,
-    mismatch_penalty: 4,
-    gap_open1: 6,
-    gap_extend1: 1,
-    gap_open2: 24,
-    gap_extend2: 0,
+    scoring: DEFAULT_CONVEX_AFFINE_SCORING,
     flank_bp: DEFAULT_HAPLOTYPE_FLANK_BP,
     max_haplotype_len: DEFAULT_MAX_HAPLOTYPE_LEN,
     max_read_len: DEFAULT_MAX_SCORE_READ_LEN,
@@ -180,7 +235,7 @@ impl Default for SvScoreConfig {
 }
 
 impl SvScoreConfig {
-    /// Validates scoring parameters, margin thresholds, and memory caps.
+    /// Validates scoring parameters, margin thresholds, and hard memory caps.
     ///
     /// # Errors
     /// Returns [`VardictError::Parse`] if any parameter is invalid.
@@ -191,46 +246,32 @@ impl SvScoreConfig {
                 self.min_score_margin
             )));
         }
-        if self.match_score <= 0 || self.match_score > MAX_SCORE_PARAM {
-            return Err(VardictError::Parse(format!(
-                "SvScoreConfig::match_score must be in 1..={MAX_SCORE_PARAM} (got {})",
-                self.match_score
-            )));
-        }
-        for (name, val) in [
-            ("mismatch_penalty", self.mismatch_penalty),
-            ("gap_open1", self.gap_open1),
-            ("gap_extend1", self.gap_extend1),
-            ("gap_open2", self.gap_open2),
-            ("gap_extend2", self.gap_extend2),
-        ] {
-            if !(0..=MAX_SCORE_PARAM).contains(&val) {
-                return Err(VardictError::Parse(format!(
-                    "SvScoreConfig::{name} must be in 0..={MAX_SCORE_PARAM} (got {val})"
-                )));
-            }
-        }
+        self.scoring.validate()?;
         if !self.min_mean_mapq.is_finite() || !(0.0..=255.0).contains(&self.min_mean_mapq) {
             return Err(VardictError::Parse(format!(
                 "SvScoreConfig::min_mean_mapq must be finite in 0.0..=255.0 (got {})",
                 self.min_mean_mapq
             )));
         }
-        if self.max_haplotype_len == 0 || self.max_read_len == 0 || self.max_dp_cells == 0 {
-            return Err(VardictError::Parse(
-                "SvScoreConfig length and DP cell caps must be >= 1".to_string(),
-            ));
+        if self.max_haplotype_len == 0 || self.max_haplotype_len > HARD_MAX_HAPLOTYPE_LEN {
+            return Err(VardictError::Parse(format!(
+                "SvScoreConfig::max_haplotype_len must be in 1..={HARD_MAX_HAPLOTYPE_LEN} (got {})",
+                self.max_haplotype_len
+            )));
+        }
+        if self.max_read_len == 0 || self.max_read_len > HARD_MAX_SCORE_READ_LEN {
+            return Err(VardictError::Parse(format!(
+                "SvScoreConfig::max_read_len must be in 1..={HARD_MAX_SCORE_READ_LEN} (got {})",
+                self.max_read_len
+            )));
+        }
+        if self.max_dp_cells == 0 || self.max_dp_cells > HARD_MAX_SCORE_DP_CELLS {
+            return Err(VardictError::Parse(format!(
+                "SvScoreConfig::max_dp_cells must be in 1..={HARD_MAX_SCORE_DP_CELLS} (got {})",
+                self.max_dp_cells
+            )));
         }
         Ok(())
-    }
-}
-
-#[inline]
-fn normalize_acgt(b: u8) -> u8 {
-    let up = b.to_ascii_uppercase();
-    match up {
-        b'A' | b'C' | b'G' | b'T' => up,
-        _ => 0,
     }
 }
 
@@ -238,7 +279,6 @@ fn normalize_acgt(b: u8) -> u8 {
 struct SwScratch {
     /// Active uppercase ACGT byte per read position (`0` when `Q < min_base_q` or non-ACGT).
     active_read: Vec<u8>,
-    rc_seq: Vec<u8>,
     rc_active: Vec<u8>,
     prev_h: Vec<i32>,
     prev_d1: Vec<i32>,
@@ -253,7 +293,6 @@ impl SwScratch {
         let cols = max_read_len.saturating_add(1);
         Self {
             active_read: Vec::with_capacity(max_read_len),
-            rc_seq: Vec::with_capacity(max_read_len),
             rc_active: Vec::with_capacity(max_read_len),
             prev_h: vec![0; cols],
             prev_d1: vec![NEG_INF; cols],
@@ -273,7 +312,7 @@ impl SwScratch {
         let unmasked = qual.is_empty();
         let mut active_count = 0usize;
         for (idx, &b) in seq.iter().enumerate() {
-            let acgt = normalize_acgt(b);
+            let acgt = acgt_upper_or_zero(b);
             let q_ok = if unmasked {
                 true
             } else {
@@ -289,18 +328,13 @@ impl SwScratch {
         active_count
     }
 
-    fn prepare_reverse_complement(&mut self, seq: &[u8]) -> usize {
-        self.rc_seq.clear();
-        self.rc_seq.extend_from_slice(seq);
-        reverse_complement(&mut self.rc_seq);
-
+    fn prepare_reverse_complement(&mut self) -> usize {
         self.rc_active.clear();
         self.rc_active.reserve(self.active_read.len());
         let mut active_count = 0usize;
-        for (&orig_active, &rc_b) in self.active_read.iter().rev().zip(self.rc_seq.iter()) {
-            let rc_acgt = normalize_acgt(rc_b);
-            if orig_active != 0 && rc_acgt != 0 {
-                self.rc_active.push(rc_acgt);
+        for &orig_active in self.active_read.iter().rev() {
+            if orig_active != 0 {
+                self.rc_active.push(complement(orig_active));
                 active_count = active_count.saturating_add(1);
             } else {
                 self.rc_active.push(0);
@@ -310,9 +344,10 @@ impl SwScratch {
     }
 }
 
-/// `O(N)` exact upper-bound check: if `active_read` aligns gaplessly inside `hap_upper` such
-/// that every active (`!= 0`) read base matches an ACGT haplotype base, the score equals the
-/// global mathematical upper bound `active_count * match_score`.
+/// `O(N * M)` worst-case (`O(N)` anchor-filtered) exact gapless upper-bound check.
+///
+/// If `active_read` aligns gaplessly inside `hap_upper` such that every active (`!= 0`) read
+/// base matches an ACGT haplotype base, the score equals `active_count * match_score`.
 #[inline]
 fn exact_gapless_upper_bound_hit(
     hap_upper: &[u8],
@@ -371,71 +406,89 @@ fn sw_local_2piece_dp(
         return Some(0);
     }
     let cols = m.checked_add(1)?;
-    if prev_h.len() < cols {
-        prev_h.resize(cols, 0);
-        prev_d1.resize(cols, NEG_INF);
-        prev_d2.resize(cols, NEG_INF);
-        curr_h.resize(cols, 0);
-        curr_d1.resize(cols, NEG_INF);
-        curr_d2.resize(cols, NEG_INF);
-    }
+    prev_h.resize(cols.max(prev_h.len()), 0);
+    prev_d1.resize(cols.max(prev_d1.len()), NEG_INF);
+    prev_d2.resize(cols.max(prev_d2.len()), NEG_INF);
+    curr_h.resize(cols.max(curr_h.len()), 0);
+    curr_d1.resize(cols.max(curr_d1.len()), NEG_INF);
+    curr_d2.resize(cols.max(curr_d2.len()), NEG_INF);
 
-    prev_h.get_mut(..cols)?.fill(0);
-    prev_d1.get_mut(..cols)?.fill(NEG_INF);
-    prev_d2.get_mut(..cols)?.fill(NEG_INF);
+    let mut ph_row = prev_h.get_mut(..cols)?;
+    let mut pd1_row = prev_d1.get_mut(..cols)?;
+    let mut pd2_row = prev_d2.get_mut(..cols)?;
+    let mut ch_row = curr_h.get_mut(..cols)?;
+    let mut cd1_row = curr_d1.get_mut(..cols)?;
+    let mut cd2_row = curr_d2.get_mut(..cols)?;
+
+    ph_row.fill(0);
+    pd1_row.fill(NEG_INF);
+    pd2_row.fill(NEG_INF);
+
+    let match_score = config.scoring.match_score;
+    let neg_mismatch = config.scoring.mismatch_penalty.checked_neg()?;
+    let o1 = config.scoring.gap_open1;
+    let e1 = config.scoring.gap_extend1;
+    let o2 = config.scoring.gap_open2;
+    let e2 = config.scoring.gap_extend2;
 
     let mut best = 0i32;
     for &hb in hap_upper {
-        *curr_h.get_mut(0)? = 0;
-        *curr_d1.get_mut(0)? = NEG_INF;
-        *curr_d2.get_mut(0)? = NEG_INF;
+        let (&ph0, ph_tail) = ph_row.split_first()?;
+        let (_, pd1_tail) = pd1_row.split_first()?;
+        let (_, pd2_tail) = pd2_row.split_first()?;
+        let (ch0, ch_tail) = ch_row.split_first_mut()?;
+        let (cd1_0, cd1_tail) = cd1_row.split_first_mut()?;
+        let (cd2_0, cd2_tail) = cd2_row.split_first_mut()?;
+
+        *ch0 = 0;
+        *cd1_0 = NEG_INF;
+        *cd2_0 = NEG_INF;
+
+        let mut diag_prev = ph0;
         let mut run_i1 = NEG_INF;
         let mut run_i2 = NEG_INF;
         let mut left_h = 0i32;
 
-        for j in 1..=m {
-            let rb = *active_read.get(j.saturating_sub(1))?;
+        for ((((((&rb, &up_h), &up_d1), &up_d2), out_h), out_d1), out_d2) in active_read
+            .iter()
+            .zip(ph_tail.iter())
+            .zip(pd1_tail.iter())
+            .zip(pd2_tail.iter())
+            .zip(ch_tail.iter_mut())
+            .zip(cd1_tail.iter_mut())
+            .zip(cd2_tail.iter_mut())
+        {
             let sub = if rb != 0 && hb != 0 {
                 if rb == hb {
-                    config.match_score
+                    match_score
                 } else {
-                    -config.mismatch_penalty
+                    neg_mismatch
                 }
             } else {
                 0
             };
-            let diag = prev_h.get(j.saturating_sub(1))?.saturating_add(sub);
+            let diag = diag_prev.saturating_add(sub);
+            diag_prev = up_h;
 
-            let up_h = *prev_h.get(j)?;
-            let d1 = prev_d1
-                .get(j)?
-                .max(&up_h.saturating_sub(config.gap_open1))
-                .saturating_sub(config.gap_extend1);
-            let d2 = prev_d2
-                .get(j)?
-                .max(&up_h.saturating_sub(config.gap_open2))
-                .saturating_sub(config.gap_extend2);
+            let d1 = up_d1.max(up_h.saturating_sub(o1)).saturating_sub(e1);
+            let d2 = up_d2.max(up_h.saturating_sub(o2)).saturating_sub(e2);
 
-            run_i1 = run_i1
-                .max(left_h.saturating_sub(config.gap_open1))
-                .saturating_sub(config.gap_extend1);
-            run_i2 = run_i2
-                .max(left_h.saturating_sub(config.gap_open2))
-                .saturating_sub(config.gap_extend2);
+            run_i1 = run_i1.max(left_h.saturating_sub(o1)).saturating_sub(e1);
+            run_i2 = run_i2.max(left_h.saturating_sub(o2)).saturating_sub(e2);
 
             let h = 0.max(diag).max(d1).max(d2).max(run_i1).max(run_i2);
-            *curr_h.get_mut(j)? = h;
-            *curr_d1.get_mut(j)? = d1;
-            *curr_d2.get_mut(j)? = d2;
+            *out_h = h;
+            *out_d1 = d1;
+            *out_d2 = d2;
             left_h = h;
             if h > best {
                 best = h;
             }
         }
 
-        std::mem::swap(prev_h, curr_h);
-        std::mem::swap(prev_d1, curr_d1);
-        std::mem::swap(prev_d2, curr_d2);
+        std::mem::swap(&mut ph_row, &mut ch_row);
+        std::mem::swap(&mut pd1_row, &mut cd1_row);
+        std::mem::swap(&mut pd2_row, &mut cd2_row);
     }
 
     Some(best)
@@ -459,9 +512,12 @@ fn score_active_read_against_hap(
         return Some(0);
     }
     if use_fast_path {
-        if let Some(exact) =
-            exact_gapless_upper_bound_hit(hap_upper, active_read, active_count, config.match_score)
-        {
+        if let Some(exact) = exact_gapless_upper_bound_hit(
+            hap_upper,
+            active_read,
+            active_count,
+            config.scoring.match_score,
+        ) {
             return Some(exact);
         }
     }
@@ -478,21 +534,41 @@ fn score_active_read_against_hap(
     )
 }
 
+#[inline]
+fn read_fits_score_caps(read_len: usize, max_hap_len: usize, config: &SvScoreConfig) -> bool {
+    if read_len == 0 || read_len > config.max_read_len {
+        return false;
+    }
+    max_hap_len
+        .checked_add(1)
+        .and_then(|h| read_len.checked_add(1)?.checked_mul(h))
+        .is_some_and(|cells| cells <= config.max_dp_cells)
+}
+
+#[inline]
+fn mapped_read_overlaps_window(read: &ScoreRead<'_>, hap_window: Option<(Pos1, Pos1)>) -> bool {
+    if read.is_placed_oea {
+        return true;
+    }
+    if let (Some((win_start, win_end)), Some(r_start), Some(r_end)) =
+        (hap_window, read.pos, read.end_pos)
+    {
+        if r_start.0 == 0 || r_end.0 < r_start.0 || r_start.0 > win_end.0 || r_end.0 < win_start.0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn score_one_with_scratch(
     ref_upper: &[u8],
     alt_upper: &[u8],
     read: &ScoreRead<'_>,
     config: &SvScoreConfig,
     scratch: &mut SwScratch,
-) -> Option<ReadHaplotypeScore> {
-    if read.seq.is_empty() || read.seq.len() > config.max_read_len {
-        return None;
-    }
+) -> Option<(ReadHaplotypeScore, bool)> {
     let max_hap = ref_upper.len().max(alt_upper.len());
-    let cells = max_hap
-        .checked_add(1)?
-        .checked_mul(read.seq.len().checked_add(1)?)?;
-    if cells > config.max_dp_cells {
+    if !read_fits_score_caps(read.seq.len(), max_hap, config) {
         return None;
     }
 
@@ -524,15 +600,17 @@ fn score_one_with_scratch(
         true,
     )?;
 
-    // Reverse-complement rescue ONLY when NEITHER haplotype aligned on `+` strand
-    // (`max(ref_score, alt_score) < 50%` of active read bases * match_score), rescuing
-    // unmapped `-`-strand placed OEA reads without flipping already-oriented reads across inversions.
-    if config.rescue_reverse_complement_oea && active_count > 0 {
-        let max_possible = i32::try_from(active_count)
+    // Reverse-complement rescue ONLY for placed-OEA (`read.is_placed_oea`) reads when NEITHER
+    // haplotype aligned on `+` strand (`max(ref_score, alt_score) < 50%` of active read bases
+    // * match_score), preventing mapped edge-overlapping reads from ever flipping on repeats.
+    let mut used_rc = false;
+    if config.rescue_reverse_complement_oea && read.is_placed_oea && active_count > 0 {
+        let max_possible = i64::try_from(active_count)
             .ok()?
-            .saturating_mul(config.match_score);
-        if ref_score.max(alt_score).saturating_mul(2) < max_possible {
-            let rc_count = scratch.prepare_reverse_complement(read.seq);
+            .checked_mul(i64::from(config.scoring.match_score))?;
+        let best_fwd_2x = i64::from(ref_score.max(alt_score)).checked_mul(2)?;
+        if best_fwd_2x < max_possible {
+            let rc_count = scratch.prepare_reverse_complement();
             let rc_ref = score_active_read_against_hap(
                 ref_upper,
                 &scratch.rc_active,
@@ -562,6 +640,7 @@ fn score_one_with_scratch(
             if rc_ref.max(rc_alt) > ref_score.max(alt_score) {
                 ref_score = rc_ref;
                 alt_score = rc_alt;
+                used_rc = true;
             }
         }
     }
@@ -575,29 +654,26 @@ fn score_one_with_scratch(
         ReadSupportClass::Ambiguous
     };
 
-    Some(ReadHaplotypeScore {
-        ref_score,
-        alt_score,
-        alt_margin,
-        class,
-    })
+    Some((
+        ReadHaplotypeScore {
+            ref_score,
+            alt_score,
+            alt_margin,
+            class,
+        },
+        used_rc,
+    ))
 }
 
-/// Constructs bounded `(ref_hap, alt_hap)` windows around `(event_pos, ref_allele, alt_allele)`
-/// within `(ref_seq, ref_start)` using up to `max_flank_bp` of flanking reference sequence on
-/// each side.
-///
-/// Returns `None` if `event_pos` or `ref_allele` falls outside `ref_seq`, if `ref_seq` at
-/// `event_pos` does not match `ref_allele` (case-insensitive), or if `ref_allele == alt_allele`.
-#[must_use]
-pub fn build_haplotype_pair(
+fn build_haplotype_pair_with_cap(
     ref_seq: &[u8],
     ref_start: Pos1,
     event_pos: Pos1,
     ref_allele: &[u8],
     alt_allele: &[u8],
-    max_flank_bp: usize,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+    flank_bp: usize,
+    max_haplotype_len: usize,
+) -> Option<(Vec<u8>, Vec<u8>, Pos1, Pos1)> {
     if ref_start.0 == 0
         || event_pos.0 < ref_start.0
         || ref_seq.is_empty()
@@ -616,6 +692,11 @@ pub fn build_haplotype_pair(
         return None;
     }
 
+    let max_allele_len = alt_allele.len().max(ref_allele.len());
+    if max_allele_len > max_haplotype_len {
+        return None;
+    }
+
     let off = usize::try_from(event_pos.0.checked_sub(ref_start.0)?).ok()?;
     let end = off.checked_add(ref_allele.len())?;
     let observed_ref = ref_seq.get(off..end)?;
@@ -627,21 +708,72 @@ pub fn build_haplotype_pair(
         return None;
     }
 
-    let left_start = off.saturating_sub(max_flank_bp);
-    let right_end = end.saturating_add(max_flank_bp).min(ref_seq.len());
+    // Expand effective flank to at least `max(alt_allele.len(), ref_allele.len())` (clamped to
+    // `max_haplotype_len`) so duplicated template spans inside large tandem duplications are
+    // never truncated out of `ref_hap`.
+    let max_side_flank = max_haplotype_len.saturating_sub(max_allele_len) / 2;
+    let effective_flank = flank_bp.max(max_allele_len).min(max_side_flank);
+
+    let left_start = off.saturating_sub(effective_flank);
+    let right_end = end.saturating_add(effective_flank).min(ref_seq.len());
     let left_flank = ref_seq.get(left_start..off)?;
     let right_flank = ref_seq.get(end..right_end)?;
 
-    let mut ref_hap = Vec::with_capacity(left_flank.len() + ref_allele.len() + right_flank.len());
+    let win_start = Pos1(ref_start.0.checked_add(u32::try_from(left_start).ok()?)?);
+    let win_end = Pos1(
+        ref_start
+            .0
+            .checked_add(u32::try_from(right_end.checked_sub(1)?).ok()?)?,
+    );
+
+    let ref_cap = left_flank
+        .len()
+        .checked_add(ref_allele.len())?
+        .checked_add(right_flank.len())?;
+    let mut ref_hap = Vec::with_capacity(ref_cap);
     ref_hap.extend(left_flank.iter().map(|b| b.to_ascii_uppercase()));
     ref_hap.extend(ref_allele.iter().map(|b| b.to_ascii_uppercase()));
     ref_hap.extend(right_flank.iter().map(|b| b.to_ascii_uppercase()));
 
-    let mut alt_hap = Vec::with_capacity(left_flank.len() + alt_allele.len() + right_flank.len());
+    let alt_cap = left_flank
+        .len()
+        .checked_add(alt_allele.len())?
+        .checked_add(right_flank.len())?;
+    let mut alt_hap = Vec::with_capacity(alt_cap);
     alt_hap.extend(left_flank.iter().map(|b| b.to_ascii_uppercase()));
     alt_hap.extend(alt_allele.iter().map(|b| b.to_ascii_uppercase()));
     alt_hap.extend(right_flank.iter().map(|b| b.to_ascii_uppercase()));
 
+    Some((ref_hap, alt_hap, win_start, win_end))
+}
+
+/// Builds bounded `(ref_hap, alt_hap)` windows around `(event_pos, ref_allele, alt_allele)`.
+///
+/// Expands the flanking window per side to `max_flank_bp.max(alt_allele.len()).max(ref_allele.len())`
+/// (clamped to [`HARD_MAX_HAPLOTYPE_LEN`]) so duplicated template bases are always represented in
+/// `ref_hap`. Returns `None` on out-of-bounds coordinates, `REF` mismatch, or identical alleles.
+#[must_use]
+pub fn build_haplotype_pair(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    event_pos: Pos1,
+    ref_allele: &[u8],
+    alt_allele: &[u8],
+    max_flank_bp: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let max_allele_len = alt_allele.len().max(ref_allele.len());
+    let cap = DEFAULT_MAX_HAPLOTYPE_LEN
+        .max(max_allele_len)
+        .min(HARD_MAX_HAPLOTYPE_LEN);
+    let (ref_hap, alt_hap, _, _) = build_haplotype_pair_with_cap(
+        ref_seq,
+        ref_start,
+        event_pos,
+        ref_allele,
+        alt_allele,
+        max_flank_bp,
+        cap,
+    )?;
     Some((ref_hap, alt_hap))
 }
 
@@ -665,24 +797,23 @@ pub fn score_single_read(
     {
         return None;
     }
-    let ref_upper: Vec<u8> = ref_hap.iter().copied().map(normalize_acgt).collect();
-    let alt_upper: Vec<u8> = alt_hap.iter().copied().map(normalize_acgt).collect();
-    let mut scratch = SwScratch::with_capacity(read.seq.len().min(config.max_read_len));
+    let max_hap = ref_hap.len().max(alt_hap.len());
+    if !read_fits_score_caps(read.seq.len(), max_hap, config) {
+        return None;
+    }
+    let ref_upper: Vec<u8> = ref_hap.iter().copied().map(acgt_upper_or_zero).collect();
+    let alt_upper: Vec<u8> = alt_hap.iter().copied().map(acgt_upper_or_zero).collect();
+    let mut scratch = SwScratch::with_capacity(read.seq.len());
     score_one_with_scratch(&ref_upper, &alt_upper, read, config, &mut scratch)
+        .map(|(scored, _)| scored)
 }
 
-/// Scores `reads` against `ref_hap` and `alt_hap` with zero per-read heap allocations,
-/// returning aggregated tumor/normal [`HaplotypeSupport`].
-///
-/// Returns `None` if `config` fails validation or if `ref_hap` / `alt_hap` is empty or exceeds
-/// `config.max_haplotype_len`. Individual empty or oversized reads exceeding `max_read_len` /
-/// `max_dp_cells` are safely skipped as [`ReadSupportClass::Ambiguous`].
-#[must_use]
-pub fn score_reads_against_haplotypes(
+fn score_reads_with_optional_window(
     ref_hap: &[u8],
     alt_hap: &[u8],
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
+    hap_window: Option<(Pos1, Pos1)>,
 ) -> Option<HaplotypeSupport> {
     if config.validate().is_err()
         || ref_hap.is_empty()
@@ -696,13 +827,17 @@ pub fn score_reads_against_haplotypes(
         return Some(HaplotypeSupport::default());
     }
 
-    let ref_upper: Vec<u8> = ref_hap.iter().copied().map(normalize_acgt).collect();
-    let alt_upper: Vec<u8> = alt_hap.iter().copied().map(normalize_acgt).collect();
+    let ref_upper: Vec<u8> = ref_hap.iter().copied().map(acgt_upper_or_zero).collect();
+    let alt_upper: Vec<u8> = alt_hap.iter().copied().map(acgt_upper_or_zero).collect();
+    let max_hap = ref_upper.len().max(alt_upper.len());
 
     let max_seen_read_len = reads
         .iter()
+        .filter(|r| {
+            mapped_read_overlaps_window(r, hap_window)
+                && read_fits_score_caps(r.seq.len(), max_hap, config)
+        })
         .map(|r| r.seq.len())
-        .filter(|&len| len <= config.max_read_len)
         .max()
         .unwrap_or(0);
     let mut scratch = SwScratch::with_capacity(max_seen_read_len);
@@ -714,10 +849,14 @@ pub fn score_reads_against_haplotypes(
     let mut normal_alt_vd = 0u32;
     let mut normal_ref_rd = 0u32;
     let mut tumor_alt_mapq_sum = 0u64;
+    let mut tumor_alt_mapq_count = 0u32;
     let mut tumor_alt_margins: Vec<i32> = Vec::new();
 
     for read in reads {
-        let Some(scored) =
+        if !mapped_read_overlaps_window(read, hap_window) {
+            continue;
+        }
+        let Some((scored, used_rc)) =
             score_one_with_scratch(&ref_upper, &alt_upper, read, config, &mut scratch)
         else {
             continue;
@@ -725,12 +864,20 @@ pub fn score_reads_against_haplotypes(
         match (read.is_tumor, scored.class) {
             (true, ReadSupportClass::Alt) => {
                 alt_vd = alt_vd.saturating_add(1);
-                if read.is_rev {
+                if read.is_rev ^ used_rc {
                     alt_rev = alt_rev.saturating_add(1);
                 } else {
                     alt_fwd = alt_fwd.saturating_add(1);
                 }
-                tumor_alt_mapq_sum = tumor_alt_mapq_sum.saturating_add(u64::from(read.mapq));
+                let effective_mq = if read.is_placed_oea {
+                    read.mate_mapq
+                } else {
+                    Some(read.mapq)
+                };
+                if let Some(mq) = effective_mq {
+                    tumor_alt_mapq_sum = tumor_alt_mapq_sum.saturating_add(u64::from(mq));
+                    tumor_alt_mapq_count = tumor_alt_mapq_count.saturating_add(1);
+                }
                 tumor_alt_margins.push(scored.alt_margin);
             }
             (true, ReadSupportClass::Ref) => {
@@ -746,8 +893,8 @@ pub fn score_reads_against_haplotypes(
         }
     }
 
-    let mean_mapq = if alt_vd > 0 {
-        (tumor_alt_mapq_sum as f64) / f64::from(alt_vd)
+    let mean_mapq = if tumor_alt_mapq_count > 0 {
+        (tumor_alt_mapq_sum as f64) / f64::from(tumor_alt_mapq_count)
     } else {
         0.0
     };
@@ -787,8 +934,26 @@ pub fn score_reads_against_haplotypes(
     })
 }
 
-/// Convenience entry point building bounded `(ref_hap, alt_hap)` windows for an
-/// [`AlignedSvEvent`] (using `config.flank_bp`) and scoring `reads`.
+/// Scores `reads` against `ref_hap` and `alt_hap` with zero per-read heap allocations.
+///
+/// Returns aggregated tumor/normal [`HaplotypeSupport`], or `None` if `config` fails validation
+/// or `ref_hap`/`alt_hap` is empty or exceeds `config.max_haplotype_len`. Empty or oversized
+/// reads exceeding `max_read_len`/`max_dp_cells` are safely skipped.
+#[must_use]
+pub fn score_reads_against_haplotypes(
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    reads: &[ScoreRead<'_>],
+    config: &SvScoreConfig,
+) -> Option<HaplotypeSupport> {
+    score_reads_with_optional_window(ref_hap, alt_hap, reads, config, None)
+}
+
+/// Builds bounded `(ref_hap, alt_hap)` windows for `event` and scores overlapping `reads`.
+///
+/// Expands the flank window to `config.flank_bp.max(alt_len).max(ref_len)` (clamped to
+/// `config.max_haplotype_len`) and skips mapped reads whose `[pos, end_pos]` span does not
+/// intersect the haplotype window.
 #[must_use]
 pub fn score_event_reads(
     ref_seq: &[u8],
@@ -800,21 +965,29 @@ pub fn score_event_reads(
     if config.validate().is_err() {
         return None;
     }
-    let (ref_hap, alt_hap) = build_haplotype_pair(
+    let (ref_hap, alt_hap, win_start, win_end) = build_haplotype_pair_with_cap(
         ref_seq,
         ref_start,
         event.pos,
         &event.ref_allele,
         &event.alt_allele,
         config.flank_bp,
+        config.max_haplotype_len,
     )?;
-    score_reads_against_haplotypes(&ref_hap, &alt_hap, reads, config)
+    score_reads_with_optional_window(
+        &ref_hap,
+        &alt_hap,
+        reads,
+        config,
+        Some((win_start, win_end)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sv_align::{align_contig_to_ref, DEFAULT_SV_ALIGN_CONFIG};
+    use crate::util::reverse_complement;
 
     /// Verbatim `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`468 bp`, *FLT3* exons 14-15)
     /// reference slice from `m0_itd_calr.json`.
@@ -837,12 +1010,14 @@ mod tests {
     fn to_score_reads(tuples: &[RawTuple], is_tumor: bool) -> Vec<ScoreRead<'static>> {
         tuples
             .iter()
-            .map(|t| ScoreRead {
-                seq: t.seq,
-                qual: QualSlice::Phred33(t.qual),
-                is_tumor,
-                is_rev: (t.flag & 0x10) != 0,
-                mapq: t.mapq,
+            .map(|t| {
+                ScoreRead::new(
+                    t.seq,
+                    QualSlice::Phred33(t.qual),
+                    is_tumor,
+                    (t.flag & 0x10) != 0,
+                    t.mapq,
+                )
             })
             .collect()
     }
@@ -1201,7 +1376,8 @@ mod tests {
         assert_eq!(sr1_sup.mean_mapq, 0.0);
         assert_eq!(sr1_sup.median_alt_margin, 0.0);
 
-        // 2. `hg002_dup_fp_sr0`: `chr21:13034958-13037989` (`SPLITREAD=0, SPANPAIR=22` FP)
+        // 2. `hg002_dup_fp_sr0`: `chr21:13034958-13037989` (`SPLITREAD=0, SPANPAIR=22` FP;
+        //    `DUP_SR0_BP2_LEFT` is verbatim `GRCh38` `chr21:13037790-13037989`, `200 bp`).
         const DUP_SR0_REF_BP1: &[u8] = b"TTTTTTTTTGAGATGGAGTCTGCTCTGTCGGCCAGGCTGGAGTGCAGTGGCACGATCTCGGCTCACTGCAAGCTCTGCAACCCGGATTCACGACATTCTCACGCCTCAGCCTCCCGAGTAGCTGGGACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATATGCAAATTTTAAAACAACAACAACAACAAAGTAGGTGTTCTGGGGATCCTGGGAT";
         const DUP_SR0_BP2_LEFT: &[u8] = b"GGGGCCAGGAGCGGCTCTGTCAAGCAGGCCATGTGGCAGGGAGCCCCCCACGTTCCGCTGTAAGGAGCCCTGCCAGCCCGATAGCGCCTCAGTAGCAGGTGCCACCTGCACGCCGTGCTGGGCGAAGCGCAGCCAGGGCGGTTTCCTGCCTCGCGTGCCTCCCAGGTCTGCTGAGTTGCGCATGCGCTGTTGCCTAACGG";
         const DUP_SR0_READS: [RawTuple; 10] = [
@@ -1246,21 +1422,20 @@ mod tests {
         phased_mnv_alt[13_034_983 - 13_034_858] = b'A'; // G -> A
         phased_mnv_alt[13_035_105 - 13_034_858] = b'T'; // C -> T
 
-        // Heterozygous pair from `m0_sink_dup.json`: haplotype-1 (`NM=0` WT) + haplotype-2 (`MD=19G121C99` cis-phased 2-SNV, x2 mates)
-        let wt_read = ScoreRead {
-            seq: b"CAGCCTCCCGAGTAGCTGGGACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATAT",
-            qual: QualSlice::Phred33(b"HGHC>,HHIH@HHEHHHHHGHEIHEIIIGIIIIIHIHHHHCF9EGHHHHHIIHHIHIIIHIIHGIIHIIIIHHHIIIHGIHHIHIIIIIIIIGGGIHIIGIIIIHIIIIIIIIIIIIIGIIIIIIIIIIIIIHIIIIIHEHHIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIHHIIIIIIHIIHIIIIIIIIIHIIIIIIIIIIIIIIDDDDD"),
-            is_tumor: true,
-            is_rev: true,
-            mapq: 70,
-        };
-        let phased_alt_read = ScoreRead {
-            seq: b"CAGCCTCCCGAGTAGCTGGAACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCTTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATAT",
-            qual: QualSlice::Phred33(b"DDDDDIIIIHIGHHIIIIH?GHHIHIIIIIIIIIIIIIIIIIIIHIIIHIIHIHIIIIIIIIIIIIIHIIIIHIIIIIIEHIHIIHHIIIIIIIEHHH<<<<<<FHHIIHIIIHIHIIIIIHIIIIIIIIHGHIIIIIIIIEEHHHIHC0<<<DGED?HCHIHE?HHHGHFHHIFHHIIHIIHHIGIIIIGHD@F.GF@GHHHHIIIHHHHHF.AGHHII?FH?HHH?@G-@F@-@@GHEG"),
-            is_tumor: true,
-            is_rev: false,
-            mapq: 70,
-        };
+        // Verbatim `reads[0]` (`flag=83`, wildtype) and `reads[1]` (`flag=163`, cis-phased 2-SNV,
+        // passed twice to satisfy `DEFAULT_MIN_ALT_READS = 2`) from `D00360:95:H2YWMBCXX:2:2211:17817:6619`.
+        let wt_read = ScoreRead::tumor(
+            b"CAGCCTCCCGAGTAGCTGGGACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATAT",
+            QualSlice::Phred33(b"HGHC>,HHIH@HHEHHHHHGHEIHEIIIGIIIIIHIHHHHCF9EGHHHHHIIHHIHIIIHIIHGIIHIIIIHHHIIIHGIHHIHIIIIIIIIGGGIHIIGIIIIHIIIIIIIIIIIIIGIIIIIIIIIIIIIHIIIIIHEHHIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIHHIIIIIIHIIHIIIIIIIIIHIIIIIIIIIIIIIIDDDDD"),
+            true,
+            70,
+        );
+        let phased_alt_read = ScoreRead::tumor(
+            b"CAGCCTCCCGAGTAGCTGGAACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCTTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATAT",
+            QualSlice::Phred33(b"DDDDDIIIIHIGHHIIIIH?GHHIHIIIIIIIIIIIIIIIIIIIHIIIHIIHIHIIIIIIIIIIIIIHIIIIHIIIIIIEHIHIIHHIIIIIIIEHHH<<<<<<FHHIIHIIIHIHIIIIIHIIIIIIIIHGHIIIIIIIIEEHHHIHC0<<<DGED?HCHIHE?HHHGHFHHIFHHIIHIIHHIGIIIIGHD@F.GF@GHHHHIIIHHHHHF.AGHHII?FH?HHH?@G-@F@-@@GHEG"),
+            false,
+            70,
+        );
         let mnv_sup = score_reads_against_haplotypes(
             CHR21_REF,
             &phased_mnv_alt,
@@ -1307,10 +1482,9 @@ mod tests {
         assert!((comp_sup.median_alt_margin - 16.0).abs() < 1e-9);
     }
 
-    /// Verifies `QUAL = *` (`QualSlice::Raw(&[])` / `QualSlice::Phred33(&[])`), `Q = 14` (`'/'`)
-    /// retention at `DEFAULT_MIN_BASE_Q = 10`, `Q = 2` (`'#'`) masking, truncated non-empty
-    /// `QualSlice`, reverse-complement OEA read rescue, and exact equivalence between the
-    /// gapless upper-bound fast-path and full 2-piece convex-affine Smith-Waterman DP.
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006504.2540460` (`69 bp` *FLT3*-ITD, `40S110M`) read sequence and
+    /// Illumina 6-level binned `Phred+33` quality string from `m0_itd_calr.json`.
     #[test]
     fn qual_star_q14_q2_truncated_qual_oea_revcomp_and_fastpath_equivalence() {
         // Real `SRR15006504.2540460` (`69 bp` ITD, `40S110M`) containing dense Illumina `Q = 14` (`'/'`)
@@ -1333,13 +1507,7 @@ mod tests {
             QualSlice::Raw(&[]),
             QualSlice::Phred33(&[]),
         ] {
-            let rd = ScoreRead {
-                seq: SEQ_69,
-                qual: qs,
-                is_tumor: true,
-                is_rev: true,
-                mapq: 60,
-            };
+            let rd = ScoreRead::tumor(SEQ_69, qs, true, 60);
             let s = score_single_read(FLT3_REF_SEQ, &alt_hap, &rd, &DEFAULT_SV_SCORE_CONFIG)
                 .expect("Q>=10 score");
             assert_eq!(s.class, ReadSupportClass::Alt);
@@ -1355,13 +1523,7 @@ mod tests {
         let s_q15 = score_single_read(
             FLT3_REF_SEQ,
             &alt_hap,
-            &ScoreRead {
-                seq: SEQ_69,
-                qual: QualSlice::Phred33(QUAL_69_P33),
-                is_tumor: true,
-                is_rev: true,
-                mapq: 60,
-            },
+            &ScoreRead::tumor(SEQ_69, QualSlice::Phred33(QUAL_69_P33), true, 60),
             &cfg_q15,
         )
         .expect("Q>=15 score");
@@ -1378,13 +1540,7 @@ mod tests {
         let s_q2 = score_single_read(
             FLT3_REF_SEQ,
             &alt_hap,
-            &ScoreRead {
-                seq: SEQ_69,
-                qual: QualSlice::Phred33(&q2_clip),
-                is_tumor: true,
-                is_rev: true,
-                mapq: 60,
-            },
+            &ScoreRead::tumor(SEQ_69, QualSlice::Phred33(&q2_clip), true, 60),
             &DEFAULT_SV_SCORE_CONFIG,
         )
         .expect("Q=2 clip");
@@ -1397,13 +1553,7 @@ mod tests {
         let s_trunc38 = score_single_read(
             FLT3_REF_SEQ,
             &alt_hap,
-            &ScoreRead {
-                seq: SEQ_69,
-                qual: QualSlice::Phred33(&QUAL_69_P33[..38]),
-                is_tumor: true,
-                is_rev: true,
-                mapq: 60,
-            },
+            &ScoreRead::tumor(SEQ_69, QualSlice::Phred33(&QUAL_69_P33[..38]), true, 60),
             &DEFAULT_SV_SCORE_CONFIG,
         )
         .expect("truncated qual 38");
@@ -1413,20 +1563,14 @@ mod tests {
         let s_trunc40 = score_single_read(
             FLT3_REF_SEQ,
             &alt_hap,
-            &ScoreRead {
-                seq: SEQ_69,
-                qual: QualSlice::Phred33(&QUAL_69_P33[..40]),
-                is_tumor: true,
-                is_rev: true,
-                mapq: 60,
-            },
+            &ScoreRead::tumor(SEQ_69, QualSlice::Phred33(&QUAL_69_P33[..40]), true, 60),
             &DEFAULT_SV_SCORE_CONFIG,
         )
         .expect("truncated qual 40");
         assert_eq!(s_trunc40.alt_margin, 4);
         assert_eq!(s_trunc40.class, ReadSupportClass::Ambiguous);
 
-        // 5. Unmapped reverse-complemented placed OEA read is rescued cleanly via `reverse_complement`.
+        // 5. Unmapped reverse-complemented placed OEA read is rescued cleanly.
         let mut rc_oea_seq = SEQ_69.to_vec();
         reverse_complement(&mut rc_oea_seq);
         let mut rc_oea_qual = QUAL_69_P33.to_vec();
@@ -1434,13 +1578,8 @@ mod tests {
         let s_oea = score_single_read(
             FLT3_REF_SEQ,
             &alt_hap,
-            &ScoreRead {
-                seq: &rc_oea_seq,
-                qual: QualSlice::Phred33(&rc_oea_qual),
-                is_tumor: true,
-                is_rev: false,
-                mapq: 0,
-            },
+            &ScoreRead::tumor(&rc_oea_seq, QualSlice::Phred33(&rc_oea_qual), false, 0)
+                .with_placed_oea(true, Some(60)),
             &DEFAULT_SV_SCORE_CONFIG,
         )
         .expect("revcomp OEA rescue");
@@ -1448,8 +1587,12 @@ mod tests {
         assert_eq!(s_oea.alt_margin, 80);
 
         // 6. Verify `exact_gapless_upper_bound_hit` fast-path equals full `sw_local_2piece_dp`!
-        let ref_upper: Vec<u8> = FLT3_REF_SEQ.iter().copied().map(normalize_acgt).collect();
-        let alt_upper: Vec<u8> = alt_hap.iter().copied().map(normalize_acgt).collect();
+        let ref_upper: Vec<u8> = FLT3_REF_SEQ
+            .iter()
+            .copied()
+            .map(acgt_upper_or_zero)
+            .collect();
+        let alt_upper: Vec<u8> = alt_hap.iter().copied().map(acgt_upper_or_zero).collect();
         let mut scratch = SwScratch::with_capacity(SEQ_69.len());
         let cnt = scratch.prepare_active_read(
             SEQ_69,
@@ -1487,41 +1630,20 @@ mod tests {
         }
     }
 
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD mutant read and `GRCh38.d1.vd1.fa`
+    /// `chr13:28033853-28034320` reference slice from `m0_itd_calr.json`.
     #[test]
     fn validation_empty_caps_odd_median_and_low_mapq_gate_rejection() {
         // Odd count (`3` Alt reads) median + `MAPQ = 0` gate rejection (`Issue #234` defense).
         let alt_hap = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
         let mut_seq = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
         let mq0_reads = [
-            ScoreRead {
-                seq: mut_seq,
-                qual: QualSlice::Raw(&[]),
-                is_tumor: true,
-                is_rev: false,
-                mapq: 0,
-            },
-            ScoreRead {
-                seq: &mut_seq[3..],
-                qual: QualSlice::Raw(&[]),
-                is_tumor: true,
-                is_rev: true,
-                mapq: 0,
-            },
-            ScoreRead {
-                seq: &mut_seq[5..],
-                qual: QualSlice::Raw(&[]),
-                is_tumor: true,
-                is_rev: false,
-                mapq: 0,
-            },
+            ScoreRead::tumor(mut_seq, QualSlice::Raw(&[]), false, 0),
+            ScoreRead::tumor(&mut_seq[3..], QualSlice::Raw(&[]), true, 0),
+            ScoreRead::tumor(&mut_seq[5..], QualSlice::Raw(&[]), false, 0),
             // Empty & oversized reads inside batch are safely skipped as Ambiguous without failing batch.
-            ScoreRead {
-                seq: b"",
-                qual: QualSlice::Raw(&[]),
-                is_tumor: true,
-                is_rev: false,
-                mapq: 60,
-            },
+            ScoreRead::tumor(b"", QualSlice::Raw(&[]), false, 60),
         ];
         let sup_mq0 = score_reads_against_haplotypes(
             FLT3_REF_SEQ,
@@ -1569,11 +1691,24 @@ mod tests {
                 ..DEFAULT_SV_SCORE_CONFIG
             },
             SvScoreConfig {
-                match_score: 0,
+                scoring: ConvexAffineScoring {
+                    match_score: 0,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
                 ..DEFAULT_SV_SCORE_CONFIG
             },
             SvScoreConfig {
-                mismatch_penalty: -1,
+                scoring: ConvexAffineScoring {
+                    mismatch_penalty: -1,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    match_score: MAX_SCORE_PARAM + 1,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
                 ..DEFAULT_SV_SCORE_CONFIG
             },
             SvScoreConfig {
@@ -1584,6 +1719,18 @@ mod tests {
                 max_haplotype_len: 0,
                 ..DEFAULT_SV_SCORE_CONFIG
             },
+            SvScoreConfig {
+                max_haplotype_len: HARD_MAX_HAPLOTYPE_LEN + 1,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            SvScoreConfig {
+                max_read_len: HARD_MAX_SCORE_READ_LEN + 1,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            SvScoreConfig {
+                max_dp_cells: HARD_MAX_SCORE_DP_CELLS + 1,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
         ] {
             assert!(bad_cfg.validate().is_err());
             assert!(
@@ -1591,5 +1738,279 @@ mod tests {
                     .is_none()
             );
         }
+
+        // MAJOR #9: At maximum valid `match_score = MAX_SCORE_PARAM` (`4,000`), fast-path and DP
+        // never overflow `i32`, and oversized reads exceeding `max_dp_cells` inside a batch are
+        // excluded from `max_seen_read_len` and safely skipped.
+        let max_score_cfg = SvScoreConfig {
+            scoring: ConvexAffineScoring {
+                match_score: MAX_SCORE_PARAM,
+                mismatch_penalty: MAX_SCORE_PARAM,
+                gap_open1: MAX_SCORE_PARAM,
+                gap_extend1: MAX_SCORE_PARAM,
+                gap_open2: MAX_SCORE_PARAM,
+                gap_extend2: 0,
+            },
+            min_score_margin: MAX_SCORE_PARAM,
+            max_dp_cells: 70_000, // permits 120 bp read (~63k cells) while skipping 600 bp read (~316k cells)
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        assert!(max_score_cfg.validate().is_ok());
+        let big_read = FLT3_REF_SEQ.repeat(2); // 936 bp -> exceeds 70,000 cells, must be skipped without scratch bloat
+        let mixed_batch = [
+            ScoreRead::tumor(&big_read, QualSlice::Raw(&[]), false, 60),
+            ScoreRead::tumor(mut_seq, QualSlice::Raw(&[]), false, 60),
+            ScoreRead::tumor(mut_seq, QualSlice::Raw(&[]), true, 60),
+        ];
+        let max_sup =
+            score_reads_against_haplotypes(FLT3_REF_SEQ, &alt_hap, &mixed_batch, &max_score_cfg)
+                .expect("max_score_cfg batch");
+        assert_eq!(max_sup.alt_vd, 2);
+        assert!(max_sup.passes_margin_gate);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr13:28033501-28034700` (`1,200 bp`, *FLT3* exons 13-16,
+    /// extracted via `samtools faidx GRCh38.d1.vd1.fa chr13:28033501-28034700`).
+    #[test]
+    fn pure_wt_reads_across_400bp_tandem_dup_never_pass_alt_gt_ref() {
+        const FLT3_1200_START1: Pos1 = Pos1(28_033_501);
+        const FLT3_1200_REF: &[u8] = b"CAAAAATAAAAAACTTAGCTGAGCGTGGTGGTGCACGCCTGTAGCCCCAGCTGCTGAGGAGCCTGAGCCCAGGGGGTGGAGGCTGCAGTGAGCCATGATCACACTACTGTACTCCAGCCTAGGTGACAGAGTGAGACCCTGTCTCAAAAAAATAAAAGAAAATAAAAATAAACAAAGAGAGAAGTGGAAGAAGAGGTGGAGTTTTGTATTTATGACTTGAATTTTGTATTCATGACTGGGTTGACACCCCAATCCACTCCATTTTTAGCCTTGAAACATGGCAAACAGTAACCATTAAAAGGATGGAAAAGAGAAGAAGGCATGGGTGGGAAACTGTGCCTCCCATTTTTGTGCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAATTAGCAGGGTTAAAACGACAATGAAGAGGAGACAAACACCAATTGTTGCATAGAATGAGATGTTGTCTTGGATGAAAGGGAAGGGGCCTGCAACAAAAGAGTGTCACTCAGCGATGAAACAGAATTCCTGTGTGACATTATAAATAGTGGACAACTCATTATAATCTCTCACATCCTGTTTCAGTAATAATCATTTTCAGTCCTAACAACCACTCTACATATACTCTACTCCCCACAGACAATCAGGCAATGTCCCTGTAAAGGATACATTTCCTCCCTAGAAAATTGCGGATTATTCTCAATCCATTCTTTAAAACCATTTACTAGGGTAAATTTACAAGAATTACATCTGGTCCAGGCACGATGGCTCACGCCTGTAG";
+
+        // Candidate `400 bp` tandem duplication at offset `399` (`Pos1(28_033_900)`):
+        // `ref_allele = ref[399..400]` (`1 bp`), `alt_allele = ref[399..800]` (`401 bp > flank_bp = 300`).
+        let mut dup400_contig = Vec::with_capacity(FLT3_1200_REF.len() + 400);
+        dup400_contig.extend_from_slice(&FLT3_1200_REF[..800]);
+        dup400_contig.extend_from_slice(&FLT3_1200_REF[400..800]);
+        dup400_contig.extend_from_slice(&FLT3_1200_REF[800..]);
+        let ev = align_contig_to_ref(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            &dup400_contig,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("400bp tandem dup event");
+        assert_eq!(ev.sv_len, 400);
+
+        // Tile pure-wildtype `100 bp` reads every `25 bp` across the entire `1,200 bp` locus
+        // (explicitly covering `offset 700..800`, i.e., `301..=400 bp` downstream of `ev.pos`!).
+        let mut wt_reads: Vec<ScoreRead<'_>> = Vec::new();
+        let mut start = 0usize;
+        while start + 100 <= FLT3_1200_REF.len() {
+            let p1 = Pos1(FLT3_1200_START1.0 + (start as u32));
+            let e1 = Pos1(p1.0 + 99);
+            wt_reads.push(
+                ScoreRead::tumor(
+                    &FLT3_1200_REF[start..start + 100],
+                    QualSlice::Raw(&[]),
+                    false,
+                    60,
+                )
+                .with_span(p1, e1),
+            );
+            start += 25;
+        }
+
+        let (ref_hap, alt_hap) = build_haplotype_pair(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            ev.pos,
+            &ev.ref_allele,
+            &ev.alt_allele,
+            DEFAULT_HAPLOTYPE_FLANK_BP,
+        )
+        .expect("400bp dup haplotype pair");
+        for (idx, r) in wt_reads.iter().enumerate() {
+            let s = score_single_read(&ref_hap, &alt_hap, r, &DEFAULT_SV_SCORE_CONFIG)
+                .expect("single WT read");
+            assert!(
+                s.alt_score <= s.ref_score,
+                "pure-WT read #{idx} must NEVER score Alt > Ref on 400bp dup (alt={}, ref={})",
+                s.alt_score,
+                s.ref_score
+            );
+        }
+
+        let wt_sup = score_event_reads(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            &ev,
+            &wt_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("400bp dup WT batch");
+        assert_eq!(wt_sup.alt_vd, 0);
+        assert!(!wt_sup.passes_margin_gate);
+
+        // True junction-spanning `120 bp` reads crossing `ref[740..800] + ref[400..460]` DO pass!
+        let junc_seq = &dup400_contig[740..860];
+        let junc_reads = [
+            ScoreRead::tumor(junc_seq, QualSlice::Raw(&[]), false, 60).with_span(
+                Pos1(FLT3_1200_START1.0 + 740),
+                Pos1(FLT3_1200_START1.0 + 799),
+            ),
+            ScoreRead::tumor(junc_seq, QualSlice::Raw(&[]), true, 60).with_span(
+                Pos1(FLT3_1200_START1.0 + 400),
+                Pos1(FLT3_1200_START1.0 + 459),
+            ),
+        ];
+        let mut_sup = score_event_reads(
+            FLT3_1200_REF,
+            FLT3_1200_START1,
+            &ev,
+            &junc_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("400bp dup junction reads");
+        assert_eq!(mut_sup.alt_vd, 2);
+        assert!(mut_sup.passes_margin_gate);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` (`57 bp` *FLT3*-ITD) and `SRR15006504` (`69 bp` *FLT3*-ITD)
+    /// reads + `GRCh38.d1.vd1.fa` `chr13:28033501-28034700` reference from `m0_itd_calr.json`.
+    #[test]
+    fn placed_oea_mapq_strand_mapped_edge_guard_and_window_overlap_skip() {
+        const MUT_57: &[u8] = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
+        const QUAL_57: &[u8] = b"EEEEEAEEEEEEEEEEEEEAAEAEEAEEEAAAEEEEEAAE<EEEEEEE<EEEEEEEEEEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+
+        let alt_hap = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
+        let ev = align_contig_to_ref(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &alt_hap,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("57bp ITD event");
+
+        // 1. BLOCKER #2(a)-(c): `2` mapped `MAPQ = 25` reads + `4` placed OEA reads (`mapq = 0`,
+        //    `mate_mapq = None`, `2` `+`-strand and `2` `-`-strand RC-rescued):
+        //    - OEA reads without `mate_mapq` must NOT dilute `mean_mapq` (`25.0`, `passes_margin_gate = true`);
+        //    - RC-rescued `-`-strand OEA reads (`is_rev = false, used_rc = true`) must count in `alt_rev`!
+        let mut rc_mut_57 = MUT_57.to_vec();
+        reverse_complement(&mut rc_mut_57);
+        let mut rc_qual_57 = QUAL_57.to_vec();
+        rc_qual_57.reverse();
+
+        let mixed_oea_batch = [
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 25),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 25),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0)
+                .with_placed_oea(true, None),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0)
+                .with_placed_oea(true, None),
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), false, 0)
+                .with_placed_oea(true, None),
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), false, 0)
+                .with_placed_oea(true, None),
+        ];
+        let sup_mixed = score_reads_against_haplotypes(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &mixed_oea_batch,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("2 MAPQ=25 + 4 OEA");
+        assert_eq!(sup_mixed.alt_vd, 6);
+        assert_eq!(sup_mixed.alt_fwd, 3); // 1 mapped fwd + 2 fwd OEA
+        assert_eq!(sup_mixed.alt_rev, 3); // 1 mapped rev + 2 RC-rescued OEA
+        assert!((sup_mixed.mean_mapq - 25.0).abs() < 1e-9);
+        assert!(sup_mixed.passes_margin_gate);
+
+        // Contrast: `2` mapped `MAPQ = 25` + `4` MAPPED `MAPQ = 0` multi-mappers (`is_placed_oea = false`)
+        // MUST dilute `mean_mapq` to `50 / 6 = 8.33 < 10.0` and fail `passes_margin_gate`!
+        let mapped_mq0_batch = [
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 25),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 25),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0),
+        ];
+        let sup_mapped_mq0 = score_reads_against_haplotypes(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &mapped_mq0_batch,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("2 MAPQ=25 + 4 mapped MAPQ=0");
+        assert!(!sup_mapped_mq0.passes_margin_gate);
+        assert!(sup_mapped_mq0.mean_mapq < 10.0);
+
+        // 2. Pure placed-OEA rescue with `mate_mapq = Some(60)` passes `mean_mapq = 60.0`!
+        let pure_oea_mq60 = [
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0)
+                .with_placed_oea(true, Some(60)),
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), false, 0)
+                .with_placed_oea(true, Some(60)),
+        ];
+        let sup_pure_oea = score_reads_against_haplotypes(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &pure_oea_mq60,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("pure OEA mate_mapq=60");
+        assert_eq!(sup_pure_oea.alt_vd, 2);
+        assert_eq!(sup_pure_oea.alt_fwd, 1);
+        assert_eq!(sup_pure_oea.alt_rev, 1);
+        assert!((sup_pure_oea.mean_mapq - 60.0).abs() < 1e-9);
+        assert!(sup_pure_oea.passes_margin_gate);
+
+        // 3. Mapped read (`is_placed_oea = false`) with `< 50%` forward match MUST NOT be RC-flipped!
+        let mapped_rc_edge =
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), false, 60);
+        let s_mapped_rc = score_single_read(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &mapped_rc_edge,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("mapped read must not RC-flip");
+        assert_ne!(
+            s_mapped_rc.class,
+            ReadSupportClass::Alt,
+            "mapped read (is_placed_oea=false) must never trigger reverse-complement OEA rescue"
+        );
+
+        // 4. BLOCKER #2(d): Non-overlapping mapped reads (`[pos, end_pos]` outside haplotype window)
+        //    are skipped in `score_event_reads`, whereas placed OEA reads anchored outside still run!
+        let tight_flank_cfg = SvScoreConfig {
+            flank_bp: 80, // hap window covers [28034044, 28034204]
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        let window_reads = [
+            // Non-overlapping mapped read far upstream (`28033853..=28033950 < 28034044`): MUST be skipped!
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 60)
+                .with_span(Pos1(28_033_853), Pos1(28_033_950)),
+            // Non-overlapping mapped read far downstream (`28034260..=28034320 > 28034204`): MUST be skipped!
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 60)
+                .with_span(Pos1(28_034_260), Pos1(28_034_320)),
+            // Overlapping mapped read (`28034080..=28034199`) + placed OEA anchored upstream (`28033900`): BOTH scored!
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 60)
+                .with_span(Pos1(28_034_080), Pos1(28_034_199)),
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), false, 0)
+                .with_placed_oea(true, Some(60))
+                .with_span(Pos1(28_033_900), Pos1(28_033_900)),
+            // Matched-normal control (`ScoreRead::normal`) spanning the entire 57 bp duplicated unit (`Ref`):
+            ScoreRead::normal(&FLT3_REF_SEQ[230..350], QualSlice::Raw(&[]), false, 60)
+                .with_span(Pos1(28_033_853 + 230), Pos1(28_033_853 + 349)),
+        ];
+        let win_sup = score_event_reads(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &ev,
+            &window_reads,
+            &tight_flank_cfg,
+        )
+        .expect("window overlap filtering");
+        assert_eq!(
+            win_sup.alt_vd, 2,
+            "only overlapping mapped + placed OEA reads scored"
+        );
+        assert_eq!(win_sup.alt_fwd, 1);
+        assert_eq!(win_sup.alt_rev, 1);
+        assert_eq!(win_sup.normal_ref_rd, 1);
+        assert!(win_sup.passes_margin_gate);
     }
 }
