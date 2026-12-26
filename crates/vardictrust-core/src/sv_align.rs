@@ -1,19 +1,31 @@
-//! Bounded two-piece convex-affine local contig-to-reference aligner (`PR 2a`).
+//! Bounded two-piece convex-affine local contig-to-reference aligner.
 //!
 //! Aligns assembled local SV contigs against a reference window under a two-piece
 //! convex-affine gap penalty `gamma(L) = min(o1 + e1 * L, o2 + e2 * L)` (`ksw2` /
 //! `minimap2` formulation, Li 2018), performing exact outer common prefix/suffix
 //! trimming, local inversion detection via [`crate::util::reverse_complement`],
-//! dominant-cluster isolation across long exact-match spacers, and `Tan et al. (2015)`
-//! parsimonious 5' left-alignment into canonical VCF `(pos, ref_allele, alt_allele)`
-//! representation.
+//! flanking single-base noise stripping across long exact-match spacers, and
+//! `Tan et al. (2015)` parsimonious 5' left-alignment into canonical VCF
+//! `(pos, ref_allele, alt_allele)` representation.
 //!
 //! # Safety & Determinism
 //! - Pure safe Rust (`#![forbid(unsafe_code)]` at crate root).
 //! - Zero `unwrap` / `expect` / `panic!` / `unreachable!` / unchecked slice indexing.
 //! - Zero `HashMap` iteration.
 //! - Hard sequence-length and DP-cell caps returning `None` cleanly before allocation.
+//!
+//! # References
+//! - Tan A, Abecasis GR & Kang HM. *Unified representation of genetic variants.*
+//!   Bioinformatics 31, 2202–2204 (2015). `doi:10.1093/bioinformatics/btv112`
+//! - Li H. *Minimap2: pairwise alignment for nucleotide sequences.*
+//!   Bioinformatics 34, 3094–3100 (2018). `doi:10.1093/bioinformatics/bty191`
+//! - Marco-Sola S, Moure JC, Moreto M & Espinosa A. *Fast gap-affine pairwise alignment
+//!   using the wavefront algorithm (WFA).* Bioinformatics 37, 456–463 (2021).
+//!   `doi:10.1093/bioinformatics/btaa777`
+//! - Marco-Sola S et al. *Optimal gap-affine alignment in O(s) space (BiWFA).*
+//!   Bioinformatics 39, btad074 (2023). `doi:10.1093/bioinformatics/btad074`
 
+use crate::reference::base_2bit;
 use crate::types::{Pos1, VardictError};
 use crate::util::reverse_complement;
 use std::collections::VecDeque;
@@ -27,30 +39,57 @@ pub const DEFAULT_BAND_WIDTH: usize = 512;
 /// Default maximum input sequence length (`32,768 bp`) accepted by [`align_contig_to_ref`].
 pub const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
 
+/// Absolute upper ceiling (`32,768 bp`) on `max_seq_len` enforced by [`SvAlignConfig::validate`].
+///
+/// Bounding sequence lengths at `32,768 bp` keeps worst-case 32-bit DP penalties
+/// (`2 * (4,000 + 32,768 * 4,000) = 262,152,000`) more than `2x` above `NEG_INF / 2`.
+pub const HARD_MAX_SEQ_LEN: usize = 32_768;
+
 /// Default hard cap on banded DP matrix cells (`4,194,304` cells = `4 MiB` traceback bytes).
 pub const DEFAULT_MAX_DP_CELLS: usize = 4_194_304;
 
-/// Absolute upper ceiling on `max_dp_cells` (`16,777,216` cells = `16 MiB` traceback bytes),
-/// enforced even if a caller passes a larger limit on [`SvAlignConfig`].
+/// Absolute upper ceiling on `max_dp_cells` (`16,777,216` cells = `16 MiB` traceback bytes).
 pub const HARD_MAX_DP_CELLS: usize = 16_777_216;
 
-/// Maximum permitted magnitude (`10_000`) for individual match/mismatch/gap parameters so
-/// 32-bit DP arithmetic against `NEG_INF` can never overflow or underflow `i32`.
-const MAX_SCORE_PARAM: i32 = 10_000;
+/// Maximum permitted magnitude (`4,000`) for individual match, mismatch, or gap parameters.
+///
+/// Ensures `32-bit` DP arithmetic up to `65,536 bp` (`65,536 * 4,000 = 262,144,000`)
+/// never overflows `i32::MAX` or collides with `NEG_INF / 2` (`-536,870,912`).
+pub const MAX_SCORE_PARAM: i32 = 4_000;
 
-/// Safe negative-infinity sentinel (`-536_870_912`) leaving `> 1.6e9` headroom above `i32::MIN`.
-const NEG_INF: i32 = i32::MIN / 4;
+/// Safe negative-infinity DP sentinel (`-1,073,741,824`), leaving `> 1.07e9` headroom above `i32::MIN`.
+pub const NEG_INF: i32 = i32::MIN / 2;
 
-/// Minimum contiguous exact-match run (`15 bp`) separating an unrelated flanking SNV/error
-/// from the primary SV/indel edit cluster inside a residual core alignment.
+/// Minimum contiguous exact-match run (`15 bp`) separating edit clusters inside a core alignment.
+///
+/// Chosen above typical intra-complex micro-indel spacing (`<= 12 bp`, e.g., `HG002` `1D+9=+1I`)
+/// so genuine compound `delins` remain one cluster while distant `>= 15 bp` sequencing-error
+/// SNVs separate cleanly from an SV/indel cluster.
 const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
 
 /// Minimum residual core length (`8 bp`) required to evaluate a local sequence inversion.
+///
+/// Shorter `< 8 bp` reverse-complement matches occur frequently by chance and represent
+/// small `Complex` / `MNV` substitutions rather than structural inversions.
 const MIN_INVERSION_CORE_BP: usize = 8;
 
-/// Minimum inserted allele length (`6 bp`) required to classify a pure insertion whose
-/// sequence duplicates adjacent reference sequence as [`SvEventKind::TandemDuplication`].
+/// Minimum inserted allele length (`6 bp`) required to classify [`SvEventKind::TandemDuplication`].
+///
+/// Short `1..5 bp` micro-insertions in homopolymers/dinucleotides are standard short indels;
+/// `>= 6 bp` (`2` codons) requires `>= 5/6` (`83%`) local template homology.
 const MIN_TANDEM_DUP_BP: usize = 6;
+
+/// Maximum fraction (`1 / 4` = `25%`) of an inserted sequence attributable to a non-templated
+/// TdT junction spacer (`ins_len / MAX_TANDEM_SPACER_DIVISOR`) during tandem-duplication checks.
+const MAX_TANDEM_SPACER_DIVISOR: usize = 4;
+
+/// Length threshold (`12 bp`) separating short micro-duplications (`<= 1` mismatch allowed)
+/// from longer tandem duplications (`>= 75%` nucleotide identity required).
+const SHORT_TANDEM_DUP_BP: usize = 12;
+
+/// Inverse maximum divergence ratio (`4` -> `<= 25%` edit divergence) required between
+/// `ref_mid` and `reverse_complement(alt_mid)` to classify a local [`SvEventKind::Inversion`].
+const MAX_INVERSION_DIVERGENCE_DENOM: usize = 4;
 
 const STATE_MASK: u8 = 0x07;
 const STATE_DIAG: u8 = 0;
@@ -64,15 +103,105 @@ const BIT_EXT_D2: u8 = 1 << 4;
 const BIT_EXT_I1: u8 = 1 << 5;
 const BIT_EXT_I2: u8 = 1 << 6;
 
+/// Shared two-piece convex-affine substitution and gap-penalty parameters.
+///
+/// Models contiguous indel length `L >= 1` via `gamma(L) = min(o1 + e1 * L, o2 + e2 * L)`
+/// (`Li 2018`), reused across both [`SvAlignConfig`] and [`crate::sv_score::SvScoreConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvexAffineScoring {
+    /// Positive reward per exact nucleotide match (`1..=MAX_SCORE_PARAM`, default: `2`).
+    pub match_score: i32,
+    /// Non-negative penalty subtracted per nucleotide mismatch (`0..=MAX_SCORE_PARAM`, default: `4`).
+    pub mismatch_penalty: i32,
+    /// Piece-1 (short indel) gap-open penalty `o1` (`0..=MAX_SCORE_PARAM`, default: `6`).
+    pub gap_open1: i32,
+    /// Piece-1 (short indel) gap-extension penalty `e1` (`0..=MAX_SCORE_PARAM`, default: `1`).
+    pub gap_extend1: i32,
+    /// Piece-2 (long SV / `FLT3-ITD`) convex gap-open penalty `o2` (`0..=MAX_SCORE_PARAM`, default: `24`).
+    pub gap_open2: i32,
+    /// Piece-2 (long SV / `FLT3-ITD`) convex gap-extension penalty `e2` (`0..=MAX_SCORE_PARAM`, default: `0`).
+    pub gap_extend2: i32,
+}
+
+/// Default `M0`-calibrated [`ConvexAffineScoring`] (`2 / -4`, `o1=6, e1=1`, `o2=24, e2=0`).
+pub const DEFAULT_CONVEX_AFFINE_SCORING: ConvexAffineScoring = ConvexAffineScoring {
+    match_score: 2,
+    mismatch_penalty: 4,
+    gap_open1: 6,
+    gap_extend1: 1,
+    gap_open2: 24,
+    gap_extend2: 0,
+};
+
+impl Default for ConvexAffineScoring {
+    #[inline]
+    fn default() -> Self {
+        DEFAULT_CONVEX_AFFINE_SCORING
+    }
+}
+
+impl ConvexAffineScoring {
+    /// Maximum permitted magnitude (`4,000`) for any single scoring parameter.
+    pub const MAX_SCORE_PARAM: i32 = MAX_SCORE_PARAM;
+
+    /// Safe negative-infinity DP sentinel (`i32::MIN / 2`).
+    pub const NEG_INF: i32 = NEG_INF;
+
+    /// Validates all six substitution and convex-affine gap parameters.
+    ///
+    /// # Errors
+    /// Returns [`VardictError::Parse`] if `match_score` is outside `1..=MAX_SCORE_PARAM`
+    /// or any penalty is outside `0..=MAX_SCORE_PARAM`.
+    pub fn validate(&self) -> Result<(), VardictError> {
+        if self.match_score <= 0 || self.match_score > Self::MAX_SCORE_PARAM {
+            return Err(VardictError::Parse(format!(
+                "ConvexAffineScoring::match_score must be in 1..={} (got {})",
+                Self::MAX_SCORE_PARAM,
+                self.match_score
+            )));
+        }
+        for (name, val) in [
+            ("mismatch_penalty", self.mismatch_penalty),
+            ("gap_open1", self.gap_open1),
+            ("gap_extend1", self.gap_extend1),
+            ("gap_open2", self.gap_open2),
+            ("gap_extend2", self.gap_extend2),
+        ] {
+            if !(0..=Self::MAX_SCORE_PARAM).contains(&val) {
+                return Err(VardictError::Parse(format!(
+                    "ConvexAffineScoring::{name} must be in 0..={} (got {val})",
+                    Self::MAX_SCORE_PARAM
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates two-piece convex-affine gap cost `min(o1 + e1 * len, o2 + e2 * len)`.
+    #[inline]
+    #[must_use]
+    pub fn gap_penalty(&self, len: usize) -> Option<i32> {
+        if len == 0 {
+            return Some(0);
+        }
+        let len_i64 = i64::try_from(len).ok()?;
+        let p1 = i64::from(self.gap_open1)
+            .checked_add(i64::from(self.gap_extend1).checked_mul(len_i64)?)?;
+        let p2 = i64::from(self.gap_open2)
+            .checked_add(i64::from(self.gap_extend2).checked_mul(len_i64)?)?;
+        i32::try_from(p1.min(p2)).ok()
+    }
+}
+
 /// Structural / local variant class produced by [`align_contig_to_ref`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SvEventKind {
     /// Pure deletion (`ref_allele.len() > 1 && alt_allele.len() == 1`, `sv_len < 0`).
     Deletion,
     /// Pure non-tandem sequence insertion (`ref_allele.len() == 1 && alt_allele.len() > 1`, `sv_len > 0`).
     Insertion,
-    /// Internal tandem duplication (`FLT3-ITD`) or tandem repeat expansion, with or without
-    /// a short non-templated junction spacer (`ref_allele.len() == 1 && alt_allele.len() > 1`, `sv_len > 0`).
+    /// Internal tandem duplication (`FLT3-ITD`) or tandem repeat expansion (`sv_len > 0`).
     TandemDuplication,
     /// Local inverted sequence segment (`sv_len > 0` equal to inverted reference span).
     Inversion,
@@ -80,7 +209,8 @@ pub enum SvEventKind {
     Complex,
 }
 
-/// Canonicalized variant / SV event aligned from a local contig against a reference window.
+/// Canonicalized variant or SV event aligned from a local contig.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlignedSvEvent {
     /// Canonical 1-based VCF anchor coordinate (`Tan et al. 2015` 5'-left-aligned).
@@ -91,49 +221,30 @@ pub struct AlignedSvEvent {
     pub alt_allele: Vec<u8>,
     /// Classified event kind.
     pub kind: SvEventKind,
-    /// Signed length delta (`alt_len - ref_len` for indels/ITDs/complex, or positive inverted
-    /// span length for [`SvEventKind::Inversion`]).
+    /// Signed length delta (`alt_len - ref_len`, or positive inverted span for [`SvEventKind::Inversion`]).
     pub sv_len: i32,
-    /// Full contig-to-reference nucleotide edit distance (`NM`: mismatches + inserted + deleted bases).
+    /// Nucleotide edit distance (mismatches + inserted + deleted bases) of the emitted event.
     pub edit_distance: u32,
     /// Full contig-to-reference two-piece convex-affine alignment score.
     pub score: i32,
 }
 
 /// Configuration for the banded two-piece convex-affine contig-to-reference aligner.
-///
-/// Gap penalty for a contiguous indel of length `L >= 1` is:
-/// `gamma(L) = min(gap_open1 + gap_extend1 * L, gap_open2 + gap_extend2 * L)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SvAlignConfig {
-    /// Positive reward per exact nucleotide match (`default: 2`).
-    pub match_score: i32,
-    /// Non-negative penalty subtracted per nucleotide mismatch (`default: 4`).
-    pub mismatch_penalty: i32,
-    /// Piece-1 (short indel) gap-open penalty `o1` (`default: 6`).
-    pub gap_open1: i32,
-    /// Piece-1 (short indel) gap-extension penalty `e1` (`default: 1`).
-    pub gap_extend1: i32,
-    /// Piece-2 (long SV / `FLT3-ITD`) convex gap-open penalty `o2` (`default: 24`).
-    pub gap_open2: i32,
-    /// Piece-2 (long SV / `FLT3-ITD`) convex gap-extension penalty `e2` (`default: 0`).
-    pub gap_extend2: i32,
+    /// Two-piece convex-affine match, mismatch, and gap penalties.
+    pub scoring: ConvexAffineScoring,
     /// Diagonal band margin (`>= MIN_BAND_WIDTH = 256`; `default: 512`).
     pub band_width: usize,
-    /// Maximum permitted `ref_seq` or `contig` length (`default: 32_768`).
+    /// Maximum permitted `ref_seq` or `contig` length (`1..=HARD_MAX_SEQ_LEN`, `default: 32_768`).
     pub max_seq_len: usize,
-    /// Hard cap on allocated DP matrix cells (`default: 4_194_304`, clamped to `<= HARD_MAX_DP_CELLS`).
+    /// Hard cap on allocated DP matrix cells (`1..=HARD_MAX_DP_CELLS`, `default: 4_194_304`).
     pub max_dp_cells: usize,
 }
 
-/// Default `M0`-calibrated [`SvAlignConfig`] (`match = 2, mismatch = 4, o1 = 6, e1 = 1, o2 = 24, e2 = 0, band = 512`).
+/// Default `M0`-calibrated [`SvAlignConfig`].
 pub const DEFAULT_SV_ALIGN_CONFIG: SvAlignConfig = SvAlignConfig {
-    match_score: 2,
-    mismatch_penalty: 4,
-    gap_open1: 6,
-    gap_extend1: 1,
-    gap_open2: 24,
-    gap_extend2: 0,
+    scoring: DEFAULT_CONVEX_AFFINE_SCORING,
     band_width: DEFAULT_BAND_WIDTH,
     max_seq_len: DEFAULT_MAX_SEQ_LEN,
     max_dp_cells: DEFAULT_MAX_DP_CELLS,
@@ -147,60 +258,31 @@ impl Default for SvAlignConfig {
 }
 
 impl SvAlignConfig {
-    /// Validates all scoring parameters, band width (`>= 256`), and memory caps.
+    /// Validates scoring parameters, band width (`>= 256`), and hard memory caps.
     ///
     /// # Errors
     /// Returns [`VardictError::Parse`] if any parameter is out of bounds.
     pub fn validate(&self) -> Result<(), VardictError> {
-        if self.match_score <= 0 || self.match_score > MAX_SCORE_PARAM {
-            return Err(VardictError::Parse(format!(
-                "SvAlignConfig::match_score must be in 1..={MAX_SCORE_PARAM} (got {})",
-                self.match_score
-            )));
-        }
-        for (name, val) in [
-            ("mismatch_penalty", self.mismatch_penalty),
-            ("gap_open1", self.gap_open1),
-            ("gap_extend1", self.gap_extend1),
-            ("gap_open2", self.gap_open2),
-            ("gap_extend2", self.gap_extend2),
-        ] {
-            if !(0..=MAX_SCORE_PARAM).contains(&val) {
-                return Err(VardictError::Parse(format!(
-                    "SvAlignConfig::{name} must be in 0..={MAX_SCORE_PARAM} (got {val})"
-                )));
-            }
-        }
+        self.scoring.validate()?;
         if self.band_width < MIN_BAND_WIDTH {
             return Err(VardictError::Parse(format!(
                 "SvAlignConfig::band_width must be >= {MIN_BAND_WIDTH} (got {})",
                 self.band_width
             )));
         }
-        if self.max_seq_len == 0 {
-            return Err(VardictError::Parse(
-                "SvAlignConfig::max_seq_len must be >= 1 (got 0)".to_string(),
-            ));
+        if self.max_seq_len == 0 || self.max_seq_len > HARD_MAX_SEQ_LEN {
+            return Err(VardictError::Parse(format!(
+                "SvAlignConfig::max_seq_len must be in 1..={HARD_MAX_SEQ_LEN} (got {})",
+                self.max_seq_len
+            )));
         }
-        if self.max_dp_cells == 0 {
-            return Err(VardictError::Parse(
-                "SvAlignConfig::max_dp_cells must be >= 1 (got 0)".to_string(),
-            ));
+        if self.max_dp_cells == 0 || self.max_dp_cells > HARD_MAX_DP_CELLS {
+            return Err(VardictError::Parse(format!(
+                "SvAlignConfig::max_dp_cells must be in 1..={HARD_MAX_DP_CELLS} (got {})",
+                self.max_dp_cells
+            )));
         }
         Ok(())
-    }
-
-    #[inline]
-    fn gap_penalty(&self, len: usize) -> Option<i32> {
-        if len == 0 {
-            return Some(0);
-        }
-        let len_i64 = i64::try_from(len).ok()?;
-        let p1 = i64::from(self.gap_open1)
-            .checked_add(i64::from(self.gap_extend1).checked_mul(len_i64)?)?;
-        let p2 = i64::from(self.gap_open2)
-            .checked_add(i64::from(self.gap_extend2).checked_mul(len_i64)?)?;
-        i32::try_from(p1.min(p2)).ok()
     }
 }
 
@@ -229,36 +311,53 @@ enum TraceMode {
 }
 
 #[inline]
-fn is_valid_dna_byte(b: u8) -> bool {
-    matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N')
+pub(crate) fn acgt_upper_or_zero(b: u8) -> u8 {
+    let up = b.to_ascii_uppercase();
+    if base_2bit(up) < 4 {
+        up
+    } else {
+        0
+    }
 }
 
 #[inline]
-fn is_acgt_byte(b: u8) -> bool {
-    matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
+fn is_valid_dna_byte(b: u8) -> bool {
+    let up = b.to_ascii_uppercase();
+    base_2bit(up) < 4 || up == b'N'
 }
 
 #[inline]
 fn bases_match(a: u8, b: u8) -> bool {
-    is_acgt_byte(a) && a.eq_ignore_ascii_case(&b)
+    let ua = acgt_upper_or_zero(a);
+    ua != 0 && ua == b.to_ascii_uppercase()
 }
 
 #[inline]
-fn trim_common_flanks(ref_seq: &[u8], contig: &[u8]) -> (usize, usize) {
-    let prefix = ref_seq
-        .iter()
-        .zip(contig.iter())
-        .take_while(|(&r, &c)| bases_match(r, c))
-        .count();
+fn trim_common_flanks(ref_seq: &[u8], contig: &[u8]) -> (usize, usize, usize) {
+    let mut prefix = 0usize;
+    let mut acgt_matches = 0usize;
+    for (&r, &c) in ref_seq.iter().zip(contig.iter()) {
+        if !r.eq_ignore_ascii_case(&c) {
+            break;
+        }
+        prefix = prefix.saturating_add(1);
+        if acgt_upper_or_zero(r) != 0 {
+            acgt_matches = acgt_matches.saturating_add(1);
+        }
+    }
     let ref_rem = ref_seq.get(prefix..).unwrap_or(&[]);
     let con_rem = contig.get(prefix..).unwrap_or(&[]);
-    let suffix = ref_rem
-        .iter()
-        .rev()
-        .zip(con_rem.iter().rev())
-        .take_while(|(&r, &c)| bases_match(r, c))
-        .count();
-    (prefix, suffix)
+    let mut suffix = 0usize;
+    for (&r, &c) in ref_rem.iter().rev().zip(con_rem.iter().rev()) {
+        if !r.eq_ignore_ascii_case(&c) {
+            break;
+        }
+        suffix = suffix.saturating_add(1);
+        if acgt_upper_or_zero(r) != 0 {
+            acgt_matches = acgt_matches.saturating_add(1);
+        }
+    }
+    (prefix, suffix, acgt_matches)
 }
 
 /// Runs banded 2-piece convex-affine global alignment on non-empty `(ref_mid, alt_mid)`.
@@ -277,23 +376,29 @@ fn banded_convex_affine_dp(
         });
     }
     if n == 0 {
-        let pen = config.gap_penalty(m)?;
+        let pen = config.scoring.gap_penalty(m)?;
         let ed = u32::try_from(m).ok()?;
         return Some(CoreAlignment {
-            score: -pen,
+            score: pen.checked_neg()?,
             edit_distance: ed,
             ops: vec![EditOp::Ins; m],
         });
     }
     if m == 0 {
-        let pen = config.gap_penalty(n)?;
+        let pen = config.scoring.gap_penalty(n)?;
         let ed = u32::try_from(n).ok()?;
         return Some(CoreAlignment {
-            score: -pen,
+            score: pen.checked_neg()?,
             edit_distance: ed,
             ops: vec![EditOp::Del; n],
         });
     }
+
+    let neg_mismatch = config.scoring.mismatch_penalty.checked_neg()?;
+    let o1 = config.scoring.gap_open1;
+    let e1 = config.scoring.gap_extend1;
+    let o2 = config.scoring.gap_open2;
+    let e2 = config.scoring.gap_extend2;
 
     let n_isize = isize::try_from(n).ok()?;
     let m_isize = isize::try_from(m).ok()?;
@@ -318,7 +423,7 @@ fn banded_convex_affine_dp(
     let mut curr_d2 = vec![NEG_INF; band_span];
 
     // Row i = 0 initialization (`0..=j_hi0`).
-    let col0 = usize::try_from(-d_min).ok()?;
+    let col0 = usize::try_from(d_min.checked_neg()?).ok()?;
     *prev_h.get_mut(col0)? = 0;
     let j_hi0 = usize::try_from(d_max.max(0)).ok()?.min(m);
     let mut run_i1 = NEG_INF;
@@ -329,19 +434,19 @@ fn banded_convex_affine_dp(
         let col = usize::try_from(j_isize.checked_sub(d_min)?).ok()?;
         let mut flags = 0u8;
 
-        let open_i1 = prev_j_h.saturating_sub(config.gap_open1);
+        let open_i1 = prev_j_h.saturating_sub(o1);
         let i1 = if run_i1 >= open_i1 {
             flags |= BIT_EXT_I1;
-            run_i1.saturating_sub(config.gap_extend1)
+            run_i1.saturating_sub(e1)
         } else {
-            open_i1.saturating_sub(config.gap_extend1)
+            open_i1.saturating_sub(e1)
         };
-        let open_i2 = prev_j_h.saturating_sub(config.gap_open2);
+        let open_i2 = prev_j_h.saturating_sub(o2);
         let i2 = if run_i2 >= open_i2 {
             flags |= BIT_EXT_I2;
-            run_i2.saturating_sub(config.gap_extend2)
+            run_i2.saturating_sub(e2)
         } else {
-            open_i2.saturating_sub(config.gap_extend2)
+            open_i2.saturating_sub(e2)
         };
         run_i1 = i1;
         run_i2 = i2;
@@ -388,19 +493,19 @@ fn banded_convex_affine_dp(
                 let up_h = *prev_h.get(col_up)?;
                 let up_d1 = *prev_d1.get(col_up)?;
                 let up_d2 = *prev_d2.get(col_up)?;
-                let open_d1 = up_h.saturating_sub(config.gap_open1);
+                let open_d1 = up_h.saturating_sub(o1);
                 let next_d1 = if up_d1 >= open_d1 {
                     flags |= BIT_EXT_D1;
-                    up_d1.saturating_sub(config.gap_extend1)
+                    up_d1.saturating_sub(e1)
                 } else {
-                    open_d1.saturating_sub(config.gap_extend1)
+                    open_d1.saturating_sub(e1)
                 };
-                let open_d2 = up_h.saturating_sub(config.gap_open2);
+                let open_d2 = up_h.saturating_sub(o2);
                 let next_d2 = if up_d2 >= open_d2 {
                     flags |= BIT_EXT_D2;
-                    up_d2.saturating_sub(config.gap_extend2)
+                    up_d2.saturating_sub(e2)
                 } else {
-                    open_d2.saturating_sub(config.gap_extend2)
+                    open_d2.saturating_sub(e2)
                 };
                 (next_d1, next_d2)
             } else {
@@ -409,19 +514,19 @@ fn banded_convex_affine_dp(
 
             // Horizontal insertion transitions from `(i, j - 1)`.
             let (i1, i2) = if j > j_lo {
-                let open_i1 = prev_j_h.saturating_sub(config.gap_open1);
+                let open_i1 = prev_j_h.saturating_sub(o1);
                 let next_i1 = if run_i1 >= open_i1 {
                     flags |= BIT_EXT_I1;
-                    run_i1.saturating_sub(config.gap_extend1)
+                    run_i1.saturating_sub(e1)
                 } else {
-                    open_i1.saturating_sub(config.gap_extend1)
+                    open_i1.saturating_sub(e1)
                 };
-                let open_i2 = prev_j_h.saturating_sub(config.gap_open2);
+                let open_i2 = prev_j_h.saturating_sub(o2);
                 let next_i2 = if run_i2 >= open_i2 {
                     flags |= BIT_EXT_I2;
-                    run_i2.saturating_sub(config.gap_extend2)
+                    run_i2.saturating_sub(e2)
                 } else {
-                    open_i2.saturating_sub(config.gap_extend2)
+                    open_i2.saturating_sub(e2)
                 };
                 (next_i1, next_i2)
             } else {
@@ -430,17 +535,23 @@ fn banded_convex_affine_dp(
             run_i1 = i1;
             run_i2 = i2;
 
-            // Diagonal match/mismatch transition from `(i - 1, j - 1)` at `col`.
+            // Diagonal match/mismatch transition from `(i - 1, j - 1)` at `col` (neutral `0` on `'N'`).
             let diag = if j >= 1 {
                 let q_base = *alt_mid.get(j.saturating_sub(1))?;
                 let diag_prev = *prev_h.get(col)?;
                 if diag_prev <= NEG_INF / 2 {
                     NEG_INF
                 } else {
-                    let sub = if bases_match(r_base, q_base) {
-                        config.match_score
+                    let r_acgt = acgt_upper_or_zero(r_base);
+                    let q_acgt = acgt_upper_or_zero(q_base);
+                    let sub = if r_acgt != 0 && q_acgt != 0 {
+                        if r_acgt == q_acgt {
+                            config.scoring.match_score
+                        } else {
+                            neg_mismatch
+                        }
                     } else {
-                        -config.mismatch_penalty
+                        0
                     };
                     diag_prev.saturating_add(sub)
                 }
@@ -524,7 +635,7 @@ fn banded_convex_affine_dp(
                 }
                 let rb = *ref_mid.get(i.saturating_sub(1))?;
                 let qb = *alt_mid.get(j.saturating_sub(1))?;
-                if bases_match(rb, qb) {
+                if rb.eq_ignore_ascii_case(&qb) {
                     ops.push(EditOp::Equal);
                 } else {
                     ops.push(EditOp::Mismatch);
@@ -603,6 +714,8 @@ struct EditCluster {
     ref_end: usize,
     alt_start: usize,
     alt_end: usize,
+    op_start: usize,
+    op_end: usize,
 }
 
 impl EditCluster {
@@ -619,20 +732,25 @@ impl EditCluster {
         let a_len = self.alt_end.saturating_sub(self.alt_start);
         r_len.saturating_add(a_len)
     }
+
+    #[inline]
+    fn is_isolated_1bp_mismatch(&self) -> bool {
+        self.abs_len_delta() == 0 && self.total_span() == 2
+    }
 }
 
-/// Splits non-equal edit clusters across long (`>= CLUSTER_SEPARATOR_MATCH_BP`) exact-match runs
-/// and selects the dominant SV/indel cluster so an unrelated distant flanking SNV does not bloat
-/// canonical VCF indel/ITD alleles.
-fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<EditCluster> {
+/// Splits non-equal edit clusters across `>= CLUSTER_SEPARATOR_MATCH_BP` exact-match runs,
+/// stripping ONLY isolated `1 bp` flanking mismatch noise when an indel/SV cluster
+/// (`abs_len_delta > 0`) dominates while preserving cis-linked indels and cis-phased multi-SNVs.
+fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<(EditCluster, u32)> {
     let mut clusters: Vec<EditCluster> = Vec::new();
     let mut r_idx = 0usize;
     let mut a_idx = 0usize;
     let mut eq_run = 0usize;
     let mut active: Option<EditCluster> = None;
 
-    for &op in ops {
-        match op {
+    for (op_idx, &op) in ops.iter().enumerate() {
+        let (dr, da) = match op {
             EditOp::Equal => {
                 eq_run = eq_run.saturating_add(1);
                 r_idx = r_idx.saturating_add(1);
@@ -642,67 +760,33 @@ fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<EditCluster> {
                         clusters.push(c);
                     }
                 }
+                continue;
             }
-            EditOp::Mismatch => {
-                let rs = r_idx;
-                let as_ = a_idx;
-                r_idx = r_idx.saturating_add(1);
-                a_idx = a_idx.saturating_add(1);
-                eq_run = 0;
-                match active.as_mut() {
-                    Some(c) => {
-                        c.ref_end = r_idx;
-                        c.alt_end = a_idx;
-                    }
-                    None => {
-                        active = Some(EditCluster {
-                            ref_start: rs,
-                            ref_end: r_idx,
-                            alt_start: as_,
-                            alt_end: a_idx,
-                        });
-                    }
-                }
+            EditOp::Mismatch => (1usize, 1usize),
+            EditOp::Del => (1usize, 0usize),
+            EditOp::Ins => (0usize, 1usize),
+        };
+        let rs = r_idx;
+        let as_ = a_idx;
+        r_idx = r_idx.saturating_add(dr);
+        a_idx = a_idx.saturating_add(da);
+        let next_op_end = op_idx.saturating_add(1);
+        eq_run = 0;
+        match active.as_mut() {
+            Some(c) => {
+                c.ref_end = r_idx;
+                c.alt_end = a_idx;
+                c.op_end = next_op_end;
             }
-            EditOp::Del => {
-                let rs = r_idx;
-                let as_ = a_idx;
-                r_idx = r_idx.saturating_add(1);
-                eq_run = 0;
-                match active.as_mut() {
-                    Some(c) => {
-                        c.ref_end = r_idx;
-                        c.alt_end = a_idx;
-                    }
-                    None => {
-                        active = Some(EditCluster {
-                            ref_start: rs,
-                            ref_end: r_idx,
-                            alt_start: as_,
-                            alt_end: a_idx,
-                        });
-                    }
-                }
-            }
-            EditOp::Ins => {
-                let rs = r_idx;
-                let as_ = a_idx;
-                a_idx = a_idx.saturating_add(1);
-                eq_run = 0;
-                match active.as_mut() {
-                    Some(c) => {
-                        c.ref_end = r_idx;
-                        c.alt_end = a_idx;
-                    }
-                    None => {
-                        active = Some(EditCluster {
-                            ref_start: rs,
-                            ref_end: r_idx,
-                            alt_start: as_,
-                            alt_end: a_idx,
-                        });
-                    }
-                }
+            None => {
+                active = Some(EditCluster {
+                    ref_start: rs,
+                    ref_end: r_idx,
+                    alt_start: as_,
+                    alt_end: a_idx,
+                    op_start: op_idx,
+                    op_end: next_op_end,
+                });
             }
         }
     }
@@ -710,20 +794,33 @@ fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<EditCluster> {
         clusters.push(c);
     }
 
-    let mut best: Option<EditCluster> = None;
-    for c in clusters {
-        best = match best {
-            None => Some(c),
-            Some(cur) => {
-                if (c.abs_len_delta(), c.total_span()) > (cur.abs_len_delta(), cur.total_span()) {
-                    Some(c)
-                } else {
-                    Some(cur)
-                }
-            }
-        };
-    }
-    best
+    let has_indel_or_sv = clusters.iter().any(|c| c.abs_len_delta() > 0);
+    let (first, last) = if has_indel_or_sv {
+        let first = clusters.iter().find(|c| !c.is_isolated_1bp_mismatch())?;
+        let last = clusters
+            .iter()
+            .rev()
+            .find(|c| !c.is_isolated_1bp_mismatch())?;
+        (*first, *last)
+    } else {
+        (*clusters.first()?, *clusters.last()?)
+    };
+
+    let merged = EditCluster {
+        ref_start: first.ref_start,
+        ref_end: last.ref_end,
+        alt_start: first.alt_start,
+        alt_end: last.alt_end,
+        op_start: first.op_start,
+        op_end: last.op_end,
+    };
+    let edit_count = ops
+        .get(merged.op_start..merged.op_end)?
+        .iter()
+        .filter(|&&op| op != EditOp::Equal)
+        .count();
+    let edit_distance = u32::try_from(edit_count).ok()?;
+    Some((merged, edit_distance))
 }
 
 /// Applies `Tan et al. (2015)` Algorithm 1 parsimonious 5' left-alignment over `full_ref_seq`
@@ -766,10 +863,10 @@ fn canonicalize_alleles(
             let Some(&raw_prev) = full_ref_seq.get(prev_idx) else {
                 break;
             };
-            if !is_acgt_byte(raw_prev) {
+            let prev_up = acgt_upper_or_zero(raw_prev);
+            if prev_up == 0 {
                 break;
             }
-            let prev_up = raw_prev.to_ascii_uppercase();
             ref_b.pop_back();
             alt_b.pop_back();
             ref_b.push_front(prev_up);
@@ -817,7 +914,7 @@ fn classify_canonical_event(
             let downstream = full_ref_seq
                 .get(pos0_in_full_ref.saturating_add(1)..)
                 .unwrap_or(&[]);
-            let max_spacer = ins_len / 4;
+            let max_spacer = ins_len / MAX_TANDEM_SPACER_DIVISOR;
 
             // 1. Downstream repeat homology (`dup_unit [+ 3' spacer]` or `[5' spacer +] dup_unit`),
             //    tolerating isolated intra-copy point substitutions (`SRR15006376.1141173`).
@@ -825,44 +922,35 @@ fn classify_canonical_event(
             for sp in 0..=max_spacer {
                 let tail = ins_seq.get(sp..).unwrap_or(&[]);
                 let cmp_len = tail.len().min(downstream.len());
-                // Measure best prefix window `dup_len` (allowing trailing 3' spacer up to `max_spacer - sp`).
-                let min_dup_len = ins_len.saturating_sub(max_spacer).min(cmp_len);
-                if cmp_len >= MIN_TANDEM_DUP_BP && min_dup_len >= MIN_TANDEM_DUP_BP {
-                    let mut matches = 0usize;
-                    for k in 0..cmp_len {
-                        if let (Some(&a), Some(&b)) = (tail.get(k), downstream.get(k)) {
-                            if bases_match(a, b) {
-                                matches = matches.saturating_add(1);
-                            }
-                        }
-                        let prefix_len = k.saturating_add(1);
-                        if prefix_len >= min_dup_len && matches > max_dup_matches {
-                            max_dup_matches = matches;
-                        }
-                    }
+                if cmp_len >= MIN_TANDEM_DUP_BP {
+                    let matches = tail
+                        .iter()
+                        .zip(downstream.iter())
+                        .take(cmp_len)
+                        .filter(|(&a, &b)| bases_match(a, b))
+                        .count();
+                    max_dup_matches = max_dup_matches.max(matches);
                 }
             }
 
-            // 2. Window-truncated upstream repeat fallback: suffix of `ins_seq` vs `ref[..=pos0]`.
+            // 2. Window-truncated or 5'-halted upstream repeat fallback (`dup_unit [+ 3' spacer]` vs `ref[..=pos0]`).
             let upstream = full_ref_seq.get(..=pos0_in_full_ref).unwrap_or(&[]);
-            let up_cmp = ins_len.min(upstream.len());
-            if up_cmp >= MIN_TANDEM_DUP_BP {
-                let mut up_matches = 0usize;
-                for k in 0..up_cmp {
-                    let ins_i = ins_len.saturating_sub(1).saturating_sub(k);
-                    let up_i = upstream.len().saturating_sub(1).saturating_sub(k);
-                    if let (Some(&a), Some(&b)) = (ins_seq.get(ins_i), upstream.get(up_i)) {
-                        if bases_match(a, b) {
-                            up_matches = up_matches.saturating_add(1);
-                        }
-                    }
-                }
-                if up_matches > max_dup_matches {
-                    max_dup_matches = up_matches;
+            for sp in 0..=max_spacer {
+                let head = ins_seq.get(..ins_len.saturating_sub(sp)).unwrap_or(&[]);
+                let up_cmp = head.len().min(upstream.len());
+                if up_cmp >= MIN_TANDEM_DUP_BP {
+                    let up_matches = head
+                        .iter()
+                        .rev()
+                        .zip(upstream.iter().rev())
+                        .take(up_cmp)
+                        .filter(|(&a, &b)| bases_match(a, b))
+                        .count();
+                    max_dup_matches = max_dup_matches.max(up_matches);
                 }
             }
 
-            let min_required = if ins_len < 12 {
+            let min_required = if ins_len < SHORT_TANDEM_DUP_BP {
                 // Require <= 1 mismatch on short 6..11 bp micro-duplications to avoid random hits.
                 ins_len.saturating_sub(1)
             } else {
@@ -909,7 +997,7 @@ fn align_window_with_full_ref(
         return None;
     }
 
-    let (prefix, suffix) = trim_common_flanks(window_ref_seq, contig);
+    let (prefix, suffix, acgt_flank_matches) = trim_common_flanks(window_ref_seq, contig);
     let ref_mid_end = window_ref_seq.len().checked_sub(suffix)?;
     let alt_mid_end = contig.len().checked_sub(suffix)?;
     let ref_mid = window_ref_seq.get(prefix..ref_mid_end)?;
@@ -920,17 +1008,18 @@ fn align_window_with_full_ref(
         return None;
     }
 
-    let flank_matches_i32 = i32::try_from(prefix.checked_add(suffix)?).ok()?;
-    let flank_score = flank_matches_i32.checked_mul(config.match_score)?;
+    let flank_matches_i32 = i32::try_from(acgt_flank_matches).ok()?;
+    let flank_score = flank_matches_i32.checked_mul(config.scoring.match_score)?;
 
     let fwd_core = banded_convex_affine_dp(ref_mid, alt_mid, config)?;
     let total_fwd_score = flank_score.saturating_add(fwd_core.score);
 
     // Check for a local sequence inversion on non-trivial dual-sided residual cores using
-    // `crate::util::reverse_complement`. Requires at least one `+`-strand flanking anchor base
-    // (`prefix > 0 || suffix > 0`) so an unoriented whole-window `-`-strand wildtype sequence
-    // is never misclassified as a genomic inversion.
-    if (prefix > 0 || suffix > 0)
+    // `crate::util::reverse_complement`. Requires at least one `+`-strand ACGT flanking anchor
+    // (`acgt_flank_matches > 0`) so an unoriented whole-window `-`-strand wildtype sequence is
+    // never misclassified as a genomic inversion. Shared outer `'N'` bases have already been
+    // trimmed neutrally by `trim_common_flanks`.
+    if acgt_flank_matches > 0
         && ref_mid.len() >= MIN_INVERSION_CORE_BP
         && alt_mid.len() >= MIN_INVERSION_CORE_BP
     {
@@ -944,9 +1033,10 @@ fn align_window_with_full_ref(
         if !is_self_palindrome {
             if let Some(rc_core) = banded_convex_affine_dp(ref_mid, &rc_alt, config) {
                 let max_core_len = ref_mid.len().max(alt_mid.len());
-                let min_inv_gain = config.match_score.saturating_mul(4);
-                if (rc_core.edit_distance as usize).saturating_mul(4) <= max_core_len
-                    && rc_core.score >= fwd_core.score.saturating_add(min_inv_gain)
+                let net_rc_score = rc_core.score.saturating_sub(config.scoring.gap_open2);
+                if (rc_core.edit_distance as usize).saturating_mul(MAX_INVERSION_DIVERGENCE_DENOM)
+                    <= max_core_len
+                    && net_rc_score > fwd_core.score
                 {
                     let inv_pos0 = window_offset_in_full.checked_add(prefix)?;
                     let inv_off_u32 = u32::try_from(inv_pos0).ok()?;
@@ -954,9 +1044,7 @@ fn align_window_with_full_ref(
                     let ref_up: Vec<u8> = ref_mid.iter().map(|b| b.to_ascii_uppercase()).collect();
                     let alt_up: Vec<u8> = alt_mid.iter().map(|b| b.to_ascii_uppercase()).collect();
                     let sv_len = i32::try_from(ref_up.len()).ok()?;
-                    let inv_score = flank_score
-                        .saturating_add(rc_core.score)
-                        .saturating_sub(config.gap_open2);
+                    let inv_score = flank_score.saturating_add(net_rc_score);
                     return Some(AlignedSvEvent {
                         pos: inv_pos1,
                         ref_allele: ref_up,
@@ -971,7 +1059,7 @@ fn align_window_with_full_ref(
         }
     }
 
-    let dominant = extract_dominant_edit_cluster(&fwd_core.ops)?;
+    let (dominant, event_edit_distance) = extract_dominant_edit_cluster(&fwd_core.ops)?;
     let raw_ref = ref_mid.get(dominant.ref_start..dominant.ref_end)?;
     let raw_alt = alt_mid.get(dominant.alt_start..dominant.alt_end)?;
     let event_pos0 = window_offset_in_full
@@ -992,17 +1080,16 @@ fn align_window_with_full_ref(
         alt_allele,
         kind,
         sv_len,
-        edit_distance: fwd_core.edit_distance,
+        edit_distance: event_edit_distance,
         score: total_fwd_score,
     })
 }
 
-/// Aligns `contig` globally against `ref_seq` (anchored at 1-based `ref_start`) using exact
-/// outer common prefix/suffix trimming, banded two-piece convex-affine DP, and `Tan et al. (2015)`
-/// canonical 5' left-alignment.
+/// Aligns `contig` globally against `ref_seq` into a canonical [`AlignedSvEvent`].
 ///
-/// Returns `None` on invalid configuration, empty/identical/non-DNA inputs, coordinate overflow,
-/// or when `max_seq_len` / `max_dp_cells` safety caps are exceeded.
+/// Performs exact outer common prefix/suffix trimming, banded two-piece convex-affine DP,
+/// and `Tan et al. (2015)` canonical 5' left-alignment. Returns `None` on invalid config,
+/// empty/identical/non-DNA inputs, coordinate overflow, or exceeded `max_seq_len`/`max_dp_cells`.
 #[must_use]
 pub fn align_contig_to_ref(
     ref_seq: &[u8],
@@ -1013,12 +1100,11 @@ pub fn align_contig_to_ref(
     align_window_with_full_ref(ref_seq, ref_start, 0, ref_seq, contig, config)
 }
 
-/// Aligns an assembled sub-window `contig` anchored between 1-based inclusive reference bounds
-/// `[anchor_left, anchor_right_end]` inside `full_ref_seq` (starting at `full_ref_start`), while
-/// retaining the entire upstream `full_ref_seq` for 5' canonical repeat left-alignment.
+/// Aligns an anchored sub-window `contig` while left-aligning across `full_ref_seq`.
 ///
-/// Returns `None` if `[anchor_left, anchor_right_end]` falls outside `full_ref_seq` or if
-/// alignment returns `None`.
+/// Aligns `contig` between 1-based inclusive bounds `[anchor_left, anchor_right_end]` inside
+/// `full_ref_seq` (starting at `full_ref_start`), retaining upstream `full_ref_seq` for 5'
+/// repeat roll-back. Returns `None` on out-of-bounds anchors or wildtype/invalid inputs.
 #[must_use]
 pub fn align_anchored_contig_to_ref(
     full_ref_seq: &[u8],
@@ -1047,50 +1133,6 @@ pub fn align_anchored_contig_to_ref(
         contig,
         config,
     )
-}
-
-/// Aligns `contig` against `ref_seq` on both the forward (`+`) and reverse-complement (`-`)
-/// orientations (via [`crate::util::reverse_complement`]), returning the higher-scoring event
-/// (preferring `+` on ties).
-#[must_use]
-pub fn align_contig_either_strand(
-    ref_seq: &[u8],
-    ref_start: Pos1,
-    contig: &[u8],
-    config: &SvAlignConfig,
-) -> Option<AlignedSvEvent> {
-    if config.validate().is_err()
-        || ref_seq.is_empty()
-        || contig.is_empty()
-        || ref_seq.len() > config.max_seq_len
-        || contig.len() > config.max_seq_len
-    {
-        return None;
-    }
-    // If `contig` is already an exact wildtype match on `+` or `-` strand, there is no variant.
-    if contig.len() == ref_seq.len() && trim_common_flanks(ref_seq, contig).0 == ref_seq.len() {
-        return None;
-    }
-    let mut rc = contig.to_vec();
-    reverse_complement(&mut rc);
-    if rc.len() == ref_seq.len() && trim_common_flanks(ref_seq, &rc).0 == ref_seq.len() {
-        return None;
-    }
-
-    let fwd = align_contig_to_ref(ref_seq, ref_start, contig, config);
-    let rev = align_contig_to_ref(ref_seq, ref_start, &rc, config);
-    match (fwd, rev) {
-        (Some(f), Some(r)) => {
-            if r.score > f.score {
-                Some(r)
-            } else {
-                Some(f)
-            }
-        }
-        (Some(f), None) => Some(f),
-        (None, Some(r)) => Some(r),
-        (None, None) => None,
-    }
 }
 
 #[cfg(test)]
@@ -1289,26 +1331,13 @@ mod tests {
                 "{label}: anchored sub-contig ALT"
             );
             assert_eq!(sub_ev.kind, SvEventKind::TandemDuplication);
-
-            // Also verify reverse-complemented contig orientation recovery via `align_contig_either_strand`.
-            let mut rc_contig = contig.clone();
-            reverse_complement(&mut rc_contig);
-            let rc_ev = align_contig_either_strand(
-                FLT3_REF_SEQ,
-                FLT3_REF_START1,
-                &rc_contig,
-                &DEFAULT_SV_ALIGN_CONFIG,
-            )
-            .expect("revcomp contig");
-            assert_eq!(rc_ev, ev, "{label}: reverse-complement contig recovery");
         }
     }
 
-    /// Exercises BOTH:
-    /// 1. Full 5-state banded 2-piece convex-affine DP cluster isolation when a flanking SNV sits
-    ///    `35 bp` upstream (`chr13:28034020`) of the `126 bp` ITD (`1X + 34= + 126I`); and
-    /// 2. Real intra-copy substitution (`SRR15006376.1141173`, `chr13:28034120 T>G` inside Copy 1
-    ///    of the `126 bp` ITD), verifying it still classifies as [`SvEventKind::TandemDuplication`].
+    /// Real-data provenance:
+    /// `C08-D3 SRR15006376` `126 bp` *FLT3*-ITD (`chr13:28034055-28034179` + `"G"` spacer)
+    /// and verbatim intra-copy point substitution (`SRR15006376.1141173`, `chr13:28034120 T>G`)
+    /// from `m0_itd_calr.json`.
     #[test]
     fn convex_affine_dp_isolates_126bp_itd_with_flanking_and_intracopy_mismatches() {
         let base_contig = build_flt3_itd_contig(28_034_055, 28_034_179, b"G");
@@ -1334,7 +1363,7 @@ mod tests {
         assert_eq!(ev_flank.alt_allele.len(), 127);
         assert_eq!(ev_flank.kind, SvEventKind::TandemDuplication);
         assert_eq!(ev_flank.sv_len, 126);
-        assert_eq!(ev_flank.edit_distance, 127); // 1X + 126I
+        assert_eq!(ev_flank.edit_distance, 126); // recomputed on emitted 126I event (1X stripped)
 
         // Case 2: Verbatim intra-copy `chr13:28034120 T>G` from `SRR15006376.1141173` (`CCATTTGAGAGCATATTC`).
         let mut intracopy_contig = base_contig;
@@ -1355,7 +1384,7 @@ mod tests {
 
     /// Real-data provenance:
     /// - `C06-D4 SRR30868984` Type-1 *CALR* `52D` (`SRR30868984.322329`, `pos=12943696`, `55M52D95M`);
-    /// - `C08-D3 SRR15006418` *FLT3* `-3 bp` deletion (`SRR15006418.14676598`, `chr13:28034137 GAAA>G`);
+    /// - `C08-D3 SRR15006418` *FLT3* `-3 bp` deletion (`SRR15006418.5741329`, `chr13:28034137 GAAA>G`);
     /// - `GIAB HG002 v5.0q` tandem-repeat truth deletion (`chr21:45108716`, `-64 bp`, `m0_sink_dup.json`).
     #[test]
     fn canonical_alignment_calr_52d_flt3_3d_and_hg002_trf_64d() {
@@ -1394,7 +1423,7 @@ mod tests {
         assert_eq!(calr_dp_ev.alt_allele, b"A");
         assert_eq!(calr_dp_ev.kind, SvEventKind::Deletion);
         assert_eq!(calr_dp_ev.sv_len, -52);
-        assert_eq!(calr_dp_ev.edit_distance, 53); // 52D + 1X
+        assert_eq!(calr_dp_ev.edit_distance, 52); // recomputed on emitted 52D event (1X stripped)
 
         // 2. Verbatim FLT3 -3 bp deletion read `SRR15006418.5741329` (`pos = 28034048`, `90M3D11M`)
         //    sliced inside `FLT3_REF_SEQ` (`28034050..=28034151`): Exercises piece-1 (`D1`) deletion!
@@ -1484,7 +1513,7 @@ mod tests {
         assert_eq!(inv_ev.ref_allele, &CHR1_REF[62..98]);
         assert_eq!(inv_ev.alt_allele, &inv_contig[62..98]);
 
-        // Non-tandem sequence insertion: real *CALR* exon-9 20-mer inserted into *FLT3* exon-14
+        // Non-tandem sequence insertion: real *CALR* exon-9 25 bp slice inserted into *FLT3* exon-14
         // (with a flanking 3' substitution so `I1`/`I2` horizontal DP states are also traversed).
         let mut ins_contig = Vec::new();
         ins_contig.extend_from_slice(&FLT3_REF_SEQ[..120]);
@@ -1505,9 +1534,12 @@ mod tests {
         .expect("non-tandem insertion");
         assert_eq!(ins_ev.kind, SvEventKind::Insertion);
         assert_eq!(ins_ev.sv_len, 25);
-        assert_eq!(ins_ev.edit_distance, 26);
+        assert_eq!(ins_ev.edit_distance, 25);
     }
 
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` *FLT3* (`chr13:28033853-28034320`) and *CALR*
+    /// (`chr19:12943650-12943938`) reference slices from `m0_itd_calr.json`.
     #[test]
     fn boundary_pos1_safety_caps_and_invalid_inputs_return_none() {
         // 1. Empty, Pos1(0), identical wildtype, non-DNA byte, and coordinate overflow -> None.
@@ -1531,26 +1563,6 @@ mod tests {
             &DEFAULT_SV_ALIGN_CONFIG
         )
         .is_none());
-        assert!(align_contig_either_strand(
-            FLT3_REF_SEQ,
-            Pos1(1),
-            FLT3_REF_SEQ,
-            &DEFAULT_SV_ALIGN_CONFIG
-        )
-        .is_none());
-        let mut rc_wt = FLT3_REF_SEQ.to_vec();
-        reverse_complement(&mut rc_wt);
-        assert!(align_contig_either_strand(
-            FLT3_REF_SEQ,
-            Pos1(1),
-            &rc_wt,
-            &DEFAULT_SV_ALIGN_CONFIG
-        )
-        .is_none());
-        assert!(
-            align_contig_either_strand(FLT3_REF_SEQ, Pos1(1), b"", &DEFAULT_SV_ALIGN_CONFIG)
-                .is_none()
-        );
 
         let mut bad_dna = FLT3_REF_SEQ[..80].to_vec();
         bad_dna[10] = b'X';
@@ -1598,15 +1610,24 @@ mod tests {
         // 3. Config validation edge cases.
         for bad_cfg in [
             SvAlignConfig {
-                match_score: 0,
+                scoring: ConvexAffineScoring {
+                    match_score: 0,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
                 ..DEFAULT_SV_ALIGN_CONFIG
             },
             SvAlignConfig {
-                mismatch_penalty: -1,
+                scoring: ConvexAffineScoring {
+                    mismatch_penalty: -1,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
                 ..DEFAULT_SV_ALIGN_CONFIG
             },
             SvAlignConfig {
-                gap_open1: MAX_SCORE_PARAM + 1,
+                scoring: ConvexAffineScoring {
+                    gap_open1: MAX_SCORE_PARAM + 1,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
                 ..DEFAULT_SV_ALIGN_CONFIG
             },
             SvAlignConfig {
@@ -1618,7 +1639,15 @@ mod tests {
                 ..DEFAULT_SV_ALIGN_CONFIG
             },
             SvAlignConfig {
+                max_seq_len: HARD_MAX_SEQ_LEN + 1,
+                ..DEFAULT_SV_ALIGN_CONFIG
+            },
+            SvAlignConfig {
                 max_dp_cells: 0,
+                ..DEFAULT_SV_ALIGN_CONFIG
+            },
+            SvAlignConfig {
+                max_dp_cells: HARD_MAX_DP_CELLS + 1,
                 ..DEFAULT_SV_ALIGN_CONFIG
             },
         ] {
@@ -1685,5 +1714,188 @@ mod tests {
             &DEFAULT_SV_ALIGN_CONFIG
         )
         .is_none());
+    }
+
+    /// Real-data provenance:
+    /// - `GIAB HG002` cis-phased 2-SNV haplotype `chr21:13034983 G>A + 13035105 C>T` (`121 bp`
+    ///   apart, `D00360:95:H2YWMBCXX:2:2211:17817:6619`, `m0_sink_dup.json`);
+    /// - `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD (`chr13:28034126-28034182`) and `SRR15006504`
+    ///   `69 bp` *FLT3*-ITD (`67 bp` dup + `"GG"` spacer) from `m0_itd_calr.json`;
+    /// - `Issue #234` `GRCh38` `chr1:33944-34144` subtelomeric reference slice (`m0_sink_dup.json`).
+    #[test]
+    fn cis_phased_2snv_cis_linked_itd_del_upstream_spacer_and_neutral_n_inversion() {
+        // 1. MAJOR #8(a): Cis-phased 2-SNV haplotype (`chr21:13034983 G>A + 13035105 C>T`, 121 bp apart)
+        //    MUST preserve both phased SNVs rather than silently dropping `C>T`.
+        const CHR21_REF_START1: Pos1 = Pos1(13_034_858);
+        const CHR21_REF: &[u8] = b"TTTTTTTTTGAGATGGAGTCTGCTCTGTCGGCCAGGCTGGAGTGCAGTGGCACGATCTCGGCTCACTGCAAGCTCTGCAACCCGGATTCACGACATTCTCACGCCTCAGCCTCCCGAGTAGCTGGGACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATATGCAAATTTTAAAACAACAACAACAACAAAGTAGGTGTTCTGGGGATCCTGGGAT";
+        let mut phased_2snv_contig = CHR21_REF.to_vec();
+        phased_2snv_contig[13_034_983 - 13_034_858] = b'A';
+        phased_2snv_contig[13_035_105 - 13_034_858] = b'T';
+
+        let ev_2snv = align_contig_to_ref(
+            CHR21_REF,
+            CHR21_REF_START1,
+            &phased_2snv_contig,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("cis-phased 2-SNV");
+        assert_eq!(ev_2snv.pos, Pos1(13_034_983));
+        assert_eq!(ev_2snv.ref_allele.len(), 123);
+        assert_eq!(ev_2snv.alt_allele.len(), 123);
+        assert_eq!(ev_2snv.kind, SvEventKind::Complex);
+        assert_eq!(ev_2snv.sv_len, 0);
+        assert_eq!(ev_2snv.edit_distance, 2);
+        assert_eq!(
+            reconstruct_from_vcf_event(CHR21_REF, CHR21_REF_START1, &ev_2snv),
+            phased_2snv_contig,
+            "cis-phased 2-SNV reconstruction must retain both G>A and C>T"
+        );
+
+        // 2. MAJOR #8(b): `57 bp` FLT3-ITD + `15 bp` cis-deletion `25 bp` downstream (+ isolated `1 bp`
+        //    flanking mismatch `93 bp` upstream). Only the isolated `1 bp` flanking mismatch is stripped;
+        //    both cis-linked indels are preserved and `edit_distance` is recomputed (`57 + 15 = 72`).
+        let mut cis_itd_del = build_flt3_itd_contig(28_034_126, 28_034_182, b"");
+        cis_itd_del[180] = if cis_itd_del[180] == b'A' { b'G' } else { b'A' };
+        let del_start_in_contig = (28_034_182 - FLT3_REF_START1.0 + 1) as usize + 57 + 25;
+        cis_itd_del.drain(del_start_in_contig..del_start_in_contig + 15);
+
+        let ev_cis = align_contig_to_ref(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &cis_itd_del,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("57bp ITD + 15bp cis-del");
+        assert_eq!(ev_cis.kind, SvEventKind::Complex);
+        assert_eq!(ev_cis.sv_len, 57 - 15);
+        assert_eq!(ev_cis.edit_distance, 57 + 15);
+
+        // 3. Upstream tandem-dup fallback (`0..=max_spacer`) on a 5'-halted 67 bp + `"GG"` 3'-spacer ITD.
+        let ds0 = (28_034_116 - FLT3_REF_START1.0) as usize;
+        let de0 = (28_034_182 - FLT3_REF_START1.0 + 1) as usize;
+        let trunc_ref = &FLT3_REF_SEQ[ds0..];
+        let mut copy2_with_5p_sub = FLT3_REF_SEQ[ds0..de0].to_vec();
+        copy2_with_5p_sub[1] = if copy2_with_5p_sub[1] == b'A' {
+            b'C'
+        } else {
+            b'A'
+        };
+        let mut upstream_spacer_contig = Vec::new();
+        upstream_spacer_contig.extend_from_slice(&FLT3_REF_SEQ[ds0..de0]);
+        upstream_spacer_contig.extend_from_slice(&copy2_with_5p_sub);
+        upstream_spacer_contig.extend_from_slice(b"GG");
+        upstream_spacer_contig.extend_from_slice(&FLT3_REF_SEQ[de0..]);
+
+        let ev_up_sp = align_contig_to_ref(
+            trunc_ref,
+            Pos1(28_034_116),
+            &upstream_spacer_contig,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("upstream 3'-spacer ITD");
+        assert_eq!(ev_up_sp.kind, SvEventKind::TandemDuplication);
+        assert_eq!(ev_up_sp.sv_len, 69);
+
+        // 4. Neutral `'N'` scoring (`0`) and shared outer `'N'` trimming before emitting `Inversion`.
+        const CHR1_REF: &[u8] = b"GGTTCAAAGTCTTTGCTATTGTGAATACTGCCACAATAAACATACATGTGCATGTGTCTTTATAGTAGCACGATTTATAATCCTTTGGGTATATACCCTAAGACCTGGGACGCATTTAAAGCAGTGTGTAAAGAGACATTTATAGCACTAAATGCCCACAAGAGACCTCTGCCTGAGAACGTGGGTTTCAGCCTAAGAGTT";
+        let mut ref_n_inv = CHR1_REF.to_vec();
+        ref_n_inv[61] = b'N';
+        ref_n_inv[98] = b'N';
+        // Wildtype with `'N'` produces `None`.
+        assert!(align_contig_to_ref(
+            &ref_n_inv,
+            Pos1(33_944),
+            &ref_n_inv,
+            &DEFAULT_SV_ALIGN_CONFIG
+        )
+        .is_none());
+        let mut contig_n_inv = ref_n_inv.clone();
+        reverse_complement(&mut contig_n_inv[62..98]);
+        let ev_n_inv = align_contig_to_ref(
+            &ref_n_inv,
+            Pos1(33_944),
+            &contig_n_inv,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("outer-N trimmed inversion");
+        assert_eq!(ev_n_inv.kind, SvEventKind::Inversion);
+        assert_eq!(ev_n_inv.pos, Pos1(33_944 + 62));
+        assert_eq!(ev_n_inv.sv_len, 36);
+        assert!(!ev_n_inv.ref_allele.contains(&b'N'));
+        assert!(!ev_n_inv.alt_allele.contains(&b'N'));
+    }
+
+    /// Real-data provenance:
+    /// - Verbatim `GRCh38.d1.vd1.fa` *FLT3* (`chr13:28033853-28034320`, `468 bp`) and *CALR*
+    ///   (`chr19:12943650-12943938`, `289 bp`) slices (`m0_itd_calr.json`), tiled to `~27.1 kbp`;
+    /// - `Issue #234` `GRCh38` `chr1:33944-34144` subtelomeric reference slice (`m0_sink_dup.json`).
+    #[test]
+    fn max_score_param_27kbp_no_neg_inf_collision_and_short_inversion_gate() {
+        // 1. MAJOR #9: `~27.1 kbp` divergent real human sequences at `MAX_SCORE_PARAM = 4,000`
+        //    and `band_width = 256` (`~13.9M <= HARD_MAX_DP_CELLS = 16.77M` cells) stay well
+        //    above `NEG_INF / 2` (`-536,870,912`) and never collide with the unreachable sentinel.
+        let ref_27k = FLT3_REF_SEQ.repeat(58); // 27,144 bp
+        let alt_27k = CALR_REF_SEQ.repeat(94); // 27,166 bp
+        let extreme_cfg = SvAlignConfig {
+            scoring: ConvexAffineScoring {
+                match_score: 1,
+                mismatch_penalty: ConvexAffineScoring::MAX_SCORE_PARAM,
+                gap_open1: ConvexAffineScoring::MAX_SCORE_PARAM,
+                gap_extend1: ConvexAffineScoring::MAX_SCORE_PARAM,
+                gap_open2: ConvexAffineScoring::MAX_SCORE_PARAM,
+                gap_extend2: ConvexAffineScoring::MAX_SCORE_PARAM,
+            },
+            band_width: MIN_BAND_WIDTH,
+            max_seq_len: HARD_MAX_SEQ_LEN,
+            max_dp_cells: HARD_MAX_DP_CELLS,
+        };
+        assert!(extreme_cfg.validate().is_ok());
+        let ev_27k = align_contig_to_ref(&ref_27k, Pos1(1), &alt_27k, &extreme_cfg)
+            .expect("27kbp alignment at MAX_SCORE_PARAM must not hit NEG_INF/2");
+        assert!(ev_27k.score > NEG_INF / 2);
+
+        // 2. MINOR #12: Short `10 bp` & `14 bp` inverted cores in `CHR1_REF` where subtracting
+        //    `gap_open2` (`24`) leaves `rc_core.score - gap_open2 <= fwd_core.score` must NOT emit
+        //    `SvEventKind::Inversion` with `score <= total_fwd_score`, whereas a `15 bp` inverted
+        //    core (`CHR1_REF[16..31]`) where `rc_core.score - gap_open2 > fwd_core.score` emits
+        //    `SvEventKind::Inversion` with `score > total_fwd_score`.
+        const CHR1_REF: &[u8] = b"GGTTCAAAGTCTTTGCTATTGTGAATACTGCCACAATAAACATACATGTGCATGTGTCTTTATAGTAGCACGATTTATAATCCTTTGGGTATATACCCTAAGACCTGGGACGCATTTAAAGCAGTGTGTAAAGAGACATTTATAGCACTAAATGCCCACAAGAGACCTCTGCCTGAGAACGTGGGTTTCAGCCTAAGAGTT";
+        let no_inv_cfg = SvAlignConfig {
+            scoring: ConvexAffineScoring {
+                gap_open2: 4_000,
+                ..DEFAULT_CONVEX_AFFINE_SCORING
+            },
+            ..DEFAULT_SV_ALIGN_CONFIG
+        };
+
+        for (lo, hi) in [(41usize, 51usize), (42usize, 56usize)] {
+            let mut short_inv = CHR1_REF.to_vec();
+            reverse_complement(&mut short_inv[lo..hi]);
+            let fwd_baseline = align_contig_to_ref(CHR1_REF, Pos1(33_944), &short_inv, &no_inv_cfg)
+                .expect("forward baseline");
+            let ev_short =
+                align_contig_to_ref(CHR1_REF, Pos1(33_944), &short_inv, &DEFAULT_SV_ALIGN_CONFIG)
+                    .expect("short under-scoring inversion candidate");
+            assert_ne!(
+                ev_short.kind,
+                SvEventKind::Inversion,
+                "short {lo}..{hi} inversion with inv_score <= total_fwd_score must not emit Inversion"
+            );
+            assert!(ev_short.score >= fwd_baseline.score);
+        }
+
+        let mut valid_short_inv = CHR1_REF.to_vec();
+        reverse_complement(&mut valid_short_inv[16..31]);
+        let fwd_15 = align_contig_to_ref(CHR1_REF, Pos1(33_944), &valid_short_inv, &no_inv_cfg)
+            .expect("15bp forward baseline");
+        let ev_15 = align_contig_to_ref(
+            CHR1_REF,
+            Pos1(33_944),
+            &valid_short_inv,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("15bp valid inversion");
+        assert_eq!(ev_15.kind, SvEventKind::Inversion);
+        assert!(ev_15.score > fwd_15.score);
     }
 }
