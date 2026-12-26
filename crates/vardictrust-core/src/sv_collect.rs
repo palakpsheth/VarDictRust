@@ -11,10 +11,17 @@
 //! 1. **Low-AF retention under ultra-deep WT pressure:** subclonal SV/ITD junction reads
 //!    (e.g. `C08-D3 SRR15006484` `1.6%` `57 bp` *FLT3*-ITD under `18,984x` WT amplicon/capture
 //!    coverage) are **never** evicted by wildtype background reads;
-//! 2. **Arrival-order determinism:** canonical priority-prefix cutoff tracking produces the
-//!    exact same retained read sets regardless of input permutation;
+//! 2. **Arrival-order determinism:** canonical priority-prefix cutoff tracking yields
+//!    1-pass permutation-invariant retained read sets for single-window variable-size streams and
+//!    multi-window uniform-size streams, and deterministic retention under fixed coordinate-sorted
+//!    stream order for multi-window mixed-length streams (where simultaneous two-level byte caps
+//!    `used_win <= W` and `used_tile <= T` make 1-pass variable-size permutation invariance
+//!    information-theoretically impossible: e.g. for `W = 500, T = 800` and
+//!    `R_0_hi(w=0, k=10, 360 B), R_0_med(w=0, k=20, 480 B), R_1(w=1, k=30, 360 B)`, retaining
+//!    `{R_0_med}` on `[R_0_med, R_1]` already discards `R_1` before `R_0_hi` arrives);
 //! 3. **Placed-OEA deduplication:** opt-in placed one-end-anchored (`0x4` unmapped, mate mapped)
-//!    reads are deduplicated by `(qname_hash, flags & 0xC0)` per [`SampleColor`]; and
+//!    reads are deduplicated per window inside the `SV` reservoir by `(qname_hash, flags & 0xC0)`
+//!    per [`SampleColor`] after acceptance validation; and
 //! 4. **Zero-allocation quality views:** retained numeric Phred scores (`0..=93`, or `&[]` for
 //!    `QUAL = *`) borrow directly as [`QualSlice::Raw`] (`DEFAULT_MIN_BASE_Q = 10`).
 //!
@@ -81,7 +88,7 @@ const BTREE_ENTRY_OVERHEAD_BYTES: usize = 64;
 const OEA_DEDUP_ENTRY_BYTES: usize = 32;
 const MAX_OEA_DEDUP_BUDGET_BYTES: usize = 512 * 1024;
 const MIN_OEA_TILE_BYTES: usize = 32 * OEA_DEDUP_ENTRY_BYTES;
-const MAX_SPAN_WINDOWS: usize = 8;
+const MAX_SPAN_WINDOWS: usize = 68;
 
 type OeaDedupKey = (SampleColor, u64, u16);
 
@@ -589,6 +596,13 @@ impl TileStratumState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowInsertResult {
+    Inserted,
+    DuplicateOea,
+    Rejected,
+}
+
 /// One genomic window inside [`LocalSvCollector`] holding stratified `SV` and `WT` reservoirs.
 #[derive(Clone, Debug)]
 pub struct SvWindow {
@@ -599,6 +613,8 @@ pub struct SvWindow {
     capture_end: Pos1,
     sv: StratumReservoir,
     wt: StratumReservoir,
+    oea_seen: BTreeMap<OeaDedupKey, ReservoirKey>,
+    oea_by_priority: BTreeSet<(ReservoirKey, OeaDedupKey)>,
 }
 
 impl SvWindow {
@@ -618,7 +634,30 @@ impl SvWindow {
             capture_end,
             sv: StratumReservoir::default(),
             wt: StratumReservoir::default(),
+            oea_seen: BTreeMap::new(),
+            oea_by_priority: BTreeSet::new(),
         }
+    }
+
+    #[inline]
+    fn remove_read_entry(
+        &mut self,
+        stratum: ReadStratum,
+        ev_k: &ReservoirKey,
+    ) -> Option<(CollectedSvRead, bool)> {
+        let sr = self.stratum_mut(stratum);
+        let ev_read = sr.reads.remove(ev_k)?;
+        let ev_b = ev_read.byte_footprint();
+        sr.used_bytes = sr.used_bytes.saturating_sub(ev_b);
+        let mut removed_oea = false;
+        if ev_read.is_placed_oea {
+            let ev_dedup = (ev_read.color, ev_read.qname_hash, ev_read.flags & 0x00C0);
+            if self.oea_seen.remove(&ev_dedup).is_some() {
+                removed_oea = true;
+            }
+            self.oea_by_priority.remove(&(*ev_k, ev_dedup));
+        }
+        Some((ev_read, removed_oea))
     }
 
     #[inline]
@@ -784,7 +823,14 @@ pub struct CollectorStats {
     pub rejected_filtered_or_outside: u64,
 }
 
-/// Window-sliced, byte-bounded, arrival-order-deterministic local SV read collector.
+/// Window-sliced, byte-bounded, deterministic local SV read collector.
+///
+/// Enforces strict two-level byte caps (`used_win <= max_window_bytes` and
+/// `used_tile <= max_tile_bytes`). Retained read sets are 1-pass permutation-invariant for
+/// single-window variable-size and multi-window uniform-size streams, and deterministic under
+/// fixed coordinate-sorted stream order for multi-window mixed-length streams (where simultaneous
+/// `used_win <= W` and `used_tile <= T` caps make 1-pass variable-size permutation invariance
+/// impossible without violating `W` or `T`).
 #[derive(Clone, Debug)]
 pub struct LocalSvCollector {
     chr: String,
@@ -797,12 +843,11 @@ pub struct LocalSvCollector {
     tile_sv_budget: usize,
     tile_wt_budget: usize,
     max_oea_dedup_entries: usize,
+    total_oea_dedup_entries: usize,
     windows: BTreeMap<u32, SvWindow>,
     window_cutoffs: BTreeMap<(u32, ReadStratum), ReservoirKey>,
     tile_sv: TileStratumState,
     tile_wt: TileStratumState,
-    oea_seen: BTreeMap<OeaDedupKey, ReservoirKey>,
-    oea_by_priority: BTreeSet<(ReservoirKey, OeaDedupKey)>,
     stats: CollectorStats,
 }
 
@@ -866,12 +911,11 @@ impl LocalSvCollector {
             tile_sv_budget,
             tile_wt_budget,
             max_oea_dedup_entries,
+            total_oea_dedup_entries: 0,
             windows: BTreeMap::new(),
             window_cutoffs: BTreeMap::new(),
             tile_sv: TileStratumState::default(),
             tile_wt: TileStratumState::default(),
-            oea_seen: BTreeMap::new(),
-            oea_by_priority: BTreeSet::new(),
             stats: CollectorStats::default(),
         })
     }
@@ -954,23 +998,24 @@ impl LocalSvCollector {
         Some((pos.0 - self.tile_start.0) / self.config.window_size_bp)
     }
 
-    /// Accounted bytes used by the OEA deduplication table.
+    /// Accounted bytes of active per-window placed-OEA deduplication entries
+    /// (subsumed within [`Self::used_tile_bytes`] reservoir B-tree overhead).
     #[inline]
     #[must_use]
-    pub fn oea_dedup_bytes(&self) -> usize {
-        self.oea_seen.len().saturating_mul(OEA_DEDUP_ENTRY_BYTES)
+    pub const fn oea_dedup_bytes(&self) -> usize {
+        self.total_oea_dedup_entries
+            .saturating_mul(OEA_DEDUP_ENTRY_BYTES)
     }
 
-    /// Total accounted bytes across all windows (`SV + WT`) plus OEA dedup state.
+    /// Total accounted bytes across all windows (`SV + WT`).
     ///
     /// Guaranteed never to exceed `config.max_tile_bytes <= MAX_TILE_BYTES`.
     #[inline]
     #[must_use]
-    pub fn used_tile_bytes(&self) -> usize {
+    pub const fn used_tile_bytes(&self) -> usize {
         self.tile_sv
             .used_bytes
             .saturating_add(self.tile_wt.used_bytes)
-            .saturating_add(self.oea_dedup_bytes())
     }
 
     /// Classifies `read` into [`ReadStratum::SvCandidate`] vs [`ReadStratum::Wildtype`].
@@ -1197,42 +1242,30 @@ impl LocalSvCollector {
 
         let key = ReservoirKey::compute(self.config.reservoir_seed, &read);
         let (qname_hash, flag_mate_bits) = oea_dedup_key(read.qname, read.flags);
-        if is_placed_oea {
-            let dedup_tuple = (read.color, qname_hash, flag_mate_bits);
-            if self.oea_seen.contains_key(&dedup_tuple) {
-                self.stats.duplicate_oea_dropped =
-                    self.stats.duplicate_oea_dropped.saturating_add(1);
-                return ObserveOutcome::DuplicateOea;
-            }
-            self.stats.placed_oea_seen = self.stats.placed_oea_seen.saturating_add(1);
-            if self.oea_seen.len() >= self.max_oea_dedup_entries {
-                let Some(&(worst_key, worst_dedup)) = self.oea_by_priority.last() else {
-                    self.stats.sv_candidates_seen = self.stats.sv_candidates_seen.saturating_add(1);
-                    self.stats.sv_evicted_or_skipped =
-                        self.stats.sv_evicted_or_skipped.saturating_add(1);
-                    return ObserveOutcome::EvictedByReservoir {
-                        stratum: ReadStratum::SvCandidate,
-                    };
-                };
-                if (key, dedup_tuple) >= (worst_key, worst_dedup) {
-                    self.stats.sv_candidates_seen = self.stats.sv_candidates_seen.saturating_add(1);
-                    self.stats.sv_evicted_or_skipped =
-                        self.stats.sv_evicted_or_skipped.saturating_add(1);
-                    return ObserveOutcome::EvictedByReservoir {
-                        stratum: ReadStratum::SvCandidate,
-                    };
-                }
-                self.oea_by_priority.remove(&(worst_key, worst_dedup));
-                self.oea_seen.remove(&worst_dedup);
-                if self.evict_oea_key_from_reservoirs(worst_key) {
-                    self.stats.sv_evicted_or_skipped =
-                        self.stats.sv_evicted_or_skipped.saturating_add(1);
-                }
-            }
-            self.oea_seen.insert(dedup_tuple, key);
-            self.oea_by_priority.insert((key, dedup_tuple));
+        let dedup_tuple = (read.color, qname_hash, flag_mate_bits);
+
+        let eff_cigar = if is_placed_oea { &[] } else { read.cigar };
+        let (target_windows, target_len) =
+            self.overlapping_windows_for_span(read.pos, end_pos, eff_cigar);
+
+        if is_placed_oea
+            && target_windows
+                .get(..target_len)
+                .unwrap_or(&[])
+                .iter()
+                .any(|&w_idx| {
+                    self.windows
+                        .get(&w_idx)
+                        .is_some_and(|w| w.oea_seen.contains_key(&dedup_tuple))
+                })
+        {
+            self.stats.duplicate_oea_dropped = self.stats.duplicate_oea_dropped.saturating_add(1);
+            return ObserveOutcome::DuplicateOea;
         }
 
+        if is_placed_oea {
+            self.stats.placed_oea_seen = self.stats.placed_oea_seen.saturating_add(1);
+        }
         let stratum = self.classify_stratum(&read, is_placed_oea, index);
         match stratum {
             ReadStratum::SvCandidate => {
@@ -1243,13 +1276,12 @@ impl LocalSvCollector {
             }
         }
 
-        let (target_windows, target_len) =
-            self.overlapping_windows_for_span(read.pos, end_pos, read.cigar);
         let read_bytes = CollectedSvRead::estimated_bytes_for(read.seq.len(), read.qual.len());
 
         let mut windows_inserted = 0u8;
+        let mut saw_duplicate_oea = false;
         for &w_idx in target_windows.get(..target_len).unwrap_or(&[]) {
-            if self.try_insert_window_read(
+            match self.try_insert_window_read(
                 w_idx,
                 stratum,
                 key,
@@ -1257,9 +1289,16 @@ impl LocalSvCollector {
                 &read,
                 end_pos,
                 qname_hash,
+                dedup_tuple,
                 is_placed_oea,
             ) {
-                windows_inserted = windows_inserted.saturating_add(1);
+                WindowInsertResult::Inserted => {
+                    windows_inserted = windows_inserted.saturating_add(1);
+                }
+                WindowInsertResult::DuplicateOea => {
+                    saw_duplicate_oea = true;
+                }
+                WindowInsertResult::Rejected => {}
             }
         }
 
@@ -1268,6 +1307,9 @@ impl LocalSvCollector {
                 stratum,
                 windows_inserted,
             }
+        } else if saw_duplicate_oea {
+            self.stats.duplicate_oea_dropped = self.stats.duplicate_oea_dropped.saturating_add(1);
+            ObserveOutcome::DuplicateOea
         } else {
             match stratum {
                 ReadStratum::SvCandidate => {
@@ -1307,33 +1349,60 @@ impl LocalSvCollector {
         )
     }
 
-    fn evict_oea_key_from_reservoirs(&mut self, ev_key: ReservoirKey) -> bool {
-        let mut win_buf = [0u32; MAX_SPAN_WINDOWS];
-        let mut win_len = 0usize;
-        for &(_, w_idx) in self.tile_sv.index.range((ev_key, 0)..=(ev_key, u32::MAX)) {
-            if let Some(slot) = win_buf.get_mut(win_len) {
-                *slot = w_idx;
-                win_len = win_len.saturating_add(1);
+    fn evict_window_entry(&mut self, w_idx: u32, stratum: ReadStratum, ev_k: ReservoirKey) {
+        let tile_has_remaining = match stratum {
+            ReadStratum::SvCandidate => {
+                self.tile_sv.index.remove(&(ev_k, w_idx));
+                self.tile_sv
+                    .index
+                    .range((ev_k, 0)..=(ev_k, u32::MAX))
+                    .next()
+                    .is_some()
             }
-        }
-        let mut evicted_any = false;
-        for &w_idx in win_buf.get(..win_len).unwrap_or(&[]) {
-            self.tile_sv.index.remove(&(ev_key, w_idx));
-            let mut remove_empty_win = false;
-            if let Some(win) = self.windows.get_mut(&w_idx) {
-                if let Some(ev_read) = win.sv.reads.remove(&ev_key) {
-                    let ev_b = ev_read.byte_footprint();
-                    win.sv.used_bytes = win.sv.used_bytes.saturating_sub(ev_b);
-                    self.tile_sv.used_bytes = self.tile_sv.used_bytes.saturating_sub(ev_b);
-                    evicted_any = true;
+            ReadStratum::Wildtype => {
+                self.tile_wt.index.remove(&(ev_k, w_idx));
+                self.tile_wt
+                    .index
+                    .range((ev_k, 0)..=(ev_k, u32::MAX))
+                    .next()
+                    .is_some()
+            }
+        };
+        let mut remove_empty_win = false;
+        let mut actually_removed = false;
+        if let Some(win) = self.windows.get_mut(&w_idx) {
+            if let Some((ev_read, removed_oea)) = win.remove_read_entry(stratum, &ev_k) {
+                actually_removed = true;
+                let ev_b = ev_read.byte_footprint();
+                match stratum {
+                    ReadStratum::SvCandidate => {
+                        self.tile_sv.used_bytes = self.tile_sv.used_bytes.saturating_sub(ev_b);
+                    }
+                    ReadStratum::Wildtype => {
+                        self.tile_wt.used_bytes = self.tile_wt.used_bytes.saturating_sub(ev_b);
+                    }
                 }
-                remove_empty_win = win.is_empty();
+                if removed_oea {
+                    self.total_oea_dedup_entries = self.total_oea_dedup_entries.saturating_sub(1);
+                }
             }
-            if remove_empty_win {
-                self.windows.remove(&w_idx);
+            remove_empty_win = win.is_empty();
+        }
+        if remove_empty_win {
+            self.windows.remove(&w_idx);
+        }
+        if actually_removed && !tile_has_remaining {
+            match stratum {
+                ReadStratum::SvCandidate => {
+                    self.stats.sv_evicted_or_skipped =
+                        self.stats.sv_evicted_or_skipped.saturating_add(1);
+                }
+                ReadStratum::Wildtype => {
+                    self.stats.wt_evicted_or_skipped =
+                        self.stats.wt_evicted_or_skipped.saturating_add(1);
+                }
             }
         }
-        evicted_any
     }
 
     #[inline]
@@ -1455,7 +1524,7 @@ impl LocalSvCollector {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal reservoir insertion threads precomputed key, footprint, and endpoint scalars"
+        reason = "internal reservoir insertion threads precomputed key, footprint, dedup tuple, and endpoint scalars"
     )]
     fn try_insert_window_read(
         &mut self,
@@ -1466,27 +1535,40 @@ impl LocalSvCollector {
         read: &BorrowedSvRead<'_>,
         end_pos: Pos1,
         qname_hash: u64,
+        dedup_tuple: OeaDedupKey,
         is_placed_oea: bool,
-    ) -> bool {
+    ) -> WindowInsertResult {
+        if let Some(win) = self.windows.get(&w_idx) {
+            if is_placed_oea && win.oea_seen.contains_key(&dedup_tuple) {
+                return WindowInsertResult::DuplicateOea;
+            }
+            if win.stratum_ref(stratum).reads.contains_key(&key) {
+                return WindowInsertResult::Inserted;
+            }
+        }
+
         let (win_budget, tile_budget) = match stratum {
             ReadStratum::SvCandidate => (self.win_sv_budget, self.tile_sv_budget),
             ReadStratum::Wildtype => (self.win_wt_budget, self.tile_wt_budget),
         };
         let global_key = (key, w_idx);
 
-        // Immediately reject unfittable reads WITHOUT modifying window or tile cutoffs.
+        // Immediately reject unfittable reads WITHOUT modifying window/tile cutoffs or `oea_seen`.
         if read_bytes > win_budget || read_bytes > tile_budget {
-            return false;
+            return WindowInsertResult::Rejected;
+        }
+        if is_placed_oea && self.max_oea_dedup_entries == 0 {
+            return WindowInsertResult::Rejected;
         }
 
-        // Fast O(1) priority-prefix cutoff & duplicate checks before any allocation or eviction.
+        // Fast O(1) priority-prefix cutoff checks before any allocation, OEA mutation, or eviction.
         {
             let tile_state = match stratum {
                 ReadStratum::SvCandidate => &self.tile_sv,
                 ReadStratum::Wildtype => &self.tile_wt,
             };
             if tile_state.cutoff.is_some_and(|tc| global_key >= tc) {
-                return false;
+                return WindowInsertResult::Rejected;
             }
         }
         if self
@@ -1494,13 +1576,31 @@ impl LocalSvCollector {
             .get(&(w_idx, stratum))
             .is_some_and(|&wc| key >= wc)
         {
-            return false;
+            return WindowInsertResult::Rejected;
         }
-        if let Some(win) = self.windows.get(&w_idx) {
-            if win.stratum_ref(stratum).reads.contains_key(&key) {
-                return true;
+
+        // Per-window OEA sub-cap pre-check (scoped strictly to `w_idx`, never mutating before acceptance).
+        let mut oea_cap_evict: Option<(ReservoirKey, usize)> = None;
+        if is_placed_oea {
+            if let Some(win) = self.windows.get(&w_idx) {
+                if win.oea_seen.len() >= self.max_oea_dedup_entries {
+                    let Some(&(worst_oea_k, worst_oea_dedup)) = win.oea_by_priority.last() else {
+                        return WindowInsertResult::Rejected;
+                    };
+                    if (key, dedup_tuple) >= (worst_oea_k, worst_oea_dedup) {
+                        return WindowInsertResult::Rejected;
+                    }
+                    let oea_ev_b = win
+                        .sv
+                        .reads
+                        .get(&worst_oea_k)
+                        .map_or(0, CollectedSvRead::byte_footprint);
+                    oea_cap_evict = Some((worst_oea_k, oea_ev_b));
+                }
             }
         }
+        let oea_ev_k_opt = oea_cap_evict.map(|(k, _)| k);
+        let oea_ev_bytes = oea_cap_evict.map_or(0, |(_, b)| b);
 
         // Pre-check Step 1 (`win_budget`) feasibility without mutating state yet.
         let mut step1_evict_count = 0usize;
@@ -1509,9 +1609,12 @@ impl LocalSvCollector {
         let mut step1_feasible = true;
         if let Some(win) = self.windows.get(&w_idx) {
             let sr = win.stratum_ref(stratum);
-            let mut w_rem = sr.used_bytes;
+            let mut w_rem = sr.used_bytes.saturating_sub(oea_ev_bytes);
             if w_rem.saturating_add(read_bytes) > win_budget {
                 for (&ev_k, ev_read) in sr.reads.range((Excluded(key), Unbounded)).rev() {
+                    if Some(ev_k) == oea_ev_k_opt {
+                        continue;
+                    }
                     let ev_b = ev_read.byte_footprint();
                     w_rem = w_rem.saturating_sub(ev_b);
                     step1_evict_count = step1_evict_count.saturating_add(1);
@@ -1530,49 +1633,44 @@ impl LocalSvCollector {
         if !step1_feasible {
             // `key` itself overflows window `w_idx`'s canonical prefix: evict all `ev_k > key`
             // in `w_idx` and lower `window_cutoffs[(w_idx, stratum)]` to `key` (leaving `tile_state.cutoff` untouched).
-            let mut remove_empty_win = false;
-            if let Some(win) = self.windows.get_mut(&w_idx) {
-                let tile_state = match stratum {
-                    ReadStratum::SvCandidate => &mut self.tile_sv,
-                    ReadStratum::Wildtype => &mut self.tile_wt,
+            loop {
+                let max_k_opt = self
+                    .windows
+                    .get(&w_idx)
+                    .and_then(|w| w.stratum_ref(stratum).reads.keys().next_back().copied());
+                let Some(max_k) = max_k_opt else {
+                    break;
                 };
-                let sr = win.stratum_mut(stratum);
-                while let Some(&max_k) = sr.reads.keys().next_back() {
-                    if max_k <= key {
-                        break;
-                    }
-                    if let Some((ev_k, ev_read)) = sr.reads.pop_last() {
-                        let ev_b = ev_read.byte_footprint();
-                        sr.used_bytes = sr.used_bytes.saturating_sub(ev_b);
-                        if tile_state.index.remove(&(ev_k, w_idx)) {
-                            tile_state.used_bytes = tile_state.used_bytes.saturating_sub(ev_b);
-                        }
-                    }
+                if max_k <= key {
+                    break;
                 }
-                remove_empty_win = win.is_empty();
-            }
-            if remove_empty_win {
-                self.windows.remove(&w_idx);
+                self.evict_window_entry(w_idx, stratum, max_k);
             }
             self.update_window_cutoff(w_idx, stratum, key);
-            return false;
+            return WindowInsertResult::Rejected;
         }
 
-        // Pre-check Step 2 (`tile_budget`) feasibility BEFORE mutating Step 1 (`win_budget`).
+        // Pre-check Step 2 (`tile_budget`) feasibility BEFORE mutating OEA dedup or Step 1 (`win_budget`).
         let mut step2_feasible = true;
         {
             let tile_state = match stratum {
                 ReadStratum::SvCandidate => &self.tile_sv,
                 ReadStratum::Wildtype => &self.tile_wt,
             };
-            let mut t_rem = tile_state.used_bytes.saturating_sub(step1_evict_bytes);
+            let mut t_rem = tile_state
+                .used_bytes
+                .saturating_sub(oea_ev_bytes)
+                .saturating_sub(step1_evict_bytes);
             if t_rem.saturating_add(read_bytes) > tile_budget {
                 for &(ev_k, ev_w) in tile_state
                     .index
                     .range((Excluded(global_key), Unbounded))
                     .rev()
                 {
-                    if ev_w == w_idx && step1_min_ev_k.is_some_and(|mk| ev_k >= mk) {
+                    if ev_w == w_idx
+                        && (Some(ev_k) == oea_ev_k_opt
+                            || step1_min_ev_k.is_some_and(|mk| ev_k >= mk))
+                    {
                         continue;
                     }
                     let ev_b = self
@@ -1605,74 +1703,39 @@ impl LocalSvCollector {
                 if gk <= global_key {
                     break;
                 }
-                let (ev_k, ev_w) = gk;
-                match stratum {
-                    ReadStratum::SvCandidate => {
-                        self.tile_sv.index.remove(&gk);
-                    }
-                    ReadStratum::Wildtype => {
-                        self.tile_wt.index.remove(&gk);
-                    }
-                }
-                let mut remove_empty_win = false;
-                if let Some(ev_win) = self.windows.get_mut(&ev_w) {
-                    let ev_sr = ev_win.stratum_mut(stratum);
-                    if let Some(ev_read) = ev_sr.reads.remove(&ev_k) {
-                        let ev_b = ev_read.byte_footprint();
-                        ev_sr.used_bytes = ev_sr.used_bytes.saturating_sub(ev_b);
-                        match stratum {
-                            ReadStratum::SvCandidate => {
-                                self.tile_sv.used_bytes =
-                                    self.tile_sv.used_bytes.saturating_sub(ev_b);
-                            }
-                            ReadStratum::Wildtype => {
-                                self.tile_wt.used_bytes =
-                                    self.tile_wt.used_bytes.saturating_sub(ev_b);
-                            }
-                        }
-                    }
-                    remove_empty_win = ev_win.is_empty();
-                }
-                if remove_empty_win {
-                    self.windows.remove(&ev_w);
-                }
+                self.evict_window_entry(gk.1, stratum, gk.0);
             }
             match stratum {
                 ReadStratum::SvCandidate => self.tile_sv.update_cutoff(global_key),
                 ReadStratum::Wildtype => self.tile_wt.update_cutoff(global_key),
             }
-            return false;
+            return WindowInsertResult::Rejected;
         }
 
-        // Both Step 1 and Step 2 are feasible: commit Step 1 evictions.
+        // Acceptance confirmed: commit per-window OEA sub-cap eviction first (if any),
+        // without lowering `window_cutoffs` or `tile_state.cutoff`.
+        if let Some((oea_ev_k, _)) = oea_cap_evict {
+            self.evict_window_entry(w_idx, stratum, oea_ev_k);
+        }
+
+        // Commit Step 1 (`win_budget`) evictions.
         if step1_evict_count > 0 {
-            let mut remove_empty_win = false;
-            if let Some(win) = self.windows.get_mut(&w_idx) {
-                let tile_state = match stratum {
-                    ReadStratum::SvCandidate => &mut self.tile_sv,
-                    ReadStratum::Wildtype => &mut self.tile_wt,
+            for _ in 0..step1_evict_count {
+                let max_k_opt = self
+                    .windows
+                    .get(&w_idx)
+                    .and_then(|w| w.stratum_ref(stratum).reads.keys().next_back().copied());
+                let Some(max_k) = max_k_opt else {
+                    break;
                 };
-                let sr = win.stratum_mut(stratum);
-                for _ in 0..step1_evict_count {
-                    if let Some((ev_k, ev_read)) = sr.reads.pop_last() {
-                        let ev_b = ev_read.byte_footprint();
-                        sr.used_bytes = sr.used_bytes.saturating_sub(ev_b);
-                        if tile_state.index.remove(&(ev_k, w_idx)) {
-                            tile_state.used_bytes = tile_state.used_bytes.saturating_sub(ev_b);
-                        }
-                    }
-                }
-                remove_empty_win = win.is_empty();
-            }
-            if remove_empty_win {
-                self.windows.remove(&w_idx);
+                self.evict_window_entry(w_idx, stratum, max_k);
             }
             if let Some(min_ev_k) = step1_min_ev_k {
                 self.update_window_cutoff(w_idx, stratum, min_ev_k);
             }
         }
 
-        // Commit Step 2 evictions until `tile_state.used_bytes + read_bytes <= tile_budget`.
+        // Commit Step 2 (`tile_budget`) evictions until `tile_state.used_bytes + read_bytes <= tile_budget`.
         loop {
             let used = match stratum {
                 ReadStratum::SvCandidate => self.tile_sv.used_bytes,
@@ -1688,40 +1751,14 @@ impl LocalSvCollector {
             let Some(gk) = max_gk else {
                 break;
             };
-            let (ev_k, ev_w) = gk;
             match stratum {
-                ReadStratum::SvCandidate => {
-                    self.tile_sv.index.remove(&gk);
-                    self.tile_sv.update_cutoff(gk);
-                }
-                ReadStratum::Wildtype => {
-                    self.tile_wt.index.remove(&gk);
-                    self.tile_wt.update_cutoff(gk);
-                }
+                ReadStratum::SvCandidate => self.tile_sv.update_cutoff(gk),
+                ReadStratum::Wildtype => self.tile_wt.update_cutoff(gk),
             }
-            let mut remove_empty_win = false;
-            if let Some(ev_win) = self.windows.get_mut(&ev_w) {
-                let ev_sr = ev_win.stratum_mut(stratum);
-                if let Some(ev_read) = ev_sr.reads.remove(&ev_k) {
-                    let ev_b = ev_read.byte_footprint();
-                    ev_sr.used_bytes = ev_sr.used_bytes.saturating_sub(ev_b);
-                    match stratum {
-                        ReadStratum::SvCandidate => {
-                            self.tile_sv.used_bytes = self.tile_sv.used_bytes.saturating_sub(ev_b);
-                        }
-                        ReadStratum::Wildtype => {
-                            self.tile_wt.used_bytes = self.tile_wt.used_bytes.saturating_sub(ev_b);
-                        }
-                    }
-                }
-                remove_empty_win = ev_win.is_empty();
-            }
-            if remove_empty_win {
-                self.windows.remove(&ev_w);
-            }
+            self.evict_window_entry(gk.1, stratum, gk.0);
         }
 
-        // Step 3: Materialize exact-length `CollectedSvRead` and insert.
+        // Step 3: Materialize exact-length `CollectedSvRead` and insert (recording per-window OEA dedup).
         let collected =
             CollectedSvRead::from_borrowed(read, end_pos, qname_hash, stratum, is_placed_oea);
 
@@ -1730,6 +1767,12 @@ impl LocalSvCollector {
             .windows
             .entry(w_idx)
             .or_insert_with(|| SvWindow::new(w_idx, bounds.0, bounds.1, bounds.2, bounds.3));
+        if is_placed_oea {
+            if win.oea_seen.insert(dedup_tuple, key).is_none() {
+                self.total_oea_dedup_entries = self.total_oea_dedup_entries.saturating_add(1);
+            }
+            win.oea_by_priority.insert((key, dedup_tuple));
+        }
         let sr = win.stratum_mut(stratum);
         sr.reads.insert(key, collected);
         sr.used_bytes = sr.used_bytes.saturating_add(read_bytes);
@@ -1740,7 +1783,7 @@ impl LocalSvCollector {
         };
         tile_state.index.insert(global_key);
         tile_state.used_bytes = tile_state.used_bytes.saturating_add(read_bytes);
-        true
+        WindowInsertResult::Inserted
     }
 }
 
@@ -3934,5 +3977,787 @@ mod tests {
         outcome_set.insert(accepted_out);
         outcome_set.insert(rejected_out);
         assert_eq!(outcome_set.len(), 2);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD junction reads and `GRCh38` *FLT3*
+    /// exons 14–15 (`FLT3_EX14_15_SEQ`) (`m0_itd_calr.json`).
+    ///
+    /// Regression for Wave D2 Finding #1(a):
+    /// 1. An incoming placed-OEA read rejected by `window_cutoffs` or `read_bytes > win_sv_budget`
+    ///    must NEVER evict an already-retained OEA read or leave a dead entry in `oea_seen`;
+    /// 2. When a retained OEA read is later evicted by higher-priority mapped SV reads, its OEA
+    ///    dedup entry is removed so subsequent valid OEA reads are not blocked by dead state.
+    #[test]
+    fn wave_d3_rejected_incoming_oea_preserves_live_oea_and_leaves_no_dead_dedup_entry() {
+        // `max_window_bytes = 1_067, max_tile_bytes = 2_016, allow_placed_oea = true`:
+        // `win_sv_budget = 800 B` (2 x 384 B reads/window), `max_oea_dedup_entries = 1`,
+        // `tile_sv_budget = 1,488 B` (3 x 384 B reads/tile).
+        let cfg = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 0,
+            max_window_bytes: 1_067,
+            max_tile_bytes: 2_016,
+            sv_budget_percent: 75,
+            allow_placed_oea: true,
+            ..CollectorConfig::default()
+        };
+        let seq_116 = &SRR15006484_MUT[0].seq[..116];
+        let qual_116 = &SRR15006484_MUT[0].qual[..116];
+        let cigar_116 = [(76, CigarKind::Match), (40, CigarKind::SoftClip)];
+        assert_eq!(CollectedSvRead::estimated_bytes_for(116, 116), 384);
+
+        let pick_key_after = |prefix: &str,
+                              flags: u16,
+                              pos: Pos1,
+                              cigar: &[(u32, CigarKind)],
+                              seq: &[u8],
+                              qual: &[u8],
+                              after: Option<ReservoirKey>,
+                              pick_max: bool|
+         -> (Vec<u8>, ReservoirKey) {
+            let mut best: Option<(Vec<u8>, ReservoirKey)> = None;
+            for i in 0..128usize {
+                let qn = format!("SRR15006484.{prefix}_{i}").into_bytes();
+                let br = BorrowedSvRead {
+                    qname: &qn,
+                    flags,
+                    pos,
+                    mapq: if (flags & 0x0004) != 0 { 0 } else { 60 },
+                    mate_mapq: Some(60),
+                    cigar,
+                    seq,
+                    qual: QualSlice::Phred33(qual),
+                    sa_present: (flags & 0x0004) == 0,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                };
+                let k = ReservoirKey::compute(cfg.reservoir_seed, &br);
+                if after.is_some_and(|lo| k <= lo) {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((_, bk)) => {
+                        if pick_max {
+                            k > *bk
+                        } else {
+                            k < *bk
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((qn, k));
+                }
+            }
+            best.unwrap()
+        };
+
+        // Case 1: Window 0 is saturated by 2 high-priority mapped SV reads (+ 1 evicted mapped read
+        // establishing `window_cutoffs[(0, SV)] = k_map_2`), while Window 1 holds `oea_live_w1`
+        // with worse key `k_oea_live > k_oea_rejected > k_map_2`.
+        let (qn_map0, k_map0) = pick_key_after(
+            "m0",
+            83,
+            Pos1(100),
+            &cigar_116,
+            seq_116,
+            qual_116,
+            None,
+            false,
+        );
+        let (qn_map1, k_map1) = pick_key_after(
+            "m1",
+            83,
+            Pos1(110),
+            &cigar_116,
+            seq_116,
+            qual_116,
+            Some(k_map0),
+            false,
+        );
+        let (qn_map2, k_map2) = pick_key_after(
+            "m2",
+            83,
+            Pos1(120),
+            &cigar_116,
+            seq_116,
+            qual_116,
+            Some(k_map1),
+            false,
+        );
+        let (qn_oea_rej, k_oea_rej) = pick_key_after(
+            "oea_rej_w0",
+            0x0045,
+            Pos1(130),
+            &[],
+            seq_116,
+            qual_116,
+            Some(k_map2),
+            false,
+        );
+        let (qn_oea_live, k_oea_live) = pick_key_after(
+            "oea_live_w1",
+            0x0045,
+            Pos1(1_200),
+            &[],
+            seq_116,
+            qual_116,
+            Some(k_oea_rej),
+            true,
+        );
+        assert!(k_map0 < k_map1 && k_map1 < k_map2 && k_map2 < k_oea_rej && k_oea_rej < k_oea_live);
+
+        let mut col = LocalSvCollector::new("chr13", Pos1(1), Pos1(2_048), cfg).unwrap();
+        for (qn, pos) in [
+            (&qn_map0, Pos1(100)),
+            (&qn_map1, Pos1(110)),
+            (&qn_map2, Pos1(120)),
+        ] {
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: qn,
+                    flags: 83,
+                    pos,
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: &cigar_116,
+                    seq: seq_116,
+                    qual: QualSlice::Phred33(qual_116),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            col.observe_read(
+                BorrowedSvRead {
+                    qname: &qn_oea_live,
+                    flags: 0x0045,
+                    pos: Pos1(1_200),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: seq_116,
+                    qual: QualSlice::Phred33(qual_116),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::Accepted {
+                stratum: ReadStratum::SvCandidate,
+                windows_inserted: 1,
+            }
+        );
+
+        // `oea_rej_w0` is rejected by `window_cutoffs[(0, SV)] = k_map2`: it MUST NOT evict
+        // `oea_live_w1` in window 1 and MUST NOT leave a dead `oea_seen` entry in window 0!
+        assert_eq!(
+            col.observe_read(
+                BorrowedSvRead {
+                    qname: &qn_oea_rej,
+                    flags: 0x0045,
+                    pos: Pos1(130),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: seq_116,
+                    qual: QualSlice::Phred33(qual_116),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::EvictedByReservoir {
+                stratum: ReadStratum::SvCandidate,
+            }
+        );
+        let w1 = col
+            .window(1)
+            .expect("rejected OEA in window 0 must not destroy live OEA in window 1");
+        assert_eq!(w1.sv_count(), 1);
+        assert_eq!(w1.ordered_reads()[0].qname_hash(), hash_qname(&qn_oea_live));
+
+        // Re-observing the rejected OEA read in window 0 must NOT report `DuplicateOea` (no dead dedup entry).
+        assert_eq!(
+            col.observe_read(
+                BorrowedSvRead {
+                    qname: &qn_oea_rej,
+                    flags: 0x0045,
+                    pos: Pos1(130),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: seq_116,
+                    qual: QualSlice::Phred33(qual_116),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::EvictedByReservoir {
+                stratum: ReadStratum::SvCandidate,
+            }
+        );
+
+        // Case 2 (same-window unfittable OEA): an oversized-for-budget OEA read (`900 bp` -> `1,952 B > 800 B`)
+        // in window 1 with `key < k_oea_live` MUST NOT evict `oea_live_w1` or insert a dead entry!
+        let big_seq_900: Vec<u8> = FLT3_EX14_15_SEQ.iter().copied().cycle().take(900).collect();
+        let big_qual_900: Vec<u8> = qual_116.iter().copied().cycle().take(900).collect();
+        let (qn_big_oea, k_big_oea) = pick_key_after(
+            "oea_unfit_w1",
+            0x0045,
+            Pos1(1_200),
+            &[],
+            &big_seq_900,
+            &big_qual_900,
+            None,
+            false,
+        );
+        assert!(k_big_oea < k_oea_live);
+        assert_eq!(
+            col.observe_read(
+                BorrowedSvRead {
+                    qname: &qn_big_oea,
+                    flags: 0x0045,
+                    pos: Pos1(1_200),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: &big_seq_900,
+                    qual: QualSlice::Phred33(&big_qual_900),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::EvictedByReservoir {
+                stratum: ReadStratum::SvCandidate,
+            }
+        );
+        assert_eq!(col.window(1).unwrap().sv_count(), 1);
+        assert_eq!(
+            col.window(1).unwrap().ordered_reads()[0].qname_hash(),
+            hash_qname(&qn_oea_live)
+        );
+        assert_eq!(col.oea_dedup_bytes(), OEA_DEDUP_ENTRY_BYTES);
+
+        // Case 3: When 2 higher-priority mapped SV reads in window 1 legitimately evict
+        // `oea_live_w1`, its OEA dedup entry is also deleted (`oea_dedup_bytes() == 0`).
+        let (qn_w1_m0, k_w1_m0) = pick_key_after(
+            "w1_m0",
+            83,
+            Pos1(1_100),
+            &cigar_116,
+            seq_116,
+            qual_116,
+            None,
+            false,
+        );
+        let (qn_w1_m1, k_w1_m1) = pick_key_after(
+            "w1_m1",
+            83,
+            Pos1(1_110),
+            &cigar_116,
+            seq_116,
+            qual_116,
+            Some(k_w1_m0),
+            false,
+        );
+        assert!(k_w1_m0 < k_w1_m1 && k_w1_m1 < k_oea_live);
+        // Raise tile budget so window 1's 2-read budget (not tile budget) evicts `oea_live_w1`:
+        col.tile_sv_budget = 10_000;
+        for (qn, pos) in [(&qn_w1_m0, Pos1(1_100)), (&qn_w1_m1, Pos1(1_110))] {
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: qn,
+                    flags: 83,
+                    pos,
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: &cigar_116,
+                    seq: seq_116,
+                    qual: QualSlice::Phred33(qual_116),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+        assert_eq!(col.oea_dedup_bytes(), 0);
+        assert!(col
+            .window(1)
+            .unwrap()
+            .sv_reads()
+            .all(|r| !r.is_placed_oea()));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD junction reads (`m0_itd_calr.json`).
+    ///
+    /// Regression for Wave D2 Finding #1(b):
+    /// Exact `win_sv_budget = 800, tile_sv_budget = 10_000, max_oea_dedup_entries = 1` equal-size
+    /// (`384 B`) 4-read stream `[OEA_hi(w=1, k=10), OEA_lo(w=0, k=15), Mapped_0(w=0, k=20),
+    /// Mapped_1(w=0, k=25)]` must produce byte-for-byte identical retained read sets and stats
+    /// across BOTH arrival orders and all `4! = 24` permutations (plus same-window OEA replacement).
+    #[test]
+    fn wave_d3_oea_cross_window_and_same_window_equal_size_permutation_invariance() {
+        let base_cfg = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 0,
+            max_window_bytes: 1_067, // win_sv_budget = 800 B (2 x 384 B reads)
+            max_tile_bytes: 14_000,
+            sv_budget_percent: 75,
+            allow_placed_oea: true,
+            ..CollectorConfig::default()
+        };
+        let seq_116 = &SRR15006484_MUT[0].seq[..116];
+        let qual_116 = &SRR15006484_MUT[0].qual[..116];
+        let cigar_116 = [(76, CigarKind::Match), (40, CigarKind::SoftClip)];
+        assert_eq!(CollectedSvRead::estimated_bytes_for(116, 116), 384);
+
+        let pick_after = |tag: &str,
+                          flags: u16,
+                          pos: Pos1,
+                          after: Option<ReservoirKey>|
+         -> (Vec<u8>, ReservoirKey) {
+            let mut best: Option<(Vec<u8>, ReservoirKey)> = None;
+            for i in 0..128usize {
+                let qn = format!("SRR15006484.d3_{tag}_{i}").into_bytes();
+                let is_oea = (flags & 0x0004) != 0;
+                let br = BorrowedSvRead {
+                    qname: &qn,
+                    flags,
+                    pos,
+                    mapq: if is_oea { 0 } else { 60 },
+                    mate_mapq: Some(60),
+                    cigar: if is_oea { &[] } else { &cigar_116 },
+                    seq: seq_116,
+                    qual: QualSlice::Phred33(qual_116),
+                    sa_present: !is_oea,
+                    inter_chrom_mate: false,
+                    nm: if is_oea { None } else { Some(0) },
+                    color: SampleColor::Tumor,
+                };
+                let k = ReservoirKey::compute(base_cfg.reservoir_seed, &br);
+                if after.is_some_and(|lo| k <= lo) {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(_, bk)| k < *bk) {
+                    best = Some((qn, k));
+                }
+            }
+            best.unwrap()
+        };
+
+        let (qn_oea_hi, k_oea_hi) = pick_after("oea_hi_w1", 0x0045, Pos1(1_200), None);
+        let (qn_oea_lo, k_oea_lo) = pick_after("oea_lo_w0", 0x0045, Pos1(200), Some(k_oea_hi));
+        let (qn_map_0, k_map_0) = pick_after("map_0_w0", 83, Pos1(210), Some(k_oea_lo));
+        let (qn_map_1, k_map_1) = pick_after("map_1_w0", 83, Pos1(220), Some(k_map_0));
+        assert!(k_oea_hi < k_oea_lo && k_oea_lo < k_map_0 && k_map_0 < k_map_1);
+
+        let inputs: [(Vec<u8>, u16, Pos1); 4] = [
+            (qn_oea_hi, 0x0045, Pos1(1_200)),
+            (qn_oea_lo, 0x0045, Pos1(200)),
+            (qn_map_0, 83, Pos1(210)),
+            (qn_map_1, 83, Pos1(220)),
+        ];
+
+        let run_order = |order: &[usize; 4]| -> (Vec<(u32, Vec<CollectedSvRead>)>, CollectorStats) {
+            let mut col = LocalSvCollector::new("chr13", Pos1(1), Pos1(2_048), base_cfg).unwrap();
+            col.win_sv_budget = 800;
+            col.tile_sv_budget = 10_000;
+            col.max_oea_dedup_entries = 1;
+
+            for &idx in order {
+                let (ref qn, flags, pos) = inputs[idx];
+                let is_oea = (flags & 0x0004) != 0;
+                let _ = col.observe_read(
+                    BorrowedSvRead {
+                        qname: qn,
+                        flags,
+                        pos,
+                        mapq: if is_oea { 0 } else { 60 },
+                        mate_mapq: Some(60),
+                        cigar: if is_oea { &[] } else { &cigar_116 },
+                        seq: seq_116,
+                        qual: QualSlice::Phred33(qual_116),
+                        sa_present: !is_oea,
+                        inter_chrom_mate: false,
+                        nm: if is_oea { None } else { Some(0) },
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+            }
+            let snap = col
+                .windows()
+                .iter()
+                .map(|(&w, win)| (w, win.ordered_reads().into_iter().cloned().collect()))
+                .collect();
+            (snap, *col.stats())
+        };
+
+        // Check the two adversarial orders from Wave D2 Finding #1(b) first:
+        let (ret_a, st_a) = run_order(&[0, 1, 2, 3]);
+        let (ret_b, st_b) = run_order(&[1, 2, 3, 0]);
+        assert_eq!(ret_a, ret_b, "Order [OEA_hi, OEA_lo, Mapped_0, Mapped_1] vs [OEA_lo, Mapped_0, Mapped_1, OEA_hi] diverged");
+        assert_eq!(st_a, st_b);
+
+        // Exhaustively check all 24 (`4!`) permutations:
+        for a in 0..4usize {
+            for b in 0..4usize {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4usize {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c;
+                    let (ret_p, st_p) = run_order(&[a, b, c, d]);
+                    assert_eq!(ret_p, ret_a, "permutation [{a},{b},{c},{d}] diverged");
+                    assert_eq!(
+                        st_p, st_a,
+                        "stats for permutation [{a},{b},{c},{d}] diverged"
+                    );
+                }
+            }
+        }
+
+        // Part 2 (same-window OEA replacement `[OEA_hi(w=0), OEA_lo(w=0), Mapped_mid(w=0)]`):
+        // When `[OEA_lo, Mapped_mid]` fills `win_sv_budget = 800 B` (`768 B`) and `OEA_hi` arrives
+        // third with `max_oea_dedup_entries = 1`, `OEA_hi` must evict `OEA_lo` without evicting
+        // `Mapped_mid`, matching `[OEA_hi, OEA_lo, Mapped_mid]` across all `3! = 6` permutations.
+        let (qn_sw_oea_hi, k_sw_oea_hi) = pick_after("sw_oea_hi", 0x0045, Pos1(300), None);
+        let (qn_sw_oea_lo, k_sw_oea_lo) =
+            pick_after("sw_oea_lo", 0x0045, Pos1(310), Some(k_sw_oea_hi));
+        let (qn_sw_map_mid, k_sw_map_mid) =
+            pick_after("sw_map_mid", 83, Pos1(320), Some(k_sw_oea_lo));
+        assert!(k_sw_oea_hi < k_sw_oea_lo && k_sw_oea_lo < k_sw_map_mid);
+        let sw_inputs: [(Vec<u8>, u16, Pos1); 3] = [
+            (qn_sw_oea_hi, 0x0045, Pos1(300)),
+            (qn_sw_oea_lo, 0x0045, Pos1(310)),
+            (qn_sw_map_mid, 83, Pos1(320)),
+        ];
+        let run_sw = |ord: &[usize; 3]| -> (Vec<CollectedSvRead>, CollectorStats) {
+            let mut c = LocalSvCollector::new("chr13", Pos1(1), Pos1(1_024), base_cfg).unwrap();
+            c.win_sv_budget = 800;
+            c.tile_sv_budget = 10_000;
+            c.max_oea_dedup_entries = 1;
+            for &i in ord {
+                let (ref qn, flags, pos) = sw_inputs[i];
+                let is_oea = (flags & 0x0004) != 0;
+                let _ = c.observe_read(
+                    BorrowedSvRead {
+                        qname: qn,
+                        flags,
+                        pos,
+                        mapq: if is_oea { 0 } else { 60 },
+                        mate_mapq: Some(60),
+                        cigar: if is_oea { &[] } else { &cigar_116 },
+                        seq: seq_116,
+                        qual: QualSlice::Phred33(qual_116),
+                        sa_present: !is_oea,
+                        inter_chrom_mate: false,
+                        nm: if is_oea { None } else { Some(0) },
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+            }
+            (
+                c.window(0)
+                    .unwrap()
+                    .ordered_reads()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                *c.stats(),
+            )
+        };
+        let (sw_base, sw_st_base) = run_sw(&[0, 1, 2]);
+        assert_eq!(sw_base.len(), 2);
+        for perm in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let (sw_p, sw_st_p) = run_sw(&perm);
+            assert_eq!(sw_p, sw_base, "same-window OEA perm {perm:?} diverged");
+            assert_eq!(sw_st_p, sw_st_base);
+        }
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD and `GRCh38` `FLT3_EX14_15_SEQ`
+    /// (`m0_itd_calr.json`).
+    ///
+    /// Locks down Wave D1 #5(a) / Wave D2 Finding #2 coordinate-sorted multi-window mixed-length
+    /// behavior (`win_sv_budget = 500`, `tile_sv_budget = 800`, `R_0_hi(w=0, 360 B)`,
+    /// `R_0_med(w=0, 480 B)`, `R_1(w=1, 360 B)` with `k(R_0_hi) < k(R_0_med) < k(R_1)`),
+    /// confirming strict `used_win <= 500` and `used_tile <= 800` enforcement.
+    #[test]
+    fn wave_d3_multi_window_mixed_length_coordinate_sorted_determinism_and_two_level_caps() {
+        let cfg = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 0,
+            max_window_bytes: 1_000, // win_sv_budget = 500 B
+            max_tile_bytes: 1_600,   // tile_sv_budget = 800 B
+            sv_budget_percent: 50,
+            allow_placed_oea: false,
+            ..CollectorConfig::default()
+        };
+
+        let seq_104 = &SRR15006484_MUT[0].seq[..104];
+        let qual_104 = &SRR15006484_MUT[0].qual[..104];
+        let cigar_104 = [(74, CigarKind::Match), (30, CigarKind::SoftClip)];
+        assert_eq!(CollectedSvRead::estimated_bytes_for(104, 104), 360);
+
+        let seq_164 = &FLT3_EX14_15_SEQ[..164];
+        let qual_164: Vec<u8> = SRR15006484_MUT[0]
+            .qual
+            .iter()
+            .copied()
+            .cycle()
+            .take(164)
+            .collect();
+        let cigar_164 = [(134, CigarKind::Match), (30, CigarKind::SoftClip)];
+        assert_eq!(CollectedSvRead::estimated_bytes_for(164, 164), 480);
+
+        let pick = |tag: &str,
+                    pos: Pos1,
+                    cigar: &[(u32, CigarKind)],
+                    seq: &[u8],
+                    qual: &[u8],
+                    after: Option<ReservoirKey>|
+         -> (Vec<u8>, ReservoirKey) {
+            let mut best: Option<(Vec<u8>, ReservoirKey)> = None;
+            for i in 0..128usize {
+                let qn = format!("SRR15006484.mw_mix_{tag}_{i}").into_bytes();
+                let br = BorrowedSvRead {
+                    qname: &qn,
+                    flags: 83,
+                    pos,
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar,
+                    seq,
+                    qual: QualSlice::Phred33(qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                };
+                let k = ReservoirKey::compute(cfg.reservoir_seed, &br);
+                if after.is_some_and(|lo| k <= lo) {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(_, bk)| k < *bk) {
+                    best = Some((qn, k));
+                }
+            }
+            best.unwrap()
+        };
+
+        let (qn_0_hi, k_0_hi) = pick("r0_hi", Pos1(100), &cigar_104, seq_104, qual_104, None);
+        let (qn_0_med, k_0_med) = pick(
+            "r0_med",
+            Pos1(120),
+            &cigar_164,
+            seq_164,
+            &qual_164,
+            Some(k_0_hi),
+        );
+        let (qn_1, k_1) = pick(
+            "r1",
+            Pos1(1_124),
+            &cigar_104,
+            seq_104,
+            qual_104,
+            Some(k_0_med),
+        );
+        assert!(k_0_hi < k_0_med && k_0_med < k_1);
+
+        // Coordinate-sorted stream (`Pos1(100) < Pos1(120) < Pos1(1_124)`) deterministically
+        // retains `{R_0_hi, R_1}` (`720 B <= 800 B`, `360 B <= 500 B` per window).
+        let run_coord_sorted = || -> LocalSvCollector {
+            let mut col = LocalSvCollector::new("chr13", Pos1(1), Pos1(2_048), cfg).unwrap();
+            assert_eq!(col.win_sv_budget, 500);
+            assert_eq!(col.tile_sv_budget, 800);
+            for (qn, pos, cigar, seq, qual) in [
+                (&qn_0_hi, Pos1(100), &cigar_104[..], seq_104, qual_104),
+                (&qn_0_med, Pos1(120), &cigar_164[..], seq_164, &qual_164[..]),
+                (&qn_1, Pos1(1_124), &cigar_104[..], seq_104, qual_104),
+            ] {
+                let _ = col.observe_read(
+                    BorrowedSvRead {
+                        qname: qn,
+                        flags: 83,
+                        pos,
+                        mapq: 60,
+                        mate_mapq: None,
+                        cigar,
+                        seq,
+                        qual: QualSlice::Phred33(qual),
+                        sa_present: true,
+                        inter_chrom_mate: false,
+                        nm: Some(0),
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+                for win in col.windows().values() {
+                    assert!(win.sv_bytes() <= 500);
+                }
+                assert!(col.used_tile_bytes() <= 800);
+            }
+            col
+        };
+
+        let c1 = run_coord_sorted();
+        let c2 = run_coord_sorted();
+        assert_eq!(
+            c1.window(0).unwrap().ordered_reads(),
+            c2.window(0).unwrap().ordered_reads()
+        );
+        assert_eq!(
+            c1.window(1).unwrap().ordered_reads(),
+            c2.window(1).unwrap().ordered_reads()
+        );
+        assert_eq!(c1.window(0).unwrap().sv_count(), 1);
+        assert_eq!(c1.window(1).unwrap().sv_count(), 1);
+        assert_eq!(c1.used_tile_bytes(), 720);
+        assert_eq!(c1.stats(), c2.stats());
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` `FLT3_EX14_15_SEQ` and `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD
+    /// (`m0_itd_calr.json`).
+    ///
+    /// Regression for Wave D2 Finding #3:
+    /// Contiguous `4,000 bp` reads at valid `window_size_bp = 64` (`halo = 32`, spanning `64`
+    /// windows) and `window_size_bp = 512` (`halo = 256`, spanning `10` windows) must populate
+    /// EVERY overlapped window without truncation at the former `MAX_SPAN_WINDOWS = 8` cap.
+    #[test]
+    fn wave_d3_contiguous_4000bp_read_spans_all_windows_at_ws64_and_ws512() {
+        let seq_4000: Vec<u8> = FLT3_EX14_15_SEQ
+            .iter()
+            .chain(SRR15006484_MUT[0].seq.iter())
+            .copied()
+            .cycle()
+            .take(4_000)
+            .collect();
+        let qual_4000: Vec<u8> = SRR15006484_MUT[0]
+            .qual
+            .iter()
+            .copied()
+            .cycle()
+            .take(4_000)
+            .collect();
+        let cigar_4000 = [(3_960, CigarKind::Match), (40, CigarKind::SoftClip)];
+
+        // 1. `window_size_bp = 64, window_halo_bp = 32`:
+        // Alignment `Pos1(40)..=Pos1(3_999)` -> halo-expanded `8..=4_031` -> windows `0..=62` (`63` windows).
+        let mut col_64 = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(4_096),
+            CollectorConfig {
+                window_size_bp: 64,
+                window_halo_bp: 32,
+                max_window_bytes: MAX_WINDOW_BYTES,
+                max_tile_bytes: MAX_TILE_BYTES,
+                ..CollectorConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            col_64.observe_read(
+                BorrowedSvRead {
+                    qname: b"SRR15006484.ws64_4000bp",
+                    flags: 0,
+                    pos: Pos1(40),
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar: &cigar_4000,
+                    seq: &seq_4000,
+                    qual: QualSlice::Phred33(&qual_4000),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::Accepted {
+                stratum: ReadStratum::SvCandidate,
+                windows_inserted: 63,
+            }
+        );
+        assert_eq!(col_64.windows().len(), 63);
+        for w_idx in 0..=62u32 {
+            assert!(
+                col_64.window(w_idx).is_some(),
+                "ws=64 dropped window {w_idx}"
+            );
+        }
+
+        // 2. `window_size_bp = 512, window_halo_bp = 256`:
+        // Alignment `Pos1(400)..=Pos1(4_359)` -> halo-expanded `144..=4_615` -> windows `0..=9` (`10` windows).
+        let mut col_512 = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(8_192),
+            CollectorConfig {
+                window_size_bp: 512,
+                window_halo_bp: 256,
+                max_window_bytes: MAX_WINDOW_BYTES,
+                max_tile_bytes: MAX_TILE_BYTES,
+                ..CollectorConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            col_512.observe_read(
+                BorrowedSvRead {
+                    qname: b"SRR15006484.ws512_4000bp",
+                    flags: 0,
+                    pos: Pos1(400),
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar: &cigar_4000,
+                    seq: &seq_4000,
+                    qual: QualSlice::Phred33(&qual_4000),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::Accepted {
+                stratum: ReadStratum::SvCandidate,
+                windows_inserted: 10,
+            }
+        );
+        assert_eq!(col_512.windows().len(), 10);
+        for w_idx in 0..=9u32 {
+            assert!(
+                col_512.window(w_idx).is_some(),
+                "ws=512 dropped window {w_idx}"
+            );
+        }
     }
 }
