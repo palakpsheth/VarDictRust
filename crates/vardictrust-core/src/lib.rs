@@ -78,6 +78,8 @@ pub mod regions;
 pub mod runner;
 pub mod stats;
 pub mod sv;
+pub mod sv_kmer;
+pub mod sv_sink;
 pub mod tovars;
 pub mod types;
 pub mod util;

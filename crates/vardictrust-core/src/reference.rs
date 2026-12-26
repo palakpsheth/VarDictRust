@@ -711,7 +711,7 @@ const SEED2_BYTES: usize = 12;
 
 /// Compile-time lookup table mapping strictly uppercase `A/C/G/T` to `0..=3`
 /// and every other byte (`'N'`, lowercase, IUPAC ambiguity codes, NUL, etc.) to `0xFF`.
-const BASE_2BIT_LUT: [u8; 256] = {
+pub(crate) const BASE_2BIT_LUT: [u8; 256] = {
     let mut lut = [0xFFu8; 256];
     let mut rem: &mut [u8] = &mut lut;
     let mut b: usize = 0;
@@ -730,7 +730,7 @@ const BASE_2BIT_LUT: [u8; 256] = {
 };
 
 #[inline]
-fn base_2bit(b: u8) -> u8 {
+pub(crate) fn base_2bit(b: u8) -> u8 {
     BASE_2BIT_LUT.get(usize::from(b)).copied().unwrap_or(0xFF)
 }
 
