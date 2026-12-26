@@ -9679,7 +9679,7 @@ pub fn query_region_iter(
 /// Zare Jousheghani, Singh & Patro 2025 `doi:10.1093/bioinformatics/btaf240`)
 /// before materializing `cigar_scratch` or decoding `SEQ`/`QUAL`/`QNAME`/aux,
 /// and symmetrically at [`CramFeed`] yield time without altering shared
-/// [`CRAM_CONTAINER_CACHE`] blocks.
+/// `CRAM_CONTAINER_CACHE` blocks.
 ///
 /// Callers that subsequently filter every yielded record through
 /// [`RecordPreprocessor::preprocess_record`] with the same `config` pass
