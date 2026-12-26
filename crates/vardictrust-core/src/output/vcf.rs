@@ -823,6 +823,14 @@ fn write_polymer_noise_filter_header<W: Write>(
 
 const SVTYPE_INFO_HEADER: &str =
     r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#;
+const SVTYPE_INFO_HEADER_GRAPH: &str =
+    r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS BND">"#;
+const GRAPH_BND_INFO_HEADERS: &[&str] = &[
+    r#"##INFO=<ID=MATEID,Number=.,Type=String,Description="ID of mate breakend">"#,
+    r#"##INFO=<ID=EVENT,Number=1,Type=String,Description="ID of event associated to breakend">"#,
+    r#"##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description="Imprecise structural variation">"#,
+    r#"##INFO=<ID=OFFTARGET_MATE,Number=0,Type=Flag,Description="Mate breakend lies outside target BED regions">"#,
+];
 const SVLEN_INFO_HEADER_LEGACY: &str =
     r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#;
 const SVLEN_INFO_HEADER_INTEROP: &str =
@@ -904,7 +912,15 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
     {
         writeln!(w, "{line}")?;
     }
-    writeln!(w, "{SVTYPE_INFO_HEADER}")?;
+    writeln!(
+        w,
+        "{}",
+        if config.sv_mode.is_graph_enabled() {
+            SVTYPE_INFO_HEADER_GRAPH
+        } else {
+            SVTYPE_INFO_HEADER
+        }
+    )?;
     writeln!(
         w,
         "{}",
@@ -914,6 +930,11 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
             SVLEN_INFO_HEADER_LEGACY
         }
     )?;
+    if config.sv_mode.is_graph_enabled() {
+        for line in GRAPH_BND_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
     writeln!(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
@@ -1192,6 +1213,84 @@ fn symbolic_sv_type_token(alt: &str) -> Option<&str> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         .then_some(inner)
+}
+
+/// Returns `true` when `alt` is a valid VCFv4.2/v4.3 breakend (`BND`) bracket replacement
+/// allele (`t[chr:pos[`, `]chr:pos]t`, `t]chr:pos]`, or `[chr:pos[t`) with a non-empty DNA
+/// flank `t` (`A`/`C`/`G`/`T`/`N`, case-insensitive), a non-empty valid contig name `chr`,
+/// and a positive 1-based integer coordinate `pos` (`>= 1`).
+#[inline]
+pub(crate) fn is_bnd_alt(alt: &str) -> bool {
+    let (t, p) = match (
+        alt.starts_with('['),
+        alt.ends_with('['),
+        alt.starts_with(']'),
+        alt.ends_with(']'),
+    ) {
+        (true, false, false, false) => {
+            let Some(rest) = alt.strip_prefix('[') else {
+                return false;
+            };
+            let Some((p, t)) = rest.split_once('[') else {
+                return false;
+            };
+            (t, p)
+        }
+        (false, true, false, false) => {
+            let Some(rest) = alt.strip_suffix('[') else {
+                return false;
+            };
+            let Some((t, p)) = rest.split_once('[') else {
+                return false;
+            };
+            (t, p)
+        }
+        (false, false, true, false) => {
+            let Some(rest) = alt.strip_prefix(']') else {
+                return false;
+            };
+            let Some((p, t)) = rest.split_once(']') else {
+                return false;
+            };
+            (t, p)
+        }
+        (false, false, false, true) => {
+            let Some(rest) = alt.strip_suffix(']') else {
+                return false;
+            };
+            let Some((t, p)) = rest.split_once(']') else {
+                return false;
+            };
+            (t, p)
+        }
+        _ => return false,
+    };
+
+    if t.is_empty()
+        || !t.bytes().all(|b| {
+            matches!(
+                b,
+                b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't' | b'n'
+            )
+        })
+    {
+        return false;
+    }
+    let Some((chr, pos_str)) = p.split_once(':') else {
+        return false;
+    };
+    if chr.is_empty()
+        || matches!(chr.as_bytes().first(), Some(b'*' | b'='))
+        || !chr.bytes().all(|b| {
+            b > 0x20 && b < 0x7F && !matches!(b, b',' | b';' | b':' | b'[' | b']' | b'<' | b'>')
+        })
+    {
+        return false;
+    }
+    !pos_str.is_empty()
+        && !pos_str.starts_with('0')
+        && pos_str.bytes().all(|b| b.is_ascii_digit())
+        && pos_str.parse::<u64>().is_ok_and(|pos| pos > 0)
 }
 
 /// Signed/canonical `SVLEN` under `CompatProfile::canonical_sv_vcf_anchoring`
@@ -3247,7 +3346,7 @@ fn format_cluster_tag_from_config(config: &Config) -> crate::types::StackBuf<80>
 fn vcf_line_has_symbolic_sv_alt(line: &str) -> bool {
     line.split('\t')
         .nth(4)
-        .is_some_and(|alt| symbolic_sv_type_token(alt).is_some())
+        .is_some_and(|alt| symbolic_sv_type_token(alt).is_some() || is_bnd_alt(alt))
 }
 
 /// Streaming delayed-print state machine for single-sample / amplicon VCF records
@@ -3300,7 +3399,8 @@ impl SingleRecordStreamer {
             opt_c: effective_vcf_cluster_dist(config),
             pass_only: config.vcf_pass_only,
             guard_symbolic_sv: config.compat.canonical_sv_vcf_anchoring
-                || config.compat.standard_dup_symbolic_alt,
+                || config.compat.standard_dup_symbolic_alt
+                || config.sv_mode.is_graph_enabled(),
             cluster_tag: format_cluster_tag_from_config(config),
         }
     }
@@ -3556,14 +3656,27 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.sv_downstream_vcf_interop && !paired_amp_hdr {
+    if (config.compat.sv_downstream_vcf_interop || config.sv_mode.is_graph_enabled())
+        && !paired_amp_hdr
+    {
         for line in PAIRED_SV_SUPPORT_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
+    if config.compat.canonical_sv_vcf_anchoring
+        || config.compat.sv_downstream_vcf_interop
+        || config.sv_mode.is_graph_enabled()
+    {
         // Note: `##INFO=<ID=END,...>` is already emitted by `write_common_vcf_header_prefix`.
-        writeln!(w, "{SVTYPE_INFO_HEADER}")?;
+        writeln!(
+            w,
+            "{}",
+            if config.sv_mode.is_graph_enabled() {
+                SVTYPE_INFO_HEADER_GRAPH
+            } else {
+                SVTYPE_INFO_HEADER
+            }
+        )?;
         writeln!(
             w,
             "{}",
@@ -3573,6 +3686,11 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
                 SVLEN_INFO_HEADER_LEGACY
             }
         )?;
+    }
+    if config.sv_mode.is_graph_enabled() {
+        for line in GRAPH_BND_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
     }
     if let Some(ob) = config.active_orientation_bias() {
         write_orientation_bias_info_headers(w, ob)?;
@@ -4819,7 +4937,8 @@ impl PairedRecordStreamer {
             opt_c: effective_vcf_cluster_dist(config),
             pass_only: config.vcf_pass_only,
             guard_symbolic_sv: config.compat.canonical_sv_vcf_anchoring
-                || config.compat.standard_dup_symbolic_alt,
+                || config.compat.standard_dup_symbolic_alt
+                || config.sv_mode.is_graph_enabled(),
             cluster_tag: format_cluster_tag_from_config(config),
         }
     }
@@ -4924,6 +5043,722 @@ pub fn finish_paired_records_with_pass_only(
 /// Delayed-print state machine without `-S` (`--pass-only`) suppression.
 pub fn finish_paired_records(records: Vec<PairedVcfRecord>, opt_c: i32) -> Vec<String> {
     finish_paired_records_with_pass_only(records, opt_c, false)
+}
+
+/// Per-breakend single-sample VCF serialization payload for `SVTYPE=BND` records
+/// (`--sv=graph|full`, VCFv4.2/v4.3 §5.4).
+#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
+#[derive(Clone, Debug)]
+pub(crate) struct BndVcfFormatInput<'a> {
+    /// Breakend chromosome / contig name (`CHROM`).
+    pub chrom: &'a str,
+    /// 1-based breakend reference position (`POS`).
+    pub pos: crate::types::Pos1,
+    /// Breakend record identifier (`ID`, e.g. `"VRBND_1_1"` or `"VRBND_1_2"`).
+    pub id: &'a str,
+    /// 1-bp FASTA reference base at `(chrom, pos)` (`REF`).
+    pub ref_base: u8,
+    /// VCFv4.2/v4.3 breakend bracket allele (`ALT`: `t[p[`, `]p]t`, `t]p]`, or `[p[t`).
+    pub alt: &'a str,
+    /// Reciprocal mate breakend identifier (`INFO/MATEID`, e.g. `"VRBND_1_2"` or `"VRBND_1_1"`).
+    pub mate_id: &'a str,
+    /// Shared structural variant event identifier (`INFO/EVENT`, e.g. `"VRBND_1"`).
+    pub event_id: &'a str,
+    /// Whether the breakend lacks base-resolved split-read refinement (`INFO/IMPRECISE`).
+    pub imprecise: bool,
+    /// Whether the reciprocal mate breakend lies outside target BED regions (`INFO/OFFTARGET_MATE`).
+    pub offtarget_mate: bool,
+    /// Atomic pair `FILTER` string (`"PASS"` or `;`-joined filter tags).
+    pub filter: &'a str,
+    /// Record Phred-scaled `QUAL` score (clamped to `>= 0`).
+    pub qual: f64,
+    /// Local total depth (`DP`).
+    pub dp: u32,
+    /// Variant supporting fragment depth (`VD`).
+    pub vd: u32,
+    /// Forward-strand reference read count (`REFBIAS` / `RD` fwd).
+    pub ref_fwd: u32,
+    /// Reverse-strand reference read count (`REFBIAS` / `RD` rev).
+    pub ref_rev: u32,
+    /// Forward-strand variant read count (`VARBIAS` / `ALD` fwd).
+    pub alt_fwd: u32,
+    /// Reverse-strand variant read count (`VARBIAS` / `ALD` rev).
+    pub alt_rev: u32,
+    /// Mean base Phred quality across variant-supporting reads (`QUAL` INFO/FORMAT).
+    pub mean_qual: f64,
+    /// Mean mapping quality across variant-supporting reads (`MQ` INFO/FORMAT).
+    pub mean_mapq: f64,
+    /// Supporting split-read count (`INFO/SPLITREAD`).
+    pub sr: u32,
+    /// Supporting discordant spanning-pair count (`INFO/SPANPAIR`).
+    pub sp: u32,
+}
+
+/// Per-breakend paired tumor/normal somatic VCF serialization payload for `SVTYPE=BND` records
+/// (`--sv=graph|full`, VCFv4.2/v4.3 §5.4).
+#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
+#[derive(Clone, Debug)]
+pub(crate) struct SomaticBndVcfFormatInput<'a> {
+    /// Tumor breakend coordinates, identifiers, flags, atomic pair `FILTER`, `QUAL`, and tumor counts.
+    pub tumor: BndVcfFormatInput<'a>,
+    /// Atomic pair somatic classification (`INFO/STATUS`, e.g. `"StrongSomatic"`, `"LikelySomatic"`, `"Germline"`).
+    pub status: &'a str,
+    /// Matched-normal local total depth (`DP`).
+    pub normal_dp: u32,
+    /// Matched-normal variant supporting fragment depth (`VD`).
+    pub normal_vd: u32,
+    /// Matched-normal forward-strand reference read count (`RD` fwd).
+    pub normal_ref_fwd: u32,
+    /// Matched-normal reverse-strand reference read count (`RD` rev).
+    pub normal_ref_rev: u32,
+    /// Matched-normal forward-strand variant read count (`ALD` fwd).
+    pub normal_alt_fwd: u32,
+    /// Matched-normal reverse-strand variant read count (`ALD` rev).
+    pub normal_alt_rev: u32,
+    /// Matched-normal mean base Phred quality (`FORMAT/QUAL`).
+    pub normal_mean_qual: f64,
+    /// Matched-normal mean mapping quality (`FORMAT/MQ`).
+    pub normal_mean_mapq: f64,
+    /// Matched-normal supporting split-read count.
+    pub normal_sr: u32,
+    /// Matched-normal supporting discordant spanning-pair count.
+    pub normal_sp: u32,
+}
+
+#[inline]
+const fn normalize_bnd_ref_base(b: u8) -> char {
+    match b {
+        b'A' | b'a' => 'A',
+        b'C' | b'c' => 'C',
+        b'G' | b'g' => 'G',
+        b'T' | b't' => 'T',
+        _ => 'N',
+    }
+}
+
+#[inline]
+fn sanitize_bnd_col_token<'a>(raw: &'a str, fallback: &'static str) -> &'a str {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        fallback
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn sanitize_bnd_info_val<'a>(raw: &'a str, fallback: &'static str) -> &'a str {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b';' | b'='))
+    {
+        fallback
+    } else {
+        raw
+    }
+}
+
+#[inline]
+const fn bnd_strand_flag(fwd: i32, rev: i32) -> char {
+    if fwd <= 0 && rev <= 0 {
+        '0'
+    } else if fwd > 0 && rev > 0 {
+        '2'
+    } else {
+        '1'
+    }
+}
+
+#[inline]
+fn reconcile_bnd_sample_counts(
+    raw_dp: u32,
+    raw_vd: u32,
+    raw_rf: u32,
+    raw_rr: u32,
+    raw_af: u32,
+    raw_ar: u32,
+) -> (i32, i32, i32, i32, i32, i32) {
+    let vd = i32::try_from(raw_vd).unwrap_or(i32::MAX);
+    let rf = i32::try_from(raw_rf).unwrap_or(i32::MAX);
+    let rr = i32::try_from(raw_rr).unwrap_or(i32::MAX);
+    let af_raw = i32::try_from(raw_af).unwrap_or(i32::MAX);
+    let ar_raw = i32::try_from(raw_ar).unwrap_or(i32::MAX);
+    let (af, ar) = if i64::from(af_raw) + i64::from(ar_raw) == i64::from(vd) {
+        (af_raw, ar_raw)
+    } else if af_raw == 0 && ar_raw == 0 {
+        (vd, 0)
+    } else {
+        let clamped_f = af_raw.min(vd);
+        (clamped_f, vd.saturating_sub(clamped_f))
+    };
+    let rd = i64::from(rf) + i64::from(rr);
+    let min_dp = (rd + i64::from(vd)).min(i64::from(i32::MAX)) as i32;
+    let dp = i32::try_from(raw_dp).unwrap_or(i32::MAX).max(min_dp);
+    (dp, vd, rf, rr, af, ar)
+}
+
+#[inline]
+fn sanitize_bnd_qual_col(qual: f64) -> i32 {
+    if qual.is_finite() && qual > 0.0 {
+        qual.min(f64::from(i32::MAX)) as i32
+    } else {
+        0
+    }
+}
+
+/// Format a single-sample breakend (`SVTYPE=BND`) into `buf` and return a [`SingleVcfEvent`]
+/// ready for [`SingleRecordStreamer`] / `SpillableVcfAccumulator` without `INFO/END` or
+/// `INFO/SVLEN`, bypassing `Switch 35` left-alignment and `Switch 52`, and keeping `type_snv: false`
+/// so co-located concrete SNVs never collide or lose `Cluster{c}bp` evaluation.
+#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
+pub(crate) fn build_single_bnd_vcf_event(
+    buf: &mut String,
+    input: &BndVcfFormatInput<'_>,
+    config: &Config,
+) -> SingleVcfEvent {
+    let filter_tok = sanitize_bnd_col_token(input.filter, "PASS");
+    if config.vcf_pass_only && filter_tok != "PASS" {
+        buf.clear();
+        return SingleVcfEvent::Skip;
+    }
+
+    let exact_tie = config.compat.exact_binary_half_even;
+    let start_i32 = i32::try_from(input.pos.0.max(1)).unwrap_or(i32::MAX);
+    let chrom_tok = sanitize_bnd_col_token(input.chrom, "unknown");
+    let id_tok = sanitize_bnd_col_token(input.id, ".");
+    let alt_tok = sanitize_bnd_col_token(input.alt, ".");
+    let mate_id_tok = sanitize_bnd_info_val(input.mate_id, ".");
+    let event_id_tok = sanitize_bnd_info_val(input.event_id, ".");
+    let ref_char = normalize_bnd_ref_base(input.ref_base);
+    let qual_col = sanitize_bnd_qual_col(input.qual);
+
+    let (dp, vd, rf, rr, af_cnt, ar_cnt) = reconcile_bnd_sample_counts(
+        input.dp,
+        input.vd,
+        input.ref_fwd,
+        input.ref_rev,
+        input.alt_fwd,
+        input.alt_rev,
+    );
+    let rd = i64::from(rf) + i64::from(rr);
+    let af = if dp > 0 {
+        f64::from(vd) / f64::from(dp)
+    } else {
+        0.0
+    };
+    let clean_qual = sanitize_nonneg_f64(input.mean_qual, 0.0);
+    let clean_mapq = sanitize_nonneg_f64(input.mean_mapq, 0.0);
+    let sr = i32::try_from(input.sr).unwrap_or(i32::MAX);
+    let sp = i32::try_from(input.sp).unwrap_or(i32::MAX);
+
+    let fisher = crate::stats::FisherExact::new_with_mode(rf, rr, af_cnt, ar_cnt, config.fisher);
+    let sbf = fisher.get_p_value();
+    let oddratio_buf = fisher.odds_ratio_buf();
+    let oddratio_str = oddratio_buf.as_str();
+
+    let freq_threshold = ResolvedAfThreshold::from_config(config, false).value;
+    let gt_freq = effective_gt_freq(config);
+    let alt_is_dot = alt_tok == ".";
+    let mut gt = if alt_is_dot {
+        "0/0"
+    } else {
+        let af_r = crate::types::round_half_even_compat(af, 4, exact_tie);
+        if 1.0 - af_r < gt_freq {
+            "1/1"
+        } else if af_r >= 0.5 {
+            "1/0"
+        } else if af_r >= freq_threshold {
+            "0/1"
+        } else {
+            "0/0"
+        }
+    };
+    if config.compat.canonical_vcf_gt && (gt == "1/0" || (!alt_is_dot && gt == "0/0" && vd > 0)) {
+        gt = "0/1";
+    }
+
+    buf.clear();
+    buf.reserve(512);
+    buf.push_str(chrom_tok);
+    buf.push('\t');
+    crate::util::push_i32(buf, start_i32);
+    buf.push('\t');
+    buf.push_str(id_tok);
+    buf.push('\t');
+    buf.push(ref_char);
+    buf.push('\t');
+    buf.push_str(alt_tok);
+    buf.push('\t');
+    crate::util::push_i32(buf, qual_col);
+    buf.push('\t');
+    let filter_start = buf.len();
+    buf.push_str(filter_tok);
+    let filter_end = buf.len();
+    buf.push('\t');
+
+    // INFO: omits END and SVLEN; emits SVTYPE=BND;MATEID=...;EVENT=... (+ IMPRECISE / OFFTARGET_MATE).
+    buf.push_str("SAMPLE=");
+    push_vcf_info_sample(buf, &config.sample, config.compat.sanitize_sample_info);
+    buf.push_str(";TYPE=BND;DP=");
+    crate::util::push_i32(buf, dp);
+    buf.push_str(";VD=");
+    crate::util::push_i32(buf, vd);
+    buf.push_str(";AF=");
+    push_vcf_rounded(buf, config.fisher, af, 4, exact_tie);
+    buf.push_str(";BIAS=");
+    buf.push(bnd_strand_flag(rf, rr));
+    buf.push(':');
+    buf.push(bnd_strand_flag(af_cnt, ar_cnt));
+    buf.push_str(";REFBIAS=");
+    crate::util::push_i32(buf, rf);
+    buf.push(':');
+    crate::util::push_i32(buf, rr);
+    buf.push_str(";VARBIAS=");
+    crate::util::push_i32(buf, af_cnt);
+    buf.push(':');
+    crate::util::push_i32(buf, ar_cnt);
+    buf.push_str(";PMEAN=0;PSTD=0;QUAL=");
+    push_vcf_rounded(buf, config.fisher, clean_qual, 1, exact_tie);
+    buf.push_str(";QSTD=0;SBF=");
+    push_vcf_rounded(buf, config.fisher, sbf, 5, exact_tie);
+    buf.push_str(";ODDRATIO=");
+    if oddratio_str == "Inf" {
+        buf.push('0');
+    } else {
+        match oddratio_str.parse::<f64>() {
+            Ok(x) if x < 1.0 && x > 0.0 => write_perl_num_str(buf, 1.0 / x),
+            _ => buf.push_str(oddratio_str),
+        }
+    }
+    buf.push_str(";MQ=");
+    push_vcf_rounded(buf, config.fisher, clean_mapq, 1, exact_tie);
+    buf.push_str(";SN=0;HIAF=");
+    push_keep_compat(buf, af, 4, exact_tie);
+    buf.push_str(";ADJAF=0;SHIFT3=0;MSI=0;MSILEN=0;NM=0;HICNT=");
+    crate::util::push_i32(buf, vd);
+    buf.push_str(";HICOV=");
+    crate::util::push_i32(buf, dp);
+    buf.push_str(";LSEQ=0;RSEQ=0;DUPRATE=0;SVTYPE=BND;MATEID=");
+    buf.push_str(mate_id_tok);
+    buf.push_str(";EVENT=");
+    buf.push_str(event_id_tok);
+    if input.imprecise {
+        buf.push_str(";IMPRECISE");
+    }
+    if input.offtarget_mate {
+        buf.push_str(";OFFTARGET_MATE");
+    }
+    buf.push_str(";SPLITREAD=");
+    crate::util::push_i32(buf, sr);
+    buf.push_str(";SPANPAIR=");
+    crate::util::push_i32(buf, sp);
+
+    let has_ob = config.active_orientation_bias().is_some();
+    if has_ob {
+        buf.push_str(";OBP=1;SOB=0");
+    }
+    if config.noise_model.is_some() {
+        buf.push_str(";ERRP=0");
+    }
+
+    let emit_ps = config.is_long_read_preset();
+    buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD");
+    if has_ob {
+        buf.push_str(":F1R2:F2R1");
+    }
+    if config.methylation {
+        buf.push_str(":METH");
+    }
+    if emit_ps {
+        buf.push_str(":PS");
+    }
+    buf.push('\t');
+    buf.push_str(gt);
+    buf.push(':');
+    crate::util::push_i32(buf, dp);
+    buf.push(':');
+    crate::util::push_i32(buf, vd);
+    buf.push(':');
+    crate::util::push_i64(buf, rd);
+    let emit_vd_ad = if config.compat.strict_vcf_ad_number_r {
+        !alt_is_dot
+    } else {
+        vd != 0
+    };
+    if emit_vd_ad {
+        buf.push(',');
+        crate::util::push_i32(buf, vd);
+    }
+    buf.push(':');
+    push_vcf_rounded(buf, config.fisher, af, 4, exact_tie);
+    buf.push(':');
+    crate::util::push_i32(buf, rf);
+    buf.push(',');
+    crate::util::push_i32(buf, rr);
+    buf.push(':');
+    crate::util::push_i32(buf, af_cnt);
+    buf.push(',');
+    crate::util::push_i32(buf, ar_cnt);
+    if has_ob {
+        if emit_vd_ad {
+            buf.push_str(":0,0:0,0");
+        } else {
+            buf.push_str(":0:0");
+        }
+    }
+    if config.methylation {
+        if emit_vd_ad {
+            buf.push_str(":.,.");
+        } else {
+            buf.push_str(":.");
+        }
+    }
+    if emit_ps {
+        buf.push_str(":.");
+    }
+
+    SingleVcfEvent::Record(SingleVcfRecord {
+        line: String::from(buf.as_str()),
+        filter_start,
+        filter_end,
+        start: start_i32,
+        type_snv: false,
+        pre_cluster_non_amp_empty: filter_tok == "PASS",
+        has_ampbias: false,
+        flags: 0,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "writes scalar paired BND sample fields directly without allocating a temporary Variant"
+)]
+fn push_bnd_paired_sample_field(
+    buf: &mut String,
+    gt: &str,
+    dp: i32,
+    vd: i32,
+    rf: i32,
+    rr: i32,
+    af_cnt: i32,
+    ar_cnt: i32,
+    af: f64,
+    mean_qual: f64,
+    mean_mapq: f64,
+    sbf: f64,
+    oddratio_str: &str,
+    opts: PairedSampleFmtOpts,
+) {
+    let exact_tie = opts.exact_binary_half_even;
+    let fisher = opts.fisher;
+    let mq = crate::types::round_half_even_compat(
+        crate::types::round_half_even_compat(mean_mapq, 1, exact_tie),
+        0,
+        exact_tie,
+    );
+    buf.push_str(gt);
+    buf.push(':');
+    crate::util::push_i32(buf, dp);
+    buf.push(':');
+    crate::util::push_i32(buf, vd);
+    buf.push(':');
+    crate::util::push_i32(buf, af_cnt);
+    buf.push(',');
+    crate::util::push_i32(buf, ar_cnt);
+    buf.push(':');
+    crate::util::push_i32(buf, rf);
+    buf.push(',');
+    crate::util::push_i32(buf, rr);
+    buf.push(':');
+    crate::util::push_i64(buf, i64::from(rf) + i64::from(rr));
+    if opts.emit_vd_ad {
+        buf.push(',');
+        crate::util::push_i32(buf, vd);
+    }
+    buf.push(':');
+    push_vcf_rounded(buf, fisher, af, 4, exact_tie);
+    buf.push(':');
+    buf.push(bnd_strand_flag(rf, rr));
+    buf.push(',');
+    buf.push(bnd_strand_flag(af_cnt, ar_cnt));
+    buf.push_str(":0:0:");
+    push_vcf_rounded(buf, fisher, mean_qual, 1, exact_tie);
+    buf.push_str(":0:");
+    push_vcf_rounded(buf, fisher, sbf, 5, exact_tie);
+    buf.push(':');
+    buf.push_str(oddratio_str);
+    buf.push(':');
+    let _ = write!(buf, "{mq:.0}");
+    buf.push_str(":0:");
+    push_vcf_rounded(buf, fisher, af, 4, exact_tie);
+    buf.push_str(":0:0");
+    if opts.orientation_bias {
+        if opts.emit_vd_ad {
+            buf.push_str(":0,0:0,0");
+        } else {
+            buf.push_str(":0:0");
+        }
+    }
+    if opts.methylation {
+        if opts.emit_vd_ad {
+            buf.push_str(":.,.");
+        } else {
+            buf.push_str(":.");
+        }
+    }
+    if opts.emit_ps {
+        buf.push_str(":.");
+    }
+}
+
+/// Format a paired tumor/normal somatic breakend (`SVTYPE=BND`) into `buf` and return a
+/// [`PairedVcfRecord`] carrying atomic pair `FILTER` and `STATUS`, omitting `INFO/END` and
+/// `INFO/SVLEN`, bypassing `Switch 35` left-alignment and `Switch 52`, and keeping
+/// `type_snv: false` so [`PairedRecordStreamer`] emits without colliding with concrete SNVs.
+#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
+pub(crate) fn build_somatic_bnd_vcf_event(
+    buf: &mut String,
+    input: &SomaticBndVcfFormatInput<'_>,
+    config: &Config,
+) -> PairedVcfRecord {
+    let t = &input.tumor;
+    let exact_tie = config.compat.exact_binary_half_even;
+    let start_i32 = i32::try_from(t.pos.0.max(1)).unwrap_or(i32::MAX);
+    let chrom_tok = sanitize_bnd_col_token(t.chrom, "unknown");
+    let id_tok = sanitize_bnd_col_token(t.id, ".");
+    let alt_tok = sanitize_bnd_col_token(t.alt, ".");
+    let filter_tok = sanitize_bnd_col_token(t.filter, "PASS");
+    let status_tok = sanitize_bnd_info_val(input.status, "StrongSomatic");
+    let mate_id_tok = sanitize_bnd_info_val(t.mate_id, ".");
+    let event_id_tok = sanitize_bnd_info_val(t.event_id, ".");
+    let ref_char = normalize_bnd_ref_base(t.ref_base);
+    let qual_col = sanitize_bnd_qual_col(t.qual);
+
+    let (dp1, vd1, rf1, rr1, af1_cnt, ar1_cnt) =
+        reconcile_bnd_sample_counts(t.dp, t.vd, t.ref_fwd, t.ref_rev, t.alt_fwd, t.alt_rev);
+    let (dp2, vd2, rf2, rr2, af2_cnt, ar2_cnt) = reconcile_bnd_sample_counts(
+        input.normal_dp,
+        input.normal_vd,
+        input.normal_ref_fwd,
+        input.normal_ref_rev,
+        input.normal_alt_fwd,
+        input.normal_alt_rev,
+    );
+    let af1 = if dp1 > 0 {
+        f64::from(vd1) / f64::from(dp1)
+    } else {
+        0.0
+    };
+    let af2 = if dp2 > 0 {
+        f64::from(vd2) / f64::from(dp2)
+    } else {
+        0.0
+    };
+    let clean_qual1 = sanitize_nonneg_f64(t.mean_qual, 0.0);
+    let clean_mapq1 = sanitize_nonneg_f64(t.mean_mapq, 0.0);
+    let clean_qual2 = sanitize_nonneg_f64(input.normal_mean_qual, 0.0);
+    let clean_mapq2 = sanitize_nonneg_f64(input.normal_mean_mapq, 0.0);
+    let sr1 = i32::try_from(t.sr).unwrap_or(i32::MAX);
+    let sp1 = i32::try_from(t.sp).unwrap_or(i32::MAX);
+
+    let fisher1 =
+        crate::stats::FisherExact::new_with_mode(rf1, rr1, af1_cnt, ar1_cnt, config.fisher);
+    let p1 = fisher1.get_p_value();
+    let or1 = paired_or_transform(&fisher1.odds_ratio_buf());
+
+    let fisher2 =
+        crate::stats::FisherExact::new_with_mode(rf2, rr2, af2_cnt, ar2_cnt, config.fisher);
+    let p2 = fisher2.get_p_value();
+    let or2 = paired_or_transform(&fisher2.odds_ratio_buf());
+
+    let tref = dp1.saturating_sub(vd1).max(0);
+    let rref = dp2.saturating_sub(vd2).max(0);
+    let fisher_total =
+        crate::stats::FisherExact::new_with_mode(vd1, tref, vd2, rref, config.fisher);
+    let ptot = fisher_total
+        .get_p_value_greater()
+        .min(fisher_total.get_p_value_less());
+    let otot_raw = fisher_total.odds_ratio_buf();
+    let sor_str: &str = if otot_raw.as_str() == "Inf" {
+        "0"
+    } else {
+        otot_raw.as_str()
+    };
+
+    let eff_freq = ResolvedAfThreshold::from_config(config, true).value;
+    let eff_gt_freq = effective_gt_freq(config);
+    let af1_r = crate::types::round_half_even_compat(af1, 4, exact_tie);
+    let af2_r = crate::types::round_half_even_compat(af2, 4, exact_tie);
+    let alt_is_dot = alt_tok == ".";
+    let (mut gt, mut gtm) = if alt_is_dot {
+        ("0/0", "0/0")
+    } else {
+        (
+            paired_gt(af1_r, eff_freq, eff_gt_freq),
+            paired_gt(af2_r, eff_freq, eff_gt_freq),
+        )
+    };
+    if config.compat.canonical_vcf_gt && !alt_is_dot {
+        if gt == "1/0" {
+            gt = "0/1";
+        }
+        if gtm == "1/0" {
+            gtm = "0/1";
+        }
+        if gt == "0/0" && gtm == "0/0" && (vd1 > 0 || vd2 > 0) {
+            if status_tok.ends_with("Somatic") && vd1 > 0 {
+                gt = "0/1";
+            } else if (status_tok.ends_with("LOH") || status_tok == "Deletion") && vd2 > 0 {
+                gtm = "0/1";
+            } else if (status_tok == "Germline" || status_tok == "AFDiff") && vd1 > 0 && vd2 > 0 {
+                gt = "0/1";
+                gtm = "0/1";
+            } else if vd1 > 0 && vd2 <= 0 {
+                gt = "0/1";
+            } else if vd2 > 0 && vd1 <= 0 {
+                gtm = "0/1";
+            } else if af1_r >= af2_r && vd1 > 0 {
+                gt = "0/1";
+            } else {
+                gtm = "0/1";
+            }
+        }
+    }
+
+    let sample_tumor = config.sample.split('|').next().unwrap_or(&config.sample);
+    let paired_amp_hdr = config.compat.paired_somatic_amplicon
+        && config.amplicon.is_some()
+        && config.region.is_none();
+
+    buf.clear();
+    buf.reserve(896);
+    buf.push_str(chrom_tok);
+    buf.push('\t');
+    crate::util::push_i32(buf, start_i32);
+    buf.push('\t');
+    buf.push_str(id_tok);
+    buf.push('\t');
+    buf.push(ref_char);
+    buf.push('\t');
+    buf.push_str(alt_tok);
+    buf.push('\t');
+    crate::util::push_i32(buf, qual_col);
+    buf.push('\t');
+    let filter_start = buf.len();
+    buf.push_str(filter_tok);
+    let filter_end = buf.len();
+    buf.push('\t');
+
+    // INFO: omits END and SVLEN; carries atomic pair STATUS + SVTYPE=BND;MATEID=...;EVENT=...
+    buf.push_str("STATUS=");
+    buf.push_str(status_tok);
+    buf.push_str(";SAMPLE=");
+    push_vcf_info_sample(buf, sample_tumor, config.compat.sanitize_sample_info);
+    buf.push_str(";TYPE=BND;DP=");
+    crate::util::push_i32(buf, dp1);
+    buf.push_str(";VD=");
+    crate::util::push_i32(buf, vd1);
+    buf.push_str(";AF=");
+    push_vcf_rounded(buf, config.fisher, af1, 4, exact_tie);
+    buf.push_str(";SHIFT3=0;MSI=");
+    push_keep_compat(buf, 0.0, 3, exact_tie);
+    buf.push_str(";MSILEN=0;SSF=");
+    push_vcf_rounded(buf, config.fisher, ptot, 5, exact_tie);
+    buf.push_str(";SOR=");
+    buf.push_str(sor_str);
+    buf.push_str(";LSEQ=0;RSEQ=0;SVTYPE=BND;MATEID=");
+    buf.push_str(mate_id_tok);
+    buf.push_str(";EVENT=");
+    buf.push_str(event_id_tok);
+    if t.imprecise {
+        buf.push_str(";IMPRECISE");
+    }
+    if t.offtarget_mate {
+        buf.push_str(";OFFTARGET_MATE");
+    }
+    if (config.compat.sv_downstream_vcf_interop || config.sv_mode.is_graph_enabled())
+        && !paired_amp_hdr
+    {
+        buf.push_str(";SPLITREAD=");
+        crate::util::push_i32(buf, sr1);
+        buf.push_str(";SPANPAIR=");
+        crate::util::push_i32(buf, sp1);
+    }
+    let has_ob = config.active_orientation_bias().is_some();
+    if has_ob {
+        buf.push_str(";OBP=1;SOB=0");
+    }
+    if config.noise_model.is_some() {
+        buf.push_str(";ERRP=0");
+    }
+
+    let emit_ps = config.is_long_read_preset();
+    buf.push_str(
+        "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM",
+    );
+    if has_ob {
+        buf.push_str(":F1R2:F2R1");
+    }
+    if config.methylation {
+        buf.push_str(":METH");
+    }
+    if emit_ps {
+        buf.push_str(":PS");
+    }
+    buf.push('\t');
+    let sample_opts = PairedSampleFmtOpts {
+        fisher: config.fisher,
+        exact_binary_half_even: exact_tie,
+        continuous_pstd_qstd: config.compat.continuous_pstd_qstd,
+        emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
+        orientation_bias: has_ob,
+        methylation: config.methylation,
+        emit_ps,
+    };
+    push_bnd_paired_sample_field(
+        buf,
+        gt,
+        dp1,
+        vd1,
+        rf1,
+        rr1,
+        af1_cnt,
+        ar1_cnt,
+        af1,
+        clean_qual1,
+        clean_mapq1,
+        p1,
+        or1.0.as_str(),
+        sample_opts,
+    );
+    buf.push('\t');
+    push_bnd_paired_sample_field(
+        buf,
+        gtm,
+        dp2,
+        vd2,
+        rf2,
+        rr2,
+        af2_cnt,
+        ar2_cnt,
+        af2,
+        clean_qual2,
+        clean_mapq2,
+        p2,
+        or2.0.as_str(),
+        sample_opts,
+    );
+
+    PairedVcfRecord {
+        line: String::from(buf.as_str()),
+        filter_start,
+        filter_end,
+        start: start_i32,
+        type_snv: false,
+        status_somatic: status_tok.contains("Somatic"),
+        is_hotspot: false,
+        has_duplex: false,
+    }
 }
 
 #[cfg(test)]
@@ -12095,5 +12930,663 @@ mod tests {
                 "paired header without prior mismatch for {mode}:\n{p_no}"
             );
         }
+    }
+
+    #[test]
+    fn bnd_alt_validator_accepts_all_four_orientations_and_rejects_malformed() {
+        use crate::sv_graph::BndOrientation;
+        use crate::types::Pos1;
+
+        // Real-data provenance: verbatim HG008 breakend tuples (`SV_1` `t]p]`, `SV_8` & `SV_136` `[p[t`,
+        // `SV_26` `t[p[`, `SV_93` & `SV_177` `]p]t`).
+        let valid_cases = [
+            BndOrientation::PlusPlus.format_vcf_alt(b'G', "chr5", Pos1(52_747_359)),
+            BndOrientation::MinusMinus.format_vcf_alt(b'A', "chr2", Pos1(80_401_784)),
+            BndOrientation::MinusMinus.format_vcf_alt(b'G', "chr20", Pos1(25_499_119)),
+            BndOrientation::PlusMinus.format_vcf_alt(b'T', "chr11", Pos1(68_233_078)),
+            BndOrientation::MinusPlus.format_vcf_alt(b'A', "chr3", Pos1(192_188_390)),
+            BndOrientation::MinusPlus.format_vcf_alt_with_ins(
+                b'A',
+                b"T",
+                "chr3",
+                Pos1(192_188_390),
+            ),
+            BndOrientation::PlusMinus.format_vcf_alt_with_ins(
+                b'G',
+                b"CCA",
+                "chr6",
+                Pos1(157_972_793),
+            ),
+            "C[chrUn_KI270742v1:186743[".to_string(),
+            "]GL000220.1:161802]N".to_string(),
+            "A]HLA-A*01_01_01_01:1]".to_string(),
+            "[NC_000018.10:21493610[t".to_string(),
+        ];
+        for alt in &valid_cases {
+            assert!(is_bnd_alt(alt), "expected valid BND ALT: {alt}");
+            let vcf_line =
+                format!("chr1\t23272628\tVRBND_1_1\tG\t{alt}\t120\tPASS\tSVTYPE=BND\tGT\t0/1");
+            assert!(
+                vcf_line_has_symbolic_sv_alt(&vcf_line),
+                "vcf_line_has_symbolic_sv_alt must detect BND ALT: {alt}"
+            );
+        }
+
+        // Symbolic `<SV>` tokens continue to return true in `vcf_line_has_symbolic_sv_alt` and false in `is_bnd_alt`.
+        for sym in ["<DEL>", "<DUP>", "<INV>", "<INS>"] {
+            assert!(!is_bnd_alt(sym), "symbolic SV {sym} is not bracketed BND");
+            let vcf_line = format!("chr1\t23272628\t.\tG\t{sym}\t120\tPASS\tSVTYPE=DEL\tGT\t0/1");
+            assert!(vcf_line_has_symbolic_sv_alt(&vcf_line));
+        }
+
+        let invalid_cases = [
+            "",
+            ".",
+            "G",
+            "GTA",
+            "<BND>",
+            "[chr5:52747359[",
+            "]chr5:52747359]",
+            "G[chr5:52747359]",
+            "]chr5:52747359[G",
+            "[chr5:52747359]G",
+            "G]chr5:52747359[",
+            "G[chr5:52747359[C",
+            "G]chr5:52747359]C",
+            "G[:52747359[",
+            "G[*:52747359[",
+            "G[=:52747359[",
+            "G[chr5:[",
+            "G[chr5:0[",
+            "G[chr5:00[",
+            "G[chr5:052747359[",
+            "G[chr5:-52747359[",
+            "G[chr5:+52747359[",
+            "G[chr5:52747359:1[",
+            "G[chr 5:52747359[",
+            "G[chr5,1:52747359[",
+            "G[chr5;1:52747359[",
+            "G[<chr5>:52747359[",
+            "G[[chr5:52747359[",
+            "1[chr5:52747359[",
+            "G*chr5:52747359*",
+            "G[chr5:99999999999999999999999999[",
+        ];
+        for bad in &invalid_cases {
+            assert!(!is_bnd_alt(bad), "expected invalid BND ALT: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn sv_graph_header_emits_bnd_info_strictly_when_graph_enabled_with_zero_legacy_local_diff() {
+        use crate::config::{SvMode, WorkflowPreset, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+        let contigs = vec![
+            ("chr1".to_string(), Some(248_956_422)),
+            ("chr5".to_string(), Some(181_538_259)),
+        ];
+        let render_both = |cfg: &Config| -> (String, String) {
+            let mut s = Vec::new();
+            print_vcf_header_with_contigs(&mut s, cfg, &contigs).unwrap();
+            let mut p = Vec::new();
+            print_paired_vcf_header_with_contigs(&mut p, cfg, &contigs).unwrap();
+            (String::from_utf8(s).unwrap(), String::from_utf8(p).unwrap())
+        };
+
+        // 1. Legacy, Off, and Local must NEVER emit MATEID, EVENT, IMPRECISE, OFFTARGET_MATE, or BND in SVTYPE.
+        let mut local_cfg = Config::from_preset(WorkflowPreset::Wes);
+        local_cfg.reference = "GRCh38.fa".to_string();
+        local_cfg.sample = "HG008_T|HG008_N".to_string();
+        local_cfg.sv_mode = SvMode::Local;
+        let (local_single, local_paired) = render_both(&local_cfg);
+
+        for cfg in [
+            Config {
+                reference: "GRCh38.fa".to_string(),
+                sample: "HG008_T|HG008_N".to_string(),
+                compat: COMPAT_VARDICTJAVA_1_8_3,
+                sv_mode: SvMode::Legacy,
+                ..Config::default()
+            },
+            Config {
+                reference: "GRCh38.fa".to_string(),
+                sample: "HG008_T|HG008_N".to_string(),
+                compat: COMPAT_OFF,
+                sv_mode: SvMode::Legacy,
+                ..Config::default()
+            },
+            Config {
+                reference: "GRCh38.fa".to_string(),
+                sample: "HG008_T|HG008_N".to_string(),
+                compat: COMPAT_OFF,
+                sv_mode: SvMode::Off,
+                ..Config::default()
+            },
+            local_cfg.clone(),
+        ] {
+            let (s_hdr, p_hdr) = render_both(&cfg);
+            for hdr in [&s_hdr, &p_hdr] {
+                assert!(!hdr.contains("ID=MATEID,"));
+                assert!(!hdr.contains("ID=EVENT,"));
+                assert!(!hdr.contains("ID=IMPRECISE,"));
+                assert!(!hdr.contains("ID=OFFTARGET_MATE,"));
+                assert!(!hdr.contains("INV DUP DEL INS FUS BND"));
+            }
+        }
+        assert!(local_single.contains(SVTYPE_INFO_HEADER));
+        assert!(local_paired.contains(SVTYPE_INFO_HEADER));
+
+        // 2. Graph and Full emit SVTYPE with BND + exact 4 INFO headers, and stripping ONLY those
+        //    expected graph additions reproduces the SvMode::Local headers byte-for-byte!
+        for (mode, label) in [(SvMode::Graph, "graph"), (SvMode::Full, "full")] {
+            let mut graph_cfg = local_cfg.clone();
+            graph_cfg.sv_mode = mode;
+            let (g_single, g_paired) = render_both(&graph_cfg);
+            for (g_hdr, l_hdr) in [(&g_single, &local_single), (&g_paired, &local_paired)] {
+                assert!(g_hdr.contains(SVTYPE_INFO_HEADER_GRAPH));
+                for req in GRAPH_BND_INFO_HEADERS {
+                    assert!(
+                        g_hdr.contains(req),
+                        "missing BND header `{req}` for {mode}:\n{g_hdr}"
+                    );
+                }
+                let mut reverted = g_hdr
+                    .replace(
+                        &format!("##VarDictRustSv=mode={label}\n"),
+                        "##VarDictRustSv=mode=local\n",
+                    )
+                    .replace(SVTYPE_INFO_HEADER_GRAPH, SVTYPE_INFO_HEADER);
+                for req in GRAPH_BND_INFO_HEADERS {
+                    reverted = reverted.replace(&format!("{req}\n"), "");
+                }
+                assert_eq!(
+                    &reverted, l_hdr,
+                    "byte-invariance check failed when reverting {mode} header to Local"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_and_somatic_bnd_vcf_events_format_all_orientations_flags_and_omit_end_svlen() {
+        use crate::config::{SvMode, WorkflowPreset, COMPAT_OFF};
+        use crate::types::Pos1;
+
+        let mut cfg = Config {
+            sample: "HG008_T|HG008_N".to_string(),
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Graph,
+            // Even when `omit_end_tag == false` (-R mode), BND rows must omit INFO/END and INFO/SVLEN!
+            omit_end_tag: false,
+            ..Config::default()
+        };
+
+        // Verbatim HG008 breakends covering all 4 orientations (`SV_1` `t]p]`, `SV_8` `[p[t`,
+        // `SV_26` `t[p[`, `SV_93` `]p]t`) plus `IMPRECISE` (`SV_140` DP-only) and `OFFTARGET_MATE`.
+        let cases = [
+            (
+                BndVcfFormatInput {
+                    chrom: "chr1",
+                    pos: Pos1(23_272_628),
+                    id: "VRBND_1_1",
+                    ref_base: b'G',
+                    alt: "G]chr5:52747359]",
+                    mate_id: "VRBND_1_2",
+                    event_id: "VRBND_1",
+                    imprecise: false,
+                    offtarget_mate: false,
+                    filter: "PASS",
+                    qual: 158.4,
+                    dp: 52,
+                    vd: 18,
+                    ref_fwd: 17,
+                    ref_rev: 17,
+                    alt_fwd: 9,
+                    alt_rev: 9,
+                    mean_qual: 37.2,
+                    mean_mapq: 60.0,
+                    sr: 11,
+                    sp: 7,
+                },
+                "StrongSomatic",
+                0u32,
+            ),
+            (
+                BndVcfFormatInput {
+                    chrom: "chr2",
+                    pos: Pos1(80_401_505),
+                    id: "VRBND_2_1",
+                    ref_base: b'A',
+                    alt: "[chr2:80401784[A",
+                    mate_id: "VRBND_2_2",
+                    event_id: "VRBND_2",
+                    imprecise: false,
+                    offtarget_mate: true,
+                    filter: "PASS",
+                    qual: 120.0,
+                    dp: 44,
+                    vd: 14,
+                    ref_fwd: 15,
+                    ref_rev: 15,
+                    alt_fwd: 7,
+                    alt_rev: 7,
+                    mean_qual: 36.5,
+                    mean_mapq: 60.0,
+                    sr: 9,
+                    sp: 5,
+                },
+                "StrongSomatic",
+                0u32,
+            ),
+            (
+                BndVcfFormatInput {
+                    chrom: "chr3",
+                    pos: Pos1(192_188_390),
+                    id: "VRBND_3_1",
+                    ref_base: b'T',
+                    alt: "T[chr11:68233078[",
+                    mate_id: "VRBND_3_2",
+                    event_id: "VRBND_3",
+                    imprecise: true,
+                    offtarget_mate: true,
+                    filter: "q22.5;v3",
+                    qual: 42.9,
+                    dp: 30,
+                    vd: 4,
+                    ref_fwd: 13,
+                    ref_rev: 13,
+                    alt_fwd: 2,
+                    alt_rev: 2,
+                    mean_qual: 21.0,
+                    mean_mapq: 58.0,
+                    sr: 0,
+                    sp: 4,
+                },
+                "LikelySomatic",
+                0u32,
+            ),
+            (
+                BndVcfFormatInput {
+                    chrom: "chr11",
+                    pos: Pos1(68_233_078),
+                    id: "VRBND_3_2",
+                    ref_base: b'A',
+                    alt: "]chr3:192188390]TA",
+                    mate_id: "VRBND_3_1",
+                    event_id: "VRBND_3",
+                    imprecise: true,
+                    offtarget_mate: false,
+                    filter: "q22.5;v3",
+                    qual: 42.9,
+                    dp: 34,
+                    vd: 6,
+                    ref_fwd: 14,
+                    ref_rev: 14,
+                    alt_fwd: 3,
+                    alt_rev: 3,
+                    mean_qual: 21.5,
+                    mean_mapq: 59.0,
+                    sr: 0,
+                    sp: 6,
+                },
+                "Germline",
+                5u32,
+            ),
+        ];
+
+        let mut buf = String::new();
+        for (inp, status, norm_vd) in &cases {
+            // 1. Single-sample formatting + disk-spill span round-trip:
+            let ev = build_single_bnd_vcf_event(&mut buf, inp, &cfg);
+            let SingleVcfEvent::Record(rec) = ev else {
+                panic!("expected SingleVcfEvent::Record");
+            };
+            assert!(!rec.is_snv());
+            assert!(!rec.is_concrete_snv());
+            assert!(rec.is_symbolic_sv());
+            assert_eq!(rec.filter_str(), inp.filter);
+            let (fs, fe) = rec.filter_offsets();
+            assert!(
+                SingleVcfRecord::from_parts_checked(
+                    rec.as_str().to_string(),
+                    fs,
+                    fe,
+                    rec.start,
+                    rec.type_snv,
+                    rec.pre_cluster_non_amp_empty,
+                    rec.has_ampbias,
+                )
+                .is_some(),
+                "SingleVcfRecord spill round-trip check failed: {}",
+                rec.as_str()
+            );
+
+            let cols: Vec<&str> = rec.as_str().split('\t').collect();
+            assert_eq!(cols.len(), 10);
+            assert_eq!(cols[0], inp.chrom);
+            assert_eq!(cols[1], inp.pos.0.to_string());
+            assert_eq!(cols[2], inp.id);
+            assert_eq!(cols[3], (inp.ref_base as char).to_string());
+            assert_eq!(cols[4], inp.alt);
+            assert!(is_bnd_alt(cols[4]));
+            assert_eq!(cols[6], inp.filter);
+
+            let info_tokens: Vec<&str> = cols[7].split(';').collect();
+            assert!(!info_tokens.iter().any(|t| t.starts_with("END=")));
+            assert!(!info_tokens.iter().any(|t| t.starts_with("SVLEN=")));
+            assert!(info_tokens.contains(&"TYPE=BND"));
+            assert!(info_tokens.contains(&"SHIFT3=0"));
+            assert!(info_tokens.contains(&"SVTYPE=BND"));
+            assert!(info_tokens.contains(&format!("MATEID={}", inp.mate_id).as_str()));
+            assert!(info_tokens.contains(&format!("EVENT={}", inp.event_id).as_str()));
+            assert!(info_tokens.contains(&format!("SPLITREAD={}", inp.sr).as_str()));
+            assert!(info_tokens.contains(&format!("SPANPAIR={}", inp.sp).as_str()));
+            assert_eq!(info_tokens.contains(&"IMPRECISE"), inp.imprecise);
+            assert_eq!(info_tokens.contains(&"OFFTARGET_MATE"), inp.offtarget_mate);
+
+            // 2. Paired somatic formatting + disk-spill span round-trip:
+            let som_inp = SomaticBndVcfFormatInput {
+                tumor: inp.clone(),
+                status,
+                normal_dp: 45,
+                normal_vd: *norm_vd,
+                normal_ref_fwd: 20,
+                normal_ref_rev: 20,
+                normal_alt_fwd: norm_vd / 2,
+                normal_alt_rev: norm_vd - (norm_vd / 2),
+                normal_mean_qual: if *norm_vd > 0 { 35.0 } else { 0.0 },
+                normal_mean_mapq: if *norm_vd > 0 { 60.0 } else { 0.0 },
+                normal_sr: 0,
+                normal_sp: *norm_vd,
+            };
+            let prec = build_somatic_bnd_vcf_event(&mut buf, &som_inp, &cfg);
+            assert!(!prec.type_snv);
+            assert!(!prec.is_concrete_snv());
+            assert!(prec.is_symbolic_sv());
+            assert_eq!(prec.filter_str(), inp.filter);
+            let (pfs, pfe) = prec.filter_offsets();
+            assert!(
+                PairedVcfRecord::from_parts_checked(
+                    prec.as_str().to_string(),
+                    pfs,
+                    pfe,
+                    prec.start,
+                    prec.type_snv,
+                    prec.status_somatic,
+                )
+                .is_some(),
+                "PairedVcfRecord spill round-trip check failed: {}",
+                prec.as_str()
+            );
+
+            let pcols: Vec<&str> = prec.as_str().split('\t').collect();
+            assert_eq!(pcols.len(), 11);
+            assert_eq!(pcols[2], inp.id);
+            assert_eq!(pcols[4], inp.alt);
+            assert_eq!(pcols[6], inp.filter);
+            let pinfo: Vec<&str> = pcols[7].split(';').collect();
+            assert_eq!(pinfo[0], format!("STATUS={status}"));
+            assert!(!pinfo.iter().any(|t| t.starts_with("END=")));
+            assert!(!pinfo.iter().any(|t| t.starts_with("SVLEN=")));
+            assert!(pinfo.contains(&"TYPE=BND"));
+            assert!(pinfo.contains(&"SVTYPE=BND"));
+            assert!(pinfo.contains(&format!("MATEID={}", inp.mate_id).as_str()));
+            assert!(pinfo.contains(&format!("EVENT={}", inp.event_id).as_str()));
+            assert_eq!(pinfo.contains(&"IMPRECISE"), inp.imprecise);
+            assert_eq!(pinfo.contains(&"OFFTARGET_MATE"), inp.offtarget_mate);
+            if *status == "Germline" {
+                assert!(pcols[9].starts_with("0/1:") && pcols[10].starts_with("0/1:"));
+            } else {
+                assert!(pcols[9].starts_with("0/1:") && pcols[10].starts_with("0/0:"));
+            }
+        }
+
+        // 3. `--pass-only` skips non-PASS BND and retains PASS BND; preset/methylation FORMAT schema stays valid:
+        cfg.vcf_pass_only = true;
+        assert_eq!(
+            build_single_bnd_vcf_event(&mut buf, &cases[2].0, &cfg),
+            SingleVcfEvent::Skip
+        );
+        assert!(matches!(
+            build_single_bnd_vcf_event(&mut buf, &cases[0].0, &cfg),
+            SingleVcfEvent::Record(_)
+        ));
+
+        for preset in [WorkflowPreset::Wes, WorkflowPreset::Ont] {
+            let mut p_cfg = Config::from_preset(preset);
+            p_cfg.sv_mode = SvMode::Full;
+            p_cfg.methylation = true;
+            let SingleVcfEvent::Record(s_rec) =
+                build_single_bnd_vcf_event(&mut buf, &cases[0].0, &p_cfg)
+            else {
+                panic!("expected Record");
+            };
+            let scols: Vec<&str> = s_rec.as_str().split('\t').collect();
+            assert_eq!(
+                scols[8].split(':').count(),
+                scols[9].split(':').count(),
+                "FORMAT vs SAMPLE arity mismatch under {preset:?}: {}",
+                s_rec.as_str()
+            );
+            let som_inp = SomaticBndVcfFormatInput {
+                tumor: cases[0].0.clone(),
+                status: "StrongSomatic",
+                normal_dp: 40,
+                normal_vd: 0,
+                normal_ref_fwd: 20,
+                normal_ref_rev: 20,
+                normal_alt_fwd: 0,
+                normal_alt_rev: 0,
+                normal_mean_qual: 0.0,
+                normal_mean_mapq: 0.0,
+                normal_sr: 0,
+                normal_sp: 0,
+            };
+            let p_rec = build_somatic_bnd_vcf_event(&mut buf, &som_inp, &p_cfg);
+            let pcols: Vec<&str> = p_rec.as_str().split('\t').collect();
+            let fmt_n = pcols[8].split(':').count();
+            assert_eq!(fmt_n, pcols[9].split(':').count());
+            assert_eq!(fmt_n, pcols[10].split(':').count());
+        }
+    }
+
+    #[test]
+    fn single_and_paired_streamers_isolate_bnd_from_colocated_snv_clustering() {
+        use crate::config::{SvMode, VcfThreshold, COMPAT_OFF};
+        use crate::types::Pos1;
+
+        let mut off_cfg = Config {
+            sample: "HG008_T|HG008_N".to_string(),
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Graph,
+            vcf_cluster_dist: Some(VcfThreshold::new(10)),
+            ..Config::default()
+        };
+        let region = Region {
+            chr: "chr1".to_string(),
+            start: Pos1(23_272_600),
+            end: Pos1(23_272_700),
+            gene: "HG008_SV1".to_string(),
+            amplicon: None,
+        };
+        let mk_snv = |pos: i32, ref_b: &str, alt_b: &str| -> Variant {
+            let mut v = amplicon_passing_variant();
+            v.start_pos = pos;
+            v.end_pos = pos;
+            v.ref_allele = ref_b.to_string();
+            v.var_allele = alt_b.to_string();
+            v.var_type = "SNV".to_string();
+            v
+        };
+        let bnd_inp = BndVcfFormatInput {
+            chrom: "chr1",
+            pos: Pos1(23_272_628),
+            id: "VRBND_1_1",
+            ref_base: b'G',
+            alt: "G]chr5:52747359]",
+            mate_id: "VRBND_1_2",
+            event_id: "VRBND_1",
+            imprecise: false,
+            offtarget_mate: false,
+            filter: "PASS",
+            qual: 160.0,
+            dp: 50,
+            vd: 16,
+            ref_fwd: 17,
+            ref_rev: 17,
+            alt_fwd: 8,
+            alt_rev: 8,
+            mean_qual: 37.0,
+            mean_mapq: 60.0,
+            sr: 10,
+            sp: 6,
+        };
+
+        // 1. SingleRecordStreamer: co-located [SNV @ 23272628, BND @ 23272628, SNV @ 23272632]
+        //    Both SNVs receive Cluster10bp; BND stays PASS with ID=VRBND_1_1!
+        let mut scratch = String::new();
+        let ev_snv1 = build_single_vcf_event(
+            &mut scratch,
+            &mk_snv(23_272_628, "G", "A"),
+            &region,
+            &off_cfg,
+            None,
+        );
+        let ev_bnd = build_single_bnd_vcf_event(&mut scratch, &bnd_inp, &off_cfg);
+        let ev_snv2 = build_single_vcf_event(
+            &mut scratch,
+            &mk_snv(23_272_632, "C", "T"),
+            &region,
+            &off_cfg,
+            None,
+        );
+
+        let mut s_out = Vec::new();
+        let mut s_streamer = SingleRecordStreamer::from_config(&off_cfg);
+        for ev in [ev_snv1, ev_bnd, ev_snv2] {
+            s_streamer
+                .push_event(ev, |l| {
+                    s_out.push(l.to_string());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        s_streamer
+            .finish(|l| {
+                s_out.push(l.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s_out.len(), 3);
+        assert_eq!(s_out[0].split('\t').nth(4), Some("A"));
+        assert_eq!(s_out[0].split('\t').nth(6), Some("Cluster10bp"));
+        assert_eq!(s_out[1].split('\t').nth(2), Some("VRBND_1_1"));
+        assert_eq!(s_out[1].split('\t').nth(4), Some("G]chr5:52747359]"));
+        assert_eq!(s_out[1].split('\t').nth(6), Some("PASS"));
+        assert_eq!(s_out[2].split('\t').nth(4), Some("T"));
+        assert_eq!(s_out[2].split('\t').nth(6), Some("Cluster10bp"));
+
+        // Under `--pass-only`, both clustered SNVs drop while the co-located PASS BND emits!
+        off_cfg.vcf_pass_only = true;
+        let mut sp_out = Vec::new();
+        let mut sp_streamer = SingleRecordStreamer::from_config(&off_cfg);
+        for ev in [
+            build_single_vcf_event(
+                &mut scratch,
+                &mk_snv(23_272_628, "G", "A"),
+                &region,
+                &off_cfg,
+                None,
+            ),
+            build_single_bnd_vcf_event(&mut scratch, &bnd_inp, &off_cfg),
+            build_single_vcf_event(
+                &mut scratch,
+                &mk_snv(23_272_632, "C", "T"),
+                &region,
+                &off_cfg,
+                None,
+            ),
+        ] {
+            sp_streamer
+                .push_event(ev, |l| {
+                    sp_out.push(l.to_string());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        sp_streamer
+            .finish(|l| {
+                sp_out.push(l.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sp_out.len(), 1);
+        assert_eq!(sp_out[0].split('\t').nth(2), Some("VRBND_1_1"));
+        assert_eq!(sp_out[0].split('\t').nth(4), Some("G]chr5:52747359]"));
+        assert_eq!(sp_out[0].split('\t').nth(6), Some("PASS"));
+
+        // 2. PairedRecordStreamer: co-located somatic BND between two StrongSomatic PASS SNVs:
+        off_cfg.vcf_pass_only = false;
+        let mut zero_n = clean_normal();
+        zero_n.pos_coverage = 0;
+        zero_n.fwd = 0;
+        zero_n.rev = 0;
+        zero_n.frequency = 0.0;
+        let p_snv1 = format_paired_vcf_record(
+            &somatic_sv(
+                mk_snv(23_272_628, "G", "A"),
+                Some(zero_n.clone()),
+                "StrongSomatic",
+            ),
+            "chr1",
+            &off_cfg,
+        );
+        let p_bnd = build_somatic_bnd_vcf_event(
+            &mut scratch,
+            &SomaticBndVcfFormatInput {
+                tumor: bnd_inp,
+                status: "StrongSomatic",
+                normal_dp: 46,
+                normal_vd: 0,
+                normal_ref_fwd: 23,
+                normal_ref_rev: 23,
+                normal_alt_fwd: 0,
+                normal_alt_rev: 0,
+                normal_mean_qual: 0.0,
+                normal_mean_mapq: 0.0,
+                normal_sr: 0,
+                normal_sp: 0,
+            },
+            &off_cfg,
+        );
+        let p_snv2 = format_paired_vcf_record(
+            &somatic_sv(mk_snv(23_272_632, "C", "T"), Some(zero_n), "StrongSomatic"),
+            "chr1",
+            &off_cfg,
+        );
+        let mut p_out = Vec::new();
+        let mut p_streamer = PairedRecordStreamer::from_config(&off_cfg);
+        for rec in [p_snv1, p_bnd, p_snv2] {
+            p_streamer
+                .push(rec, |l| -> Result<(), std::convert::Infallible> {
+                    p_out.push(l.to_string());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        p_streamer
+            .finish(|l| -> Result<(), std::convert::Infallible> {
+                p_out.push(l.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(p_out.len(), 3);
+        assert_eq!(p_out[0].split('\t').nth(4), Some("A"));
+        assert_eq!(p_out[0].split('\t').nth(6), Some("Cluster10bp"));
+        assert_eq!(p_out[1].split('\t').nth(2), Some("VRBND_1_1"));
+        assert_eq!(p_out[1].split('\t').nth(4), Some("G]chr5:52747359]"));
+        assert_eq!(p_out[1].split('\t').nth(6), Some("PASS"));
+        assert_eq!(p_out[2].split('\t').nth(4), Some("T"));
+        assert_eq!(p_out[2].split('\t').nth(6), Some("Cluster10bp"));
     }
 }
