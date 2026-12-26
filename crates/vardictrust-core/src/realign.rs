@@ -5722,7 +5722,9 @@ pub fn realign_indels(
     config: &crate::config::Config,
     var_data: &mut crate::variations::VariationData,
 ) {
-    if !config.no_sv {
+    let use_new_sv_engine = config.sv_mode.is_new_engine();
+
+    if !config.no_sv && !use_new_sv_engine {
         crate::sv::filter_all_sv_structures_with_config(var_data, config);
     }
 
@@ -5761,65 +5763,70 @@ pub fn realign_indels(
         var_data.max_read_length,
     );
 
-    // 3. realignlgdel
-    realignlgdel_with_split_origin(
-        bams,
-        reference,
-        chr,
-        chr_len,
-        region,
-        config,
-        &mut var_data.non_insertion_variants,
-        &mut var_data.insertion_variants,
-        &mut var_data.ref_coverage,
-        &mut var_data.soft_clips_5_end,
-        &mut var_data.soft_clips_3_end,
-        var_data.max_read_length,
-        &mut var_data.sv_structures.svfdel,
-        &mut var_data.sv_structures.svrdel,
-        &mut var_data.splice,
-        var_data.split_parent_start,
-        var_data.split_parent_end,
-        &mut var_data.piled_split_overhang_spans,
-    );
+    // When the new unified SV engine (`--sv=local|graph|full`) is active, skip the
+    // legacy large-indel/SV realignment steps so `sv_local` owns large-event rescue
+    // identically across tiled and untiled runs (`Legacy`/`Off` stay untouched).
+    if !use_new_sv_engine {
+        // 3. realignlgdel
+        realignlgdel_with_split_origin(
+            bams,
+            reference,
+            chr,
+            chr_len,
+            region,
+            config,
+            &mut var_data.non_insertion_variants,
+            &mut var_data.insertion_variants,
+            &mut var_data.ref_coverage,
+            &mut var_data.soft_clips_5_end,
+            &mut var_data.soft_clips_3_end,
+            var_data.max_read_length,
+            &mut var_data.sv_structures.svfdel,
+            &mut var_data.sv_structures.svrdel,
+            &mut var_data.splice,
+            var_data.split_parent_start,
+            var_data.split_parent_end,
+            &mut var_data.piled_split_overhang_spans,
+        );
 
-    // 4. realignlgins30
-    realignlgins30(
-        bams,
-        reference,
-        chr,
-        chr_len,
-        region,
-        config,
-        &mut var_data.non_insertion_variants,
-        &mut var_data.insertion_variants,
-        &mut var_data.ref_coverage,
-        &mut var_data.soft_clips_5_end,
-        &mut var_data.soft_clips_3_end,
-        var_data.max_read_length,
-    );
+        // 4. realignlgins30
+        realignlgins30(
+            bams,
+            reference,
+            chr,
+            chr_len,
+            region,
+            config,
+            &mut var_data.non_insertion_variants,
+            &mut var_data.insertion_variants,
+            &mut var_data.ref_coverage,
+            &mut var_data.soft_clips_5_end,
+            &mut var_data.soft_clips_3_end,
+            var_data.max_read_length,
+        );
 
-    // 5. realignlgins
-    realignlgins_with_split_origin(
-        bams,
-        reference,
-        chr,
-        chr_len,
-        region,
-        config,
-        &mut var_data.non_insertion_variants,
-        &mut var_data.insertion_variants,
-        &mut var_data.ref_coverage,
-        &mut var_data.soft_clips_5_end,
-        &mut var_data.soft_clips_3_end,
-        var_data.max_read_length,
-        &mut var_data.sv_structures.svfdup,
-        &mut var_data.sv_structures.svrdup,
-        &mut var_data.splice,
-        var_data.split_parent_start,
-        var_data.split_parent_end,
-        &mut var_data.piled_split_overhang_spans,
-    );
+        // 5. realignlgins
+        realignlgins_with_split_origin(
+            bams,
+            reference,
+            chr,
+            chr_len,
+            region,
+            config,
+            &mut var_data.non_insertion_variants,
+            &mut var_data.insertion_variants,
+            &mut var_data.ref_coverage,
+            &mut var_data.soft_clips_5_end,
+            &mut var_data.soft_clips_3_end,
+            var_data.max_read_length,
+            &mut var_data.sv_structures.svfdup,
+            &mut var_data.sv_structures.svrdup,
+            &mut var_data.splice,
+            var_data.split_parent_start,
+            var_data.split_parent_end,
+            &mut var_data.piled_split_overhang_spans,
+        );
+    }
 
     if config.verbose {
         crate::verbose_eprintln!("Finished local realignment.");

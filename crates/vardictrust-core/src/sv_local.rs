@@ -2112,20 +2112,16 @@ fn plant_into_variation_data(
         .and_then(|pu| reference.get_base(chr, pu));
 
     if raw_existing_cov > 0 {
-        // Reconcile mapped Alt reads that already incremented `ref_coverage` (and `ref_base`
-        // for insertions / duplications / inversions / complex alleles) during `CigarParser`,
-        // excluding `prior_cnt` reads already parsed as inline indels.
+        // Reconcile mapped Alt reads that already incremented `ref_coverage` and `ref_base`
+        // during `CigarParser` (including soft-clipped pure-deletion reads overlapping
+        // `plant_pos`), excluding `prior_cnt` reads already parsed as inline indels.
         let (self_tot_raw, self_fwd_raw, _) = accum.self_mapped_at(plant_pos);
         let net_self_tot = self_tot_raw
             .saturating_sub(prior_cnt)
             .clamp(0, net_new.min(raw_existing_cov));
         let net_self_fwd = self_fwd_raw.clamp(0, net_self_tot);
 
-        let is_pure_del = !plant_is_ins
-            && !plant_desc.contains('^')
-            && !plant_desc.contains('<')
-            && plant_desc.starts_with('-');
-        if !is_pure_del && net_self_tot > 0 {
+        if net_self_tot > 0 {
             subtract_self_ref_at_pos(
                 var_data,
                 plant_pos,
@@ -2173,14 +2169,12 @@ fn plant_into_variation_data(
 
     let sv = VariationMap::get_sv(&mut var_data.non_insertion_variants, plant_pos);
     sv.r#type = spec.sv_tag.to_string();
-    let add_splits = if accum.mapped_alt_cnt > 0 {
-        accum.mapped_alt_cnt.min(net_new).max(1)
-    } else {
-        net_new
-    };
-    let add_pairs = accum.oea_alt_cnt.min(net_new);
-    sv.splits = sv.splits.saturating_add(add_splits);
-    sv.pairs = sv.pairs.saturating_add(add_pairs);
+    let mapped_net_new = accum.mapped_alt_cnt.saturating_sub(prior_cnt).min(net_new);
+    let oea_net_new = net_new
+        .saturating_sub(mapped_net_new)
+        .min(accum.oea_alt_cnt);
+    sv.splits = sv.splits.saturating_add(mapped_net_new);
+    sv.pairs = sv.pairs.saturating_add(oea_net_new);
     if sv.clusters == 0 {
         sv.clusters = 1;
     }
