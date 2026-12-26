@@ -621,6 +621,8 @@ pub struct SvWindow {
     core_end: Pos1,
     capture_start: Pos1,
     capture_end: Pos1,
+    sv_seen_tumor: u64,
+    sv_seen_normal: u64,
     sv: StratumReservoir,
     wt: StratumReservoir,
     oea_seen: BTreeMap<OeaDedupKey, ReservoirKey>,
@@ -635,6 +637,7 @@ impl SvWindow {
         core_end: Pos1,
         capture_start: Pos1,
         capture_end: Pos1,
+        (sv_seen_tumor, sv_seen_normal): (u64, u64),
     ) -> Self {
         Self {
             window_index,
@@ -642,6 +645,8 @@ impl SvWindow {
             core_end,
             capture_start,
             capture_end,
+            sv_seen_tumor,
+            sv_seen_normal,
             sv: StratumReservoir::default(),
             wt: StratumReservoir::default(),
             oea_seen: BTreeMap::new(),
@@ -726,6 +731,23 @@ impl SvWindow {
     #[must_use]
     pub fn sv_count(&self) -> usize {
         self.sv.reads.len()
+    }
+
+    /// Valid `SV`-stratum reads observed for `color` in this window before downsampling.
+    #[inline]
+    #[must_use]
+    pub const fn sv_seen(&self, color: SampleColor) -> u64 {
+        match color {
+            SampleColor::Tumor => self.sv_seen_tumor,
+            SampleColor::Normal => self.sv_seen_normal,
+        }
+    }
+
+    /// Retained `SV`-stratum reads for `color` currently held in this window.
+    #[inline]
+    #[must_use]
+    pub fn sv_retained_count(&self, color: SampleColor) -> usize {
+        self.sv.reads.values().filter(|r| r.color == color).count()
     }
 
     /// Number of retained [`ReadStratum::Wildtype`] reads in this window.
@@ -859,6 +881,8 @@ pub struct LocalSvCollector {
     /// Never deleted on `windows.remove` (required for deterministic retention); strictly bounded
     /// to `<= 2 * num_windows <= 2 * MAX_LOGICAL_WINDOWS` entries and pre-reserved in `cutoff_budget`.
     window_cutoffs: BTreeMap<(u32, ReadStratum), ReservoirKey>,
+    /// Persistent per-window `(tumor_sv_seen, normal_sv_seen)` counters (`0 <= w_idx < num_windows`).
+    window_sv_seen: BTreeMap<u32, (u64, u64)>,
     window_cutoff_entries: usize,
     tile_sv: TileStratumState,
     tile_wt: TileStratumState,
@@ -946,6 +970,7 @@ impl LocalSvCollector {
             total_oea_dedup_entries: 0,
             windows: BTreeMap::new(),
             window_cutoffs: BTreeMap::new(),
+            window_sv_seen: BTreeMap::new(),
             window_cutoff_entries: 0,
             tile_sv: TileStratumState::default(),
             tile_wt: TileStratumState::default(),
@@ -1621,6 +1646,18 @@ impl LocalSvCollector {
             return WindowInsertResult::Rejected;
         }
 
+        if stratum == ReadStratum::SvCandidate {
+            let entry = self.window_sv_seen.entry(w_idx).or_insert((0, 0));
+            match read.color {
+                SampleColor::Tumor => entry.0 = entry.0.saturating_add(1),
+                SampleColor::Normal => entry.1 = entry.1.saturating_add(1),
+            }
+            if let Some(win) = self.windows.get_mut(&w_idx) {
+                win.sv_seen_tumor = entry.0;
+                win.sv_seen_normal = entry.1;
+            }
+        }
+
         // Fast O(1) priority-prefix cutoff checks before any allocation, OEA mutation, or eviction.
         {
             let tile_state = match stratum {
@@ -1823,10 +1860,10 @@ impl LocalSvCollector {
             CollectedSvRead::from_borrowed(read, end_pos, qname_hash, stratum, is_placed_oea);
 
         let bounds = self.window_bounds(w_idx);
-        let win = self
-            .windows
-            .entry(w_idx)
-            .or_insert_with(|| SvWindow::new(w_idx, bounds.0, bounds.1, bounds.2, bounds.3));
+        let seen_counts = self.window_sv_seen.get(&w_idx).copied().unwrap_or((0, 0));
+        let win = self.windows.entry(w_idx).or_insert_with(|| {
+            SvWindow::new(w_idx, bounds.0, bounds.1, bounds.2, bounds.3, seen_counts)
+        });
         if is_placed_oea {
             if win.oea_seen.insert(dedup_tuple, key).is_none() {
                 self.total_oea_dedup_entries = self.total_oea_dedup_entries.saturating_add(1);
@@ -5172,5 +5209,145 @@ mod tests {
                 .collect()
         };
         assert_eq!(snap(&col_fwd), snap(&col_rev));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD (`SRR15006484_MUT`) and `SRR15006418`
+    /// wildtype (`FLT3_WT`) reads (`m0_itd_calr.json`). Verifies per-window, per-color
+    /// `SvWindow::sv_seen` and `SvWindow::sv_retained_count` across reservoir eviction, clean
+    /// non-evicting sibling windows, wildtype exclusion, and duplicate placed-OEA deduplication.
+    #[test]
+    fn wave_d2_per_window_per_color_sv_seen_and_retained_across_eviction() {
+        let mut_r = &SRR15006484_MUT[0];
+        let wt_r = &FLT3_WT[4];
+        let read_b = CollectedSvRead::estimated_bytes_for(mut_r.seq.len(), mut_r.qual.len());
+        // Allow at most 2 SV reads in `win_sv_budget` (`75%` of `1,100 = 825 B` -> `2 * 392 = 784 B`).
+        let cfg = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 64,
+            max_window_bytes: 1_100,
+            max_tile_bytes: 16_384,
+            sv_budget_percent: 75,
+            allow_placed_oea: true,
+            ..CollectorConfig::default()
+        };
+        assert!(2 * read_b <= 825 && 3 * read_b > 825);
+
+        let mut col = LocalSvCollector::new("chr13", Pos1(1), Pos1(3_072), cfg).unwrap();
+
+        // Window 0 (`200`): 5 Tumor SV reads + 3 Normal SV reads + 1 WT read + 1 duplicate OEA.
+        for idx in 0..5u32 {
+            let qn = format!("w0_tumor_sv_{idx}");
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: qn.as_bytes(),
+                    flags: mut_r.flags,
+                    pos: Pos1(200 + idx),
+                    mapq: mut_r.mapq,
+                    mate_mapq: Some(60),
+                    cigar: mut_r.cigar,
+                    seq: mut_r.seq,
+                    qual: QualSlice::Phred33(mut_r.qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+        for idx in 0..3u32 {
+            let qn = format!("w0_normal_sv_{idx}");
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: qn.as_bytes(),
+                    flags: mut_r.flags,
+                    pos: Pos1(220 + idx),
+                    mapq: mut_r.mapq,
+                    mate_mapq: Some(60),
+                    cigar: mut_r.cigar,
+                    seq: mut_r.seq,
+                    qual: QualSlice::Phred33(mut_r.qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Normal,
+                },
+                None,
+            );
+        }
+        // Wildtype read in Window 0 must NOT increment `sv_seen`.
+        let _ = col.observe_read(
+            BorrowedSvRead {
+                qname: b"w0_wt_0",
+                flags: wt_r.flags,
+                pos: Pos1(250),
+                mapq: wt_r.mapq,
+                mate_mapq: Some(60),
+                cigar: wt_r.cigar,
+                seq: wt_r.seq,
+                qual: QualSlice::Phred33(wt_r.qual),
+                sa_present: false,
+                inter_chrom_mate: false,
+                nm: Some(0),
+                color: SampleColor::Tumor,
+            },
+            None,
+        );
+
+        // Window 2 (`2,400`, disjoint from Window 0): 1 Tumor placed-OEA read observed twice
+        // (second is `DuplicateOea`) + 1 Normal mapped SV read -> zero eviction in Window 2!
+        for _ in 0..2 {
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: b"w2_oea_dup",
+                    flags: 0x0045,
+                    pos: Pos1(2_400),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: mut_r.seq,
+                    qual: QualSlice::Phred33(mut_r.qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+        let _ = col.observe_read(
+            BorrowedSvRead {
+                qname: b"w2_normal_sv",
+                flags: mut_r.flags,
+                pos: Pos1(2_420),
+                mapq: mut_r.mapq,
+                mate_mapq: Some(60),
+                cigar: mut_r.cigar,
+                seq: mut_r.seq,
+                qual: QualSlice::Phred33(mut_r.qual),
+                sa_present: true,
+                inter_chrom_mate: false,
+                nm: Some(0),
+                color: SampleColor::Normal,
+            },
+            None,
+        );
+
+        let w0 = col.window(0).expect("window 0");
+        assert_eq!(w0.sv_seen(SampleColor::Tumor), 5);
+        assert_eq!(w0.sv_seen(SampleColor::Normal), 3);
+        assert_eq!(
+            w0.sv_retained_count(SampleColor::Tumor) + w0.sv_retained_count(SampleColor::Normal),
+            w0.sv_count()
+        );
+        assert_eq!(w0.sv_count(), 2);
+        assert!(w0.sv_seen(SampleColor::Tumor) > w0.sv_retained_count(SampleColor::Tumor) as u64);
+
+        let w2 = col.window(2).expect("window 2");
+        assert_eq!(w2.sv_seen(SampleColor::Tumor), 1);
+        assert_eq!(w2.sv_retained_count(SampleColor::Tumor), 1);
+        assert_eq!(w2.sv_seen(SampleColor::Normal), 1);
+        assert_eq!(w2.sv_retained_count(SampleColor::Normal), 1);
     }
 }
