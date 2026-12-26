@@ -3,8 +3,10 @@
 //! Partitions a genomic tile into overlapping local assembly windows backed strictly by
 //! [`BTreeMap`] / [`BTreeSet`] (zero `HashMap` / `HashSet` iteration) with hard memory ceilings:
 //! - [`MAX_READ_LEN_BP`] (`4,096 bp`) per read,
-//! - [`MAX_WINDOW_BYTES`] (`2 MiB`) per local window, and
-//! - [`MAX_TILE_BYTES`] (`16 MiB`) across the entire tile.
+//! - [`MAX_WINDOW_BYTES`] (`2 MiB`) per local window,
+//! - [`MAX_TILE_BYTES`] (`16 MiB`) across the entire tile, and
+//! - [`MAX_LOGICAL_WINDOWS`] (`16,384`) logical windows per tile (pre-reserving persistent
+//!   per-window cutoff metadata within [`MAX_TILE_BYTES`]).
 //!
 //! Each window and tile maintains **disjoint stratified `SV` vs `WT` priority reservoirs**
 //! keyed by deterministic fixed-seed 128-bit hashes (`FNV-1a` + `SplitMix64`), guaranteeing:
@@ -45,8 +47,15 @@ pub const MAX_READ_LEN_BP: usize = 4_096;
 /// Hard per-window retained memory cap (`2 MiB`).
 pub const MAX_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 
-/// Hard per-tile retained memory cap (`16 MiB`) across all active windows and OEA dedup state.
+/// Hard per-tile retained memory cap (`16 MiB`) across all active windows, OEA dedup state,
+/// and persistent per-window priority cutoffs.
 pub const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard logical window count cap (`16,384` windows) per tile for [`LocalSvCollector`].
+///
+/// Bounds persistent per-window priority cutoff metadata (`2 * num_windows` entries at
+/// `64 B` each, `<= 2 MiB` worst case) cleanly inside [`MAX_TILE_BYTES`] (`16 MiB`).
+pub const MAX_LOGICAL_WINDOWS: u32 = 16_384;
 
 /// Minimum core genomic window width (`64 bp`) permitted by [`CollectorConfig::validate`].
 pub const MIN_WINDOW_SIZE_BP: u32 = 64;
@@ -85,6 +94,7 @@ const DOMAIN_PRIORITY: u64 = 0x9e37_79b9_7f4a_7c15;
 const DOMAIN_TIE: u64 = 0x517c_c1b7_2722_0a95;
 const REJECT_NON_PRIMARY_DUP_QC_MASK: u16 = 0x0100 | 0x0200 | 0x0400;
 const BTREE_ENTRY_OVERHEAD_BYTES: usize = 64;
+const WINDOW_CUTOFF_ENTRY_BYTES: usize = 64;
 const OEA_DEDUP_ENTRY_BYTES: usize = 32;
 const MAX_OEA_DEDUP_BUDGET_BYTES: usize = 512 * 1024;
 const MIN_OEA_TILE_BYTES: usize = 32 * OEA_DEDUP_ENTRY_BYTES;
@@ -845,7 +855,11 @@ pub struct LocalSvCollector {
     max_oea_dedup_entries: usize,
     total_oea_dedup_entries: usize,
     windows: BTreeMap<u32, SvWindow>,
+    /// Persistent per-window priority cutoffs keyed by `(w_idx, stratum)` (`0 <= w_idx < num_windows`).
+    /// Never deleted on `windows.remove` (required for deterministic retention); strictly bounded
+    /// to `<= 2 * num_windows <= 2 * MAX_LOGICAL_WINDOWS` entries and pre-reserved in `cutoff_budget`.
     window_cutoffs: BTreeMap<(u32, ReadStratum), ReservoirKey>,
+    window_cutoff_entries: usize,
     tile_sv: TileStratumState,
     tile_wt: TileStratumState,
     stats: CollectorStats,
@@ -856,7 +870,10 @@ impl LocalSvCollector {
     ///
     /// # Errors
     /// Returns [`VardictError::Parse`] if `chr` is empty, `tile_start.0 == 0`,
-    /// `tile_start > tile_end`, `tile_end.0 > i32::MAX as u32`, or `config.validate()` fails.
+    /// `tile_start > tile_end`, `tile_end.0 > i32::MAX as u32`, `config.validate()` fails,
+    /// the logical window count exceeds [`MAX_LOGICAL_WINDOWS`], or the pre-reserved persistent
+    /// cutoff metadata budget (`2 * num_windows * 64 B`) leaves no read capacity within
+    /// `config.max_tile_bytes` (after any placed-OEA dedup reservation).
     pub fn new(
         chr: impl Into<String>,
         tile_start: Pos1,
@@ -888,17 +905,32 @@ impl LocalSvCollector {
 
         let span_minus_1 = tile_end.0 - tile_start.0;
         let num_windows = (span_minus_1 / config.window_size_bp).saturating_add(1);
+        if num_windows > MAX_LOGICAL_WINDOWS {
+            return Err(VardictError::Parse(format!(
+                "LocalSvCollector logical window count ({num_windows}) exceeds MAX_LOGICAL_WINDOWS ({MAX_LOGICAL_WINDOWS}); increase window_size_bp or split tile"
+            )));
+        }
+
+        let (oea_dedup_budget, max_oea_dedup_entries) = config.oea_dedup_budget_and_entries();
+        let rem_tile_cap = config.max_tile_bytes.saturating_sub(oea_dedup_budget);
+        let cutoff_budget = (num_windows as usize)
+            .saturating_mul(2)
+            .saturating_mul(WINDOW_CUTOFF_ENTRY_BYTES);
+        if cutoff_budget >= rem_tile_cap {
+            return Err(VardictError::Parse(format!(
+                "LocalSvCollector cutoff_budget ({cutoff_budget} B for num_windows = {num_windows}) must be < rem_tile_cap ({rem_tile_cap} B after {oea_dedup_budget} B OEA dedup reservation; increase max_tile_bytes or window_size_bp)"
+            )));
+        }
 
         let sv_pct = usize::from(config.sv_budget_percent);
         let win_sv_budget = ((config.max_window_bytes.saturating_mul(sv_pct)) / 100)
             .max(usize::from(config.max_window_bytes > 0));
         let win_wt_budget = config.max_window_bytes.saturating_sub(win_sv_budget);
 
-        let (oea_dedup_budget, max_oea_dedup_entries) = config.oea_dedup_budget_and_entries();
-        let rem_tile_cap = config.max_tile_bytes.saturating_sub(oea_dedup_budget);
+        let tile_read_cap = rem_tile_cap.saturating_sub(cutoff_budget);
         let tile_sv_budget =
-            ((rem_tile_cap.saturating_mul(sv_pct)) / 100).max(usize::from(rem_tile_cap > 0));
-        let tile_wt_budget = rem_tile_cap.saturating_sub(tile_sv_budget);
+            ((tile_read_cap.saturating_mul(sv_pct)) / 100).max(usize::from(tile_read_cap > 0));
+        let tile_wt_budget = tile_read_cap.saturating_sub(tile_sv_budget);
 
         Ok(Self {
             chr,
@@ -914,6 +946,7 @@ impl LocalSvCollector {
             total_oea_dedup_entries: 0,
             windows: BTreeMap::new(),
             window_cutoffs: BTreeMap::new(),
+            window_cutoff_entries: 0,
             tile_sv: TileStratumState::default(),
             tile_wt: TileStratumState::default(),
             stats: CollectorStats::default(),
@@ -1007,15 +1040,32 @@ impl LocalSvCollector {
             .saturating_mul(OEA_DEDUP_ENTRY_BYTES)
     }
 
-    /// Total accounted bytes across all windows (`SV + WT`).
+    /// Accounted bytes of active persistent per-window priority cutoff entries
+    /// (`window_cutoffs.len() * 64 B`).
     ///
-    /// Guaranteed never to exceed `config.max_tile_bytes <= MAX_TILE_BYTES`.
+    /// Strictly bounded by the pre-reserved cutoff metadata budget
+    /// `2 * num_windows * 64 B` (`<= 2 * MAX_LOGICAL_WINDOWS * 64 B = 2 MiB`) and included in
+    /// [`Self::used_tile_bytes`].
+    #[inline]
+    #[must_use]
+    pub const fn window_cutoff_bytes(&self) -> usize {
+        self.window_cutoff_entries
+            .saturating_mul(WINDOW_CUTOFF_ENTRY_BYTES)
+    }
+
+    /// Total accounted bytes across all windows (`SV + WT`) plus persistent per-window
+    /// priority cutoff metadata ([`Self::window_cutoff_bytes`]).
+    ///
+    /// Guaranteed never to exceed `config.max_tile_bytes <= MAX_TILE_BYTES` because
+    /// `tile_sv_budget + tile_wt_budget + oea_dedup_budget + cutoff_budget <= config.max_tile_bytes`
+    /// and `window_cutoffs.len() <= 2 * num_windows`.
     #[inline]
     #[must_use]
     pub const fn used_tile_bytes(&self) -> usize {
         self.tile_sv
             .used_bytes
             .saturating_add(self.tile_wt.used_bytes)
+            .saturating_add(self.window_cutoff_bytes())
     }
 
     /// Classifies `read` into [`ReadStratum::SvCandidate`] vs [`ReadStratum::Wildtype`].
@@ -1405,6 +1455,12 @@ impl LocalSvCollector {
         }
     }
 
+    /// Records or lowers the persistent priority cutoff for `(w_idx, stratum)`.
+    ///
+    /// Entries are never deleted when a window empties (required for deterministic retention);
+    /// because `w_idx < self.num_windows` and `ReadStratum` has 2 variants,
+    /// `self.window_cutoffs.len() <= 2 * self.num_windows` is strictly bounded and its byte
+    /// footprint (`<= cutoff_budget`) is pre-reserved out of `config.max_tile_bytes` in [`Self::new`].
     #[inline]
     fn update_window_cutoff(
         &mut self,
@@ -1412,14 +1468,18 @@ impl LocalSvCollector {
         stratum: ReadStratum,
         evicted_key: ReservoirKey,
     ) {
-        self.window_cutoffs
-            .entry((w_idx, stratum))
-            .and_modify(|cur| {
-                if evicted_key < *cur {
-                    *cur = evicted_key;
+        use std::collections::btree_map::Entry;
+        match self.window_cutoffs.entry((w_idx, stratum)) {
+            Entry::Occupied(mut occ) => {
+                if evicted_key < *occ.get() {
+                    *occ.get_mut() = evicted_key;
                 }
-            })
-            .or_insert(evicted_key);
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(evicted_key);
+                self.window_cutoff_entries = self.window_cutoff_entries.saturating_add(1);
+            }
+        }
     }
 
     /// Computes overlapping window indices on the stack without per-read heap allocation,
@@ -3251,7 +3311,7 @@ mod tests {
             window_size_bp: 1_024,
             window_halo_bp: 0,
             max_window_bytes: 1_600,
-            max_tile_bytes: 1_600,
+            max_tile_bytes: 1_600 + 2 * WINDOW_CUTOFF_ENTRY_BYTES,
             sv_budget_percent: 75, // win_sv_budget = tile_sv_budget = 1,200 B
             ..CollectorConfig::default()
         };
@@ -3454,7 +3514,7 @@ mod tests {
             window_size_bp: 1_024,
             window_halo_bp: 0,
             max_window_bytes: 3_200,
-            max_tile_bytes: 3_200,
+            max_tile_bytes: 3_200 + 2 * WINDOW_CUTOFF_ENTRY_BYTES,
             sv_budget_percent: 75, // 2,400 B SV budget
             ..CollectorConfig::default()
         };
@@ -3505,8 +3565,9 @@ mod tests {
         }
 
         // Multi-window empty-window wipe stress (`4` windows, `max_window_bytes = 1,100`,
-        // `max_tile_bytes = 1,600` -> `win_sv_budget = 825` [2 reads/win], `tile_sv_budget = 1,200` [3 reads/tile],
-        // forcing at least one populated window to be completely emptied via `windows.remove`!):
+        // `max_tile_bytes = 1,600 + 512 B cutoff_budget` -> `win_sv_budget = 825` [2 reads/win],
+        // `tile_sv_budget = 1,200` [3 reads/tile], forcing at least one populated window to be
+        // completely emptied via `windows.remove`!):
         let mut mw_reads: Vec<VarReadSpec> = Vec::new();
         for w_idx in 0..4u32 {
             let pos = Pos1(w_idx * 1_024 + 100);
@@ -3525,7 +3586,7 @@ mod tests {
             window_size_bp: 1_024,
             window_halo_bp: 0,
             max_window_bytes: 1_100,
-            max_tile_bytes: 1_600,
+            max_tile_bytes: 1_600 + 4 * 2 * WINDOW_CUTOFF_ENTRY_BYTES,
             sv_budget_percent: 75,
             ..CollectorConfig::default()
         };
@@ -3589,13 +3650,13 @@ mod tests {
     /// rejection of `0x800` supplementary placed-OEA flags.
     #[test]
     fn wave_d2_oea_dedup_priority_eviction_and_0x800_rejection() {
-        // `max_tile_bytes = 2,048` -> `raw_budget = 64` -> `max_oea_dedup_entries = 2`,
-        // while `tile_sv_budget = 1,488 B` has byte room for 3+ `120 bp` OEA reads (`~384 B` each),
+        // `max_tile_bytes = 2,048 + 128 B cutoff_budget` (`2,176`) -> `raw_budget = 68` -> `max_oea_dedup_entries = 2`,
+        // while `tile_sv_budget = 1,488 B` has byte room for 3+ `120 bp` OEA reads (`~392 B` each),
         // isolating the `max_oea_dedup_entries = 2` priority cap directly.
         let oea_cap_cfg = CollectorConfig {
             allow_placed_oea: true,
             max_window_bytes: 2_048,
-            max_tile_bytes: 2_048,
+            max_tile_bytes: 2_048 + 2 * WINDOW_CUTOFF_ENTRY_BYTES,
             ..CollectorConfig::default()
         };
 
@@ -3991,8 +4052,8 @@ mod tests {
     #[test]
     fn wave_d3_rejected_incoming_oea_preserves_live_oea_and_leaves_no_dead_dedup_entry() {
         // `max_window_bytes = 1_067, max_tile_bytes = 2_016, allow_placed_oea = true`:
-        // `win_sv_budget = 800 B` (2 x 384 B reads/window), `max_oea_dedup_entries = 1`,
-        // `tile_sv_budget = 1,488 B` (3 x 384 B reads/tile).
+        // `win_sv_budget = 800 B` (2 x 384 B reads/window), `max_oea_dedup_entries = 1`
+        // (`32 B` OEA dedup + `256 B` cutoff_budget -> `tile_sv_budget = 1,296 B`, 3 x 384 B reads/tile).
         let cfg = CollectorConfig {
             window_size_bp: 1_024,
             window_halo_bp: 0,
@@ -4514,7 +4575,7 @@ mod tests {
             window_size_bp: 1_024,
             window_halo_bp: 0,
             max_window_bytes: 1_000, // win_sv_budget = 500 B
-            max_tile_bytes: 1_600,   // tile_sv_budget = 800 B
+            max_tile_bytes: 1_600 + 2 * 2 * WINDOW_CUTOFF_ENTRY_BYTES, // tile_sv_budget = 800 B (+ 256 B cutoff_budget)
             sv_budget_percent: 50,
             allow_placed_oea: false,
             ..CollectorConfig::default()
@@ -4621,7 +4682,8 @@ mod tests {
                 for win in col.windows().values() {
                     assert!(win.sv_bytes() <= 500);
                 }
-                assert!(col.used_tile_bytes() <= 800);
+                assert!(col.tile_sv.used_bytes <= 800);
+                assert!(col.used_tile_bytes() <= cfg.max_tile_bytes);
             }
             col
         };
@@ -4638,7 +4700,8 @@ mod tests {
         );
         assert_eq!(c1.window(0).unwrap().sv_count(), 1);
         assert_eq!(c1.window(1).unwrap().sv_count(), 1);
-        assert_eq!(c1.used_tile_bytes(), 720);
+        assert_eq!(c1.window_cutoff_bytes(), WINDOW_CUTOFF_ENTRY_BYTES);
+        assert_eq!(c1.used_tile_bytes(), 720 + WINDOW_CUTOFF_ENTRY_BYTES);
         assert_eq!(c1.stats(), c2.stats());
     }
 
@@ -4759,5 +4822,355 @@ mod tests {
                 "ws=512 dropped window {w_idx}"
             );
         }
+    }
+
+    /// Real-data provenance:
+    /// Exercises [`LocalSvCollector::new`] logical window-count validation against
+    /// [`MAX_LOGICAL_WINDOWS`] (`16,384` windows) on `chr13` coordinates.
+    #[test]
+    fn copilot_5059734561_rejects_logical_windows_above_max_logical_windows() {
+        assert_eq!(MAX_LOGICAL_WINDOWS, 16_384);
+
+        // Exact boundary (`num_windows == MAX_LOGICAL_WINDOWS`) succeeds with default 16 MiB budget
+        // (`cutoff_budget = 16_384 * 2 * 64 = 2 MiB < 16 MiB`).
+        let max_span_end = Pos1(MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP);
+        let at_limit = LocalSvCollector::with_defaults("chr13", Pos1(1), max_span_end)
+            .expect("exact MAX_LOGICAL_WINDOWS must succeed");
+        assert_eq!(at_limit.num_windows(), MAX_LOGICAL_WINDOWS);
+        assert_eq!(at_limit.window_cutoff_bytes(), 0);
+        assert_eq!(at_limit.used_tile_bytes(), 0);
+
+        // One window past `MAX_LOGICAL_WINDOWS` at default `window_size_bp = 1,024` fails with `Parse`.
+        let over_default =
+            LocalSvCollector::with_defaults("chr13", Pos1(1), Pos1(max_span_end.0 + 1));
+        assert!(
+            matches!(
+                over_default,
+                Err(VardictError::Parse(ref msg)) if msg.contains("MAX_LOGICAL_WINDOWS")
+            ),
+            "expected VardictError::Parse naming MAX_LOGICAL_WINDOWS, got {over_default:?}"
+        );
+
+        // Also rejected at minimum `window_size_bp = 64` when `num_windows == MAX_LOGICAL_WINDOWS + 1`.
+        let over_ws64 = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(MAX_LOGICAL_WINDOWS * MIN_WINDOW_SIZE_BP + 1),
+            CollectorConfig {
+                window_size_bp: MIN_WINDOW_SIZE_BP,
+                window_halo_bp: 0,
+                ..CollectorConfig::default()
+            },
+        );
+        assert!(
+            matches!(
+                over_ws64,
+                Err(VardictError::Parse(ref msg)) if msg.contains("MAX_LOGICAL_WINDOWS")
+            ),
+            "expected VardictError::Parse for ws=64 over MAX_LOGICAL_WINDOWS, got {over_ws64:?}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Exercises [`LocalSvCollector::new`] persistent cutoff metadata budget reservation
+    /// (`cutoff_budget = 2 * num_windows * WINDOW_CUTOFF_ENTRY_BYTES < rem_tile_cap`).
+    #[test]
+    fn copilot_5059734561_rejects_cutoff_budget_exhausting_remaining_tile_cap() {
+        // Exact exhaustion: `4` windows -> `cutoff_budget = 4 * 2 * 64 = 512 B == rem_tile_cap`.
+        let exact_err = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(4 * DEFAULT_WINDOW_SIZE_BP),
+            CollectorConfig {
+                max_window_bytes: 512,
+                max_tile_bytes: 512,
+                allow_placed_oea: false,
+                ..CollectorConfig::default()
+            },
+        );
+        assert!(
+            matches!(
+                exact_err,
+                Err(VardictError::Parse(ref msg))
+                    if msg.contains("num_windows")
+                        && msg.contains("cutoff_budget")
+                        && msg.contains("rem_tile_cap")
+            ),
+            "expected VardictError::Parse naming num_windows/cutoff_budget/rem_tile_cap, got {exact_err:?}"
+        );
+
+        // With `allow_placed_oea = true`, `max_tile_bytes = 1_024` reserves `32 B` for OEA dedup
+        // (`rem_tile_cap = 992 B`), so `8` windows (`cutoff_budget = 1_024 B >= 992 B`) MUST fail,
+        // while `1` window (`cutoff_budget = 128 B < 992 B`) MUST succeed.
+        let oea_cfg_1024 = CollectorConfig {
+            allow_placed_oea: true,
+            max_window_bytes: 512,
+            max_tile_bytes: 1_024,
+            ..CollectorConfig::default()
+        };
+        let oea_over = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(8 * DEFAULT_WINDOW_SIZE_BP),
+            oea_cfg_1024,
+        );
+        assert!(
+            matches!(
+                oea_over,
+                Err(VardictError::Parse(ref msg))
+                    if msg.contains("num_windows")
+                        && msg.contains("cutoff_budget")
+                        && msg.contains("rem_tile_cap")
+            ),
+            "expected VardictError::Parse when cutoff_budget exceeds OEA-adjusted rem_tile_cap, got {oea_over:?}"
+        );
+        let oea_ok_1w =
+            LocalSvCollector::new("chr13", Pos1(1), Pos1(DEFAULT_WINDOW_SIZE_BP), oea_cfg_1024)
+                .expect("1-window collector with max_tile_bytes = 1,024 must succeed");
+        let (oea_budget, _) = oea_cfg_1024.oea_dedup_budget_and_entries();
+        let cutoff_budget_1w = 2 * WINDOW_CUTOFF_ENTRY_BYTES;
+        assert!(
+            oea_ok_1w.tile_sv_budget + oea_ok_1w.tile_wt_budget + oea_budget + cutoff_budget_1w
+                <= oea_cfg_1024.max_tile_bytes
+        );
+
+        // `max_tile_bytes = 1,023` with `allow_placed_oea = true` must still fail with `Parse`.
+        let oea_1023 = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(DEFAULT_WINDOW_SIZE_BP),
+            CollectorConfig {
+                allow_placed_oea: true,
+                max_window_bytes: 512,
+                max_tile_bytes: 1_023,
+                ..CollectorConfig::default()
+            },
+        );
+        assert!(matches!(oea_1023, Err(VardictError::Parse(_))));
+
+        // Single byte above `cutoff_budget` (`513 B > 512 B` for 4 windows) succeeds cleanly.
+        let just_above = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(4 * DEFAULT_WINDOW_SIZE_BP),
+            CollectorConfig {
+                max_window_bytes: 512,
+                max_tile_bytes: 513,
+                allow_placed_oea: false,
+                ..CollectorConfig::default()
+            },
+        )
+        .expect("cutoff_budget < rem_tile_cap by 1 byte must succeed");
+        assert_eq!(just_above.tile_sv_budget + just_above.tile_wt_budget, 1);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD (`SRR15006484_MUT[0]`, `120 bp`) and
+    /// `SRR15006418` wildtype (`FLT3_WT[4]`, `101 bp`) reads (`m0_itd_calr.json`).
+    ///
+    /// Regression for PR #237 Copilot comment `5059734561`:
+    /// Emptied windows (`windows.remove`) retain their deterministic `window_cutoffs`, those
+    /// persistent cutoffs are accounted in [`LocalSvCollector::window_cutoff_bytes`] and
+    /// [`LocalSvCollector::used_tile_bytes`], `used_tile_bytes() <= config.max_tile_bytes` holds
+    /// unconditionally at every step, and uniform-size multi-window permutation determinism is
+    /// preserved without deleting cutoffs.
+    #[test]
+    fn copilot_5059734561_emptied_window_cutoffs_accounted_in_used_tile_bytes_under_cap() {
+        const NUM_WINS: u32 = 8;
+        let cutoff_budget = (NUM_WINS as usize) * 2 * WINDOW_CUTOFF_ENTRY_BYTES; // 1,024 B
+                                                                                 // `tile_read_cap = 2,000 B` -> `tile_sv_budget = 1,200 B` (3 x 392 B SV reads across 8 windows),
+                                                                                 // `tile_wt_budget = 800 B` (2 x 354 B WT reads across 8 windows);
+                                                                                 // `win_sv_budget = 600 B` (1 x 392 B SV read/win), `win_wt_budget = 400 B` (1 x 354 B WT read/win).
+        let cfg = CollectorConfig {
+            window_size_bp: DEFAULT_WINDOW_SIZE_BP,
+            window_halo_bp: 0,
+            max_window_bytes: 1_000,
+            max_tile_bytes: 2_000 + cutoff_budget,
+            sv_budget_percent: 60,
+            allow_placed_oea: false,
+            ..CollectorConfig::default()
+        };
+
+        let sv_tmpl = &SRR15006484_MUT[0];
+        let wt_tmpl = &FLT3_WT[4];
+        assert_eq!(
+            CollectedSvRead::estimated_bytes_for(sv_tmpl.seq.len(), sv_tmpl.qual.len()),
+            392
+        );
+        assert_eq!(
+            CollectedSvRead::estimated_bytes_for(wt_tmpl.seq.len(), wt_tmpl.qual.len()),
+            354
+        );
+
+        #[derive(Clone)]
+        struct AttackRead {
+            qname: Vec<u8>,
+            pos: Pos1,
+            is_sv: bool,
+            key: ReservoirKey,
+        }
+
+        // Build 3 SV + 3 WT reads per window (`8` windows) and sort windows by descending best key
+        // so successively higher-priority reads in later windows repeatedly empty earlier windows
+        // AFTER each earlier window has established persistent `window_cutoffs` for both strata.
+        let mut per_win: Vec<(ReservoirKey, Vec<AttackRead>)> =
+            Vec::with_capacity(NUM_WINS as usize);
+        for w_idx in 0..NUM_WINS {
+            let pos = Pos1(w_idx * DEFAULT_WINDOW_SIZE_BP + 100);
+            let mut win_reads = Vec::with_capacity(6);
+            let mut best_sv: Option<ReservoirKey> = None;
+            for j in 0..3usize {
+                let qn_sv = format!("{}_c5059_sv_w{w_idx}_{j}", sv_tmpl.qname).into_bytes();
+                let br_sv = BorrowedSvRead {
+                    qname: &qn_sv,
+                    flags: sv_tmpl.flags,
+                    pos,
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar: sv_tmpl.cigar,
+                    seq: sv_tmpl.seq,
+                    qual: QualSlice::Phred33(sv_tmpl.qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                };
+                let k_sv = ReservoirKey::compute(cfg.reservoir_seed, &br_sv);
+                best_sv = Some(best_sv.map_or(k_sv, |cur| cur.min(k_sv)));
+                win_reads.push(AttackRead {
+                    qname: qn_sv,
+                    pos,
+                    is_sv: true,
+                    key: k_sv,
+                });
+
+                let qn_wt = format!("{}_c5059_wt_w{w_idx}_{j}", wt_tmpl.qname).into_bytes();
+                let br_wt = BorrowedSvRead {
+                    qname: &qn_wt,
+                    flags: wt_tmpl.flags,
+                    pos,
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar: wt_tmpl.cigar,
+                    seq: wt_tmpl.seq,
+                    qual: QualSlice::Phred33(wt_tmpl.qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                };
+                let k_wt = ReservoirKey::compute(cfg.reservoir_seed, &br_wt);
+                win_reads.push(AttackRead {
+                    qname: qn_wt,
+                    pos,
+                    is_sv: false,
+                    key: k_wt,
+                });
+            }
+            // Within each window, present reads worst-to-best so each window overflows its local
+            // budget and populates `window_cutoffs` before later windows wipe it.
+            win_reads.sort_by_key(|r| std::cmp::Reverse(r.key));
+            per_win.push((best_sv.unwrap(), win_reads));
+        }
+        // Present worst windows first and highest-priority windows last.
+        per_win.sort_by_key(|w| std::cmp::Reverse(w.0));
+        let stream: Vec<AttackRead> = per_win.into_iter().flat_map(|(_, v)| v).collect();
+
+        let run_stream = |items: &[AttackRead]| -> LocalSvCollector {
+            let mut col = LocalSvCollector::new(
+                "chr13",
+                Pos1(1),
+                Pos1(NUM_WINS * DEFAULT_WINDOW_SIZE_BP),
+                cfg,
+            )
+            .unwrap();
+            for item in items {
+                let (flags, cigar, seq, qual, sa_present) = if item.is_sv {
+                    (
+                        sv_tmpl.flags,
+                        sv_tmpl.cigar,
+                        sv_tmpl.seq,
+                        sv_tmpl.qual,
+                        true,
+                    )
+                } else {
+                    (
+                        wt_tmpl.flags,
+                        wt_tmpl.cigar,
+                        wt_tmpl.seq,
+                        wt_tmpl.qual,
+                        false,
+                    )
+                };
+                let _ = col.observe_read(
+                    BorrowedSvRead {
+                        qname: &item.qname,
+                        flags,
+                        pos: item.pos,
+                        mapq: 60,
+                        mate_mapq: None,
+                        cigar,
+                        seq,
+                        qual: QualSlice::Phred33(qual),
+                        sa_present,
+                        inter_chrom_mate: false,
+                        nm: Some(0),
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+                assert!(
+                    col.used_tile_bytes() <= cfg.max_tile_bytes,
+                    "used_tile_bytes ({}) exceeded max_tile_bytes ({})",
+                    col.used_tile_bytes(),
+                    cfg.max_tile_bytes
+                );
+                assert!(col.window_cutoff_bytes() <= cutoff_budget);
+                assert_eq!(
+                    col.used_tile_bytes(),
+                    col.tile_sv.used_bytes + col.tile_wt.used_bytes + col.window_cutoff_bytes()
+                );
+            }
+            col
+        };
+
+        let col_fwd = run_stream(&stream);
+        let rev_stream: Vec<AttackRead> = stream.iter().rev().cloned().collect();
+        let col_rev = run_stream(&rev_stream);
+
+        // Multiple windows were completely emptied (`windows.remove`) yet retain persistent cutoffs.
+        let emptied_with_cutoffs = (0..NUM_WINS)
+            .filter(|w| {
+                col_fwd.window(*w).is_none()
+                    && (col_fwd
+                        .window_cutoffs
+                        .contains_key(&(*w, ReadStratum::SvCandidate))
+                        || col_fwd
+                            .window_cutoffs
+                            .contains_key(&(*w, ReadStratum::Wildtype)))
+            })
+            .count();
+        assert!(
+            emptied_with_cutoffs >= 3,
+            "expected >= 3 emptied windows with persisted cutoffs, got {emptied_with_cutoffs}"
+        );
+        assert_eq!(
+            col_fwd.window_cutoff_bytes(),
+            col_fwd.window_cutoffs.len() * WINDOW_CUTOFF_ENTRY_BYTES
+        );
+        assert!(col_fwd.window_cutoff_bytes() >= emptied_with_cutoffs * WINDOW_CUTOFF_ENTRY_BYTES);
+        assert!(
+            col_fwd.used_tile_bytes() > col_fwd.tile_sv.used_bytes + col_fwd.tile_wt.used_bytes
+        );
+        assert!(col_fwd.used_tile_bytes() <= cfg.max_tile_bytes);
+
+        // Retained reads remain 100% arrival-order invariant across forward vs reverse streams.
+        let snap = |c: &LocalSvCollector| -> Vec<(u32, Vec<CollectedSvRead>)> {
+            c.windows()
+                .iter()
+                .map(|(&w, win)| (w, win.ordered_reads().into_iter().cloned().collect()))
+                .collect()
+        };
+        assert_eq!(snap(&col_fwd), snap(&col_rev));
     }
 }
