@@ -25,11 +25,11 @@ use crate::bam::{
     SamRecord, MAX_PLACED_OEA_SEQ_LEN,
 };
 use crate::config::Config;
-use crate::reference::base_2bit;
 use crate::sv_kmer::{scan_read_kmer_jumps, QualSlice, RefKmerIndex, DEFAULT_MIN_BASE_Q};
 use crate::types::{Pos0, Pos1, VardictError};
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
 
 /// Hard per-read sequence length cap (`4,096 bp`) for local SV collection.
@@ -41,15 +41,20 @@ pub const MAX_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 /// Hard per-tile retained memory cap (`16 MiB`) across all active windows and OEA dedup state.
 pub const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Minimum core genomic window width (`64 bp`) permitted by [`CollectorConfig::validate`].
+pub const MIN_WINDOW_SIZE_BP: u32 = 64;
+
 /// Default local assembly core window width (`1,024 bp`).
 pub const DEFAULT_WINDOW_SIZE_BP: u32 = 1_024;
 
-/// Default overlap halo (`128 bp`) on each side of a window so seam-spanning split/clipped
-/// pairs share a common window.
+/// Default symmetric overlap halo (`128 bp`) around each core assembly window.
+///
+/// Ensures seam-spanning split and soft-clipped read pairs share a common assembly window.
 pub const DEFAULT_WINDOW_HALO_BP: u32 = 128;
 
-/// Default minimum soft/hard-clip length (`6 bp`) promoting a read into [`ReadStratum::SvCandidate`]
-/// (retaining `12S` and `14S` subclonal ITD anchors such as `C08-D3 SRR15006376` `126 bp` ITD).
+/// Default minimum soft/hard-clip length (`6 bp`) promoting a read to [`ReadStratum::SvCandidate`].
+///
+/// Retains short `12S` and `14S` subclonal ITD anchors such as `C08-D3 SRR15006376` (`126 bp` ITD).
 pub const DEFAULT_MIN_CLIP_BP: u32 = 6;
 
 /// Default minimum CIGAR `I`/`D` length (`3 bp`) promoting a read into [`ReadStratum::SvCandidate`].
@@ -75,6 +80,10 @@ const REJECT_NON_PRIMARY_DUP_QC_MASK: u16 = 0x0100 | 0x0200 | 0x0400;
 const BTREE_ENTRY_OVERHEAD_BYTES: usize = 64;
 const OEA_DEDUP_ENTRY_BYTES: usize = 32;
 const MAX_OEA_DEDUP_BUDGET_BYTES: usize = 512 * 1024;
+const MIN_OEA_TILE_BYTES: usize = 32 * OEA_DEDUP_ENTRY_BYTES;
+const MAX_SPAN_WINDOWS: usize = 8;
+
+type OeaDedupKey = (SampleColor, u64, u16);
 
 #[inline]
 const fn mix64(mut z: u64) -> u64 {
@@ -177,7 +186,8 @@ pub enum ReadStratum {
 }
 
 /// Outcome returned when observing a single candidate read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObserveOutcome {
     /// Read was retained in `windows_inserted >= 1` window reservoir(s) (or matched an identical already-retained entry).
     Accepted {
@@ -214,10 +224,11 @@ pub struct CollectorConfig {
     /// Percentage (`50..=95`) of window and tile budgets reserved exclusively for [`ReadStratum::SvCandidate`]
     /// (default: [`DEFAULT_SV_BUDGET_PERCENT`] = `75`).
     pub sv_budget_percent: u8,
-    /// Minimum raw Phred base quality for k-mer jump scanning and valid-base counting
-    /// (default: [`DEFAULT_MIN_BASE_Q`] = `10`).
+    /// Minimum raw Phred base quality for k-mer jump scanning (default: [`DEFAULT_MIN_BASE_Q`] = `10`).
     pub min_base_q: u8,
-    /// Minimum mapping quality for mapped reads (`0x4 == 0`; bypassed for valid placed OEA reads when `allow_placed_oea == true`).
+    /// Minimum mapping quality for mapped (`0x4 == 0`) reads.
+    ///
+    /// Bypassed for valid placed OEA reads when `allow_placed_oea == true`.
     pub min_mapq: u8,
     /// Opt-in flag enabling placed OEA (`0x4`, mate mapped) collection (default: `false`).
     pub allow_placed_oea: bool,
@@ -252,17 +263,43 @@ impl Default for CollectorConfig {
 }
 
 impl CollectorConfig {
+    #[inline]
+    const fn oea_dedup_budget_and_entries(&self) -> (usize, usize) {
+        if self.allow_placed_oea {
+            let scaled = self.max_tile_bytes / 32;
+            let raw_budget = if scaled < MAX_OEA_DEDUP_BUDGET_BYTES {
+                scaled
+            } else {
+                MAX_OEA_DEDUP_BUDGET_BYTES
+            };
+            let entries = raw_budget / OEA_DEDUP_ENTRY_BYTES;
+            (entries.saturating_mul(OEA_DEDUP_ENTRY_BYTES), entries)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// Validates all configuration bounds against hard ceilings.
     ///
     /// # Errors
-    /// Returns [`VardictError::Parse`] if `window_size_bp == 0`, `max_window_bytes` is outside
-    /// `1..=MAX_WINDOW_BYTES`, `max_tile_bytes` is outside `1..=MAX_TILE_BYTES`,
-    /// `max_window_bytes > max_tile_bytes`, or `sv_budget_percent` is outside `50..=95`.
+    /// Returns [`VardictError::Parse`] if `window_size_bp < 64`,
+    /// `window_halo_bp > window_size_bp / 2`, `max_window_bytes` is outside `1..=MAX_WINDOW_BYTES`,
+    /// `max_tile_bytes` is outside `1..=MAX_TILE_BYTES`, `max_window_bytes > max_tile_bytes`,
+    /// `sv_budget_percent` is outside `50..=95`, or `allow_placed_oea` is enabled with
+    /// `max_oea_dedup_entries < 1` (`max_tile_bytes < 1024`).
     pub fn validate(&self) -> Result<(), VardictError> {
-        if self.window_size_bp == 0 {
-            return Err(VardictError::Parse(
-                "CollectorConfig::window_size_bp must be >= 1 (got 0)".to_string(),
-            ));
+        if self.window_size_bp < MIN_WINDOW_SIZE_BP {
+            return Err(VardictError::Parse(format!(
+                "CollectorConfig::window_size_bp ({}) must be >= {MIN_WINDOW_SIZE_BP}",
+                self.window_size_bp
+            )));
+        }
+        let max_halo = self.window_size_bp / 2;
+        if self.window_halo_bp > max_halo {
+            return Err(VardictError::Parse(format!(
+                "CollectorConfig::window_halo_bp ({}) must be <= window_size_bp / 2 ({max_halo})",
+                self.window_halo_bp
+            )));
         }
         if self.max_window_bytes == 0 || self.max_window_bytes > MAX_WINDOW_BYTES {
             return Err(VardictError::Parse(format!(
@@ -288,12 +325,18 @@ impl CollectorConfig {
                 self.sv_budget_percent
             )));
         }
+        if self.allow_placed_oea && self.oea_dedup_budget_and_entries().1 < 1 {
+            return Err(VardictError::Parse(format!(
+                "CollectorConfig::max_tile_bytes ({}) must be >= {MIN_OEA_TILE_BYTES} when allow_placed_oea is enabled (max_oea_dedup_entries >= 1)",
+                self.max_tile_bytes
+            )));
+        }
         Ok(())
     }
 }
 
 /// Zero-copy borrowed read view for streaming ingestion into [`LocalSvCollector`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorrowedSvRead<'a> {
     /// Raw SAM/BAM/CRAM read template name (`QNAME`).
     pub qname: &'a [u8],
@@ -301,8 +344,10 @@ pub struct BorrowedSvRead<'a> {
     pub flags: u16,
     /// 1-based alignment (or placed-OEA mate anchor) start coordinate (`POS`).
     pub pos: Pos1,
-    /// Mapping quality (`MAPQ`; `255` when unavailable).
+    /// Mapping quality (`MAPQ`; `255` when unavailable; forced to `0` when `0x4` unmapped).
     pub mapq: u8,
+    /// Optional mate mapping quality from the SAM `MQ` auxiliary tag.
+    pub mate_mapq: Option<u8>,
     /// Decoded CIGAR operations (`&[]` for `CIGAR = *`).
     pub cigar: &'a [(u32, CigarKind)],
     /// ASCII DNA sequence (`SEQ`).
@@ -321,7 +366,7 @@ pub struct BorrowedSvRead<'a> {
 
 /// Deterministic 128-bit hash + scalar priority key ordering reads inside a reservoir [`BTreeMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ReservoirKey {
+struct ReservoirKey {
     priority: u64,
     tie_hash: u64,
     pos: u32,
@@ -332,12 +377,17 @@ pub struct ReservoirKey {
 impl ReservoirKey {
     #[inline]
     fn compute(seed: u64, read: &BorrowedSvRead<'_>) -> Self {
+        let eff_mapq = if (read.flags & 0x0004) != 0 {
+            0
+        } else {
+            read.mapq
+        };
         let hash_with_domain = |domain: u64| -> u64 {
             let mut st = OEA_QNAME_HASH_SEED ^ seed ^ domain;
             st = fnv1a_step(st, read.color.tag_byte());
             st = fnv1a_u64(st, u64::from(read.flags));
             st = fnv1a_u64(st, u64::from(read.pos.0));
-            st = fnv1a_step(st, read.mapq);
+            st = fnv1a_step(st, eff_mapq);
             st = fnv1a_bytes(st, read.qname);
             st = fnv1a_bytes(st, read.seq);
             st = fnv1a_qual(st, read.qual);
@@ -361,16 +411,17 @@ pub struct CollectedSvRead {
     qname_hash: u64,
     flags: u16,
     mapq: u8,
+    mate_mapq: Option<u8>,
     color: SampleColor,
     stratum: ReadStratum,
     is_rev: bool,
     is_placed_oea: bool,
-    seq: Vec<u8>,
-    raw_qual: Vec<u8>,
+    seq: Box<[u8]>,
+    raw_qual: Box<[u8]>,
 }
 
 impl CollectedSvRead {
-    /// Exact accounted memory footprint (struct + `BTreeMap`/`BTreeSet` node overhead + exact `Vec` buffers).
+    /// Exact accounted memory footprint (struct + `BTreeMap`/`BTreeSet` overhead + exact boxed slices).
     #[inline]
     #[must_use]
     pub const fn estimated_bytes_for(seq_len: usize, qual_len: usize) -> usize {
@@ -389,26 +440,24 @@ impl CollectedSvRead {
         stratum: ReadStratum,
         is_placed_oea: bool,
     ) -> Self {
-        let mut seq = Vec::with_capacity(read.seq.len());
-        seq.extend_from_slice(read.seq);
-
-        let qual_len = read.qual.len();
-        let mut raw_qual = Vec::with_capacity(qual_len);
-        match read.qual {
-            QualSlice::Raw(q) => raw_qual.extend_from_slice(q),
-            QualSlice::Phred33(q) => {
-                for &b in q {
-                    raw_qual.push(b.saturating_sub(33));
-                }
-            }
-        }
+        let seq: Box<[u8]> = read.seq.into();
+        let raw_qual: Box<[u8]> = match read.qual {
+            QualSlice::Raw(q) => q.into(),
+            QualSlice::Phred33(q) => q.iter().map(|&b| b.saturating_sub(33)).collect(),
+        };
+        let eff_mapq = if (read.flags & 0x0004) != 0 {
+            0
+        } else {
+            read.mapq
+        };
 
         Self {
             pos: read.pos,
             end_pos,
             qname_hash,
             flags: read.flags,
-            mapq: read.mapq,
+            mapq: eff_mapq,
+            mate_mapq: read.mate_mapq,
             color: read.color,
             stratum,
             is_rev: (read.flags & 0x0010) != 0,
@@ -422,7 +471,7 @@ impl CollectedSvRead {
     #[inline]
     #[must_use]
     pub fn byte_footprint(&self) -> usize {
-        Self::estimated_bytes_for(self.seq.capacity(), self.raw_qual.capacity())
+        Self::estimated_bytes_for(self.seq.len(), self.raw_qual.len())
     }
 
     /// Retained ASCII DNA sequence (`1..=MAX_READ_LEN_BP`).
@@ -444,23 +493,6 @@ impl CollectedSvRead {
     #[must_use]
     pub fn has_qual(&self) -> bool {
         !self.raw_qual.is_empty()
-    }
-
-    /// Counts unambiguous `A/C/G/T` bases whose quality is `>= min_base_q`
-    /// (treating missing `QUAL = *` empty slice as unmasked, matching [`crate::sv_kmer::KmerIter`]).
-    #[must_use]
-    pub fn high_q_acgt_bases(&self, min_base_q: u8) -> usize {
-        let qual = self.qual_slice();
-        let unmasked = qual.is_empty();
-        let mut count = 0usize;
-        for (idx, &b) in self.seq.iter().enumerate() {
-            let is_acgt = base_2bit(b.to_ascii_uppercase()) < 4;
-            let q_ok = unmasked || qual.phred_at(idx).is_some_and(|q| q >= min_base_q);
-            if is_acgt && q_ok {
-                count = count.saturating_add(1);
-            }
-        }
-        count
     }
 
     /// Sample origin (`Tumor` or `Normal`).
@@ -498,11 +530,18 @@ impl CollectedSvRead {
         self.flags
     }
 
-    /// Mapping quality (`MAPQ`).
+    /// Mapping quality (`MAPQ`; `0` for `0x4` unmapped placed-OEA reads).
     #[inline]
     #[must_use]
     pub const fn mapq(&self) -> u8 {
         self.mapq
+    }
+
+    /// Optional mate mapping quality from the SAM `MQ` auxiliary tag.
+    #[inline]
+    #[must_use]
+    pub const fn mate_mapq(&self) -> Option<u8> {
+        self.mate_mapq
     }
 
     /// `true` when reverse-complemented (`(flags & 0x10) != 0`).
@@ -531,17 +570,6 @@ impl CollectedSvRead {
 struct StratumReservoir {
     reads: BTreeMap<ReservoirKey, CollectedSvRead>,
     used_bytes: usize,
-    cutoff: Option<ReservoirKey>,
-}
-
-impl StratumReservoir {
-    #[inline]
-    fn update_cutoff(&mut self, evicted_key: ReservoirKey) {
-        self.cutoff = Some(match self.cutoff {
-            Some(cur) if cur <= evicted_key => cur,
-            _ => evicted_key,
-        });
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -693,20 +721,23 @@ impl SvWindow {
         self.sv.used_bytes.saturating_add(self.wt.used_bytes)
     }
 
-    /// Deterministically ordered iterator over retained `SV` reads (by [`ReservoirKey`]).
+    /// Deterministically ordered iterator over retained `SV` reads (by `ReservoirKey`).
     #[inline]
+    #[must_use]
     pub fn sv_reads(&self) -> impl ExactSizeIterator<Item = &CollectedSvRead> {
         self.sv.reads.values()
     }
 
-    /// Deterministically ordered iterator over retained `WT` reads (by [`ReservoirKey`]).
+    /// Deterministically ordered iterator over retained `WT` reads (by `ReservoirKey`).
     #[inline]
+    #[must_use]
     pub fn wt_reads(&self) -> impl ExactSizeIterator<Item = &CollectedSvRead> {
         self.wt.reads.values()
     }
 
-    /// Returns all retained reads (`SV` followed by `WT` at equal coordinates) sorted in
-    /// canonical coordinate order, 100% independent of read arrival order.
+    /// Returns all retained reads sorted in canonical arrival-order-independent coordinate order.
+    ///
+    /// Orders `SV` before `WT` at identical coordinates and breaks ties deterministically.
     #[must_use]
     pub fn ordered_reads(&self) -> Vec<&CollectedSvRead> {
         let mut out: Vec<(&ReservoirKey, &CollectedSvRead)> =
@@ -730,6 +761,7 @@ impl SvWindow {
 }
 
 /// Diagnostic stream counters accumulated by [`LocalSvCollector`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CollectorStats {
     /// Total input records examined.
@@ -766,9 +798,11 @@ pub struct LocalSvCollector {
     tile_wt_budget: usize,
     max_oea_dedup_entries: usize,
     windows: BTreeMap<u32, SvWindow>,
+    window_cutoffs: BTreeMap<(u32, ReadStratum), ReservoirKey>,
     tile_sv: TileStratumState,
     tile_wt: TileStratumState,
-    oea_seen: BTreeSet<(SampleColor, u64, u16)>,
+    oea_seen: BTreeMap<OeaDedupKey, ReservoirKey>,
+    oea_by_priority: BTreeSet<(ReservoirKey, OeaDedupKey)>,
     stats: CollectorStats,
 }
 
@@ -815,13 +849,7 @@ impl LocalSvCollector {
             .max(usize::from(config.max_window_bytes > 0));
         let win_wt_budget = config.max_window_bytes.saturating_sub(win_sv_budget);
 
-        let (oea_dedup_budget, max_oea_dedup_entries) = if config.allow_placed_oea {
-            let raw_budget = (config.max_tile_bytes / 32).min(MAX_OEA_DEDUP_BUDGET_BYTES);
-            let entries = raw_budget / OEA_DEDUP_ENTRY_BYTES;
-            (entries.saturating_mul(OEA_DEDUP_ENTRY_BYTES), entries)
-        } else {
-            (0, 0)
-        };
+        let (oea_dedup_budget, max_oea_dedup_entries) = config.oea_dedup_budget_and_entries();
         let rem_tile_cap = config.max_tile_bytes.saturating_sub(oea_dedup_budget);
         let tile_sv_budget =
             ((rem_tile_cap.saturating_mul(sv_pct)) / 100).max(usize::from(rem_tile_cap > 0));
@@ -839,9 +867,11 @@ impl LocalSvCollector {
             tile_wt_budget,
             max_oea_dedup_entries,
             windows: BTreeMap::new(),
+            window_cutoffs: BTreeMap::new(),
             tile_sv: TileStratumState::default(),
             tile_wt: TileStratumState::default(),
-            oea_seen: BTreeSet::new(),
+            oea_seen: BTreeMap::new(),
+            oea_by_priority: BTreeSet::new(),
             stats: CollectorStats::default(),
         })
     }
@@ -931,8 +961,9 @@ impl LocalSvCollector {
         self.oea_seen.len().saturating_mul(OEA_DEDUP_ENTRY_BYTES)
     }
 
-    /// Total accounted bytes across all windows (`SV + WT`) plus OEA dedup state
-    /// (`<= config.max_tile_bytes <= MAX_TILE_BYTES`).
+    /// Total accounted bytes across all windows (`SV + WT`) plus OEA dedup state.
+    ///
+    /// Guaranteed never to exceed `config.max_tile_bytes <= MAX_TILE_BYTES`.
     #[inline]
     #[must_use]
     pub fn used_tile_bytes(&self) -> usize {
@@ -990,8 +1021,7 @@ impl LocalSvCollector {
         ReadStratum::Wildtype
     }
 
-    /// Streams all records intersecting `[tile_start, tile_end]` from an indexed BAM or CRAM
-    /// alignment file into `self` under `color`.
+    /// Streams all intersecting records from an indexed BAM or CRAM file into `self`.
     ///
     /// Uses `BamPreFilter::from_config(bam_config).with_allow_placed_oea(self.config.allow_placed_oea)`
     /// so placed OEA reads are passed symmetrically on BAM and CRAM **only** when opted in.
@@ -1000,7 +1030,7 @@ impl LocalSvCollector {
     /// Propagates alignment or index I/O errors from [`query_region_iter_with_prefilter`].
     pub fn collect_region(
         &mut self,
-        alignment_path: &Path,
+        alignment_path: impl AsRef<Path>,
         color: SampleColor,
         bam_config: &Config,
         index: Option<&RefKmerIndex>,
@@ -1008,7 +1038,7 @@ impl LocalSvCollector {
         let prefilter = BamPreFilter::from_config(bam_config)
             .with_allow_placed_oea(self.config.allow_placed_oea);
         let mut feed = query_region_iter_with_prefilter(
-            alignment_path,
+            alignment_path.as_ref(),
             &self.chr,
             self.tile_start.to_zero_based(),
             Pos0(self.tile_end.0),
@@ -1073,11 +1103,18 @@ impl LocalSvCollector {
             QualSlice::Phred33(&record.quality_scores)
         };
 
+        let mapq = if (record.flags & 0x0004) != 0 {
+            0
+        } else {
+            record.mapping_quality.unwrap_or(255)
+        };
+
         let borrowed = BorrowedSvRead {
             qname: &record.name,
             flags: record.flags,
             pos,
-            mapq: record.mapping_quality.unwrap_or(255),
+            mapq,
+            mate_mapq: record.mq,
             cigar: &record.cigar,
             seq: &record.sequence,
             qual,
@@ -1089,11 +1126,10 @@ impl LocalSvCollector {
         self.observe_read(borrowed, index)
     }
 
-    /// Validates, classifies, deduplicates (for placed OEA), and inserts `read` into all
-    /// overlapping window reservoirs in `self`.
+    /// Validates, classifies, deduplicates, and inserts `read` into overlapping window reservoirs.
     pub fn observe_read(
         &mut self,
-        read: BorrowedSvRead<'_>,
+        mut read: BorrowedSvRead<'_>,
         index: Option<&RefKmerIndex>,
     ) -> ObserveOutcome {
         self.stats.records_observed = self.stats.records_observed.saturating_add(1);
@@ -1124,6 +1160,7 @@ impl LocalSvCollector {
 
         let is_unmapped = (read.flags & 0x0004) != 0;
         let is_placed_oea = if is_unmapped {
+            read.mapq = 0;
             if !self.config.allow_placed_oea || !is_placed_oea_flags(read.flags) {
                 self.stats.rejected_filtered_or_outside =
                     self.stats.rejected_filtered_or_outside.saturating_add(1);
@@ -1158,23 +1195,42 @@ impl LocalSvCollector {
             return ObserveOutcome::OutsideTile;
         }
 
+        let key = ReservoirKey::compute(self.config.reservoir_seed, &read);
         let (qname_hash, flag_mate_bits) = oea_dedup_key(read.qname, read.flags);
         if is_placed_oea {
             let dedup_tuple = (read.color, qname_hash, flag_mate_bits);
-            if self.oea_seen.contains(&dedup_tuple) {
+            if self.oea_seen.contains_key(&dedup_tuple) {
                 self.stats.duplicate_oea_dropped =
                     self.stats.duplicate_oea_dropped.saturating_add(1);
                 return ObserveOutcome::DuplicateOea;
             }
-            if self.oea_seen.len() >= self.max_oea_dedup_entries {
-                self.stats.sv_evicted_or_skipped =
-                    self.stats.sv_evicted_or_skipped.saturating_add(1);
-                return ObserveOutcome::EvictedByReservoir {
-                    stratum: ReadStratum::SvCandidate,
-                };
-            }
-            self.oea_seen.insert(dedup_tuple);
             self.stats.placed_oea_seen = self.stats.placed_oea_seen.saturating_add(1);
+            if self.oea_seen.len() >= self.max_oea_dedup_entries {
+                let Some(&(worst_key, worst_dedup)) = self.oea_by_priority.last() else {
+                    self.stats.sv_candidates_seen = self.stats.sv_candidates_seen.saturating_add(1);
+                    self.stats.sv_evicted_or_skipped =
+                        self.stats.sv_evicted_or_skipped.saturating_add(1);
+                    return ObserveOutcome::EvictedByReservoir {
+                        stratum: ReadStratum::SvCandidate,
+                    };
+                };
+                if (key, dedup_tuple) >= (worst_key, worst_dedup) {
+                    self.stats.sv_candidates_seen = self.stats.sv_candidates_seen.saturating_add(1);
+                    self.stats.sv_evicted_or_skipped =
+                        self.stats.sv_evicted_or_skipped.saturating_add(1);
+                    return ObserveOutcome::EvictedByReservoir {
+                        stratum: ReadStratum::SvCandidate,
+                    };
+                }
+                self.oea_by_priority.remove(&(worst_key, worst_dedup));
+                self.oea_seen.remove(&worst_dedup);
+                if self.evict_oea_key_from_reservoirs(worst_key) {
+                    self.stats.sv_evicted_or_skipped =
+                        self.stats.sv_evicted_or_skipped.saturating_add(1);
+                }
+            }
+            self.oea_seen.insert(dedup_tuple, key);
+            self.oea_by_priority.insert((key, dedup_tuple));
         }
 
         let stratum = self.classify_stratum(&read, is_placed_oea, index);
@@ -1187,12 +1243,12 @@ impl LocalSvCollector {
             }
         }
 
-        let target_windows = self.overlapping_windows_for_span(read.pos, end_pos);
-        let key = ReservoirKey::compute(self.config.reservoir_seed, &read);
+        let (target_windows, target_len) =
+            self.overlapping_windows_for_span(read.pos, end_pos, read.cigar);
         let read_bytes = CollectedSvRead::estimated_bytes_for(read.seq.len(), read.qual.len());
 
         let mut windows_inserted = 0u8;
-        for w_idx in target_windows {
+        for &w_idx in target_windows.get(..target_len).unwrap_or(&[]) {
             if self.try_insert_window_read(
                 w_idx,
                 stratum,
@@ -1251,45 +1307,150 @@ impl LocalSvCollector {
         )
     }
 
-    /// Computes up to 4 overlapping window indices in `O(1)` without cloning spliced/large-deletion
-    /// reads across empty intermediate intronic windows.
+    fn evict_oea_key_from_reservoirs(&mut self, ev_key: ReservoirKey) -> bool {
+        let mut win_buf = [0u32; MAX_SPAN_WINDOWS];
+        let mut win_len = 0usize;
+        for &(_, w_idx) in self.tile_sv.index.range((ev_key, 0)..=(ev_key, u32::MAX)) {
+            if let Some(slot) = win_buf.get_mut(win_len) {
+                *slot = w_idx;
+                win_len = win_len.saturating_add(1);
+            }
+        }
+        let mut evicted_any = false;
+        for &w_idx in win_buf.get(..win_len).unwrap_or(&[]) {
+            self.tile_sv.index.remove(&(ev_key, w_idx));
+            let mut remove_empty_win = false;
+            if let Some(win) = self.windows.get_mut(&w_idx) {
+                if let Some(ev_read) = win.sv.reads.remove(&ev_key) {
+                    let ev_b = ev_read.byte_footprint();
+                    win.sv.used_bytes = win.sv.used_bytes.saturating_sub(ev_b);
+                    self.tile_sv.used_bytes = self.tile_sv.used_bytes.saturating_sub(ev_b);
+                    evicted_any = true;
+                }
+                remove_empty_win = win.is_empty();
+            }
+            if remove_empty_win {
+                self.windows.remove(&w_idx);
+            }
+        }
+        evicted_any
+    }
+
     #[inline]
-    fn overlapping_windows_for_span(&self, start: Pos1, end: Pos1) -> Vec<u32> {
-        let clamped_start = start.0.clamp(self.tile_start.0, self.tile_end.0);
-        let clamped_end = end.0.clamp(self.tile_start.0, self.tile_end.0);
+    fn update_window_cutoff(
+        &mut self,
+        w_idx: u32,
+        stratum: ReadStratum,
+        evicted_key: ReservoirKey,
+    ) {
+        self.window_cutoffs
+            .entry((w_idx, stratum))
+            .and_modify(|cur| {
+                if evicted_key < *cur {
+                    *cur = evicted_key;
+                }
+            })
+            .or_insert(evicted_key);
+    }
+
+    /// Computes overlapping window indices on the stack without per-read heap allocation,
+    /// splitting ONLY across `CigarKind::Skip` (`N`) or deletions `> window_size_bp`.
+    #[inline]
+    fn overlapping_windows_for_span(
+        &self,
+        start: Pos1,
+        end: Pos1,
+        cigar: &[(u32, CigarKind)],
+    ) -> ([u32; MAX_SPAN_WINDOWS], usize) {
         let halo = self.config.window_halo_bp;
         let ws = self.config.window_size_bp;
         let max_w = self.num_windows.saturating_sub(1);
+        let mut out = [0u32; MAX_SPAN_WINDOWS];
+        let mut len = 0usize;
+        let mut last_w: Option<u32> = None;
 
-        let range_for_point = |pt: u32| -> (u32, u32) {
-            let lo_pos = pt.saturating_sub(halo).max(self.tile_start.0);
-            let hi_pos = pt.saturating_add(halo).min(self.tile_end.0);
+        let mut emit_segment = |seg_s: u32, seg_e: u32| {
+            if seg_e < self.tile_start.0 || seg_s > self.tile_end.0 {
+                return;
+            }
+            let cs = seg_s.max(self.tile_start.0);
+            let ce = seg_e.min(self.tile_end.0);
+            let lo_pos = cs.saturating_sub(halo).max(self.tile_start.0);
+            let hi_pos = ce.saturating_add(halo).min(self.tile_end.0);
             let w_lo = ((lo_pos - self.tile_start.0) / ws).min(max_w);
             let w_hi = ((hi_pos - self.tile_start.0) / ws).min(max_w);
-            (w_lo, w_hi)
-        };
-
-        let (s_lo, s_hi) = range_for_point(clamped_start);
-        let (e_lo, e_hi) = range_for_point(clamped_end);
-        let full_lo = s_lo.min(e_lo);
-        let full_hi = s_hi.max(e_hi);
-
-        let mut out = Vec::with_capacity(4);
-        if full_hi.saturating_sub(full_lo) <= 2 {
-            for w in full_lo..=full_hi {
-                out.push(w);
-            }
-        } else {
-            for w in s_lo..=s_hi {
-                out.push(w);
-            }
-            for w in e_lo..=e_hi {
-                if !out.contains(&w) {
-                    out.push(w);
+            let first_w = match last_w {
+                Some(lw) => w_lo.max(lw.saturating_add(1)),
+                None => w_lo,
+            };
+            if first_w <= w_hi {
+                for w in first_w..=w_hi {
+                    if let Some(slot) = out.get_mut(len) {
+                        *slot = w;
+                        len = len.saturating_add(1);
+                        last_w = Some(w);
+                    } else {
+                        return;
+                    }
                 }
             }
+        };
+
+        if cigar.is_empty() {
+            emit_segment(start.0, end.0);
+            return (out, len);
         }
-        out
+
+        let mut cur_ref = start.0;
+        let mut seg_start: Option<u32> = None;
+        let mut seg_end = start.0;
+        let mut any_emitted = false;
+
+        for &(op_len, kind) in cigar {
+            if op_len == 0 {
+                continue;
+            }
+            match kind {
+                CigarKind::Skip => {
+                    if let Some(s) = seg_start.take() {
+                        emit_segment(s, seg_end);
+                        any_emitted = true;
+                    }
+                    cur_ref = cur_ref.saturating_add(op_len);
+                }
+                CigarKind::Deletion if op_len > ws => {
+                    if let Some(s) = seg_start.take() {
+                        emit_segment(s, seg_end);
+                        any_emitted = true;
+                    }
+                    cur_ref = cur_ref.saturating_add(op_len);
+                }
+                CigarKind::Match
+                | CigarKind::SequenceMatch
+                | CigarKind::SequenceMismatch
+                | CigarKind::Deletion => {
+                    if seg_start.is_none() {
+                        seg_start = Some(cur_ref);
+                    }
+                    seg_end = cur_ref.saturating_add(op_len - 1);
+                    cur_ref = cur_ref.saturating_add(op_len);
+                }
+                CigarKind::Insertion => {
+                    if seg_start.is_none() {
+                        seg_start = Some(cur_ref);
+                        seg_end = cur_ref;
+                    }
+                }
+                CigarKind::SoftClip | CigarKind::HardClip | CigarKind::Pad => {}
+            }
+        }
+
+        if let Some(s) = seg_start {
+            emit_segment(s, seg_end);
+        } else if !any_emitted {
+            emit_segment(start.0, end.0);
+        }
+        (out, len)
     }
 
     #[expect(
@@ -1313,6 +1474,11 @@ impl LocalSvCollector {
         };
         let global_key = (key, w_idx);
 
+        // Immediately reject unfittable reads WITHOUT modifying window or tile cutoffs.
+        if read_bytes > win_budget || read_bytes > tile_budget {
+            return false;
+        }
+
         // Fast O(1) priority-prefix cutoff & duplicate checks before any allocation or eviction.
         {
             let tile_state = match stratum {
@@ -1323,98 +1489,129 @@ impl LocalSvCollector {
                 return false;
             }
         }
+        if self
+            .window_cutoffs
+            .get(&(w_idx, stratum))
+            .is_some_and(|&wc| key >= wc)
+        {
+            return false;
+        }
         if let Some(win) = self.windows.get(&w_idx) {
-            let sr = win.stratum_ref(stratum);
-            if sr.cutoff.is_some_and(|wc| key >= wc) {
-                return false;
-            }
-            if sr.reads.contains_key(&key) {
+            if win.stratum_ref(stratum).reads.contains_key(&key) {
                 return true;
             }
         }
 
-        if read_bytes > win_budget {
-            if let Some(win) = self.windows.get_mut(&w_idx) {
-                win.stratum_mut(stratum).update_cutoff(key);
+        // Pre-check Step 1 (`win_budget`) feasibility without mutating state yet.
+        let mut step1_evict_count = 0usize;
+        let mut step1_evict_bytes = 0usize;
+        let mut step1_min_ev_k: Option<ReservoirKey> = None;
+        let mut step1_feasible = true;
+        if let Some(win) = self.windows.get(&w_idx) {
+            let sr = win.stratum_ref(stratum);
+            let mut w_rem = sr.used_bytes;
+            if w_rem.saturating_add(read_bytes) > win_budget {
+                for (&ev_k, ev_read) in sr.reads.range((Excluded(key), Unbounded)).rev() {
+                    let ev_b = ev_read.byte_footprint();
+                    w_rem = w_rem.saturating_sub(ev_b);
+                    step1_evict_count = step1_evict_count.saturating_add(1);
+                    step1_evict_bytes = step1_evict_bytes.saturating_add(ev_b);
+                    step1_min_ev_k = Some(ev_k);
+                    if w_rem.saturating_add(read_bytes) <= win_budget {
+                        break;
+                    }
+                }
+                if w_rem.saturating_add(read_bytes) > win_budget {
+                    step1_feasible = false;
+                }
             }
-            return false;
-        }
-        if read_bytes > tile_budget {
-            let tile_state = match stratum {
-                ReadStratum::SvCandidate => &mut self.tile_sv,
-                ReadStratum::Wildtype => &mut self.tile_wt,
-            };
-            tile_state.update_cutoff(global_key);
-            return false;
         }
 
-        // Step 1: Enforce per-window stratum budget (`win_budget <= MAX_WINDOW_BYTES`).
-        if let Some(win) = self.windows.get_mut(&w_idx) {
-            let tile_state = match stratum {
-                ReadStratum::SvCandidate => &mut self.tile_sv,
-                ReadStratum::Wildtype => &mut self.tile_wt,
-            };
-            let sr = win.stratum_mut(stratum);
-            while sr.used_bytes.saturating_add(read_bytes) > win_budget {
-                let Some(&max_k) = sr.reads.keys().next_back() else {
-                    sr.update_cutoff(key);
-                    if win.is_empty() {
-                        self.windows.remove(&w_idx);
-                    }
-                    return false;
+        if !step1_feasible {
+            // `key` itself overflows window `w_idx`'s canonical prefix: evict all `ev_k > key`
+            // in `w_idx` and lower `window_cutoffs[(w_idx, stratum)]` to `key` (leaving `tile_state.cutoff` untouched).
+            let mut remove_empty_win = false;
+            if let Some(win) = self.windows.get_mut(&w_idx) {
+                let tile_state = match stratum {
+                    ReadStratum::SvCandidate => &mut self.tile_sv,
+                    ReadStratum::Wildtype => &mut self.tile_wt,
                 };
-                if max_k > key {
+                let sr = win.stratum_mut(stratum);
+                while let Some(&max_k) = sr.reads.keys().next_back() {
+                    if max_k <= key {
+                        break;
+                    }
                     if let Some((ev_k, ev_read)) = sr.reads.pop_last() {
                         let ev_b = ev_read.byte_footprint();
                         sr.used_bytes = sr.used_bytes.saturating_sub(ev_b);
-                        sr.update_cutoff(ev_k);
                         if tile_state.index.remove(&(ev_k, w_idx)) {
                             tile_state.used_bytes = tile_state.used_bytes.saturating_sub(ev_b);
                         }
                     }
-                } else {
-                    sr.update_cutoff(key);
-                    if win.is_empty() {
-                        self.windows.remove(&w_idx);
-                    }
-                    return false;
                 }
+                remove_empty_win = win.is_empty();
             }
-            if win.is_empty() {
+            if remove_empty_win {
                 self.windows.remove(&w_idx);
+            }
+            self.update_window_cutoff(w_idx, stratum, key);
+            return false;
+        }
+
+        // Pre-check Step 2 (`tile_budget`) feasibility BEFORE mutating Step 1 (`win_budget`).
+        let mut step2_feasible = true;
+        {
+            let tile_state = match stratum {
+                ReadStratum::SvCandidate => &self.tile_sv,
+                ReadStratum::Wildtype => &self.tile_wt,
+            };
+            let mut t_rem = tile_state.used_bytes.saturating_sub(step1_evict_bytes);
+            if t_rem.saturating_add(read_bytes) > tile_budget {
+                for &(ev_k, ev_w) in tile_state
+                    .index
+                    .range((Excluded(global_key), Unbounded))
+                    .rev()
+                {
+                    if ev_w == w_idx && step1_min_ev_k.is_some_and(|mk| ev_k >= mk) {
+                        continue;
+                    }
+                    let ev_b = self
+                        .windows
+                        .get(&ev_w)
+                        .and_then(|w| w.stratum_ref(stratum).reads.get(&ev_k))
+                        .map_or(0, CollectedSvRead::byte_footprint);
+                    t_rem = t_rem.saturating_sub(ev_b);
+                    if t_rem.saturating_add(read_bytes) <= tile_budget {
+                        break;
+                    }
+                }
+                if t_rem.saturating_add(read_bytes) > tile_budget {
+                    step2_feasible = false;
+                }
             }
         }
 
-        // Step 2: Enforce tile-wide stratum budget (`tile_budget <= MAX_TILE_BYTES`).
-        loop {
-            let used = match stratum {
-                ReadStratum::SvCandidate => self.tile_sv.used_bytes,
-                ReadStratum::Wildtype => self.tile_wt.used_bytes,
-            };
-            if used.saturating_add(read_bytes) <= tile_budget {
-                break;
-            }
-            let max_gk_opt = match stratum {
-                ReadStratum::SvCandidate => self.tile_sv.index.last().copied(),
-                ReadStratum::Wildtype => self.tile_wt.index.last().copied(),
-            };
-            let Some(max_gk) = max_gk_opt else {
-                match stratum {
-                    ReadStratum::SvCandidate => self.tile_sv.update_cutoff(global_key),
-                    ReadStratum::Wildtype => self.tile_wt.update_cutoff(global_key),
+        if !step2_feasible {
+            // `global_key` overflows the tile's canonical prefix: evict all tile items `> global_key`
+            // and lower `tile_state.cutoff` to `global_key` WITHOUT mutating `window_cutoffs`.
+            loop {
+                let max_gk = match stratum {
+                    ReadStratum::SvCandidate => self.tile_sv.index.last().copied(),
+                    ReadStratum::Wildtype => self.tile_wt.index.last().copied(),
+                };
+                let Some(gk) = max_gk else {
+                    break;
+                };
+                if gk <= global_key {
+                    break;
                 }
-                return false;
-            };
-            if max_gk > global_key {
-                let (ev_k, ev_w) = max_gk;
+                let (ev_k, ev_w) = gk;
                 match stratum {
                     ReadStratum::SvCandidate => {
-                        self.tile_sv.index.remove(&max_gk);
-                        self.tile_sv.update_cutoff(max_gk);
+                        self.tile_sv.index.remove(&gk);
                     }
                     ReadStratum::Wildtype => {
-                        self.tile_wt.index.remove(&max_gk);
-                        self.tile_wt.update_cutoff(max_gk);
+                        self.tile_wt.index.remove(&gk);
                     }
                 }
                 let mut remove_empty_win = false;
@@ -1439,19 +1636,94 @@ impl LocalSvCollector {
                 if remove_empty_win {
                     self.windows.remove(&ev_w);
                 }
-            } else {
-                match stratum {
-                    ReadStratum::SvCandidate => self.tile_sv.update_cutoff(global_key),
-                    ReadStratum::Wildtype => self.tile_wt.update_cutoff(global_key),
+            }
+            match stratum {
+                ReadStratum::SvCandidate => self.tile_sv.update_cutoff(global_key),
+                ReadStratum::Wildtype => self.tile_wt.update_cutoff(global_key),
+            }
+            return false;
+        }
+
+        // Both Step 1 and Step 2 are feasible: commit Step 1 evictions.
+        if step1_evict_count > 0 {
+            let mut remove_empty_win = false;
+            if let Some(win) = self.windows.get_mut(&w_idx) {
+                let tile_state = match stratum {
+                    ReadStratum::SvCandidate => &mut self.tile_sv,
+                    ReadStratum::Wildtype => &mut self.tile_wt,
+                };
+                let sr = win.stratum_mut(stratum);
+                for _ in 0..step1_evict_count {
+                    if let Some((ev_k, ev_read)) = sr.reads.pop_last() {
+                        let ev_b = ev_read.byte_footprint();
+                        sr.used_bytes = sr.used_bytes.saturating_sub(ev_b);
+                        if tile_state.index.remove(&(ev_k, w_idx)) {
+                            tile_state.used_bytes = tile_state.used_bytes.saturating_sub(ev_b);
+                        }
+                    }
                 }
-                return false;
+                remove_empty_win = win.is_empty();
+            }
+            if remove_empty_win {
+                self.windows.remove(&w_idx);
+            }
+            if let Some(min_ev_k) = step1_min_ev_k {
+                self.update_window_cutoff(w_idx, stratum, min_ev_k);
             }
         }
 
-        // Step 3: Materialize exact-capacity `CollectedSvRead` and insert.
+        // Commit Step 2 evictions until `tile_state.used_bytes + read_bytes <= tile_budget`.
+        loop {
+            let used = match stratum {
+                ReadStratum::SvCandidate => self.tile_sv.used_bytes,
+                ReadStratum::Wildtype => self.tile_wt.used_bytes,
+            };
+            if used.saturating_add(read_bytes) <= tile_budget {
+                break;
+            }
+            let max_gk = match stratum {
+                ReadStratum::SvCandidate => self.tile_sv.index.last().copied(),
+                ReadStratum::Wildtype => self.tile_wt.index.last().copied(),
+            };
+            let Some(gk) = max_gk else {
+                break;
+            };
+            let (ev_k, ev_w) = gk;
+            match stratum {
+                ReadStratum::SvCandidate => {
+                    self.tile_sv.index.remove(&gk);
+                    self.tile_sv.update_cutoff(gk);
+                }
+                ReadStratum::Wildtype => {
+                    self.tile_wt.index.remove(&gk);
+                    self.tile_wt.update_cutoff(gk);
+                }
+            }
+            let mut remove_empty_win = false;
+            if let Some(ev_win) = self.windows.get_mut(&ev_w) {
+                let ev_sr = ev_win.stratum_mut(stratum);
+                if let Some(ev_read) = ev_sr.reads.remove(&ev_k) {
+                    let ev_b = ev_read.byte_footprint();
+                    ev_sr.used_bytes = ev_sr.used_bytes.saturating_sub(ev_b);
+                    match stratum {
+                        ReadStratum::SvCandidate => {
+                            self.tile_sv.used_bytes = self.tile_sv.used_bytes.saturating_sub(ev_b);
+                        }
+                        ReadStratum::Wildtype => {
+                            self.tile_wt.used_bytes = self.tile_wt.used_bytes.saturating_sub(ev_b);
+                        }
+                    }
+                }
+                remove_empty_win = ev_win.is_empty();
+            }
+            if remove_empty_win {
+                self.windows.remove(&ev_w);
+            }
+        }
+
+        // Step 3: Materialize exact-length `CollectedSvRead` and insert.
         let collected =
             CollectedSvRead::from_borrowed(read, end_pos, qname_hash, stratum, is_placed_oea);
-        debug_assert_eq!(collected.byte_footprint(), read_bytes);
 
         let bounds = self.window_bounds(w_idx);
         let win = self
@@ -1479,8 +1751,11 @@ fn compute_validated_end_pos(
     seq_len: usize,
     is_placed_oea: bool,
 ) -> Option<Pos1> {
-    if is_placed_oea && cigar.is_empty() {
+    if is_placed_oea {
         return Some(pos);
+    }
+    if cigar.is_empty() {
+        return None;
     }
     let mut query_consumed = 0u64;
     let mut ref_consumed = 0u64;
@@ -1500,10 +1775,7 @@ fn compute_validated_end_pos(
             CigarKind::HardClip | CigarKind::Pad => {}
         }
     }
-    if query_consumed > seq_len as u64 {
-        return None;
-    }
-    if !is_placed_oea && !cigar.is_empty() && query_consumed != seq_len as u64 {
+    if query_consumed != seq_len as u64 {
         return None;
     }
     if ref_consumed == 0 {
@@ -1521,7 +1793,6 @@ mod tests {
     use super::*;
     use crate::sv_kmer::decode_phred33;
     use noodles::core::Position;
-    use noodles::sam::alignment::io::Write as _;
     use noodles::sam::alignment::record::cigar::Op;
     use noodles::sam::alignment::record::{Flags, MappingQuality};
     use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
@@ -1741,75 +2012,24 @@ mod tests {
         ref_seq: &[u8],
         records: &[RecordBuf],
     ) -> (PathBuf, PathBuf, PathBuf) {
-        use std::io::Write as _;
-
-        let ref_fa = dir.join(format!("{stem}.fa"));
-        let ref_fai = dir.join(format!("{stem}.fa.fai"));
-        let bam_path = dir.join(format!("{stem}.bam"));
-        let cram_path = dir.join(format!("{stem}.cram"));
-        let hdr_line = format!(">{contig}\n");
-        {
-            let mut fa = std::fs::File::create(&ref_fa).unwrap();
-            fa.write_all(hdr_line.as_bytes()).unwrap();
-            fa.write_all(ref_seq).unwrap();
-            fa.write_all(b"\n").unwrap();
-            let mut fai = std::fs::File::create(&ref_fai).unwrap();
-            writeln!(
-                fai,
-                "{contig}\t{}\t{}\t{}\t{}",
-                ref_seq.len(),
-                hdr_line.len(),
-                ref_seq.len(),
-                ref_seq.len() + 1
-            )
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+        let rs = HeaderMap::<RefSeqMap>::builder()
+            .set_length(std::num::NonZeroUsize::new(ref_seq.len()).unwrap())
+            .build()
             .unwrap();
-        }
-
-        let sam_hdr_txt = format!(
-            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:{contig}\tLN:{}\n",
-            ref_seq.len()
-        );
-        let mut sam_hdr_rdr =
-            noodles::sam::io::Reader::new(std::io::Cursor::new(sam_hdr_txt.as_bytes()));
-        let header = sam_hdr_rdr.read_header().unwrap();
-
-        {
-            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
-            bw.write_header(&header).unwrap();
-            for rec in records {
-                bw.write_alignment_record(&header, rec).unwrap();
-            }
-            bw.try_finish().unwrap();
-            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
-                panic!("expected BAI index");
-            };
-            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
-        }
-
-        {
-            let fasta_reader = noodles::fasta::io::IndexedReader::new(
-                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
-                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
-            );
-            let repo = noodles::fasta::Repository::new(
-                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
-            );
-            let mut cw = noodles::cram::io::writer::Builder::default()
-                .set_reference_sequence_repository(repo)
-                .build_from_path(&cram_path)
-                .unwrap();
-            cw.write_alignment_header(&header).unwrap();
-            for rec in records {
-                cw.write_alignment_record(&header, rec).unwrap();
-            }
-            cw.try_finish(&header).unwrap();
-            let crai = noodles::cram::fs::index(&cram_path).unwrap();
-            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
-        }
-
-        (ref_fa, bam_path, cram_path)
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence(contig, rs)
+            .build();
+        crate::bam::tests::write_indexed_bam_and_cram_from_bufs(
+            dir, stem, contig, ref_seq, &header, records,
+        )
     }
 
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD (`Q = 14` Illumina 6-level binning),
+    /// `SRR15006418` WT reads, and `GRCh38` `FLT3_EX14_15_SEQ` (`m0_itd_calr.json`).
     #[test]
     fn config_validation_sample_color_qual_slice_and_rejection_guards() {
         assert_eq!(MAX_READ_LEN_BP, 4_096);
@@ -1876,6 +2096,27 @@ mod tests {
         }
         .validate()
         .is_err());
+        assert!(CollectorConfig {
+            window_size_bp: 63,
+            window_halo_bp: 16,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CollectorConfig {
+            window_halo_bp: u32::MAX,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CollectorConfig {
+            allow_placed_oea: true,
+            max_window_bytes: 512,
+            max_tile_bytes: 1_023,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_err());
 
         let mut col = LocalSvCollector::new(
             "chr13",
@@ -1902,6 +2143,7 @@ mod tests {
             flags: base_r.flags,
             pos: Pos1(base_r.pos),
             mapq: base_r.mapq,
+            mate_mapq: None,
             cigar: base_r.cigar,
             seq,
             qual,
@@ -2045,6 +2287,7 @@ mod tests {
                     flags: r_q14.flags,
                     pos: Pos1(r_q14.pos),
                     mapq: r_q14.mapq,
+                    mate_mapq: Some(60),
                     cigar: r_q14.cigar,
                     seq: r_q14.seq,
                     qual: QualSlice::Phred33(r_q14.qual),
@@ -2067,6 +2310,7 @@ mod tests {
                     flags: r_q14.flags,
                     pos: Pos1(r_q14.pos),
                     mapq: r_q14.mapq,
+                    mate_mapq: None,
                     cigar: r_q14.cigar,
                     seq: r_q14.seq,
                     qual: QualSlice::Raw(&decoded_q14),
@@ -2089,6 +2333,7 @@ mod tests {
                     flags: r_q14.flags,
                     pos: Pos1(r_q14.pos),
                     mapq: r_q14.mapq,
+                    mate_mapq: None,
                     cigar: r_q14.cigar,
                     seq: r_q14.seq,
                     qual: QualSlice::Raw(&[]),
@@ -2126,15 +2371,17 @@ mod tests {
         assert!(p33_stored.has_qual());
         assert_eq!(p33_stored.qual_slice(), QualSlice::Raw(&decoded_q14));
         assert_eq!(p33_stored.qual_slice(), raw_stored.qual_slice());
-        assert_eq!(
-            p33_stored.high_q_acgt_bases(DEFAULT_MIN_BASE_Q),
-            r_q14.seq.len()
-        );
+        assert_eq!(p33_stored.mate_mapq(), Some(60));
+        assert_eq!(raw_stored.mate_mapq(), None);
         assert!(!star_stored.has_qual());
         assert!(star_stored.qual_slice().is_empty());
         assert_eq!(
-            star_stored.high_q_acgt_bases(DEFAULT_MIN_BASE_Q),
-            r_q14.seq.len()
+            p33_stored.byte_footprint(),
+            CollectedSvRead::estimated_bytes_for(r_q14.seq.len(), r_q14.qual.len())
+        );
+        assert_eq!(
+            star_stored.byte_footprint(),
+            CollectedSvRead::estimated_bytes_for(r_q14.seq.len(), 0)
         );
         assert_eq!(p33_stored.seq(), r_q14.seq);
         assert_eq!(p33_stored.color(), SampleColor::Tumor);
@@ -2238,6 +2485,7 @@ mod tests {
                 flags: sr.flags,
                 pos: Pos1(sr.pos),
                 mapq: sr.mapq,
+                mate_mapq: None,
                 cigar: sr.cigar,
                 seq: sr.seq,
                 qual: QualSlice::Phred33(sr.qual),
@@ -2258,6 +2506,7 @@ mod tests {
             flags: 99,
             pos: Pos1(28_034_106),
             mapq: 60,
+            mate_mapq: None,
             cigar: &[(120, CigarKind::Match)],
             seq: SRR15006484_MUT[0].seq,
             qual: QualSlice::Phred33(SRR15006484_MUT[0].qual),
@@ -2285,6 +2534,7 @@ mod tests {
                     flags: calr_r.flags,
                     pos: Pos1(calr_r.pos),
                     mapq: calr_r.mapq,
+                    mate_mapq: None,
                     cigar: calr_r.cigar,
                     seq: calr_r.seq,
                     qual: QualSlice::Phred33(calr_r.qual),
@@ -2526,6 +2776,7 @@ mod tests {
                         flags: t.flags,
                         pos: Pos1(t.pos),
                         mapq: t.mapq,
+                        mate_mapq: None,
                         cigar: t.cigar,
                         seq: t.seq,
                         qual: QualSlice::Phred33(t.qual),
@@ -2610,6 +2861,7 @@ mod tests {
                 flags: m0.flags,
                 pos: Pos1(500),
                 mapq: 60,
+                mate_mapq: None,
                 cigar: &[
                     (60, CigarKind::Match),
                     (20_000, CigarKind::Skip),
@@ -2628,13 +2880,19 @@ mod tests {
             outcome,
             ObserveOutcome::Accepted {
                 stratum: ReadStratum::Wildtype,
-                windows_inserted: 2,
+                windows_inserted: 3,
             }
         );
-        assert_eq!(splice_col.windows().len(), 2);
+        // Exon 1 (`500..=559`) overlaps window 0 (`capture 1..=1152`), while Exon 2
+        // (`20560..=20619`) overlaps windows 19 (`capture 19329..=20608`) and 20 (`capture 20353..=21632`);
+        // all 18 intermediate intronic windows `1..=18` remain untouched.
+        assert_eq!(splice_col.windows().len(), 3);
         assert!(splice_col.window(0).is_some());
+        assert!(splice_col.window(19).is_some());
         assert!(splice_col.window(20).is_some());
-        assert!(splice_col.window(10).is_none());
+        for intronic_w in 1..=18u32 {
+            assert!(splice_col.window(intronic_w).is_none());
+        }
 
         // 2. Full `2 MiB` (`MAX_WINDOW_BYTES`) and `16 MiB` (`MAX_TILE_BYTES`) hard-cap stress test:
         //    Push > 24 MiB of real reads across 12 non-overlapping `1,024 bp` windows (`halo = 0`)
@@ -2673,6 +2931,7 @@ mod tests {
                     flags: tmpl.flags,
                     pos: Pos1(100),
                     mapq: 60,
+                    mate_mapq: None,
                     cigar: tmpl.cigar,
                     seq: tmpl.seq,
                     qual: QualSlice::Phred33(tmpl.qual),
@@ -2715,6 +2974,7 @@ mod tests {
                         flags: tmpl.flags,
                         pos: win_pos,
                         mapq: 60,
+                        mate_mapq: None,
                         cigar: tmpl.cigar,
                         seq: tmpl.seq,
                         qual: QualSlice::Phred33(tmpl.qual),
@@ -2751,5 +3011,928 @@ mod tests {
         );
         assert!(cap_col.stats().sv_evicted_or_skipped > 0);
         assert!(cap_col.stats().wt_evicted_or_skipped > 0);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` *FLT3* exons 14–15 (`FLT3_EX14_15_SEQ`) and `C08-D3 SRR15006484`
+    /// `57 bp` *FLT3*-ITD junction sequence/qualities (`m0_itd_calr.json`).
+    ///
+    /// Verifies `CollectorConfig::validate()` bounds (`window_size_bp >= 64`,
+    /// `window_halo_bp <= window_size_bp / 2` including `window_halo_bp = u32::MAX`, and
+    /// `max_oea_dedup_entries >= 1` when `allow_placed_oea` is enabled) and contiguous
+    /// `1900M200I1900M` long-read retention across ALL overlapped middle windows vs splitting
+    /// strictly on `CigarKind::Skip` (`N`) or deletions `> window_size_bp`.
+    #[test]
+    fn wave_d2_config_validation_and_long_contiguous_1900m200i1900m_middle_windows() {
+        // Boundary validation passes & rejections:
+        assert!(CollectorConfig {
+            window_size_bp: 64,
+            window_halo_bp: 32,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(CollectorConfig {
+            window_size_bp: 64,
+            window_halo_bp: 33,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 513,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(4_096),
+            CollectorConfig {
+                window_halo_bp: u32::MAX,
+                ..CollectorConfig::default()
+            }
+        )
+        .is_err());
+        assert!(CollectorConfig {
+            allow_placed_oea: true,
+            max_window_bytes: 512,
+            max_tile_bytes: 1_024,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(CollectorConfig {
+            allow_placed_oea: false,
+            max_window_bytes: 512,
+            max_tile_bytes: 512,
+            ..CollectorConfig::default()
+        }
+        .validate()
+        .is_ok());
+
+        // Contiguous `1900M 200I 1900M` (`4,000 bp <= MAX_READ_LEN_BP = 4,096`) read starting at
+        // `Pos1(200)` (`200..=3999`) MUST populate ALL 4 overlapped windows `[0, 1, 2, 3]`,
+        // including middle windows `1` and `2` where the `200I` insertion (`pos = 2100`) resides!
+        let mut col = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(8_192),
+            CollectorConfig {
+                window_size_bp: 1_024,
+                window_halo_bp: 128,
+                ..CollectorConfig::default()
+            },
+        )
+        .unwrap();
+
+        let long_seq_4000: Vec<u8> = FLT3_EX14_15_SEQ
+            .iter()
+            .chain(SRR15006484_MUT[0].seq.iter())
+            .copied()
+            .cycle()
+            .take(4_000)
+            .collect();
+        let long_qual_4000: Vec<u8> = SRR15006484_MUT[0]
+            .qual
+            .iter()
+            .copied()
+            .cycle()
+            .take(4_000)
+            .collect();
+        let cigar_1900_200i_1900 = [
+            (1_900, CigarKind::Match),
+            (200, CigarKind::Insertion),
+            (1_900, CigarKind::Match),
+        ];
+        let (wins, win_len) =
+            col.overlapping_windows_for_span(Pos1(200), Pos1(3_999), &cigar_1900_200i_1900);
+        assert_eq!(&wins[..win_len], &[0, 1, 2, 3, 4]);
+
+        let out = col.observe_read(
+            BorrowedSvRead {
+                qname: b"SRR15006484.long_1900M200I1900M",
+                flags: 0,
+                pos: Pos1(200),
+                mapq: 60,
+                mate_mapq: None,
+                cigar: &cigar_1900_200i_1900,
+                seq: &long_seq_4000,
+                qual: QualSlice::Phred33(&long_qual_4000),
+                sa_present: false,
+                inter_chrom_mate: false,
+                nm: Some(200),
+                color: SampleColor::Tumor,
+            },
+            None,
+        );
+        assert_eq!(
+            out,
+            ObserveOutcome::Accepted {
+                stratum: ReadStratum::SvCandidate,
+                windows_inserted: 5,
+            }
+        );
+        for w_idx in 0..=4u32 {
+            let win = col
+                .window(w_idx)
+                .unwrap_or_else(|| panic!("missing middle/endpoint window {w_idx}"));
+            assert_eq!(win.sv_count(), 1);
+        }
+
+        // Conversely, a `60M 3000D 60M` deletion (`3,000 > window_size_bp = 1,024`) splits across
+        // the large deleted interval and populates ONLY endpoint windows `0` and `3`.
+        let mut del_col = LocalSvCollector::new(
+            "chr13",
+            Pos1(1),
+            Pos1(8_192),
+            CollectorConfig {
+                window_size_bp: 1_024,
+                window_halo_bp: 128,
+                ..CollectorConfig::default()
+            },
+        )
+        .unwrap();
+        let m0 = &SRR15006484_MUT[0];
+        let large_del_cigar = [
+            (60, CigarKind::Match),
+            (3_000, CigarKind::Deletion),
+            (60, CigarKind::Match),
+        ];
+        assert_eq!(
+            del_col.observe_read(
+                BorrowedSvRead {
+                    qname: m0.qname.as_bytes(),
+                    flags: m0.flags,
+                    pos: Pos1(200),
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar: &large_del_cigar,
+                    seq: m0.seq,
+                    qual: QualSlice::Phred33(m0.qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(3_000),
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::Accepted {
+                stratum: ReadStratum::SvCandidate,
+                windows_inserted: 2,
+            }
+        );
+        assert!(del_col.window(0).is_some());
+        assert!(del_col.window(1).is_none());
+        assert!(del_col.window(2).is_none());
+        assert!(del_col.window(3).is_some());
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD, `SRR15006376` `126 bp` ITD,
+    /// `C06-D4 SRR30868984` `CALR 52D`, and `GRCh38` `FLT3_EX14_15_SEQ` templates (`m0_itd_calr.json`).
+    ///
+    /// Verifies all 3 arrival-order determinism fixes:
+    /// (a) Persistent `window_cutoffs` survive `windows.remove` when a window is emptied by tile pressure;
+    /// (b) Unfittable reads (`read_bytes > win_budget || read_bytes > tile_budget`) with higher
+    ///     priority keys NEVER poison `window_cutoffs` or `tile_sv.cutoff`;
+    /// (c) Pre-checking Step 2 (`tile_budget`) before mutating Step 1 (`win_budget`) and clean
+    ///     variable-size cutoff updates produce identical retained sets across 20 permutations.
+    #[test]
+    fn wave_d2_unfittable_read_cutoff_isolation_and_variable_size_permutation_determinism() {
+        // Part 1: Unfittable reads (`2,000 bp`, `read_bytes > win_sv_budget = 1,200 B`) with
+        // smaller `ReservoirKey` than fittable `120 bp` `SRR15006484_MUT` reads MUST NOT poison cutoffs.
+        let tight_cfg = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 0,
+            max_window_bytes: 1_600,
+            max_tile_bytes: 1_600,
+            sv_budget_percent: 75, // win_sv_budget = tile_sv_budget = 1,200 B
+            ..CollectorConfig::default()
+        };
+        let unfittable_seq: Vec<u8> = FLT3_EX14_15_SEQ
+            .iter()
+            .copied()
+            .cycle()
+            .take(2_000)
+            .collect();
+        let unfittable_qual: Vec<u8> = SRR15006484_MUT[0]
+            .qual
+            .iter()
+            .copied()
+            .cycle()
+            .take(2_000)
+            .collect();
+        let unfittable_cigar = [(1_950, CigarKind::Match), (50, CigarKind::SoftClip)];
+
+        let mut min_unfittable_prio: Option<ReservoirKey> = None;
+        let mut unfittable_qnames: Vec<Vec<u8>> = Vec::with_capacity(32);
+        for i in 0..32usize {
+            let qn = format!("SRR15006484.unfittable_{i}").into_bytes();
+            let br = BorrowedSvRead {
+                qname: &qn,
+                flags: 83,
+                pos: Pos1(100),
+                mapq: 60,
+                mate_mapq: None,
+                cigar: &unfittable_cigar,
+                seq: &unfittable_seq,
+                qual: QualSlice::Phred33(&unfittable_qual),
+                sa_present: true,
+                inter_chrom_mate: false,
+                nm: Some(0),
+                color: SampleColor::Tumor,
+            };
+            let k = ReservoirKey::compute(tight_cfg.reservoir_seed, &br);
+            min_unfittable_prio = Some(min_unfittable_prio.map_or(k, |cur| cur.min(k)));
+            unfittable_qnames.push(qn);
+        }
+
+        let mut min_fittable_prio: Option<ReservoirKey> = None;
+        for m in &SRR15006484_MUT {
+            let k = ReservoirKey::compute(
+                tight_cfg.reservoir_seed,
+                &BorrowedSvRead {
+                    qname: m.qname.as_bytes(),
+                    flags: m.flags,
+                    pos: Pos1(100),
+                    mapq: m.mapq,
+                    mate_mapq: None,
+                    cigar: m.cigar,
+                    seq: m.seq,
+                    qual: QualSlice::Phred33(m.qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+            );
+            min_fittable_prio = Some(min_fittable_prio.map_or(k, |cur| cur.min(k)));
+        }
+        assert!(
+            min_unfittable_prio.unwrap() < min_fittable_prio.unwrap(),
+            "at least one unfittable read must outrank every fittable read to stress cutoff isolation"
+        );
+
+        let mut col_unfit_first =
+            LocalSvCollector::new("chr13", Pos1(1), Pos1(1_024), tight_cfg).unwrap();
+        for qn in &unfittable_qnames {
+            assert_eq!(
+                col_unfit_first.observe_read(
+                    BorrowedSvRead {
+                        qname: qn,
+                        flags: 83,
+                        pos: Pos1(100),
+                        mapq: 60,
+                        mate_mapq: None,
+                        cigar: &unfittable_cigar,
+                        seq: &unfittable_seq,
+                        qual: QualSlice::Phred33(&unfittable_qual),
+                        sa_present: true,
+                        inter_chrom_mate: false,
+                        nm: Some(0),
+                        color: SampleColor::Tumor,
+                    },
+                    None
+                ),
+                ObserveOutcome::EvictedByReservoir {
+                    stratum: ReadStratum::SvCandidate
+                }
+            );
+        }
+        for m in &SRR15006484_MUT {
+            let _ = col_unfit_first.observe_read(
+                BorrowedSvRead {
+                    qname: m.qname.as_bytes(),
+                    flags: m.flags,
+                    pos: Pos1(100),
+                    mapq: m.mapq,
+                    mate_mapq: None,
+                    cigar: m.cigar,
+                    seq: m.seq,
+                    qual: QualSlice::Phred33(m.qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+
+        let mut col_unfit_last =
+            LocalSvCollector::new("chr13", Pos1(1), Pos1(1_024), tight_cfg).unwrap();
+        for m in &SRR15006484_MUT {
+            let _ = col_unfit_last.observe_read(
+                BorrowedSvRead {
+                    qname: m.qname.as_bytes(),
+                    flags: m.flags,
+                    pos: Pos1(100),
+                    mapq: m.mapq,
+                    mate_mapq: None,
+                    cigar: m.cigar,
+                    seq: m.seq,
+                    qual: QualSlice::Phred33(m.qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+        for qn in &unfittable_qnames {
+            let _ = col_unfit_last.observe_read(
+                BorrowedSvRead {
+                    qname: qn,
+                    flags: 83,
+                    pos: Pos1(100),
+                    mapq: 60,
+                    mate_mapq: None,
+                    cigar: &unfittable_cigar,
+                    seq: &unfittable_seq,
+                    qual: QualSlice::Phred33(&unfittable_qual),
+                    sa_present: true,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+        assert!(col_unfit_first.window(0).unwrap().sv_count() >= 2);
+        assert_eq!(
+            col_unfit_first.window(0).unwrap().ordered_reads(),
+            col_unfit_last.window(0).unwrap().ordered_reads()
+        );
+
+        // Part 2: Variable-size multi-window + single-window permutation determinism across 20 orders
+        // (exercising empty-window `windows.remove` cutoff persistence AND Step 1 / Step 2 variable-size pre-check).
+        #[derive(Clone)]
+        struct VarReadSpec {
+            qname: Vec<u8>,
+            pos: Pos1,
+            cigar: Vec<(u32, CigarKind)>,
+            seq: Vec<u8>,
+            qual: Vec<u8>,
+        }
+
+        // Single-window variable-size stress (`115 bp`, `150 bp`, `468 bp`, `720 bp`, `2000 bp` unfittable):
+        let lengths = [115usize, 150, 468, 720, 2_000];
+        let mut var_1w: Vec<VarReadSpec> = Vec::new();
+        for (idx, &len) in lengths.iter().cycle().take(25).enumerate() {
+            let seq: Vec<u8> = FLT3_EX14_15_SEQ
+                .iter()
+                .chain(CALR_EX9_SEQ.iter())
+                .copied()
+                .cycle()
+                .take(len)
+                .collect();
+            let qual: Vec<u8> = SUBTLE_SV_READS[idx % SUBTLE_SV_READS.len()]
+                .qual
+                .iter()
+                .copied()
+                .cycle()
+                .take(len)
+                .collect();
+            let m_len = (len - 20) as u32;
+            var_1w.push(VarReadSpec {
+                qname: format!("SRR15006484.var1w_{idx}_len{len}").into_bytes(),
+                pos: Pos1(120),
+                cigar: vec![(m_len, CigarKind::Match), (20, CigarKind::SoftClip)],
+                seq,
+                qual,
+            });
+        }
+
+        let cfg_var_1w = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 0,
+            max_window_bytes: 3_200,
+            max_tile_bytes: 3_200,
+            sv_budget_percent: 75, // 2,400 B SV budget
+            ..CollectorConfig::default()
+        };
+        let run_1w = |order: &[usize]| -> Vec<CollectedSvRead> {
+            let mut c = LocalSvCollector::new("chr13", Pos1(1), Pos1(1_024), cfg_var_1w).unwrap();
+            for &i in order {
+                let r = &var_1w[i];
+                let _ = c.observe_read(
+                    BorrowedSvRead {
+                        qname: &r.qname,
+                        flags: 99,
+                        pos: r.pos,
+                        mapq: 60,
+                        mate_mapq: None,
+                        cigar: &r.cigar,
+                        seq: &r.seq,
+                        qual: QualSlice::Phred33(&r.qual),
+                        sa_present: true,
+                        inter_chrom_mate: false,
+                        nm: Some(0),
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+            }
+            c.window(0)
+                .map(|w| w.ordered_reads().into_iter().cloned().collect())
+                .unwrap_or_default()
+        };
+
+        let n1 = var_1w.len();
+        let baseline_1w = run_1w(&(0..n1).collect::<Vec<_>>());
+        assert!(!baseline_1w.is_empty());
+        assert_eq!(run_1w(&(0..n1).rev().collect::<Vec<_>>()), baseline_1w);
+        for seed in 1..=18u64 {
+            let mut perm: Vec<usize> = (0..n1).collect();
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for i in (1..n1).rev() {
+                st = mix64(st);
+                let j = (st as usize) % (i + 1);
+                perm.swap(i, j);
+            }
+            assert_eq!(
+                run_1w(&perm),
+                baseline_1w,
+                "variable-size 1w permutation seed={seed} diverged"
+            );
+        }
+
+        // Multi-window empty-window wipe stress (`4` windows, `max_window_bytes = 1,100`,
+        // `max_tile_bytes = 1,600` -> `win_sv_budget = 825` [2 reads/win], `tile_sv_budget = 1,200` [3 reads/tile],
+        // forcing at least one populated window to be completely emptied via `windows.remove`!):
+        let mut mw_reads: Vec<VarReadSpec> = Vec::new();
+        for w_idx in 0..4u32 {
+            let pos = Pos1(w_idx * 1_024 + 100);
+            for j in 0..6usize {
+                let tmpl = &SRR15006484_MUT[j % SRR15006484_MUT.len()];
+                mw_reads.push(VarReadSpec {
+                    qname: format!("{}_mw_w{w_idx}_{j}", tmpl.qname).into_bytes(),
+                    pos,
+                    cigar: tmpl.cigar.to_vec(),
+                    seq: tmpl.seq.to_vec(),
+                    qual: tmpl.qual.to_vec(),
+                });
+            }
+        }
+        let cfg_mw = CollectorConfig {
+            window_size_bp: 1_024,
+            window_halo_bp: 0,
+            max_window_bytes: 1_100,
+            max_tile_bytes: 1_600,
+            sv_budget_percent: 75,
+            ..CollectorConfig::default()
+        };
+        let run_mw = |order: &[usize]| -> Vec<(u32, Vec<CollectedSvRead>)> {
+            let mut c = LocalSvCollector::new("chr13", Pos1(1), Pos1(4_096), cfg_mw).unwrap();
+            for &i in order {
+                let r = &mw_reads[i];
+                let _ = c.observe_read(
+                    BorrowedSvRead {
+                        qname: &r.qname,
+                        flags: 83,
+                        pos: r.pos,
+                        mapq: 60,
+                        mate_mapq: None,
+                        cigar: &r.cigar,
+                        seq: &r.seq,
+                        qual: QualSlice::Phred33(&r.qual),
+                        sa_present: true,
+                        inter_chrom_mate: false,
+                        nm: Some(0),
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+            }
+            assert!(c.used_tile_bytes() <= cfg_mw.max_tile_bytes);
+            c.windows()
+                .iter()
+                .map(|(&w, win)| (w, win.ordered_reads().into_iter().cloned().collect()))
+                .collect()
+        };
+
+        let nm = mw_reads.len();
+        let baseline_mw = run_mw(&(0..nm).collect::<Vec<_>>());
+        assert!(
+            baseline_mw.len() <= 3,
+            "3-read tile cap across 4 windows guarantees >= 1 window was emptied"
+        );
+        assert_eq!(run_mw(&(0..nm).rev().collect::<Vec<_>>()), baseline_mw);
+        for seed in 1..=18u64 {
+            let mut perm: Vec<usize> = (0..nm).collect();
+            let mut st = seed.wrapping_mul(0x517c_c1b7_2722_0a95);
+            for i in (1..nm).rev() {
+                st = mix64(st);
+                let j = (st as usize) % (i + 1);
+                perm.swap(i, j);
+            }
+            assert_eq!(
+                run_mw(&perm),
+                baseline_mw,
+                "multi-window wipe permutation seed={seed} diverged"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD junction reads (`m0_itd_calr.json`).
+    ///
+    /// Verifies deterministic priority-based OEA deduplication eviction at `max_oea_dedup_entries`
+    /// (retaining the top-priority OEA entries regardless of arrival order rather than FIFO) and
+    /// rejection of `0x800` supplementary placed-OEA flags.
+    #[test]
+    fn wave_d2_oea_dedup_priority_eviction_and_0x800_rejection() {
+        // `max_tile_bytes = 2,048` -> `raw_budget = 64` -> `max_oea_dedup_entries = 2`,
+        // while `tile_sv_budget = 1,488 B` has byte room for 3+ `120 bp` OEA reads (`~384 B` each),
+        // isolating the `max_oea_dedup_entries = 2` priority cap directly.
+        let oea_cap_cfg = CollectorConfig {
+            allow_placed_oea: true,
+            max_window_bytes: 2_048,
+            max_tile_bytes: 2_048,
+            ..CollectorConfig::default()
+        };
+
+        let mut check_0x800 =
+            LocalSvCollector::new("chr13", Pos1(1), Pos1(1_024), oea_cap_cfg).unwrap();
+        let m0 = &SRR15006484_MUT[0];
+        assert_eq!(
+            check_0x800.observe_read(
+                BorrowedSvRead {
+                    qname: m0.qname.as_bytes(),
+                    flags: 0x0045 | 0x0800, // supplementary OEA -> rejected per SAMv1 §1.4
+                    pos: Pos1(229),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: m0.seq,
+                    qual: QualSlice::Phred33(m0.qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None
+            ),
+            ObserveOutcome::FilteredFlagsOrUnmapped
+        );
+
+        let oea_qnames: Vec<Vec<u8>> = (0..10usize)
+            .map(|i| format!("SRR15006484.oea_prio_{i}").into_bytes())
+            .collect();
+        let mut keyed: Vec<(ReservoirKey, usize)> = oea_qnames
+            .iter()
+            .enumerate()
+            .map(|(i, qn)| {
+                let tmpl = &SRR15006484_MUT[i % SRR15006484_MUT.len()];
+                let br = BorrowedSvRead {
+                    qname: qn,
+                    flags: 0x0045,
+                    pos: Pos1(229),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: tmpl.seq,
+                    qual: QualSlice::Phred33(tmpl.qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                };
+                (ReservoirKey::compute(oea_cap_cfg.reservoir_seed, &br), i)
+            })
+            .collect();
+        keyed.sort_by_key(|&(k, _)| k);
+        let expected_top2_hashes: BTreeSet<u64> = keyed[..2]
+            .iter()
+            .map(|&(_, idx)| hash_qname(&oea_qnames[idx]))
+            .collect();
+        // Verify the top-2 priority reads are NOT trivially `{0, 1}` AND `{8, 9}` so FIFO would fail!
+        let fifo_fwd: BTreeSet<u64> = [hash_qname(&oea_qnames[0]), hash_qname(&oea_qnames[1])]
+            .into_iter()
+            .collect();
+        let fifo_rev: BTreeSet<u64> = [hash_qname(&oea_qnames[9]), hash_qname(&oea_qnames[8])]
+            .into_iter()
+            .collect();
+        assert!(expected_top2_hashes != fifo_fwd || expected_top2_hashes != fifo_rev);
+
+        let run_oea_order = |order: &[usize]| -> (Vec<CollectedSvRead>, CollectorStats) {
+            let mut c = LocalSvCollector::new("chr13", Pos1(1), Pos1(1_024), oea_cap_cfg).unwrap();
+            for &i in order {
+                let tmpl = &SRR15006484_MUT[i % SRR15006484_MUT.len()];
+                let _ = c.observe_read(
+                    BorrowedSvRead {
+                        qname: &oea_qnames[i],
+                        flags: 0x0045,
+                        pos: Pos1(229),
+                        mapq: 255, // forced to 0 on 0x4 unmapped
+                        mate_mapq: Some(60),
+                        cigar: &[],
+                        seq: tmpl.seq,
+                        qual: QualSlice::Phred33(tmpl.qual),
+                        sa_present: false,
+                        inter_chrom_mate: false,
+                        nm: None,
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+            }
+            // Re-observing the top-2 winning OEA keys MUST hit `DuplicateOea`.
+            for &(_, top_idx) in &keyed[..2] {
+                let tmpl = &SRR15006484_MUT[top_idx % SRR15006484_MUT.len()];
+                assert_eq!(
+                    c.observe_read(
+                        BorrowedSvRead {
+                            qname: &oea_qnames[top_idx],
+                            flags: 0x0045 | 0x0020,
+                            pos: Pos1(229),
+                            mapq: 0,
+                            mate_mapq: Some(60),
+                            cigar: &[],
+                            seq: tmpl.seq,
+                            qual: QualSlice::Phred33(tmpl.qual),
+                            sa_present: false,
+                            inter_chrom_mate: false,
+                            nm: None,
+                            color: SampleColor::Tumor,
+                        },
+                        None
+                    ),
+                    ObserveOutcome::DuplicateOea
+                );
+            }
+            let retained: Vec<CollectedSvRead> = c
+                .window(0)
+                .unwrap()
+                .ordered_reads()
+                .into_iter()
+                .cloned()
+                .collect();
+            (retained, *c.stats())
+        };
+
+        let (ret_fwd, st_fwd) = run_oea_order(&(0..10).collect::<Vec<_>>());
+        let (ret_rev, st_rev) = run_oea_order(&(0..10).rev().collect::<Vec<_>>());
+        let (ret_shuf, st_shuf) = run_oea_order(&[4, 9, 1, 7, 0, 6, 2, 8, 3, 5]);
+
+        assert_eq!(ret_fwd.len(), 2);
+        let actual_hashes: BTreeSet<u64> =
+            ret_fwd.iter().map(CollectedSvRead::qname_hash).collect();
+        assert_eq!(actual_hashes, expected_top2_hashes);
+        assert_eq!(ret_fwd, ret_rev);
+        assert_eq!(ret_fwd, ret_shuf);
+        assert_eq!(st_fwd, st_rev);
+        assert_eq!(st_fwd, st_shuf);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` *FLT3* exons 14–15 (`FLT3_EX14_15_SEQ`), `C08-D3 SRR15006484` `57 bp`
+    /// *FLT3*-ITD reads, and `C08-D3 SRR15006418` WT reads (`m0_itd_calr.json`).
+    ///
+    /// Verifies BAM vs CRAM OEA symmetry when `MAPQ = *` (`None` -> `255` in BAM vs `0` in CRAM)
+    /// or non-zero `MAPQ`, `MQ` mate-MAPQ tag propagation (`CollectedSvRead::mate_mapq`),
+    /// `compute_validated_end_pos` symmetry on placed OEA with non-empty CIGAR vs mapped `CIGAR = *`
+    /// rejection, custom `-F` flag enforcement via `collect_region`, and `BorrowedSvRead` /
+    /// `ObserveOutcome` trait derives (`PartialEq`, `Eq`, `Hash`).
+    #[test]
+    fn wave_d2_bam_cram_oea_mapq_star_cigar_symmetry_mate_mapq_and_custom_flag_filter() {
+        use noodles::sam::alignment::record::data::field::Tag;
+        use noodles::sam::alignment::record_buf::data::field::Value as DataValue;
+        use noodles::sam::alignment::record_buf::Data;
+        use std::collections::HashSet;
+
+        let pos_229 = Position::new(229).unwrap();
+        let to_q = |ascii: &[u8]| -> QualityScores { decode_phred33(ascii).into() };
+        let wt = &FLT3_WT[4];
+        let mut1 = &SRR15006484_MUT[0];
+        let mut2 = &SRR15006484_MUT[1];
+
+        let mq_data = |mq_val: i32| -> Data {
+            [(Tag::MATE_MAPPING_QUALITY, DataValue::from(mq_val))]
+                .into_iter()
+                .collect()
+        };
+
+        let records = vec![
+            // 1. Mapped anchor WT read (`MAPQ = 60`, `MQ:i:60`):
+            RecordBuf::builder()
+                .set_name(wt.qname)
+                .set_flags(Flags::from(99u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::from(vec![Op::new(CigarKind::Match, wt.seq.len())]))
+                .set_sequence(Sequence::from(wt.seq.to_vec()))
+                .set_quality_scores(to_q(wt.qual))
+                .set_data(mq_data(60))
+                .build(),
+            // 2. Placed OEA R1 with `MAPQ = *` (`None` -> `255` in BAM vs `0` in CRAM!) + `MQ:i:60`:
+            RecordBuf::builder()
+                .set_name("SRR15006484.oea_mapq_star_r1")
+                .set_flags(Flags::from(0x0045u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(mut1.seq.to_vec()))
+                .set_quality_scores(to_q(mut1.qual))
+                .set_data(mq_data(60))
+                .build(),
+            // 3. Placed OEA R2 with non-zero `MAPQ = 37` in BAM (`0` in CRAM) + `MQ:i:42`:
+            RecordBuf::builder()
+                .set_name("SRR15006484.oea_mapq37_r2")
+                .set_flags(Flags::from(0x0085u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mapping_quality(MappingQuality::new(37).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(mut2.seq.to_vec()))
+                .set_quality_scores(to_q(mut2.qual))
+                .set_data(mq_data(42))
+                .build(),
+            // 4. Placed OEA R1 on reverse strand (`0x0055`, `MAPQ = *`, no `MQ` tag):
+            RecordBuf::builder()
+                .set_name("SRR15006484.oea_rev_0x10")
+                .set_flags(Flags::from(0x0055u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(mut1.seq.to_vec()))
+                .set_quality_scores(to_q(mut1.qual))
+                .build(),
+            // 5. Supplementary placed OEA (`0x0845`) -> MUST be rejected in both BAM & CRAM:
+            RecordBuf::builder()
+                .set_name("SRR15006484.oea_supp_0x800")
+                .set_flags(Flags::from(0x0845u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(mut1.seq.to_vec()))
+                .set_quality_scores(to_q(mut1.qual))
+                .set_data(mq_data(60))
+                .build(),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ref_fa, bam_path, cram_path) = write_indexed_bam_and_cram(
+            dir.path(),
+            "flt3_oea_sym",
+            "chr13",
+            FLT3_EX14_15_SEQ,
+            &records,
+        );
+        let bam_cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            map_qual: Some(10),
+            ..Config::default()
+        };
+        let oea_cfg = CollectorConfig {
+            allow_placed_oea: true,
+            min_mapq: 10,
+            ..CollectorConfig::default()
+        };
+
+        let mut col_bam = LocalSvCollector::new("chr13", Pos1(1), Pos1(468), oea_cfg).unwrap();
+        let mut col_cram = LocalSvCollector::new("chr13", Pos1(1), Pos1(468), oea_cfg).unwrap();
+        // Exercise `impl AsRef<Path>` with `PathBuf` by value and `&PathBuf`:
+        assert_eq!(
+            col_bam
+                .collect_region(bam_path.clone(), SampleColor::Tumor, &bam_cfg, None)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            col_cram
+                .collect_region(&cram_path, SampleColor::Tumor, &bam_cfg, None)
+                .unwrap(),
+            4
+        );
+        assert_eq!(col_bam.stats(), col_cram.stats());
+        let bam_reads = col_bam.window(0).unwrap().ordered_reads();
+        let cram_reads = col_cram.window(0).unwrap().ordered_reads();
+        assert_eq!(bam_reads, cram_reads);
+
+        for r in &bam_reads {
+            if r.is_placed_oea() {
+                assert_eq!(r.mapq(), 0, "placed OEA MAPQ must be normalized to 0");
+                assert_eq!(r.end_pos(), r.pos());
+            } else {
+                assert_eq!(r.mapq(), 60);
+                assert_eq!(r.mate_mapq(), Some(60));
+            }
+        }
+        let r_star = bam_reads
+            .iter()
+            .copied()
+            .find(|r| r.qname_hash() == hash_qname(b"SRR15006484.oea_mapq_star_r1"))
+            .unwrap();
+        let r_37 = bam_reads
+            .iter()
+            .copied()
+            .find(|r| r.qname_hash() == hash_qname(b"SRR15006484.oea_mapq37_r2"))
+            .unwrap();
+        let r_rev = bam_reads
+            .iter()
+            .copied()
+            .find(|r| r.qname_hash() == hash_qname(b"SRR15006484.oea_rev_0x10"))
+            .unwrap();
+        assert_eq!(r_star.mate_mapq(), Some(60));
+        assert_eq!(r_37.mate_mapq(), Some(42));
+        assert_eq!(r_rev.mate_mapq(), None);
+        assert!(r_rev.is_rev());
+
+        // Custom `-F` (`0x0514` adding `0x0010` reverse-strand filter) drops `oea_rev_0x10`
+        // symmetrically on BAM and CRAM while retaining the two forward-strand OEA reads:
+        let custom_f_cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            map_qual: Some(10),
+            flag_filter: 0x0504 | 0x0010,
+            ..Config::default()
+        };
+        let mut col_bam_f = LocalSvCollector::new("chr13", Pos1(1), Pos1(468), oea_cfg).unwrap();
+        let mut col_cram_f = LocalSvCollector::new("chr13", Pos1(1), Pos1(468), oea_cfg).unwrap();
+        assert_eq!(
+            col_bam_f
+                .collect_region(&bam_path, SampleColor::Tumor, &custom_f_cfg, None)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            col_cram_f
+                .collect_region(&cram_path, SampleColor::Tumor, &custom_f_cfg, None)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            col_bam_f.window(0).unwrap().ordered_reads(),
+            col_cram_f.window(0).unwrap().ordered_reads()
+        );
+
+        // Placed OEA with non-empty leftover BAM CIGAR normalizes `end_pos == pos` matching CRAM,
+        // whereas a MAPPED read (`0x4 == 0`) with empty `CIGAR = *` is rejected!
+        let mut check_cigar = LocalSvCollector::new("chr13", Pos1(1), Pos1(468), oea_cfg).unwrap();
+        let oea_with_cigar = BorrowedSvRead {
+            qname: b"oea_spurious_cigar",
+            flags: 0x0045,
+            pos: Pos1(229),
+            mapq: 255,
+            mate_mapq: Some(60),
+            cigar: mut1.cigar,
+            seq: mut1.seq,
+            qual: QualSlice::Phred33(mut1.qual),
+            sa_present: false,
+            inter_chrom_mate: false,
+            nm: None,
+            color: SampleColor::Tumor,
+        };
+        assert_eq!(oea_with_cigar, oea_with_cigar.clone());
+        let accepted_out = check_cigar.observe_read(oea_with_cigar, None);
+        assert_eq!(
+            accepted_out,
+            ObserveOutcome::Accepted {
+                stratum: ReadStratum::SvCandidate,
+                windows_inserted: 1,
+            }
+        );
+        let stored_oea = check_cigar.window(0).unwrap().ordered_reads()[0];
+        assert_eq!(stored_oea.pos(), Pos1(229));
+        assert_eq!(stored_oea.end_pos(), Pos1(229));
+        assert_eq!(stored_oea.mapq(), 0);
+        assert_eq!(stored_oea.mate_mapq(), Some(60));
+
+        let mapped_empty_cigar = BorrowedSvRead {
+            qname: b"mapped_cigar_star",
+            flags: 99,
+            pos: Pos1(229),
+            mapq: 60,
+            mate_mapq: Some(60),
+            cigar: &[],
+            seq: wt.seq,
+            qual: QualSlice::Phred33(wt.qual),
+            sa_present: false,
+            inter_chrom_mate: false,
+            nm: Some(0),
+            color: SampleColor::Tumor,
+        };
+        let rejected_out = check_cigar.observe_read(mapped_empty_cigar, None);
+        assert_eq!(rejected_out, ObserveOutcome::RejectedInvalidCoordsOrCigar);
+
+        let mut outcome_set = HashSet::new();
+        outcome_set.insert(accepted_out);
+        outcome_set.insert(rejected_out);
+        assert_eq!(outcome_set.len(), 2);
     }
 }
