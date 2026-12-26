@@ -18,7 +18,9 @@
 //!    substitution delta `+2 - (-4) = +6`) preserves genuine cis-phased germline/somatic MNVs
 //!    (`92.1%` of `HG002` `Complex`/`MNV` calls decompose into real phased `v4.2.1` truth SNVs).
 
-use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::reference::base_2bit;
 use crate::sv_align::{
@@ -31,6 +33,9 @@ use crate::util::complement;
 
 /// Seed k-mer length (`15 bp` = `30` bits in a `u32`) for [`HapSeedIndex`].
 const SEED_K: usize = 15;
+
+/// Minimum active bases lost (`SEED_K + 1 = 16`) when a gapless alignment clips the middle 15-mer probe.
+const CLIP_BOUND_BASES: i32 = (SEED_K + 1) as i32;
 
 /// Low 30-bit mask for a 2-bit-encoded 15-mer.
 const SEED_MASK_30: u32 = (1u32 << (SEED_K * 2)) - 1;
@@ -321,14 +326,39 @@ const ZERO_DP_CELL: DpCell = DpCell {
     d2: 0,
 };
 
-type HapReadScoreMap = FxHashMap<Box<[u8]>, Option<i32>>;
+type HapReadScoreMap = FxHashMap<Arc<[u8]>, Option<i32>>;
 
 /// Bounded, lookup-only per-window single-haplotype score cache (`(hap_upper, active_read) -> score`)
 /// shared across candidate events in one local assembly window (never iterated; `AGENTS.md §8`).
 #[derive(Default)]
 pub(crate) struct WindowHapScoreCache {
+    scoring: Option<ConvexAffineScoring>,
     by_hap: FxHashMap<Box<[u8]>, HapReadScoreMap>,
+    read_intern: FxHashSet<Arc<[u8]>>,
     total_entries: usize,
+}
+
+impl WindowHapScoreCache {
+    #[inline]
+    fn ensure_scoring(&mut self, scoring: ConvexAffineScoring) {
+        if self.scoring != Some(scoring) {
+            self.by_hap.clear();
+            self.read_intern.clear();
+            self.total_entries = 0;
+            self.scoring = Some(scoring);
+        }
+    }
+
+    #[inline]
+    fn intern_read(&mut self, active_read: &[u8]) -> Arc<[u8]> {
+        if let Some(existing) = self.read_intern.get(active_read) {
+            Arc::clone(existing)
+        } else {
+            let arc: Arc<[u8]> = Arc::from(active_read);
+            self.read_intern.insert(Arc::clone(&arc));
+            arc
+        }
+    }
 }
 
 /// Reusable scratch buffers avoiding per-read heap allocations during batch haplotype scoring.
@@ -755,7 +785,7 @@ fn seeded_kadane_exact_score(
             three_m
         } else {
             let internal_bound = three_m.checked_add(mismatch_penalty)?;
-            let clip_bound = match_score.checked_mul(16)?;
+            let clip_bound = match_score.checked_mul(CLIP_BOUND_BASES)?;
             internal_bound.min(clip_bound)
         }
     } else {
@@ -1162,14 +1192,15 @@ fn score_active_read_with_hap_cache(
     config: &SvScoreConfig,
     dp_cells: &mut Vec<DpCell>,
     use_fast_path: bool,
-    hap_cache: Option<&mut WindowHapScoreCache>,
+    mut hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<i32> {
     if active_count == 0 {
         return Some(0);
     }
     let (hap_upper, hap_index) = hap;
     if use_fast_path {
-        if let Some(cache) = hap_cache.as_deref() {
+        if let Some(cache) = hap_cache.as_deref_mut() {
+            cache.ensure_scoring(config.scoring);
             if let Some(&cached) = cache.by_hap.get(hap_upper).and_then(|m| m.get(active_read)) {
                 return cached;
             }
@@ -1186,10 +1217,17 @@ fn score_active_read_with_hap_cache(
     );
     if use_fast_path {
         if let Some(cache) = hap_cache {
+            cache.ensure_scoring(config.scoring);
             if cache.total_entries < MAX_WINDOW_HAP_CACHE_ENTRIES {
-                let inner = cache.by_hap.entry(hap_upper.into()).or_default();
-                if !inner.contains_key(active_read) {
-                    inner.insert(active_read.into(), res);
+                let read_key = cache.intern_read(active_read);
+                if let Some(inner) = cache.by_hap.get_mut(hap_upper) {
+                    if inner.insert(read_key, res).is_none() {
+                        cache.total_entries = cache.total_entries.saturating_add(1);
+                    }
+                } else {
+                    let mut inner = HapReadScoreMap::default();
+                    let _ = inner.insert(read_key, res);
+                    cache.by_hap.insert(hap_upper.into(), inner);
                     cache.total_entries = cache.total_entries.saturating_add(1);
                 }
             }
@@ -1466,13 +1504,11 @@ pub fn score_single_read(
     }
     let ref_upper: Vec<u8> = ref_hap.iter().copied().map(acgt_upper_or_zero).collect();
     let alt_upper: Vec<u8> = alt_hap.iter().copied().map(acgt_upper_or_zero).collect();
-    let ref_index = HapSeedIndex::build(&ref_upper);
-    let alt_index = HapSeedIndex::build(&alt_upper);
     let mut scratch = SwScratch::with_capacity(read.seq.len());
     let active_count = scratch.prepare_active_read(read.seq, read.qual, config.min_base_q);
     score_prepared_active_read(
-        (&ref_upper, Some(&ref_index)),
-        (&alt_upper, Some(&alt_index)),
+        (&ref_upper, None),
+        (&alt_upper, None),
         read.is_placed_oea,
         active_count,
         config,
@@ -1688,11 +1724,11 @@ fn score_reads_with_optional_window(
     Some((support, scores))
 }
 
-/// Scores `reads` against `ref_hap` and `alt_hap` using reusable DP scratch buffers,
-/// 15-mer seeded Kadane short-circuiting, and a bounded per-haplotype-pair sequence cache.
+/// Scores `reads` against `ref_hap` and `alt_hap` into an aggregated [`HaplotypeSupport`].
 ///
-/// Returns aggregated tumor/normal [`HaplotypeSupport`], or `None` if `config` fails validation
-/// or `ref_hap`/`alt_hap` is empty or exceeds `config.max_haplotype_len`. Empty or oversized
+/// Uses reusable DP scratch buffers, 15-mer seeded Kadane short-circuiting, and a bounded
+/// per-haplotype-pair sequence cache. Returns `None` if `config` fails validation or
+/// `ref_hap`/`alt_hap` is empty or exceeds `config.max_haplotype_len`; empty or oversized
 /// reads exceeding `max_read_len`/`max_dp_cells` are safely skipped.
 #[must_use]
 pub fn score_reads_against_haplotypes(
@@ -3054,7 +3090,8 @@ mod tests {
         let q69_len = lowq_tail_69.len();
         lowq_tail_69[q69_len - 6..].fill(b'#');
 
-        let all_n_seq = vec![b'N'; 60];
+        let mut all_n_seq = EXACT_ITD57[..60].to_vec();
+        all_n_seq.fill(b'N');
         let mut rc_itd57 = EXACT_ITD57.to_vec();
         reverse_complement(&mut rc_itd57);
         let mut rc_itd57_q = EXACT_ITD57_Q.to_vec();
@@ -3460,5 +3497,114 @@ mod tests {
         .expect("400bp dup pure-WT batch");
         assert_eq!(wt_sup.alt_vd, 0);
         assert!(!wt_sup.passes_margin_gate);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` *FLT3* reference slice (`FLT3_REF_SEQ`, `chr13:28033853-28034320`)
+    /// and clinical `C08-D3 SRR15006484` `57 bp` + `SRR15006504` `69 bp` *FLT3*-ITD reads from `m0_itd_calr.json`.
+    ///
+    /// Verifies `WindowHapScoreCache` deduplicates shared reads across multiple window candidate
+    /// haplotypes identically to uncached scoring and invalidates/clears cached scores when
+    /// `SvScoreConfig::scoring` (`ConvexAffineScoring`) changes (`#104 M1`, `#105 N12`, `#106 m1`).
+    #[test]
+    fn window_hap_score_cache_interns_reads_and_clears_on_scoring_mismatch() {
+        const MUT_57: &[u8] = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
+        const MUT_57_Q: &[u8] = b"EEEEEAEEEEEEEEEEEEEAAEAEEAEEEAAAEEEEEAAE<EEEEEEE<EEEEEEEEEEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+        const MUT_69: &[u8] = b"CGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTGGGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATG";
+        const MUT_69_Q: &[u8] = b"</AA//E/EEAEAE/<<///A<EEEAE//EAEAE/AA/A<EEAE/EEEEEEEEEEEEEEEEEEEAEE/EEEEEEEEAEEEEE/EEEEEEEEEEEEEE/E/EEEEEEEEEEEEEEEEE6EEEEE6EEAEEEEEEEEEEAEEEEEEEAAAAA";
+        const WT_READ: &[u8] = b"GGCAAACAGTAACCATTAAAAGGATGGAAAAGAGAAGAAGGCATGGGTGGGAAACTGTGCCTCCCATTTTTGGGCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTT";
+        const WT_READ_Q: &[u8] = b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
+
+        let ev_57 = align_contig_to_ref(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &build_flt3_itd_alt_hap(28_034_126, 28_034_182, b""),
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("57bp ITD event");
+        let ev_69 = align_contig_to_ref(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &build_flt3_itd_alt_hap(28_034_116, 28_034_182, b"GG"),
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("69bp ITD event");
+
+        let reads = vec![
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(MUT_57_Q), true, 60),
+            ScoreRead::tumor(MUT_69, QualSlice::Phred33(MUT_69_Q), true, 60),
+            ScoreRead::tumor(WT_READ, QualSlice::Phred33(WT_READ_Q), false, 60),
+        ];
+
+        let mut cache = WindowHapScoreCache::default();
+        let cached_57 = score_event_reads_detailed_cached(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &ev_57,
+            &reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+            Some(&mut cache),
+        )
+        .expect("cached 57bp");
+        let cached_69 = score_event_reads_detailed_cached(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &ev_69,
+            &reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+            Some(&mut cache),
+        )
+        .expect("cached 69bp");
+        assert_eq!(
+            cached_57,
+            score_event_reads_detailed(
+                FLT3_REF_SEQ,
+                FLT3_REF_START1,
+                &ev_57,
+                &reads,
+                &DEFAULT_SV_SCORE_CONFIG,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            cached_69,
+            score_event_reads_detailed(
+                FLT3_REF_SEQ,
+                FLT3_REF_START1,
+                &ev_69,
+                &reads,
+                &DEFAULT_SV_SCORE_CONFIG,
+            )
+            .unwrap()
+        );
+
+        // Changing `ConvexAffineScoring` (`match_score: 3` instead of `2`) on the SAME
+        // `WindowHapScoreCache` must clear stale entries rather than returning `match_score: 2` scores.
+        let alt_scoring_cfg = SvScoreConfig {
+            scoring: ConvexAffineScoring {
+                match_score: 3,
+                ..DEFAULT_CONVEX_AFFINE_SCORING
+            },
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        let cached_m3 = score_event_reads_detailed_cached(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &ev_57,
+            &reads,
+            &alt_scoring_cfg,
+            Some(&mut cache),
+        )
+        .expect("cached under match_score=3");
+        let uncached_m3 = score_event_reads_detailed(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &ev_57,
+            &reads,
+            &alt_scoring_cfg,
+        )
+        .expect("uncached under match_score=3");
+        assert_eq!(cached_m3, uncached_m3);
+        assert_ne!(cached_m3.1, cached_57.1);
     }
 }
