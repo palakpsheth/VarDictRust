@@ -1,0 +1,182 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Mutually exclusive and collectively exhaustive 3-category Root Cause Analysis (RCA) taxonomy (IMP-*, REG-*, GAP-*) for VarDictRust pre-v2.0.0 clinical validation discordant loci.",
+  "partition_invariants": {
+    "mutually_exclusive": true,
+    "exhaustive": true,
+    "allow_unclassified": false,
+    "categories": [
+      "IMP",
+      "REG",
+      "GAP"
+    ],
+    "required_prefixes": [
+      "IMP-",
+      "REG-",
+      "GAP-"
+    ]
+  },
+  "categories": {
+    "IMP": {
+      "prefix": "IMP-",
+      "label": "Improvement",
+      "description": "Discordant locus where Arm B (--compat=off / preset / LOSO calibrated) improves accuracy, biomarker recovery, or genotype/phasing fidelity over Arm A (--compat=vardictjava)."
+    },
+    "REG": {
+      "prefix": "REG-",
+      "label": "Regression",
+      "description": "Discordant locus where Arm B (--compat=off / preset / LOSO calibrated) regresses relative to Arm A (--compat=vardictjava) by introducing an FN, introducing an FP, or degrading GT/phasing/filter routing."
+    },
+    "GAP": {
+      "prefix": "GAP-",
+      "label": "Residual Gap",
+      "description": "Discordant locus unresolved by both Arm A and Arm B (shared FN, shared FP, or residual discrepancy vs orthogonal truth / Arm SoC), partitioned into mechanistic evidence subcodes with zero unclassified loci."
+    }
+  },
+  "subcodes": [
+    {
+      "code": "IMP-TP-RESCUE",
+      "category": "IMP",
+      "title": "True-Positive Rescue",
+      "description": "Truth variant missed by Arm A (FN) and recovered as PASS/TP by Arm B.",
+      "severity": "clinical_gain",
+      "linked_hypotheses": ["HP-01", "HP-02", "HP-05", "HP-08", "HP-09", "HP-10", "HP-11"]
+    },
+    {
+      "code": "IMP-FP-SUPPRESSED",
+      "category": "IMP",
+      "title": "False-Positive Suppression",
+      "description": "False positive emitted by Arm A (FP) and eliminated or filtered by Arm B.",
+      "severity": "clinical_gain",
+      "linked_hypotheses": ["HP-01", "HP-03", "HP-04", "HP-06", "HP-08", "HP-09", "HP-11", "HP-12"]
+    },
+    {
+      "code": "IMP-GT-PHASE-CORRECTION",
+      "category": "IMP",
+      "title": "Genotype, Left-Alignment, or Phasing Correction",
+      "description": "Variant detected by both arms where Arm B corrects zygosity/GT, canonical complex left-alignment, or cis-haplotype phasing.",
+      "severity": "clinical_gain",
+      "linked_hypotheses": ["HP-05", "HP-09"]
+    },
+    {
+      "code": "IMP-BIOMARKER-RECOVERY",
+      "category": "IMP",
+      "title": "Actionable Biomarker / Hotspot / SV Recovery",
+      "description": "Actionable NCCN Tier-1 biomarker, Policy B clinical hotspot, or structural variant (<DUP>/<DEL>/FLT3-ITD) rescued or normalized by Arm B.",
+      "severity": "clinical_gain",
+      "linked_hypotheses": ["HP-07", "HP-08"]
+    },
+    {
+      "code": "IMP-OTHER",
+      "category": "IMP",
+      "title": "Other Improvement",
+      "description": "Residual Arm B improvement over Arm A not matched by a more specific IMP-* subcode.",
+      "severity": "clinical_gain",
+      "linked_hypotheses": []
+    },
+    {
+      "code": "REG-FN-INTRODUCED",
+      "category": "REG",
+      "title": "Regression: False Negative Introduced",
+      "description": "Truth variant called TP by Arm A that is dropped or filtered (FN) in Arm B.",
+      "severity": "clinical_blocker",
+      "linked_hypotheses": ["HP-01", "HP-02", "HP-03", "HP-06", "HP-09"]
+    },
+    {
+      "code": "REG-FP-INTRODUCED",
+      "category": "REG",
+      "title": "Regression: False Positive Introduced",
+      "description": "Non-truth site absent/filtered in Arm A that becomes a PASS FP in Arm B.",
+      "severity": "clinical_blocker",
+      "linked_hypotheses": ["HP-04", "HP-05", "HP-08", "HP-09", "HP-10", "HP-11"]
+    },
+    {
+      "code": "REG-GT-PHASE-REGRESSION",
+      "category": "REG",
+      "title": "Regression: Genotype or Phasing Degradation",
+      "description": "Variant detected by both arms where Arm B introduces a GT error or haplotype switch/flip error.",
+      "severity": "clinical_blocker",
+      "linked_hypotheses": ["HP-05", "HP-09"]
+    },
+    {
+      "code": "REG-FILTER-MISROUTING",
+      "category": "REG",
+      "title": "Regression: Filter or Somatic Status Misrouting",
+      "description": "Arm B degrades somatic STATUS classification or applies an incompatible filter label (e.g., InDelLikely on symbolic SV or misrouted BED8 amplicon filter).",
+      "severity": "clinical_blocker",
+      "linked_hypotheses": ["HP-01", "HP-07", "HP-09"]
+    },
+    {
+      "code": "REG-OTHER",
+      "category": "REG",
+      "title": "Other Regression",
+      "description": "Residual Arm B regression relative to Arm A not matched by a more specific REG-* subcode.",
+      "severity": "clinical_blocker",
+      "linked_hypotheses": []
+    },
+    {
+      "code": "GAP-READ-EVIDENCE-ABSENT",
+      "category": "GAP",
+      "title": "Zero Supporting Read Evidence in Alignment",
+      "description": "Truth FN with zero supporting ALT reads (raw_alt_count == 0) or zero depth (raw_dp == 0) in indexed BAM/CRAM pileup.",
+      "severity": "upstream_data_limit",
+      "linked_hypotheses": ["HP-08", "HP-13"]
+    },
+    {
+      "code": "GAP-LOW-DEPTH-OR-VAF",
+      "category": "GAP",
+      "title": "Sub-Threshold Depth or Ultra-Low VAF",
+      "description": "Truth FN with genuine ALT reads present below the statistical detection floor (low raw_dp, low raw_alt_count, or sub-LoD95 VAF).",
+      "severity": "analytical_gap",
+      "linked_hypotheses": ["HP-08", "HP-12"]
+    },
+    {
+      "code": "GAP-ALIGNMENT-COMPLEXITY",
+      "category": "GAP",
+      "title": "Low MAPQ, Paralogous Mapping, Soft-Clip, or Chimeric SA Complexity",
+      "description": "Residual FN or FP associated with low MAPQ, elevated NM edit distance, heavy soft/hard-clipping, or split-read SA tags.",
+      "severity": "analytical_gap",
+      "linked_hypotheses": ["HP-02", "HP-05", "HP-07", "HP-10", "HP-13"]
+    },
+    {
+      "code": "GAP-STRAND-OR-ORIENTATION-ARTIFACT",
+      "category": "GAP",
+      "title": "Strand Imbalance or F1R2/F2R1 Orientation-Bias Artifact",
+      "description": "Residual FP displaying severe strand bias or FFPE/oxidative F1R2 vs F2R1 read-pair orientation asymmetry.",
+      "severity": "analytical_gap",
+      "linked_hypotheses": ["HP-03", "HP-12"]
+    },
+    {
+      "code": "GAP-FRAGMENTOMICS-ARTIFACT",
+      "category": "GAP",
+      "title": "Tier D1 Fragmentomics Geometry Artifact",
+      "description": "Residual FP exhibiting collapsed unique fragment endpoints (low UFEC) or aberrant ALT vs REF median fragment length profile.",
+      "severity": "analytical_gap",
+      "linked_hypotheses": ["HP-01", "HP-08", "HP-12"]
+    },
+    {
+      "code": "GAP-PLATFORM-CHEMISTRY-ERROR",
+      "category": "GAP",
+      "title": "Sequencing Platform or Chemistry Error Mode",
+      "description": "Residual error driven by homopolymer indel drift, Q-score binning floor, methylation-adjacent basecalling bias, or platform-specific systematic noise.",
+      "severity": "analytical_gap",
+      "linked_hypotheses": ["HP-04", "HP-11", "HP-13"]
+    },
+    {
+      "code": "GAP-TRUTH-OR-REPRESENTATION",
+      "category": "GAP",
+      "title": "Complex Allele Representation or Truth-Boundary Discrepancy",
+      "description": "Residual discordance arising from complex/MNV/indel allele normalization, haplotype decomposition, or evaluation region edge effects.",
+      "severity": "analytical_gap",
+      "linked_hypotheses": ["HP-05", "HP-06", "HP-07"]
+    },
+    {
+      "code": "GAP-OTHER",
+      "category": "GAP",
+      "title": "Other Residual Gap",
+      "description": "Catch-all residual discordant locus strictly inside GAP-* ensuring a 100% exhaustive partition with zero unclassified loci.",
+      "severity": "analytical_gap",
+      "linked_hypotheses": []
+    }
+  ]
+}

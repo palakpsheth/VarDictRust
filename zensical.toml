@@ -19,6 +19,7 @@ extra_javascript = [
 
 not_in_nav = """
 benchmarks/gcp-prereg.md
+benchmarks/clinical-v2-study/*.md
 docs/validation/gcp-study-protocol.md
 docs/validation/scale-recalibration-proposal.md
 docs/validation/provenance/task-*.md

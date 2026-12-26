@@ -310,32 +310,92 @@ def vcf_ref_span_in_bed(
     return interval_union_bases(inter)
 
 
+_RTG_ZERO_BASELINE_SUMMARY = "0 total baseline variants, no summary statistics available"
+
+
+def _count_rtg_zero_baseline_fp(rtg_dir: Path) -> int:
+    """Recover exact FP count for an RTG 0-baseline-variant output dir from ROC or fp.vcf.gz."""
+    for roc_name in ("weighted_roc.tsv.gz", "weighted_roc.tsv"):
+        roc_path = rtg_dir / roc_name
+        if roc_path.is_file():
+            opener = gzip.open if roc_name.endswith(".gz") else open
+            header_calls: int | None = None
+            last_fp: int | None = None
+            with opener(roc_path, "rt", encoding="utf-8") as fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    if s.startswith("#total call variants:"):
+                        val = s.split(":", 1)[1].strip()
+                        if val:
+                            header_calls = int(val)
+                        continue
+                    if s.startswith("#"):
+                        continue
+                    cols = s.split("\t") if "\t" in s else s.split()
+                    if len(cols) >= 3:
+                        last_fp = int(round(float(cols[2])))
+            if last_fp is not None:
+                return max(0, last_fp)
+            if header_calls is not None:
+                return max(0, header_calls)
+            return 0
+    for fp_name in ("fp.vcf.gz", "fp.vcf"):
+        fp_path = rtg_dir / fp_name
+        if fp_path.is_file():
+            opener = gzip.open if fp_name.endswith(".gz") else open
+            count = 0
+            with opener(fp_path, "rt", encoding="utf-8") as fh:
+                for raw in fh:
+                    if not raw or raw.startswith("#"):
+                        continue
+                    cols = raw.split("\t", 6)
+                    if len(cols) >= 5 and cols[4] != ".":
+                        count += 1
+            return count
+    return 0
+
+
 def parse_rtg_summary_full(summary_path: str | Path) -> dict[str, dict[str, Any]]:
     """Parse `rtg vcfeval` `summary.txt` into `none` and `optimal` rows with tp_baseline & tp_call."""
     best_row: dict[str, Any] | None = None
     none_row: dict[str, Any] | None = None
     with open(summary_path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            s = line.strip()
-            if not s or s.startswith("Threshold") or s.startswith("-"):
-                continue
-            parts = s.split()
-            if len(parts) < 8:
-                continue
-            row = {
-                "threshold": parts[0],
-                "tp_baseline": int(parts[1]),
-                "tp_call": int(parts[2]),
-                "fp": int(parts[3]),
-                "fn": int(parts[4]),
-                "precision": float(parts[5]),
-                "sensitivity": float(parts[6]),
-                "f1": float(parts[7]),
-            }
-            if parts[0] == "None":
-                none_row = row
-            elif best_row is None or row["f1"] > best_row["f1"]:
-                best_row = row
+        non_empty = [line.strip() for line in fh if line.strip()]
+    if non_empty == [_RTG_ZERO_BASELINE_SUMMARY]:
+        fp_count = _count_rtg_zero_baseline_fp(Path(summary_path).parent)
+        zero_row: dict[str, Any] = {
+            "threshold": "None",
+            "tp_baseline": 0,
+            "tp_call": 0,
+            "fp": fp_count,
+            "fn": 0,
+            "precision": 0.0,
+            "sensitivity": 0.0,
+            "f1": 0.0,
+        }
+        return {"none": zero_row, "optimal": dict(zero_row)}
+    for s in non_empty:
+        if s.startswith("Threshold") or s.startswith("-"):
+            continue
+        parts = s.split()
+        if len(parts) < 8:
+            continue
+        row = {
+            "threshold": parts[0],
+            "tp_baseline": int(parts[1]),
+            "tp_call": int(parts[2]),
+            "fp": int(parts[3]),
+            "fn": int(parts[4]),
+            "precision": float(parts[5]),
+            "sensitivity": float(parts[6]),
+            "f1": float(parts[7]),
+        }
+        if parts[0] == "None":
+            none_row = row
+        elif best_row is None or row["f1"] > best_row["f1"]:
+            best_row = row
     if none_row is None:
         raise ValueError(f"Missing 'None' row in RTG summary: {summary_path}")
     return {"none": none_row, "optimal": best_row or none_row}
