@@ -427,17 +427,6 @@ pub(crate) fn run_local_sv_somatic(
             _ => spec,
         };
 
-        if !tile_owns_local_sv_pos(
-            var_data2.owning_range,
-            var_data2.split_parent_start,
-            var_data2.split_parent_end,
-            ctx.collector.tile_start(),
-            ctx.collector.tile_end(),
-            somatic_spec.target_pos,
-        ) {
-            continue;
-        }
-
         let tumor_cov_at_target =
             lookup_tumor_raw_cov(somatic_spec.target_pos, ref_sites1, aligned1);
         let (scaled_tumor_at_target, tumor_ds_at_target) = scale_accum_for_window_eviction(
@@ -482,6 +471,50 @@ pub(crate) fn run_local_sv_somatic(
                 && normal_af >= eff_min_af;
 
         if !tumor_passes && !normal_passes_primary {
+            continue;
+        }
+
+        let owns_pos = |pos: i32| {
+            tile_owns_local_sv_pos(
+                var_data2.owning_range,
+                var_data2.split_parent_start,
+                var_data2.split_parent_end,
+                ctx.collector.tile_start(),
+                ctx.collector.tile_end(),
+                pos,
+            )
+        };
+        if !owns_pos(somatic_spec.target_pos) {
+            // Canonical `somatic_spec.target_pos` belongs to a neighboring split sub-tile, which
+            // will plant the upgraded call there. Clean up any stale shifted partial inline copy
+            // owned by this sub-tile so `-p` pileup or symbolic-vs-explicit upgrades never emit a
+            // duplicate call across the seam.
+            if !tumor_already_covered && scaled_tumor_at_target.variation.cnt > 0 {
+                if let Some((aln1_pos, aln1_desc, _)) = aligned1_match.as_ref() {
+                    if (*aln1_pos != somatic_spec.target_pos || *aln1_desc != somatic_spec.desc_key)
+                        && owns_pos(*aln1_pos)
+                    {
+                        remove_variant_from_aligned1(aligned1, *aln1_pos, aln1_desc);
+                    }
+                }
+            }
+            if scaled_normal_accum.variation.cnt > 0 {
+                if let Some((ep2, eins2, edesc2, _)) = find_existing_inline_match(
+                    var_data2,
+                    &cand.event,
+                    &somatic_spec,
+                    reference,
+                    chr,
+                    chr_len,
+                    config,
+                ) {
+                    if (ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key)
+                        && owns_pos(ep2)
+                    {
+                        remove_variant_from_variation_data(var_data2, ep2, eins2, &edesc2, true);
+                    }
+                }
+            }
             continue;
         }
 
@@ -549,7 +582,8 @@ pub(crate) fn run_local_sv_somatic(
         // Plant matched-normal SV evidence into `var_data2` under the exact same canonical
         // `(somatic_spec.target_pos, somatic_spec.desc_key)` as Tumor in `aligned1`.
         if scaled_normal_accum.variation.cnt > 0 && (tumor_passes || normal_passes_primary) {
-            if let Some((ep2, eins2, edesc2, _)) = find_existing_inline_match(
+            let mut normal_same_pos_removed_prior = 0i32;
+            if let Some((ep2, eins2, edesc2, ecnt2)) = find_existing_inline_match(
                 var_data2,
                 &cand.event,
                 &somatic_spec,
@@ -559,9 +593,18 @@ pub(crate) fn run_local_sv_somatic(
                 config,
             ) {
                 if ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key {
-                    remove_variant_from_variation_data(var_data2, ep2, eins2, &edesc2);
+                    let same_pos = ep2 == somatic_spec.target_pos;
+                    remove_variant_from_variation_data(var_data2, ep2, eins2, &edesc2, !same_pos);
+                    if same_pos {
+                        normal_same_pos_removed_prior = ecnt2.max(0);
+                    }
                 }
             }
+            let normal_mode = if normal_same_pos_removed_prior > 0 {
+                PlantMode::PinnedWithRemovedSamePosPrior(normal_same_pos_removed_prior)
+            } else {
+                PlantMode::PinnedToSpec
+            };
             if plant_into_variation_data_ext(
                 var_data2,
                 &cand.event,
@@ -569,7 +612,7 @@ pub(crate) fn run_local_sv_somatic(
                 &scaled_normal_accum,
                 cand.support.normal_ref_rd,
                 Some(&cand.normal_ref_var),
-                PlantMode::PinnedToSpec,
+                normal_mode,
                 Some(&mut normal_pos_tracker),
                 reference,
                 chr,
@@ -1661,7 +1704,7 @@ fn mean_collected_read_phred(read: &CollectedSvRead) -> f64 {
 }
 
 #[inline]
-fn estimate_read_var_offset(read: &CollectedSvRead, event_pos: Pos1) -> i32 {
+fn estimate_read_var_offset(read: &CollectedSvRead, event: &AlignedSvEvent) -> i32 {
     let seq_len = read.seq().len();
     let half = (seq_len / 2).max(MIN_EST_READ_VAR_OFFSET);
     if read.is_placed_oea() {
@@ -1670,9 +1713,38 @@ fn estimate_read_var_offset(read: &CollectedSvRead, event_pos: Pos1) -> i32 {
     }
     let r_lo = read.pos().0;
     let r_hi = read.end_pos().0.max(r_lo);
-    let d_left = event_pos.0.abs_diff(r_lo) as usize;
-    let d_right = r_hi.abs_diff(event_pos.0) as usize;
-    let raw = d_left.min(d_right).clamp(MIN_EST_READ_VAR_OFFSET, half);
+    let ref_span = (r_hi.saturating_sub(r_lo) as usize).saturating_add(1);
+    let bp_lo = event.pos.0;
+    let bp_hi = match event.kind {
+        SvEventKind::Deletion | SvEventKind::Inversion | SvEventKind::Complex => bp_lo
+            .saturating_add(u32::try_from(event.ref_allele.len().saturating_sub(1)).unwrap_or(0)),
+        SvEventKind::TandemDuplication => bp_lo.saturating_add(event.sv_len.unsigned_abs()),
+        SvEventKind::Insertion => bp_lo,
+    };
+    let off = if ref_span < seq_len {
+        let near_lo = r_lo.abs_diff(bp_lo).min(r_hi.abs_diff(bp_lo));
+        let near_hi = r_lo.abs_diff(bp_hi).min(r_hi.abs_diff(bp_hi));
+        let bp = if near_lo <= near_hi { bp_lo } else { bp_hi };
+        let d_left = bp.abs_diff(r_lo) as usize;
+        let d_right = r_hi.abs_diff(bp) as usize;
+        if d_right <= d_left {
+            d_left.min(seq_len.saturating_sub(d_left))
+        } else {
+            d_right.min(seq_len.saturating_sub(d_right))
+        }
+    } else if r_lo <= bp_lo && r_hi >= bp_hi {
+        let d_left = bp_lo.saturating_sub(r_lo) as usize;
+        let d_right = r_hi.saturating_sub(bp_hi) as usize;
+        d_left.min(d_right)
+    } else {
+        let near_lo = r_lo.abs_diff(bp_lo).min(r_hi.abs_diff(bp_lo));
+        let near_hi = r_lo.abs_diff(bp_hi).min(r_hi.abs_diff(bp_hi));
+        let bp = if near_lo <= near_hi { bp_lo } else { bp_hi };
+        let d_left = bp.abs_diff(r_lo) as usize;
+        let d_right = r_hi.abs_diff(bp) as usize;
+        d_left.min(d_right)
+    };
+    let raw = off.clamp(MIN_EST_READ_VAR_OFFSET, half);
     i32::try_from(raw).unwrap_or(FALLBACK_READ_VAR_OFFSET)
 }
 
@@ -1748,7 +1820,7 @@ fn build_sample_alt_accums(
             continue;
         };
         let read_q = mean_collected_read_phred(r);
-        let read_rp = estimate_read_var_offset(r, event.pos);
+        let read_rp = estimate_read_var_offset(r, event);
         let q_bits = read_q.to_bits();
 
         if scored.class == ReadSupportClass::Ref {
@@ -3329,6 +3401,7 @@ fn remove_variant_from_variation_data(
     pos: i32,
     is_insertion: bool,
     desc: &str,
+    decrement_cov: bool,
 ) {
     let removed = if is_insertion {
         var_data
@@ -3341,7 +3414,7 @@ fn remove_variant_from_variation_data(
             .get_mut(&pos)
             .and_then(|vm| vm.map.shift_remove(desc))
     };
-    if !is_insertion {
+    if decrement_cov && !is_insertion {
         if let Some(rem_v) = removed {
             if let Some(cov_slot) = var_data.ref_coverage.get_mut(&pos) {
                 let mut floor_cnt = 0i32;
@@ -6485,6 +6558,499 @@ mod tests {
         assert!(
             max_planted_dp >= 8,
             "reads that are Alt on upstream -12D and Ref across downstream -40D must preserve Ref depth on -40D (DP >= 8, got {max_planted_dp})"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` `FLT3_REF_SEQ` / `CALR_REF_SEQ` / `CHR1_SUBTEL_SEQ` and `C08-D3`
+    /// (`SRR15006376` `213 bp` ITD, `SRR15006484` `57 bp` ITD) / `C06-D4` (`SRR30868984`
+    /// `CALR 52D`) clinical reads (`m0_itd_calr.json`).
+    /// Verifies `estimate_read_var_offset` computes sequence-end offsets for soft-clipped reads
+    /// (`ref_span < seq_len`) so varying clip positions produce `pstd = true` and `PMEAN > 8.0`
+    /// while identical-coordinate stacks keep `pstd = false`.
+    #[test]
+    fn wave_d3_soft_clipped_offset_preserves_pstd_and_keeps_identical_stack_false() {
+        let cfg = compat_off_config();
+        let mut flt3_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+        let mut calr_ref = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+
+        // 1. One-sided 5'-clipped `SRR15006376` 213 bp FLT3-ITD reads all starting at
+        //    `pos = 28_033_947` (`d_left = 1` from `event.pos = 28_033_946`) with distinct
+        //    clip lengths `51S99M`, `40S110M`, `63S86M`, `50S100M`: must yield `pstd = true`
+        //    and `PMEAN >= 40.0` (not collapsed to `8.0` with `pstd = false`).
+        let mut itd213_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+        for &idx in &[0usize, 1, 3, 4, 5] {
+            observe_record_for_local_sv(
+                &mut itd213_ctx,
+                &tuple_to_sam_record("chr13", &SRR15006376_213BP_MUT[idx]),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+        let mut itd213_vd = VariationData::new();
+        let itd213_sum = run_local_sv_single(
+            &itd213_ctx,
+            &mut itd213_vd,
+            &mut flt3_ref,
+            "chr13",
+            114_364_328,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(itd213_sum.events_planted_tumor, 1);
+        let itd213_v = itd213_vd
+            .insertion_variants
+            .get(&28_033_946)
+            .and_then(|vm| vm.map.iter().next().map(|(_, v)| v))
+            .expect("planted 213bp ITD");
+        assert!(
+            itd213_v.pstd,
+            "varying 5'-clipped reads (40S/50S/51S/63S) must yield pstd = true"
+        );
+        let itd213_pmean = itd213_v.pmean / f64::from(itd213_v.cnt.max(1));
+        assert!(
+            itd213_pmean >= 40.0,
+            "varying 5'-clipped reads must preserve true clip PMEAN >= 40.0, got {itd213_pmean}"
+        );
+
+        // 2. All-mapped 3'-clipped `SRR15006484` 57 bp FLT3-ITD cohort (`77M43S`, `74M45S`,
+        //    `73M46S` ending at `28_034_182`): must ALSO keep `pstd = true` (no collapse across
+        //    left-aligned duplication anchor `28_034_124`).
+        let mut itd57_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+        for t in &SRR15006484_57BP_COHORT[..6] {
+            observe_record_for_local_sv(
+                &mut itd57_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+        let mut itd57_vd = VariationData::new();
+        let itd57_sum = run_local_sv_single(
+            &itd57_ctx,
+            &mut itd57_vd,
+            &mut flt3_ref,
+            "chr13",
+            114_364_328,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(itd57_sum.events_planted_tumor, 1);
+        let itd57_v = itd57_vd
+            .insertion_variants
+            .get(&28_034_124)
+            .and_then(|vm| vm.map.iter().next().map(|(_, v)| v))
+            .expect("planted 57bp ITD");
+        assert!(
+            itd57_v.pstd,
+            "varying 3'-clipped 57bp ITD reads (43S/45S/46S) must yield pstd = true"
+        );
+
+        // 3. Soft-clip-only novel 36 bp insertion (`CHR1_SUBTEL_SEQ[..36]` into `CALR_REF_SEQ` at
+        //    offset 120) with varying 3'-clip and 5'-clip offsets (`20S`, `30S`, `45S` on 110 bp
+        //    reads): must yield `pstd = true` and `PMEAN >= 20.0`.
+        let ins36 = &CHR1_SUBTEL_SEQ[..36];
+        let mut ins36_hap = Vec::with_capacity(CALR_REF_SEQ.len() + 36);
+        ins36_hap.extend_from_slice(&CALR_REF_SEQ[..120]);
+        ins36_hap.extend_from_slice(ins36);
+        ins36_hap.extend_from_slice(&CALR_REF_SEQ[120..]);
+        let mut ins_ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg).unwrap();
+        for (idx, clip_len) in [24usize, 30, 36].into_iter().enumerate() {
+            let match_len = 110 - clip_len;
+            let l_start = 120 - match_len;
+            let l_rec = SamRecord {
+                name: format!("ins36_L_{idx}").into_bytes(),
+                flags: 99,
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(CALR_START1.0 + l_start as u32)),
+                alignment_end: Some(Pos1(CALR_START1.0 + 119)),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (match_len as u32, CigarKind::Match),
+                    (clip_len as u32, CigarKind::SoftClip),
+                ],
+                sequence: ins36_hap[l_start..l_start + 110].to_vec(),
+                quality_scores: SRR30868984_CALR_52D[0].qual[..110].to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            let r_start = 120 + 36 - clip_len;
+            let r_rec = SamRecord {
+                name: format!("ins36_R_{idx}").into_bytes(),
+                flags: 147,
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(CALR_START1.0 + 120)),
+                alignment_end: Some(Pos1(CALR_START1.0 + 120 + match_len as u32 - 1)),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (clip_len as u32, CigarKind::SoftClip),
+                    (match_len as u32, CigarKind::Match),
+                ],
+                sequence: ins36_hap[r_start..r_start + 110].to_vec(),
+                quality_scores: SRR30868984_CALR_52D[1].qual[..110].to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut ins_ctx, &l_rec, SampleColor::Tumor, &cfg);
+            observe_record_for_local_sv(&mut ins_ctx, &r_rec, SampleColor::Tumor, &cfg);
+        }
+        let mut ins_vd = VariationData::new();
+        let ins_sum = run_local_sv_single(
+            &ins_ctx,
+            &mut ins_vd,
+            &mut calr_ref,
+            "chr19",
+            58_617_616,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ins_sum.events_planted_tumor, 1);
+        let ins_v = ins_vd
+            .insertion_variants
+            .iter()
+            .flat_map(|(_, vm)| vm.map.iter().map(|(_, v)| v))
+            .next()
+            .expect("planted 36bp soft-clip insertion");
+        assert!(
+            ins_v.pstd,
+            "varying clip-position novel insertion reads must yield pstd = true"
+        );
+        let ins_pmean = ins_v.pmean / f64::from(ins_v.cnt.max(1));
+        assert!(
+            ins_pmean >= 24.0,
+            "novel insertion PMEAN must reflect sequence-end distances (>= 24.0), got {ins_pmean}"
+        );
+
+        // 4. Identical-coordinate soft-clipped stack (`SRR30868984_CALR_52D[0]` x 4) must keep
+        //    `pstd = false`.
+        let mut stack_ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg).unwrap();
+        for idx in 0..4usize {
+            let mut rec = tuple_to_sam_record("chr19", &SRR30868984_CALR_52D[0]);
+            rec.name = format!("stack_dup_{idx}").into_bytes();
+            observe_record_for_local_sv(&mut stack_ctx, &rec, SampleColor::Tumor, &cfg);
+        }
+        let mut stack_vd = VariationData::new();
+        run_local_sv_single(
+            &stack_ctx,
+            &mut stack_vd,
+            &mut calr_ref,
+            "chr19",
+            58_617_616,
+            &cfg,
+        )
+        .unwrap();
+        let stack_v = stack_vd
+            .non_insertion_variants
+            .get(&12_943_751)
+            .unwrap()
+            .map
+            .get("-52")
+            .unwrap();
+        assert!(
+            !stack_v.pstd,
+            "identical-coordinate soft-clipped stack must keep pstd = false"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` `CALR_REF_SEQ` + `C06-D4 SRR30868984` Type-1 `CALR 52D` reads.
+    /// Verifies that in split-tile somatic calling, when canonical `somatic_spec.target_pos`
+    /// (`12_943_751`) belongs to Tile A while a partial (`cnt < alt_cnt`) stale shifted inline
+    /// copy (`12_943_758`) sits in Tile B's `owning_range`, Tile B removes the stale shifted
+    /// copy from BOTH `aligned1` and `var_data2` without planting on Tile B.
+    #[test]
+    fn wave_d3_somatic_split_tile_removes_unowned_target_stale_shifted_inline() {
+        let mut cfg = compat_off_config();
+        cfg.bam = "tumor.cram|normal.cram".to_string();
+        let calr_region = Region {
+            chr: "chr19".to_string(),
+            start: CALR_START1,
+            end: CALR_END1,
+            gene: "CALR".to_string(),
+            amplicon: None,
+        };
+        let mut calr_lens = HashMap::new();
+        calr_lens.insert("chr19".to_string(), 58_617_616usize);
+        let mut calr_ref = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+
+        let mut ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg).unwrap();
+        for t in &SRR30868984_CALR_52D[..6] {
+            observe_record_for_local_sv(
+                &mut ctx,
+                &tuple_to_sam_record("chr19", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+            let mut nrec = tuple_to_sam_record("chr19", t);
+            nrec.name = format!("norm_{}", t.qname).into_bytes();
+            observe_record_for_local_sv(&mut ctx, &nrec, SampleColor::Normal, &cfg);
+        }
+        for wt in &SRR30868984_CALR_52D[6..] {
+            observe_record_for_local_sv(
+                &mut ctx,
+                &tuple_to_sam_record("chr19", wt),
+                SampleColor::Tumor,
+                &cfg,
+            );
+            let mut nwt = tuple_to_sam_record("chr19", wt);
+            nwt.name = format!("norm_{}", wt.qname).into_bytes();
+            observe_record_for_local_sv(&mut ctx, &nwt, SampleColor::Normal, &cfg);
+        }
+
+        // Tile B owns `12_943_752..=CALR_END1` (does NOT own canonical `12_943_751`, DOES own
+        // stale shifted partial inline `-52` at `12_943_758`).
+        let mut seed_vd1 = VariationData::new();
+        seed_vd1.ref_coverage.insert(12_943_758, 5);
+        let rb_758 =
+            std::str::from_utf8(&CALR_REF_SEQ[(12_943_758 - CALR_START1.0) as usize..][..1])
+                .unwrap();
+        *get_variation(&mut seed_vd1.non_insertion_variants, 12_943_758, rb_758) =
+            synthetic_ref_variation_from_count(3, &cfg);
+        let t_stale = get_variation(&mut seed_vd1.non_insertion_variants, 12_943_758, "-52");
+        t_stale.reset_counts_compat(true);
+        t_stale.add_cnt(false, 35, 37.0, 60, 0.0, cfg.base_qual);
+        t_stale.add_cnt(true, 40, 37.0, 60, 0.0, cfg.base_qual);
+        let mut aligned1_b = ToVarsBuilder::new(&calr_ref, &calr_region, &calr_lens, &cfg)
+            .build_aligned_variants(&seed_vd1);
+
+        let mut vd2_b = VariationData::new();
+        vd2_b.owning_range = Some((Pos1(12_943_752), CALR_END1));
+        vd2_b.split_parent_start = Some(CALR_START1);
+        vd2_b.split_parent_end = Some(CALR_END1);
+        vd2_b.ref_coverage.insert(12_943_758, 5);
+        *get_variation(&mut vd2_b.non_insertion_variants, 12_943_758, rb_758) =
+            synthetic_ref_variation_from_count(3, &cfg);
+        let n_stale = get_variation(&mut vd2_b.non_insertion_variants, 12_943_758, "-52");
+        n_stale.reset_counts_compat(true);
+        n_stale.add_cnt(false, 35, 37.0, 60, 0.0, cfg.base_qual);
+        n_stale.add_cnt(true, 40, 37.0, 60, 0.0, cfg.base_qual);
+
+        let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+            rustc_hash::FxHashMap::default();
+        let sum_b = run_local_sv_somatic(
+            &ctx,
+            &empty_ref1,
+            &mut aligned1_b,
+            &mut vd2_b,
+            &mut calr_ref,
+            &calr_region,
+            &calr_lens,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(sum_b.events_planted_tumor, 0);
+        assert_eq!(sum_b.events_planted_normal, 0);
+        assert!(
+            aligned1_b
+                .get(&12_943_758)
+                .is_none_or(|vs| vs.variants.is_empty()),
+            "Tile B must remove stale shifted Tumor inline '-52' at 12943758 when Tile A owns 12943751"
+        );
+        assert!(
+            vd2_b
+                .non_insertion_variants
+                .get(&12_943_758)
+                .and_then(|vm| vm.map.get("-52"))
+                .is_none(),
+            "Tile B must remove stale shifted Normal inline '-52' at 12943758 when Tile A owns 12943751"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38` `FLT3_REF_SEQ` (`C08-D3 SRR15006484` `57 bp` ITD) and `CALR_REF_SEQ`
+    /// (`C06-D4 SRR30868984` `52D` reads, `m0_itd_calr.json`).
+    /// Verifies that when Normal removes a same-position different-`desc_key` inline variant
+    /// (explicit `+57bp` -> `+<dup57>` under `-L 50`, or unreduced `-53^<base>` -> `-52`),
+    /// `PinnedWithRemovedSamePosPrior` prevents double-subtracting the already-removed inline
+    /// reads from `var_data2` `ref_base` and keeps `ref_coverage == ref_base + alt_cnt`.
+    #[test]
+    fn wave_d3_somatic_normal_same_pos_replacement_preserves_ref_base_and_cov() {
+        let mut cfg = compat_off_config();
+        cfg.bam = "tumor.cram|normal.cram".to_string();
+        cfg.sv_min_len = 50;
+
+        // 1. Insertion replacement at same position (`+57bp` -> `+<dup57>` at `28_034_124`):
+        //    All 6 mapped `SRR15006484` reads span `28_034_124` (`self_tot_raw = 6`).
+        //    `var_data2` starts with `ref_coverage = 20`, `ref_base = 18`, inline `+57bp` (`cnt = 2`).
+        //    Upgrading to `+<dup57>` (`cnt = 6`) must subtract ONLY `6 - 2 = 4` from `ref_base`
+        //    (`18 -> 14`, NOT `12`) and preserve `ref_coverage = 20` (`14 + 6`).
+        let flt3_region = Region {
+            chr: "chr13".to_string(),
+            start: FLT3_START1,
+            end: FLT3_END1,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let mut flt3_lens = HashMap::new();
+        flt3_lens.insert("chr13".to_string(), 114_364_328usize);
+        let mut flt3_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+
+        let mut ins_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+        for t in &SRR15006484_57BP_COHORT[..6] {
+            observe_record_for_local_sv(
+                &mut ins_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+            let mut nrec = tuple_to_sam_record("chr13", t);
+            nrec.name = format!("norm_{}", t.qname).into_bytes();
+            observe_record_for_local_sv(&mut ins_ctx, &nrec, SampleColor::Normal, &cfg);
+        }
+        let mut ins_aligned1: JavaHashMap<i32, Vars> = JavaHashMap::new();
+        let mut ins_vd2 = VariationData::new();
+        let pos_124 = 28_034_124i32;
+        ins_vd2.ref_coverage.insert(pos_124, 20);
+        let rb_124 =
+            std::str::from_utf8(&FLT3_REF_SEQ[(pos_124 as u32 - FLT3_START1.0) as usize..][..1])
+                .unwrap();
+        *get_variation(&mut ins_vd2.non_insertion_variants, pos_124, rb_124) =
+            synthetic_ref_variation_from_count(18, &cfg);
+        let dup57_body = std::str::from_utf8(&FLT3_REF_SEQ[272..329]).unwrap();
+        let explicit_ins_key = format!("+{dup57_body}");
+        let n_inline_ins =
+            get_variation(&mut ins_vd2.insertion_variants, pos_124, &explicit_ins_key);
+        n_inline_ins.reset_counts_compat(true);
+        n_inline_ins.add_cnt(false, 25, 37.0, 60, 0.0, cfg.base_qual);
+        n_inline_ins.add_cnt(true, 30, 37.0, 60, 0.0, cfg.base_qual);
+
+        let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+            rustc_hash::FxHashMap::default();
+        let ins_sum = run_local_sv_somatic(
+            &ins_ctx,
+            &empty_ref1,
+            &mut ins_aligned1,
+            &mut ins_vd2,
+            &mut flt3_ref,
+            &flt3_region,
+            &flt3_lens,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ins_sum.events_planted_normal, 1);
+        assert!(
+            ins_vd2
+                .insertion_variants
+                .get(&pos_124)
+                .and_then(|vm| vm.map.get(&explicit_ins_key))
+                .is_none(),
+            "explicit inline key must be replaced by canonical symbolic key"
+        );
+        let planted_ins_cnt = ins_vd2
+            .insertion_variants
+            .get(&pos_124)
+            .and_then(|vm| vm.map.iter().next().map(|(_, v)| v.cnt));
+        assert_eq!(planted_ins_cnt, Some(6));
+        let ref_after_ins = ins_vd2
+            .non_insertion_variants
+            .get(&pos_124)
+            .and_then(|vm| vm.map.get(rb_124))
+            .map(|v| v.cnt);
+        assert_eq!(
+            ref_after_ins,
+            Some(14),
+            "Normal same-pos inline replacement must subtract only (6 - 2 = 4) from ref_base 18 -> 14"
+        );
+        assert_eq!(ins_vd2.ref_coverage.get(&pos_124).copied(), Some(20));
+
+        // 2. Non-insertion replacement at same position (`-53^<base>` -> `-52` at `12_943_751`):
+        //    All 6 mapped `CALR 52D` reads presented with inline `55M52D95M` spans (`12_943_696..=12_943_897`,
+        //    covering `12_943_751` -> `self_tot_raw = 6`). `var_data2` starts with `ref_coverage = 20`,
+        //    `ref_base = 18`, inline `-53^<trailing_ref_base>` (`cnt = 2`), which canonicalizes to the
+        //    exact `CALR 52D` event. Replacing it with `-52` (`cnt = 6`) must yield `ref_base = 14`
+        //    AND `ref_coverage = 20` (no double-decrement of `ref_coverage`!).
+        let calr_region = Region {
+            chr: "chr19".to_string(),
+            start: CALR_START1,
+            end: CALR_END1,
+            gene: "CALR".to_string(),
+            amplicon: None,
+        };
+        let mut calr_lens = HashMap::new();
+        calr_lens.insert("chr19".to_string(), 58_617_616usize);
+        let mut calr_ref = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+
+        let mut del_ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg).unwrap();
+        for t in &SRR30868984_CALR_52D[..6] {
+            let mut trec = tuple_to_sam_record("chr19", t);
+            trec.cigar = vec![
+                (55, CigarKind::Match),
+                (52, CigarKind::Deletion),
+                (95, CigarKind::Match),
+            ];
+            trec.alignment_end = Some(Pos1(t.pos + 55 + 52 + 95 - 1));
+            observe_record_for_local_sv(&mut del_ctx, &trec, SampleColor::Tumor, &cfg);
+            let mut nrec = trec.clone();
+            nrec.name = format!("norm_{}", t.qname).into_bytes();
+            observe_record_for_local_sv(&mut del_ctx, &nrec, SampleColor::Normal, &cfg);
+        }
+        let mut del_aligned1: JavaHashMap<i32, Vars> = JavaHashMap::new();
+        let mut del_vd2 = VariationData::new();
+        let pos_751 = 12_943_751i32;
+        del_vd2.ref_coverage.insert(pos_751, 20);
+        let rb_751 =
+            std::str::from_utf8(&CALR_REF_SEQ[(pos_751 as u32 - CALR_START1.0) as usize..][..1])
+                .unwrap();
+        let trailing_base = std::str::from_utf8(
+            &CALR_REF_SEQ[(pos_751 as u32 + 52 - CALR_START1.0) as usize..][..1],
+        )
+        .unwrap();
+        let unreduced_del_key = format!("-53^{trailing_base}");
+        *get_variation(&mut del_vd2.non_insertion_variants, pos_751, rb_751) =
+            synthetic_ref_variation_from_count(18, &cfg);
+        let n_inline_del = get_variation(
+            &mut del_vd2.non_insertion_variants,
+            pos_751,
+            &unreduced_del_key,
+        );
+        n_inline_del.reset_counts_compat(true);
+        n_inline_del.add_cnt(false, 35, 37.0, 60, 0.0, cfg.base_qual);
+        n_inline_del.add_cnt(true, 40, 37.0, 60, 0.0, cfg.base_qual);
+
+        let del_sum = run_local_sv_somatic(
+            &del_ctx,
+            &empty_ref1,
+            &mut del_aligned1,
+            &mut del_vd2,
+            &mut calr_ref,
+            &calr_region,
+            &calr_lens,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(del_sum.events_planted_normal, 1);
+        assert!(
+            del_vd2
+                .non_insertion_variants
+                .get(&pos_751)
+                .and_then(|vm| vm.map.get(&unreduced_del_key))
+                .is_none(),
+            "unreduced '{unreduced_del_key}' must be replaced by canonical '-52'"
+        );
+        assert_eq!(
+            del_vd2
+                .non_insertion_variants
+                .get(&pos_751)
+                .and_then(|vm| vm.map.get("-52"))
+                .map(|v| v.cnt),
+            Some(6)
+        );
+        let ref_after_del = del_vd2
+            .non_insertion_variants
+            .get(&pos_751)
+            .and_then(|vm| vm.map.get(rb_751))
+            .map(|v| v.cnt);
+        assert_eq!(
+            ref_after_del,
+            Some(14),
+            "Normal same-pos deletion replacement must subtract only (6 - 2 = 4) from ref_base 18 -> 14"
+        );
+        assert_eq!(
+            del_vd2.ref_coverage.get(&pos_751).copied(),
+            Some(20),
+            "Normal same-pos deletion replacement must keep ref_coverage == ref_base (14) + alt_cnt (6) == 20"
         );
     }
 }
