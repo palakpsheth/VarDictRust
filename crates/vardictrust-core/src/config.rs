@@ -987,6 +987,11 @@ pub const SHORT_READ_TILE_HALO_BP: u32 = 500;
 /// Region tile halo (`25,000 bp`, `M-DOCUMENTED-MAGIC`) for long-read presets (`--preset hifi|ont`).
 pub const LONG_READ_TILE_HALO_BP: u32 = 25_000;
 
+/// Minimum region tile overlap halo (`3,000 bp`, `M-DOCUMENTED-MAGIC`) when the opt-in
+/// unified SV engine (`--sv=local|graph|full`) is active so `1,024 bp` local assembly windows
+/// and flanking read pairs straddling tile seams retain complete breakpoint support.
+pub const SV_LOCAL_TILE_HALO_BP: u32 = 3_000;
+
 /// Split-tile coordinate seam holdback halo (`32,768 bp`, `M-DOCUMENTED-MAGIC`) for short-read
 /// calling (`Switch 35` / `Switch 36` cross-seam indel roll and split-allele reconciliation).
 pub const SHORT_READ_SPLIT_TILE_SEAM_HALO_BP: i32 = 32_768;
@@ -1889,7 +1894,8 @@ impl Config {
     /// Tile overlap halo in bp (`25,000+` on `Hifi | Ont`; under short-read, `500` when
     /// `!self.compat.tile_span_100k`, or `max(500, min(sv_min_len, 32_768) + 500)` when
     /// `Switch 50` [`CompatProfile::tile_span_100k`] is active so `< -L` explicit-sequence
-    /// SVs straddling `100 kbp` tile seams retain both breakpoints inside the owning tile).
+    /// SVs straddling `100 kbp` tile seams retain both breakpoints inside the owning tile;
+    /// floored at [`SV_LOCAL_TILE_HALO_BP`] = `3,000` whenever [`SvMode::is_new_engine`] is active).
     #[inline]
     pub const fn tile_halo_bp(&self) -> u32 {
         const _: () = assert!(crate::sv::MAX_EXPLICIT_SV_SEQ_BP >= 0);
@@ -1899,19 +1905,25 @@ impl Config {
         } else {
             SHORT_READ_TILE_HALO_BP
         };
-        if !self.compat.tile_span_100k {
-            return base_halo;
-        }
-        let clamped = if self.sv_min_len < MAX_SV_HALO_SPAN_BP {
-            self.sv_min_len
-        } else {
-            MAX_SV_HALO_SPAN_BP
-        };
-        let sv_halo = clamped.saturating_add(SHORT_READ_TILE_HALO_BP);
-        if base_halo > sv_halo {
+        let halo = if !self.compat.tile_span_100k {
             base_halo
         } else {
-            sv_halo
+            let clamped = if self.sv_min_len < MAX_SV_HALO_SPAN_BP {
+                self.sv_min_len
+            } else {
+                MAX_SV_HALO_SPAN_BP
+            };
+            let sv_halo = clamped.saturating_add(SHORT_READ_TILE_HALO_BP);
+            if base_halo > sv_halo {
+                base_halo
+            } else {
+                sv_halo
+            }
+        };
+        if self.sv_mode.is_new_engine() && halo < SV_LOCAL_TILE_HALO_BP {
+            SV_LOCAL_TILE_HALO_BP
+        } else {
+            halo
         }
     }
 
@@ -4648,5 +4660,93 @@ mod tests {
             ..Config::default()
         };
         local_var.validate_vcf_thresholds().unwrap();
+    }
+
+    #[test]
+    fn sv_mode_tile_halo_bp_floor_and_legacy_off_invariance() {
+        assert_eq!(SV_LOCAL_TILE_HALO_BP, 3_000);
+
+        // Legacy & Off remain completely unchanged across all compatibility profiles and presets.
+        for mode in [SvMode::Legacy, SvMode::Off] {
+            let def_cfg = Config {
+                sv_mode: mode,
+                ..Config::default()
+            };
+            assert_eq!(def_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+
+            let v11_cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_V1_1,
+                ..Config::default()
+            };
+            assert_eq!(v11_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+
+            let off_1k = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 1_000,
+                ..Config::default()
+            };
+            assert_eq!(off_1k.tile_halo_bp(), 1_000 + SHORT_READ_TILE_HALO_BP);
+
+            let off_5k = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 5_000,
+                ..Config::default()
+            };
+            assert_eq!(off_5k.tile_halo_bp(), 5_000 + SHORT_READ_TILE_HALO_BP);
+
+            let mut hifi_cfg = Config::from_preset(WorkflowPreset::Hifi);
+            hifi_cfg.sv_mode = mode;
+            assert_eq!(hifi_cfg.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        }
+
+        // Local, Graph, and Full floor `tile_halo_bp()` at `SV_LOCAL_TILE_HALO_BP` (3,000)
+        // while preserving larger halos (`sv_min_len + 500 > 3_000` or long-read `25_000`).
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            let off_default_l = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 1_000,
+                ..Config::default()
+            };
+            assert_eq!(off_default_l.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+            let off_small_l = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 50,
+                ..Config::default()
+            };
+            assert_eq!(off_small_l.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+            let no_sw50 = Config {
+                sv_mode: mode,
+                compat: CompatProfile {
+                    tile_span_100k: false,
+                    ..COMPAT_OFF
+                },
+                sv_min_len: 1_000,
+                ..Config::default()
+            };
+            assert_eq!(no_sw50.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+            let off_large_l = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 5_000,
+                ..Config::default()
+            };
+            assert_eq!(off_large_l.tile_halo_bp(), 5_000 + SHORT_READ_TILE_HALO_BP);
+
+            let mut hifi_new = Config::from_preset(WorkflowPreset::Hifi);
+            hifi_new.sv_mode = mode;
+            assert_eq!(hifi_new.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+
+            let mut ont_new = Config::from_preset(WorkflowPreset::Ont);
+            ont_new.sv_mode = mode;
+            assert_eq!(ont_new.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        }
     }
 }

@@ -1431,6 +1431,72 @@ pub(crate) fn record_overlaps_region(
     read_start <= reg_end as i32 && read_end > reg_start as i32
 }
 
+/// Per-invocation `--sv=local|graph|full` orchestration mode for
+/// [`run_pipeline_on_records_ext_with_sa`].
+enum LocalSvPipelineMode<'a> {
+    /// Single-sample / amplicon / `combineAnalysis` pass: when `config.sv_mode.is_new_engine() && !config.no_sv`,
+    /// allocates a tile-local [`crate::sv_local::LocalSvContext`], streams records as
+    /// [`crate::sv_collect::SampleColor::Tumor`], and runs [`crate::sv_local::run_local_sv_single`]
+    /// in [`PipelineTail::Full`].
+    AutoSingle,
+    /// Paired somatic pass (Pass 1 Tumor or Pass 2 Normal): streams records into the caller-owned
+    /// `ctx` with `color` and defers SV assembly/scoring to [`crate::sv_local::run_local_sv_somatic`]
+    /// after Pass 2 completes.
+    SomaticDeferred {
+        ctx: &'a mut crate::sv_local::LocalSvContext,
+        color: crate::sv_collect::SampleColor,
+    },
+}
+
+/// Snaps split-tile SV collector bounds outward to the parent region's `1,024 bp`
+/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid so every active window has
+/// identical genomic coordinates under tiled and untiled runs (`Tiled == Untiled`).
+#[inline]
+fn align_local_sv_tile_bounds(
+    raw_start: crate::types::Pos1,
+    raw_end: crate::types::Pos1,
+    parent_original_start: Option<crate::types::Pos1>,
+    parent_original_end: Option<crate::types::Pos1>,
+) -> (crate::types::Pos1, crate::types::Pos1) {
+    let ws = crate::sv_collect::DEFAULT_WINDOW_SIZE_BP;
+    let sv_start = match parent_original_start {
+        Some(orig_s) if raw_start.0 > orig_s.0 => {
+            let k = (raw_start.0 - orig_s.0) / ws;
+            crate::types::Pos1(orig_s.0.saturating_add(k.saturating_mul(ws)))
+        }
+        Some(orig_s) => orig_s,
+        None => raw_start,
+    };
+    let sv_end = match (parent_original_start, parent_original_end) {
+        (Some(orig_s), Some(orig_e)) if raw_end.0 >= orig_s.0 && raw_end.0 < orig_e.0 => {
+            let k = (raw_end.0 - orig_s.0) / ws;
+            let win_hi = orig_s
+                .0
+                .saturating_add(k.saturating_add(1).saturating_mul(ws))
+                .saturating_sub(1);
+            crate::types::Pos1(win_hi.min(orig_e.0))
+        }
+        (_, Some(orig_e)) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
+        _ => raw_end,
+    };
+    (sv_start, crate::types::Pos1(sv_end.0.max(sv_start.0)))
+}
+
+#[inline]
+fn active_local_sv_ctx<'a, 'b>(
+    owned: &'a mut Option<crate::sv_local::LocalSvContext>,
+    external: &'a mut Option<&'b mut crate::sv_local::LocalSvContext>,
+) -> Option<&'a mut crate::sv_local::LocalSvContext>
+where
+    'b: 'a,
+{
+    if let Some(ctx) = owned.as_mut() {
+        Some(ctx)
+    } else {
+        external.as_deref_mut()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline wrapper forwarding per-tile pre-scan state"
@@ -1475,12 +1541,13 @@ fn run_pipeline_on_records_ext(
         parent_active_bam_limit,
         parent_live_read_counts,
         None,
+        LocalSvPipelineMode::AutoSingle,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal pipeline implementation threading SA:Z split-read candidates"
+    reason = "internal pipeline implementation threading SA:Z split-read candidates and LocalSvContext"
 )]
 fn run_pipeline_on_records_ext_with_sa(
     bam_paths: &[String],
@@ -1502,6 +1569,7 @@ fn run_pipeline_on_records_ext_with_sa(
     parent_active_bam_limit: Option<usize>,
     parent_live_read_counts: Option<(u64, u64)>,
     out_sa_candidates: Option<&mut Vec<crate::sv::SaSvCandidate>>,
+    local_sv_mode: LocalSvPipelineMode<'_>,
 ) -> Result<crate::variations::VariationData, VardictError> {
     // Task 4 (streaming feed): one lazy pass per BAM, BAM1-then-BAM2, through
     // a single sequential preprocessor into a single CigarParser. Records are
@@ -1511,7 +1579,49 @@ fn run_pipeline_on_records_ext_with_sa(
     // `totalReads` and `duplicateReads` remain 0 at finalization (G2 parity).
     // `?` propagates I/O errors with the same Err semantics as the Vec path;
     // nothing is skipped or unwrapped.
-    let prefilter = crate::bam::BamPreFilter::from_config(config);
+    let local_sv_active = config.sv_mode.is_new_engine() && !config.no_sv;
+    let mapped_prefilter = crate::bam::BamPreFilter::from_config(config);
+    let prefilter = if local_sv_active {
+        mapped_prefilter.with_allow_placed_oea(true)
+    } else {
+        mapped_prefilter
+    };
+    let mut owned_local_sv_ctx: Option<crate::sv_local::LocalSvContext> = None;
+    let mut ext_local_sv_ctx: Option<&mut crate::sv_local::LocalSvContext> = None;
+    let mut sv_color = crate::sv_collect::SampleColor::Tumor;
+    let (sv_start, sv_end) = if local_sv_active {
+        match local_sv_mode {
+            LocalSvPipelineMode::AutoSingle => {
+                let (raw_s, raw_e) =
+                    ref_region.map_or((pileup_region.start, pileup_region.end), |rr| {
+                        (
+                            crate::types::Pos1(rr.start.0.min(pileup_region.start.0)),
+                            crate::types::Pos1(rr.end.0.max(pileup_region.end.0)),
+                        )
+                    });
+                let (s, e) = align_local_sv_tile_bounds(
+                    raw_s,
+                    raw_e,
+                    parent_original_start,
+                    parent_original_end,
+                );
+                owned_local_sv_ctx =
+                    Some(crate::sv_local::new_local_sv_context(chr, s, e, config)?);
+                (s, e)
+            }
+            LocalSvPipelineMode::SomaticDeferred { ctx, color } => {
+                let bounds = (ctx.collector.tile_start(), ctx.collector.tile_end());
+                ext_local_sv_ctx = Some(ctx);
+                sv_color = color;
+                bounds
+            }
+        }
+    } else {
+        (pileup_region.start, pileup_region.end)
+    };
+    let main_q_start_1 = query_start.to_one_based().0;
+    let main_q_end_1 = query_end.0;
+
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for path in bam_paths {
         feeds.push(crate::bam::query_region_iter_with_prefilter(
@@ -1575,11 +1685,54 @@ fn run_pipeline_on_records_ext_with_sa(
         let mut cur_pos: Option<u32> = None;
         let mut same_start_ov_idx = 0usize;
 
+        if local_sv_active && sv_start.0 < main_q_start_1 {
+            if let Some(bam_path) = bam_paths.get(idx) {
+                let left_q_start = sv_start.to_zero_based();
+                let left_q_end = crate::types::Pos0(main_q_start_1.saturating_sub(1));
+                if left_q_start.0 < left_q_end.0 {
+                    let mut left_preproc = crate::bam::RecordPreprocessor::new();
+                    let mut r_left = crate::bam::SamRecord::new();
+                    let mut left_feed = crate::bam::query_region_iter_with_prefilter(
+                        Path::new(bam_path),
+                        chr,
+                        left_q_start,
+                        left_q_end,
+                        config,
+                        prefilter,
+                    )?;
+                    while left_feed.next_into(&mut r_left)? {
+                        if r_left.alignment_end.is_some_and(|e| e.0 >= main_q_start_1) {
+                            continue;
+                        }
+                        if (r_left.flags & 0x0004) != 0
+                            || left_preproc.preprocess_record(&r_left, config)
+                        {
+                            if let Some(sv_ctx) =
+                                active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
+                            {
+                                crate::sv_local::observe_record_for_local_sv(
+                                    sv_ctx, &r_left, sv_color, config,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut handle_record = |r: &crate::bam::SamRecord,
                                  preprocessor: &mut crate::bam::RecordPreprocessor,
                                  parser: &mut crate::cigar::parse::CigarParser<'_>,
-                                 any_passed: &mut bool|
+                                 any_passed: &mut bool,
+                                 owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
+                                 ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
          -> Result<(), VardictError> {
+            if (r.flags & 0x0004) != 0 {
+                if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                    crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
+                }
+                return Ok(());
+            }
             if !max_rl_steps.is_empty()
                 && record_overlaps_region(r, pileup_region.start.0, pileup_region.end.0)
             {
@@ -1605,6 +1758,11 @@ fn run_pipeline_on_records_ext_with_sa(
             }
             if preprocessor.preprocess_record(r, config) {
                 *any_passed = true;
+                if r.alignment_end.is_none_or(|e| e.0 >= main_q_start_1) {
+                    if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                        crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
+                    }
+                }
                 parser.parse_cigar(r)?;
             }
             Ok(())
@@ -1632,7 +1790,7 @@ fn run_pipeline_on_records_ext_with_sa(
                             look_q_start,
                             look_q_end,
                             config,
-                            prefilter,
+                            mapped_prefilter,
                         )?;
                         while look_feed.next_into(&mut r_look)? {
                             if look_preproc.preprocess_record(&r_look, config) {
@@ -1650,26 +1808,88 @@ fn run_pipeline_on_records_ext_with_sa(
             // groups crossing `pileup_region.start > orig_start` are replayed identically.
             let mut dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
             loop {
-                let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
-                    &r,
-                    parent_original_start.map(|p| p.0),
-                    pileup_region.start.0,
-                    bam_paths.get(idx).map(String::as_str),
-                    chr,
-                    config,
-                    prefilter,
-                    |ext_rec| {
-                        handle_record(ext_rec, &mut preprocessor, &mut parser, &mut any_passed)
-                    },
-                )?;
-                if !handled_via_ext {
-                    handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
+                // Placed OEA (`0x0004`) short-circuits directly into `sv_local` BEFORE
+                // `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`, and `parse_cigar`,
+                // leaving mapped pileup, depth, and duplicate statistics untouched.
+                if (r.flags & 0x0004) != 0 {
+                    if let Some(sv_ctx) =
+                        active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
+                    {
+                        crate::sv_local::observe_record_for_local_sv(sv_ctx, &r, sv_color, config);
+                    }
+                } else {
+                    let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
+                        &r,
+                        parent_original_start.map(|p| p.0),
+                        pileup_region.start.0,
+                        bam_paths.get(idx).map(String::as_str),
+                        chr,
+                        config,
+                        mapped_prefilter,
+                        |ext_rec| {
+                            handle_record(
+                                ext_rec,
+                                &mut preprocessor,
+                                &mut parser,
+                                &mut any_passed,
+                                &mut owned_local_sv_ctx,
+                                &mut ext_local_sv_ctx,
+                            )
+                        },
+                    )?;
+                    if !handled_via_ext {
+                        handle_record(
+                            &r,
+                            &mut preprocessor,
+                            &mut parser,
+                            &mut any_passed,
+                            &mut owned_local_sv_ctx,
+                            &mut ext_local_sv_ctx,
+                        )?;
+                    }
                 }
                 if !feed.next_into(&mut r)? {
                     break;
                 }
             }
         }
+
+        if local_sv_active && sv_end.0 > main_q_end_1 {
+            if let Some(bam_path) = bam_paths.get(idx) {
+                let right_q_start =
+                    crate::types::Pos1(main_q_end_1.saturating_add(1)).to_zero_based();
+                let right_q_end = crate::types::Pos0(sv_end.0);
+                if right_q_start.0 < right_q_end.0 {
+                    let mut right_preproc = crate::bam::RecordPreprocessor::new();
+                    let mut r_right = crate::bam::SamRecord::new();
+                    let mut right_feed = crate::bam::query_region_iter_with_prefilter(
+                        Path::new(bam_path),
+                        chr,
+                        right_q_start,
+                        right_q_end,
+                        config,
+                        prefilter,
+                    )?;
+                    while right_feed.next_into(&mut r_right)? {
+                        if r_right.alignment_start.is_some_and(|s| s.0 <= main_q_end_1) {
+                            continue;
+                        }
+                        if (r_right.flags & 0x0004) != 0
+                            || right_preproc.preprocess_record(&r_right, config)
+                        {
+                            if let Some(sv_ctx) =
+                                active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
+                            {
+                                crate::sv_local::observe_record_for_local_sv(
+                                    sv_ctx, &r_right, sv_color, config,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Ports RecordPreprocessor.java:57-64 (`if (record == null)` advances at most one reader).
         // On split tiles (`parent_active_bam_limit.is_some()`), the parent-region pre-scan has
         // already computed the active reader limit across the full parent region (`AR-9`).
@@ -1714,17 +1934,40 @@ fn run_pipeline_on_records_ext_with_sa(
                     &mut var_data,
                 );
             }
-            crate::sv::find_all_sv_paths_with_sa(
-                &mut var_data,
-                &mut sa_candidates,
-                bam_paths,
-                reference,
-                chr,
-                chr_len,
-                pileup_region,
-                config,
-                chromosomes_lengths,
-            )?;
+            if local_sv_active {
+                if config.is_long_read_preset() {
+                    crate::sv::plant_sa_split_candidates(
+                        &mut var_data,
+                        &mut sa_candidates,
+                        reference,
+                        chr,
+                        chr_len,
+                        config,
+                    )?;
+                }
+                if let Some(ref sv_ctx) = owned_local_sv_ctx {
+                    crate::sv_local::run_local_sv_single(
+                        sv_ctx,
+                        &mut var_data,
+                        reference,
+                        chr,
+                        chr_len,
+                        config,
+                    )?;
+                }
+            } else {
+                crate::sv::find_all_sv_paths_with_sa(
+                    &mut var_data,
+                    &mut sa_candidates,
+                    bam_paths,
+                    reference,
+                    chr,
+                    chr_len,
+                    pileup_region,
+                    config,
+                    chromosomes_lengths,
+                )?;
+            }
             crate::realign::adj_snv(reference, chr, config, &mut var_data);
         }
     }
@@ -6333,9 +6576,9 @@ fn resolve_effective_config(
         return Err(VardictError::Parse(msg.to_string()));
     }
 
-    if effective.sv_mode.is_new_engine() {
+    if effective.sv_mode.is_graph_enabled() {
         return Err(VardictError::Unsupported(format!(
-            "--sv={} is not yet wired into the calling pipeline (local assembly lands in PR 2b; two-pass breakpoint graph lands in PR 3). Omit --sv for default VarDictJava v1.8.3 SV calling or pass --sv=off to disable SV calling.",
+            "--sv={} is not yet wired into the calling pipeline (two-pass breakpoint graph lands in PR 3). Pass --sv=local for local SV assembly, omit --sv for default VarDictJava v1.8.3 SV calling, or pass --sv=off to disable SV calling.",
             effective.sv_mode
         )));
     }
@@ -9635,8 +9878,25 @@ fn run_somatic<W: EngineWriter>(
             };
             let parent_orig_end = is_split_tile.then_some(tile.original_end);
 
+            let mut local_sv_ctx = if config_clone.sv_mode.is_new_engine() && !config_clone.no_sv {
+                let (sv_start, sv_end) = align_local_sv_tile_bounds(
+                    bed_region.start,
+                    bed_region.end,
+                    parent_orig_start,
+                    parent_orig_end,
+                );
+                Some(crate::sv_local::new_local_sv_context(
+                    &tile.chr,
+                    sv_start,
+                    sv_end,
+                    &config_clone,
+                )?)
+            } else {
+                None
+            };
+
             let mut reference = crate::reference::Reference::new();
-            let mut var_data1 = run_pipeline_on_records_ext(
+            let mut var_data1 = run_pipeline_on_records_ext_with_sa(
                 &bam1_bams,
                 &tile.chr,
                 region_for_pileup.start.to_zero_based(),
@@ -9655,6 +9915,14 @@ fn run_somatic<W: EngineWriter>(
                 parent_orig_end,
                 active1,
                 counts1,
+                None,
+                match local_sv_ctx.as_mut() {
+                    Some(sv_ctx) => LocalSvPipelineMode::SomaticDeferred {
+                        ctx: sv_ctx,
+                        color: crate::sv_collect::SampleColor::Tumor,
+                    },
+                    None => LocalSvPipelineMode::AutoSingle,
+                },
             )?;
 
             let max_read_length_bam1 = var_data1.max_read_length;
@@ -9723,6 +9991,13 @@ fn run_somatic<W: EngineWriter>(
                 config_clone
                     .is_long_read_preset()
                     .then_some(&mut bam2_sa_candidates),
+                match local_sv_ctx.as_mut() {
+                    Some(sv_ctx) => LocalSvPipelineMode::SomaticDeferred {
+                        ctx: sv_ctx,
+                        color: crate::sv_collect::SampleColor::Normal,
+                    },
+                    None => LocalSvPipelineMode::AutoSingle,
+                },
             )?;
 
             // Use max of both BAMs' maxReadLength (SomaticPostProcessModule.java:64)
@@ -9734,6 +10009,19 @@ fn run_somatic<W: EngineWriter>(
                 Vec::new()
             };
             drop(bam2_sa_candidates);
+
+            if let Some(sv_ctx) = local_sv_ctx.take() {
+                crate::sv_local::run_local_sv_somatic(
+                    &sv_ctx,
+                    &ref_sites1,
+                    &mut aligned1,
+                    &mut var_data2,
+                    &mut reference,
+                    &builder_region,
+                    &chromosomes_lengths_clone,
+                    &config_clone,
+                )?;
+            }
 
             // Build aligned variants for BAM2 (aligned1 already built above).
             let builder2 = crate::tovars::ToVarsBuilder::new(
@@ -14283,6 +14571,113 @@ mod tests {
         })
         .expect("-a with -R is Simple mode");
         assert_eq!(mode, CallingMode::Simple);
+    }
+
+    #[test]
+    fn resolve_effective_config_allows_sv_local_and_rejects_graph_and_full() {
+        use crate::config::{SvMode, COMPAT_OFF, COMPAT_V1_3};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let amp8_bed = dir.path().join("amp8.bed");
+        std::fs::write(
+            &amp8_bed,
+            "chr7\t55259400\t55259600\tEGFR\t0\t+\t55259420\t55259580\n",
+        )
+        .unwrap();
+
+        let base_local = crate::config::Config {
+            reference: "hg19.fa".to_string(),
+            bam: "L861Q.bam".to_string(),
+            region: Some("chr7:55259400-55259600".to_string()),
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Local,
+            ..Default::default()
+        };
+
+        // 1. SvMode::Local passes resolve_effective_config across Simple, Somatic,
+        //    8-column auto-detected Amplicon, explicit -a Amplicon, and --emit-intermediate.
+        let (eff_simple, mode_simple, _) =
+            resolve_effective_config(&base_local).expect("Simple --sv=local must resolve");
+        assert_eq!(mode_simple, CallingMode::Simple);
+        assert_eq!(eff_simple.sv_mode, SvMode::Local);
+
+        let (eff_somatic, mode_somatic, _) = resolve_effective_config(&crate::config::Config {
+            bam: "tumor.bam|normal.bam".to_string(),
+            ..base_local.clone()
+        })
+        .expect("Somatic --sv=local must resolve");
+        assert_eq!(mode_somatic, CallingMode::Somatic);
+        assert_eq!(eff_somatic.sv_mode, SvMode::Local);
+
+        let (eff_amp8, mode_amp8, _) = resolve_effective_config(&crate::config::Config {
+            region: None,
+            bed: Some(amp8_bed.to_string_lossy().into_owned()),
+            ..base_local.clone()
+        })
+        .expect("8-column amplicon BED --sv=local must resolve");
+        assert_eq!(mode_amp8, CallingMode::Amplicon);
+        assert_eq!(eff_amp8.sv_mode, SvMode::Local);
+
+        let (eff_inter, mode_inter, _) = resolve_effective_config(&crate::config::Config {
+            emit_intermediate: true,
+            ..base_local.clone()
+        })
+        .expect("--emit-intermediate --sv=local must resolve");
+        assert_eq!(mode_inter, CallingMode::Simple);
+        assert!(eff_inter.emit_intermediate);
+        assert_eq!(eff_inter.sv_mode, SvMode::Local);
+
+        // 2. SvMode::Graph and SvMode::Full still fail fast with PR 3 guidance.
+        for (mode, label) in [(SvMode::Graph, "graph"), (SvMode::Full, "full")] {
+            let err = resolve_effective_config(&crate::config::Config {
+                sv_mode: mode,
+                ..base_local.clone()
+            })
+            .expect_err(&format!("--sv={label} must fail fast until PR 3"));
+            match err {
+                VardictError::Unsupported(msg) => {
+                    assert!(
+                        msg.contains(&format!("--sv={label}"))
+                            && msg.contains("not yet wired")
+                            && msg.contains("PR 3"),
+                        "expected PR 3 message for --sv={label}, got: {msg}"
+                    );
+                }
+                other => {
+                    panic!("expected VardictError::Unsupported for --sv={label}, got {other:?}")
+                }
+            }
+        }
+
+        // 3. Specific compatibility guard still fires on SvMode::Local when compat != COMPAT_OFF.
+        let err_v13 = resolve_effective_config(&crate::config::Config {
+            compat: COMPAT_V1_3,
+            ..base_local
+        })
+        .expect_err("compat=v1.3 + --sv=local must fail");
+        assert!(
+            matches!(err_v13, VardictError::Unsupported(ref m) if m.contains("requires --compat=off"))
+        );
+
+        // 4. align_local_sv_tile_bounds snaps split-tile bounds outward to parent 1024-bp grid.
+        assert_eq!(
+            align_local_sv_tile_bounds(
+                crate::types::Pos1(97_001),
+                crate::types::Pos1(200_000),
+                Some(crate::types::Pos1(1)),
+                Some(crate::types::Pos1(200_000)),
+            ),
+            (crate::types::Pos1(96_257), crate::types::Pos1(200_000))
+        );
+        assert_eq!(
+            align_local_sv_tile_bounds(
+                crate::types::Pos1(1),
+                crate::types::Pos1(103_000),
+                Some(crate::types::Pos1(1)),
+                Some(crate::types::Pos1(200_000)),
+            ),
+            (crate::types::Pos1(1), crate::types::Pos1(103_424))
+        );
     }
 
     #[test]

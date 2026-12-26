@@ -6444,7 +6444,7 @@ fn find_existing_inline_del(
     best
 }
 
-fn plant_sa_split_candidates(
+pub(crate) fn plant_sa_split_candidates(
     var_data: &mut crate::variations::VariationData,
     sa_candidates: &mut [SaSvCandidate],
     reference: &mut Reference,
