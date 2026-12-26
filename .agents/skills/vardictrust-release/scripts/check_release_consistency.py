@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (1132 total:
-846 core lib + 110 corpus_parity + 81 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (1137 total:
+851 core lib + 110 corpus_parity + 81 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 6 audit integration + 43 CLI bin + 41 CLI integration binary
 tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
 SHA-256 manifests are synchronized for a target release version and phase.
@@ -30,8 +30,8 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
 
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1132,
-    "core_lib": 846,
+    "total_workspace": 1137,
+    "core_lib": 851,
     "corpus_parity": 110,
     "engine_behavior": 81,
     "amplicon_stream_mem": 2,
