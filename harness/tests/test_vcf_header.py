@@ -295,8 +295,9 @@ class TestVcfHeaderParity(unittest.TestCase):
                 os.remove(hs_path)
 
     def test_sv_mode_header_metadata_ordering_and_absence(self):
-        # Real-data provenance (AGENTS.md §0c): git-tracked COLO829 paired-end sequencing alignments
-        # (Colo829-18_S3-sort.bam tumor & Colo829-19_S4-sort.bam normal on hg19.fa + harness/slices/s3.bed).
+        # Real-data provenance: git-tracked L861Q.bam (EGFR L861Q chr7:55259400-55259600),
+        # HCC2218_BL_realigins.bam|HCC2218_C_realigins.bam (chrX:7811670-7811868), and
+        # beds/correct_8columns_amplicon.bed on hg19.fa.
         vdr = self._resolve_vdr_bin()
         droot = _resolve_vardictjava_data_root()
         ref = str(droot / "VarDictJava" / "testdata" / "fastas" / "hg19.fa")
@@ -311,11 +312,11 @@ class TestVcfHeaderParity(unittest.TestCase):
             / "vardict"
             / "integrationtests"
         )
-        tumor_bam = str(vj_bams / "Colo829-18_S3-sort.bam")
-        normal_bam = str(vj_bams / "Colo829-19_S4-sort.bam")
-        bed = str(REPO_ROOT / "harness" / "slices" / "s3.bed")
+        single_bam = str(vj_bams / "L861Q.bam")
+        paired_bam = f"{vj_bams / 'HCC2218_BL_realigins.bam'}|{vj_bams / 'HCC2218_C_realigins.bam'}"
+        amp_bed = str(vj_bams / "beds" / "correct_8columns_amplicon.bed")
 
-        def run_cmd(extra_args, bam_arg=tumor_bam):
+        def run_cmd(extra_args, bam_arg=single_bam, region_or_bed=("-R", "chr7:55259400-55259600")):
             return subprocess.run(
                 [
                     vdr,
@@ -324,24 +325,25 @@ class TestVcfHeaderParity(unittest.TestCase):
                     "-b",
                     bam_arg,
                     "-N",
-                    ("T|N" if "|" in bam_arg else "COLO829"),
-                    "-c",
-                    "1",
-                    "-S",
-                    "2",
-                    "-E",
-                    "3",
-                    "-g",
-                    "4",
-                    "-z",
+                    ("HCC2218_BL|HCC2218_C" if "|" in bam_arg else "L861Q"),
+                    "--threads=1",
                     *extra_args,
-                    bed,
+                    *region_or_bed,
                 ],
                 capture_output=True,
                 text=True,
             )
 
-        # 1. Legacy (no --sv) and --sv=off MUST exit 0 and NEVER emit ##VarDictRustSv
+        bnd_info_headers = (
+            '##INFO=<ID=MATEID,Number=.,Type=String,Description="ID of mate breakend">',
+            '##INFO=<ID=EVENT,Number=1,Type=String,Description="ID of event associated to breakend">',
+            '##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description="Imprecise structural variation">',
+            '##INFO=<ID=OFFTARGET_MATE,Number=0,Type=Flag,Description="Mate breakend lies outside target BED regions">',
+        )
+        svtype_non_graph = '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">'
+        svtype_graph = '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS BND">'
+
+        # 1. Legacy (no --sv) and --sv=off MUST exit 0 and NEVER emit ##VarDictRustSv or BND INFO headers
         for extra in (
             [],
             ["--compat=off"],
@@ -361,17 +363,20 @@ class TestVcfHeaderParity(unittest.TestCase):
                 any(h.startswith("##VarDictRustSv") for h in hdrs),
                 f"Expected no ##VarDictRustSv header for {extra!r}, got {hdrs[:8]}",
             )
+            self.assertIn(svtype_non_graph, hdrs)
+            self.assertNotIn(svtype_graph, hdrs)
+            for bh in bnd_info_headers:
+                self.assertNotIn(bh, hdrs)
 
         # 2a. Wired --sv=local under --compat=off or --preset wes (single-sample and paired
-        #     somatic) MUST exit 0 and stamp ##VarDictRustSv=mode=local immediately after
-        #     ##VarDictRustCompat / ##VarDictRustPreset (and ##VarDictRustOrientationPrior when
-        #     present) and immediately before ##reference=.
-        for bam_spec, extra_base, expect_preset in (
-            (tumor_bam, ["--compat=off"], False),
-            (tumor_bam, ["--preset", "wes"], True),
-            (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"], True),
+        #     somatic) MUST exit 0, stamp ##VarDictRustSv=mode=local immediately before
+        #     ##reference=, and omit BND-only INFO headers.
+        for bam_spec, reg_arg, extra_base, expect_preset in (
+            (single_bam, ("-R", "chr7:55259400-55259600"), ["--compat=off"], False),
+            (single_bam, ("-R", "chr7:55259400-55259600"), ["--preset", "wes"], True),
+            (paired_bam, ("-R", "chrX:7811670-7811868"), ["--preset", "wes", "--fisher"], True),
         ):
-            proc = run_cmd([*extra_base, "--sv=local"], bam_arg=bam_spec)
+            proc = run_cmd([*extra_base, "--sv=local"], bam_arg=bam_spec, region_or_bed=reg_arg)
             self.assertEqual(
                 proc.returncode,
                 0,
@@ -400,42 +405,70 @@ class TestVcfHeaderParity(unittest.TestCase):
                 ref_idx,
                 f"Expected ##VarDictRustSv=mode=local immediately before ##reference=, got {hdrs[:10]}",
             )
+            self.assertIn(svtype_non_graph, hdrs)
+            self.assertNotIn(svtype_graph, hdrs)
+            for bh in bnd_info_headers:
+                self.assertNotIn(bh, hdrs)
 
-        # 2b. Unwired --sv modes (--sv=graph, --sv=full, bare --sv) under --compat=off or
-        #     --preset wes (single-sample and paired somatic) MUST fail fast with "not yet wired"
-        #     on stderr and emit zero ##VarDictRustSv lines on stdout.
-        for bam_spec, extra_base in (
-            (tumor_bam, ["--compat=off"]),
-            (tumor_bam, ["--preset", "wes"]),
-            (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"]),
+        # 2b. Live --sv=graph, --sv=full, and bare --sv under --compat=off or --preset wes
+        #     (single-sample and paired somatic) MUST exit 0, stamp ##VarDictRustSv=mode=graph|full
+        #     immediately before ##reference=, and emit SVTYPE (... BND) + MATEID/EVENT/IMPRECISE/OFFTARGET_MATE.
+        for bam_spec, reg_arg, extra_base, expect_preset in (
+            (single_bam, ("-R", "chr7:55259400-55259600"), ["--compat=off"], False),
+            (single_bam, ("-R", "chr7:55259400-55259600"), ["--preset", "wes"], True),
+            (paired_bam, ("-R", "chrX:7811670-7811868"), ["--preset", "wes", "--fisher"], True),
         ):
             for flag_arg, expected_mode in (
                 ("--sv=graph", "graph"),
                 ("--sv=full", "full"),
                 ("--sv", "full"),
             ):
-                proc = run_cmd([*extra_base, flag_arg], bam_arg=bam_spec)
+                proc = run_cmd([*extra_base, flag_arg], bam_arg=bam_spec, region_or_bed=reg_arg)
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"Expected exit 0 for {extra_base + [flag_arg]!r}, stderr={proc.stderr}",
+                )
+                hdrs = [ln for ln in proc.stdout.splitlines() if ln.startswith("#")]
+                sv_indices = [
+                    i for i, h in enumerate(hdrs) if h.startswith("##VarDictRustSv=")
+                ]
+                self.assertEqual(len(sv_indices), 1)
+                sv_idx = sv_indices[0]
+                self.assertEqual(hdrs[sv_idx], f"##VarDictRustSv=mode={expected_mode}")
+                compat_idx = hdrs.index("##VarDictRustCompat=off")
+                ref_idx = next(i for i, h in enumerate(hdrs) if h.startswith("##reference="))
+                self.assertLess(compat_idx, sv_idx)
+                if expect_preset:
+                    preset_idx = hdrs.index("##VarDictRustPreset=wes")
+                    self.assertEqual(preset_idx, compat_idx + 1)
+                    self.assertLess(preset_idx, sv_idx)
+                self.assertEqual(sv_idx + 1, ref_idx)
+                self.assertIn(svtype_graph, hdrs)
+                self.assertNotIn(svtype_non_graph, hdrs)
+                for bh in bnd_info_headers:
+                    self.assertIn(bh, hdrs)
+
+        # 2c. Loud fail-fast for --sv=graph|full + --emit-intermediate AND --sv=graph|full + AmpliconMode
+        #     (-a, --preset amplicon, or auto-detected 8-column amplicon BED).
+        for flag_arg, expected_mode in (("--sv=graph", "graph"), ("--sv=full", "full"), ("--sv", "full")):
+            for bad_extra, reg_arg, expected_err in (
+                (["--compat=off", "--emit-intermediate"], ("-R", "chr7:55259400-55259600"), "--emit-intermediate"),
+                (["--compat=off", "-a", "10:0.95"], (amp_bed,), "not supported in amplicon mode"),
+                (["--preset", "amplicon"], (amp_bed,), "not supported in amplicon mode"),
+                (["--compat=off"], (amp_bed,), "not supported in amplicon mode"),
+            ):
+                proc = run_cmd([*bad_extra, flag_arg], bam_arg=single_bam, region_or_bed=reg_arg)
                 self.assertNotEqual(
                     proc.returncode,
                     0,
-                    f"Expected non-zero exit for {extra_base + [flag_arg]!r}, stdout={proc.stdout[:200]}",
+                    f"Expected non-zero exit for {bad_extra + [flag_arg]!r}, stdout={proc.stdout[:200]}",
                 )
-                self.assertIn(
-                    f"--sv={expected_mode}",
-                    proc.stderr,
-                    f"Expected --sv={expected_mode} in stderr for {extra_base + [flag_arg]!r}: {proc.stderr}",
-                )
-                self.assertIn(
-                    "not yet wired",
-                    proc.stderr,
-                    f"Expected 'not yet wired' in stderr for {extra_base + [flag_arg]!r}: {proc.stderr}",
-                )
+                self.assertIn(f"--sv={expected_mode}", proc.stderr)
+                self.assertIn(expected_err, proc.stderr)
                 self.assertFalse(
-                    any(
-                        ln.startswith("##VarDictRustSv")
-                        for ln in proc.stdout.splitlines()
-                    ),
-                    f"Expected zero ##VarDictRustSv lines on stdout for {extra_base + [flag_arg]!r}: {proc.stdout}",
+                    any(ln.startswith("##VarDictRustSv") for ln in proc.stdout.splitlines()),
+                    f"Expected zero ##VarDictRustSv lines on stdout for {bad_extra + [flag_arg]!r}: {proc.stdout}",
                 )
 
     def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):

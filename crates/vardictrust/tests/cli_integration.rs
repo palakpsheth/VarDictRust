@@ -184,7 +184,7 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
     }
 
     // 3b. --sv=graph, --sv=full, and bare --sv under --compat=off or --preset wes
-    //     fail fast with "not yet wired" and emit zero VCF / ##VarDictRustSv lines on stdout.
+    //     are live, exit 0, and stamp ##VarDictRustSv=mode=graph|full plus BND ##INFO headers.
     for compat_args in [&["--compat=off"][..], &["--preset", "wes"][..]] {
         for (sv_flag, expected_label) in [
             ("--sv=graph", "graph"),
@@ -202,25 +202,31 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
                 .output()
                 .unwrap_or_else(|e| panic!("spawn {compat_args:?} {sv_flag}: {e}"));
             assert!(
-                !out.status.success(),
-                "{compat_args:?} {sv_flag} must fail fast until wired; stdout={}",
-                String::from_utf8_lossy(&out.stdout)
+                out.status.success(),
+                "{compat_args:?} {sv_flag} must succeed once wired; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
             );
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8(out.stdout).expect("utf8 --sv=graph|full vcf");
             assert!(
-                stderr.contains(&format!("--sv={expected_label}"))
-                    && stderr.contains("not yet wired"),
-                "{compat_args:?} {sv_flag}: expected '--sv={expected_label}' and 'not yet wired' on stderr, got: {stderr}"
+                stdout.contains(&format!("##VarDictRustSv=mode={expected_label}")),
+                "{compat_args:?} {sv_flag}: expected ##VarDictRustSv=mode={expected_label}, got: {stdout}"
             );
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                stdout.is_empty() && !stdout.contains("##VarDictRustSv"),
-                "{compat_args:?} {sv_flag}: must not emit VCF output or ##VarDictRustSv on stdout, got: {stdout}"
-            );
+            for bnd_hdr in [
+                "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type: INV DUP DEL INS FUS BND\">",
+                "##INFO=<ID=MATEID,",
+                "##INFO=<ID=EVENT,",
+                "##INFO=<ID=IMPRECISE,",
+                "##INFO=<ID=OFFTARGET_MATE,",
+            ] {
+                assert!(
+                    stdout.contains(bnd_hdr),
+                    "{compat_args:?} {sv_flag}: expected BND header {bnd_hdr}, got: {stdout}"
+                );
+            }
         }
     }
 
-    // 4. Error exit guards via CLI binary (must fire before the not-yet-wired check).
+    // 4. Error exit guards via CLI binary (including --emit-intermediate and AmpliconMode fail-fast).
     for (extra_args, expected_stderr) in [
         (&["-sv"][..], "did you mean '--sv'?"),
         (
@@ -237,6 +243,18 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
         (
             &["--compat=off", "--sv=graph", "--emit-intermediate"][..],
             "--emit-intermediate",
+        ),
+        (
+            &["--compat=off", "--sv=full", "--emit-intermediate"][..],
+            "--emit-intermediate",
+        ),
+        (
+            &["--compat=off", "--sv=graph", "-a", "10:0.95"][..],
+            "not supported in amplicon mode",
+        ),
+        (
+            &["--compat=off", "--sv=full", "-a", "10:0.95"][..],
+            "not supported in amplicon mode",
         ),
         (
             &["--compat=off", "--sv", "off"][..],
@@ -285,31 +303,36 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
 
     // Auto-detected 8-column amplicon BED (no -a, no --preset, no -R) must still reject
     // --sv=graph, --sv=full, and bare --sv with the amplicon-mode guard before not-yet-wired.
-    for sv_flag in ["--sv=graph", "--sv=full", "--sv"] {
+    for compat_and_sv in [
+        &["--compat=off", "--sv=graph"][..],
+        &["--compat=off", "--sv=full"][..],
+        &["--compat=off", "--sv"][..],
+        &["--preset", "amplicon", "--sv=graph"][..],
+        &["--preset", "amplicon", "--sv=full"][..],
+    ] {
         let out = vardictrust_bin()
             .arg("-G")
             .arg(&ref_hg19)
             .arg("-b")
             .arg(&l861q_bam)
-            .args(["--compat=off", sv_flag, "--threads=1"])
+            .args(compat_and_sv)
+            .arg("--threads=1")
             .arg(&amp_bed)
             .output()
-            .unwrap_or_else(|e| panic!("spawn {sv_flag} on 8-col amplicon BED: {e}"));
+            .unwrap_or_else(|e| panic!("spawn {compat_and_sv:?} on 8-col amplicon BED: {e}"));
         assert!(
             !out.status.success(),
-            "auto-detected 8-column amplicon BED must reject {sv_flag}; stdout={}",
+            "8-column amplicon BED must reject {compat_and_sv:?}; stdout={}",
             String::from_utf8_lossy(&out.stdout)
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("not supported in amplicon mode")
-                && stderr.contains("8-column amplicon BED")
-                && stderr.contains("use --sv=local"),
-            "expected amplicon-mode guard for {sv_flag}, got: {stderr}"
+            stderr.contains("not supported in amplicon mode") && stderr.contains("use --sv=local"),
+            "expected amplicon-mode guard for {compat_and_sv:?}, got: {stderr}"
         );
         assert!(
             !stderr.contains("not yet wired"),
-            "amplicon-mode guard must precede not-yet-wired for {sv_flag}, got: {stderr}"
+            "amplicon-mode guard must not emit not-yet-wired for {compat_and_sv:?}, got: {stderr}"
         );
     }
 
