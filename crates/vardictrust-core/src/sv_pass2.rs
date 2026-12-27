@@ -14,7 +14,7 @@
 //!   high-MAPQ discordant-pair-only `IMPRECISE` fallback (`SV_140/SV_187`), matched-normal
 //!   germline veto, and atomic paired `FILTER` / `VRBND_<n>_{1,2}` / `OFFTARGET_MATE` emission.
 //! - **Bounded EOF `*` unplaced-OEA `<INS>` rescue (`SvMode::Full`):** queries unplaced unmapped
-//!   mates matching [`GlobalSvGraph::unplaced_qname_hashes`] once under `UnplacedScanBudget`,
+//!   mates matching `GlobalSvGraph::unplaced_qname_hashes` once under `UnplacedScanBudget`,
 //!   pairs them by [`qname_hash`] to [`GlobalSvGraph::collect_oea_ins_loci`], reconstructs
 //!   insertions via [`crate::sv_asm`], [`crate::sv_align`], and [`crate::sv_score`] (emitting
 //!   explicit `Insertion` alleles up to [`MAX_CONTIG_LEN`] or `IMPRECISE` `<INS>` when
@@ -48,14 +48,14 @@ use crate::sv_asm::{
     SvAssemblerConfig, DEFAULT_SV_ASSEMBLER_CONFIG, MAX_CONTIG_LEN,
 };
 use crate::sv_graph::{
-    is_discordant_intra_pair, normalize_bed_intervals, pos_in_bed_intervals, qname_hash,
-    BndClusterCandidate, BndOrientation, GlobalSvGraph, OeaInsLocus,
+    is_discordant_intra_pair, normalize_bed_intervals, qname_hash, sorted_disjoint_contains,
+    sorted_disjoint_overlaps, BndClusterCandidate, BndOrientation, GlobalSvGraph, OeaInsLocus,
     DEFAULT_FALLBACK_MAX_NORMAL_TLEN, MIN_INTRA_SA_SPAN_BP, MIN_SA_CLIP_BP,
 };
 use crate::sv_kmer::QualSlice;
 use crate::sv_score::{
-    build_haplotype_pair, score_reads_against_haplotypes, score_single_read, HaplotypeSupport,
-    ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_HAPLOTYPE_FLANK_BP,
+    build_haplotype_pair, score_reads_against_haplotypes_detailed, score_single_read,
+    HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_HAPLOTYPE_FLANK_BP,
     DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{should_hard_skip_sv_rescan, SinkGuardConfig};
@@ -103,6 +103,35 @@ pub const MAX_PASS2_RETAINED_READ_BYTES: usize = 128 * 1024 * 1024;
 
 /// Contig lookup table mapping `tid` (`u32`) to `(chrom_name, contig_length_bp)`.
 pub type ContigTable = BTreeMap<u32, (String, u32)>;
+
+/// Coarse structural category of a Pass 1 `--sv=local` or `>= 30 bp` indel call used to suppress
+/// duplicate collinear Pass 2 `BND` pairs and `SvMode::Full` rescued `<INS>` alleles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalSvKind {
+    /// Deletion-like Pass 1 call (`<DEL>`, `SVTYPE=DEL`, explicit `>= 30 bp` deletion, or net-shrinking complex SV).
+    DelLike,
+    /// Insertion or tandem-duplication Pass 1 call (`<INS>`, `<DUP>`, `SVTYPE=INS|DUP`, explicit `>= 30 bp` insertion, or net-expanding complex SV).
+    InsDupLike,
+    /// Local inversion Pass 1 call (`<INV>`, `SVTYPE=INV`, or equal-length `>= 30 bp` inversion).
+    Inv,
+}
+
+/// Metadata recorded directly on Pass 1 local SV / `>= 30 bp` indel insertion for Pass 2 deduplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExistingLocalSv {
+    /// 1-based VCF anchor coordinate (`POS`).
+    pub pos: Pos1,
+    /// 1-based inclusive reference end coordinate (`INFO/END`, or `pos + ref_len - 1`).
+    pub end_pos: Pos1,
+    /// Non-negative event length in base pairs (`|SVLEN|`, or `|alt_len - ref_len|`).
+    pub sv_len_abs: u32,
+    /// Coarse structural category (`DelLike`, `InsDupLike`, or `Inv`).
+    pub kind: LocalSvKind,
+    /// `true` when the Pass 1 VCF record carries `FILTER == "PASS"`.
+    pub is_pass: bool,
+    /// `true` in paired somatic mode when `INFO/STATUS` is somatic (`*Somatic`); `false` for `Germline` or single-sample calls.
+    pub is_somatic_status: bool,
+}
 
 /// Builds a [`ContigTable`] assigning dense `0..contigs.len()` `tid` keys to `(chrom, length_bp)` entries.
 #[must_use]
@@ -395,6 +424,8 @@ const MIN_CLIP_VOTE_MAPQ: u8 = 10;
 const MIN_UNCONFIRMED_SOFT_CLIP_BP: u32 = 6;
 const MAX_CLIP_SEARCH_RADIUS_BP: u32 = 200;
 const MAX_MICROHOM_SHIFT_BP: i32 = 24;
+const NORMAL_EXACT_SR_TOL_BP: u32 = (MAX_MICROHOM_SHIFT_BP as u32) + 8;
+const BTREE_ENTRY_OVERHEAD_BYTES: usize = 32;
 const MAX_JUNCTION_INS_BP: usize = 64;
 const MIN_TAIL_ALIGN_BP: usize = 8;
 const SHORT_TAIL_EXACT_BP: usize = 12;
@@ -841,7 +872,6 @@ fn match_record_sa_to_cluster(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn match_record_dp_to_cluster(
     rec: &SamRecord,
     self_tid: u32,
@@ -914,15 +944,12 @@ fn match_record_dp_to_cluster(
             });
         Pos1(mate_end)
     };
+    if self_tid == mate_tid && bp_self == bp_mate {
+        return false;
+    }
     let raw_orient = BndOrientation::from_dp_strands(rec_is_rev, mate_is_rev);
     let (t1, p1, t2, p2, orient) =
         BndOrientation::canonical_pair_key(self_tid, bp_self, mate_tid, bp_mate, raw_orient);
-    if t1 == t2
-        && orient == BndOrientation::PlusMinus
-        && p2.0.saturating_sub(p1.0) < max_normal_tlen
-    {
-        return false;
-    }
     t1 == cand.tid1
         && t2 == cand.tid2
         && orient == cand.orient
@@ -1100,15 +1127,15 @@ fn validate_pass2_streamed_record(rec: &SamRecord, include_placed_oea: bool) -> 
     Some(aln_start)
 }
 
-/// Streams up to `scan_cap` ([`MAX_PASS2_SCAN_READS`] = `16,384`) valid alignment records across
-/// all `:`-separated sub-BAMs/CRAMs in `bam_spec` overlapping `[win_start, win_end]`, dropping
-/// non-retained records immediately.
+/// Streams up to `scan_cap` ([`MAX_PASS2_SCAN_READS`] = `16,384`) valid alignment records
+/// partitioned evenly across all `:`-separated sub-BAMs/CRAMs in `bam_spec` overlapping
+/// `[win_start, win_end]`, dropping non-retained records immediately.
 ///
-/// If truncated at `scan_cap` before reaching `last_aln_start >= anchor_pos + 16`, executes ONE
-/// focused fallback query over `[anchor_pos - fallback_radius, anchor_pos + fallback_radius]`
-/// (clamped to `[win_start, win_end]`, up to `scan_cap` new records), deduplicating already-seen
-/// records by `(qname_hash, flags, aln_start)`.
-#[allow(clippy::too_many_arguments)]
+/// If a sub-BAM truncates at its per-sub-BAM `sub_cap` before reaching
+/// `last_aln_start >= anchor_pos + 16`, executes ONE focused fallback query on that sub-BAM over
+/// `[anchor_pos - fallback_radius, anchor_pos + fallback_radius]` (clamped to
+/// `[win_start, win_end]`, up to `sub_cap` new records), lazily materializing `seen_records` to
+/// deduplicate already-visited records by `(qname_hash, flags, aln_start)`.
 fn stream_window_records_with_fallback(
     bam_spec: &str,
     chr: &str,
@@ -1124,18 +1151,32 @@ fn stream_window_records_with_fallback(
     if bam_spec.is_empty() || chr.is_empty() || win_end < win_start || scan_cap == 0 {
         return Ok(());
     }
+    let sub_paths = split_colon_bam_paths(bam_spec);
+    if sub_paths.is_empty() {
+        return Ok(());
+    }
     let prefilter = BamPreFilter::from_config(config).with_allow_placed_oea(include_placed_oea);
     let anchor_reach = anchor_pos.0.saturating_add(16);
+    let fb_lo = anchor_pos
+        .0
+        .saturating_sub(fallback_radius)
+        .max(win_start.0);
+    let fb_hi = anchor_pos.0.saturating_add(fallback_radius).min(win_end.0);
 
-    let mut scanned = 0usize;
-    let mut need_fallback = false;
-    let mut seen_records: BTreeSet<(u64, u16, u32)> = BTreeSet::new();
+    let num_subs = sub_paths.len();
+    let base_sub_cap = scan_cap / num_subs;
+    let rem_sub_cap = scan_cap % num_subs;
+    let mut sub_keys: Vec<(u64, u16, u32)> = Vec::new();
 
-    for raw_sub in split_colon_bam_paths(bam_spec) {
-        if scanned >= scan_cap {
-            need_fallback = true;
-            break;
-        }
+    for (sub_idx, raw_sub) in sub_paths.into_iter().enumerate() {
+        let sub_cap = base_sub_cap
+            .saturating_add(usize::from(sub_idx < rem_sub_cap))
+            .max(1);
+        sub_keys.clear();
+        let mut sub_scanned = 0usize;
+        let mut sub_last_aln_start = 0u32;
+        let mut sub_need_fallback = false;
+
         let mut feed = query_region_iter_with_prefilter(
             Path::new(raw_sub),
             chr,
@@ -1144,64 +1185,52 @@ fn stream_window_records_with_fallback(
             config,
             prefilter,
         )?;
-        let mut sub_last_aln_start = 0u32;
         for item in &mut feed {
             let rec = item?;
             let Some(aln_start) = validate_pass2_streamed_record(&rec, include_placed_oea) else {
                 continue;
             };
-            if scanned >= scan_cap {
+            if sub_scanned >= sub_cap {
                 if sub_last_aln_start < anchor_reach {
-                    need_fallback = true;
+                    sub_need_fallback = true;
                 }
                 break;
             }
-            scanned = scanned.saturating_add(1);
+            sub_scanned = sub_scanned.saturating_add(1);
             sub_last_aln_start = sub_last_aln_start.max(aln_start.0);
             let qh = qname_hash(&rec.name);
-            seen_records.insert((qh, rec.flags, aln_start.0));
+            sub_keys.push((qh, rec.flags, aln_start.0));
             on_record(rec, aln_start, qh);
         }
-    }
 
-    if need_fallback {
-        let fb_lo = anchor_pos
-            .0
-            .saturating_sub(fallback_radius)
-            .max(win_start.0);
-        let fb_hi = anchor_pos.0.saturating_add(fallback_radius).min(win_end.0);
-        if fb_lo <= fb_hi {
+        if sub_need_fallback && fb_lo <= fb_hi {
+            let mut seen_records: BTreeSet<(u64, u16, u32)> = sub_keys.drain(..).collect();
             let fb_start0 = Pos1(fb_lo).to_zero_based();
             let fb_end0 = Pos0(fb_hi);
             let mut fb_scanned = 0usize;
-            for raw_sub in split_colon_bam_paths(bam_spec) {
-                if fb_scanned >= scan_cap {
+            let mut fb_feed = query_region_iter_with_prefilter(
+                Path::new(raw_sub),
+                chr,
+                fb_start0,
+                fb_end0,
+                config,
+                prefilter,
+            )?;
+            for item in &mut fb_feed {
+                let rec = item?;
+                let Some(aln_start) = validate_pass2_streamed_record(&rec, include_placed_oea)
+                else {
+                    continue;
+                };
+                if fb_scanned >= sub_cap {
                     break;
                 }
-                let mut feed = query_region_iter_with_prefilter(
-                    Path::new(raw_sub),
-                    chr,
-                    fb_start0,
-                    fb_end0,
-                    config,
-                    prefilter,
-                )?;
-                for item in &mut feed {
-                    let rec = item?;
-                    let Some(aln_start) = validate_pass2_streamed_record(&rec, include_placed_oea)
-                    else {
-                        continue;
-                    };
-                    let qh = qname_hash(&rec.name);
-                    if !seen_records.insert((qh, rec.flags, aln_start.0)) {
-                        continue;
-                    }
-                    if fb_scanned >= scan_cap {
-                        break;
-                    }
-                    fb_scanned = fb_scanned.saturating_add(1);
-                    on_record(rec, aln_start, qh);
+                let qh = qname_hash(&rec.name);
+                if !seen_records.insert((qh, rec.flags, aln_start.0)) {
+                    continue;
                 }
+                fb_scanned = fb_scanned.saturating_add(1);
+                on_record(rec, aln_start, qh);
             }
         }
     }
@@ -1243,7 +1272,7 @@ fn slot_for_bounded_priority<K: Ord, V>(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct CompactPileupObs {
     qname_hash: u64,
     aln_start: u32,
@@ -1298,17 +1327,59 @@ struct SideWindowEvidence {
     consensus_tail: Vec<u8>,
     tumor_frags: BTreeMap<u64, SideFragObs>,
     normal_frags: BTreeMap<u64, SideFragObs>,
-    raw_tumor_dp_at_pos: u32,
-    raw_tumor_ref_fwd: u32,
-    raw_tumor_ref_rev: u32,
-    tumor_local_mean_qual: f64,
-    tumor_local_mean_mapq: f64,
-    raw_normal_dp_at_pos: u32,
-    raw_normal_ref_fwd: u32,
-    raw_normal_ref_rev: u32,
-    normal_local_mean_qual: f64,
-    normal_local_mean_mapq: f64,
+    tumor_pileup_obs: Vec<CompactPileupObs>,
+    normal_pileup_obs: Vec<CompactPileupObs>,
     retained_reads: Vec<RetainedJunctionRead>,
+}
+
+impl SideWindowEvidence {
+    #[inline]
+    fn metadata_approx_bytes(
+        ref_seq_cap: usize,
+        tail_cap: usize,
+        tumor_frags_len: usize,
+        normal_frags_len: usize,
+        tumor_pileup_cap: usize,
+        normal_pileup_cap: usize,
+    ) -> usize {
+        let frag_entry_bytes =
+            std::mem::size_of::<(u64, SideFragObs)>().saturating_add(BTREE_ENTRY_OVERHEAD_BYTES);
+        std::mem::size_of::<Self>()
+            .saturating_add(ref_seq_cap)
+            .saturating_add(tail_cap)
+            .saturating_add(tumor_frags_len.saturating_mul(frag_entry_bytes))
+            .saturating_add(normal_frags_len.saturating_mul(frag_entry_bytes))
+            .saturating_add(
+                tumor_pileup_cap.saturating_mul(std::mem::size_of::<CompactPileupObs>()),
+            )
+            .saturating_add(
+                normal_pileup_cap.saturating_mul(std::mem::size_of::<CompactPileupObs>()),
+            )
+    }
+
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        let base = Self::metadata_approx_bytes(
+            self.ref_seq.capacity(),
+            self.consensus_tail.capacity(),
+            self.tumor_frags.len(),
+            self.normal_frags.len(),
+            self.tumor_pileup_obs.capacity(),
+            self.normal_pileup_obs.capacity(),
+        );
+        let read_bytes: usize = self
+            .retained_reads
+            .iter()
+            .map(RetainedJunctionRead::approx_bytes)
+            .sum();
+        let slack_vec_bytes = self
+            .retained_reads
+            .capacity()
+            .saturating_sub(self.retained_reads.len())
+            .saturating_mul(std::mem::size_of::<RetainedJunctionRead>());
+        base.saturating_add(read_bytes)
+            .saturating_add(slack_vec_bytes)
+    }
 }
 
 #[inline]
@@ -1324,7 +1395,8 @@ fn clip_search_radius(cand: &BndClusterCandidate) -> u32 {
 }
 
 /// Builds a quality-weighted consensus soft-clipped tail (`+` reference `5' -> 3'` orientation)
-/// across retained Tumor reads soft-clipped on `clip_is_right` within `±1 bp` of `refined_pos`.
+/// across retained Tumor reads soft-clipped on `clip_is_right` within `±1 bp` of `refined_pos`,
+/// shifting each read's start offset by `clip_pos - refined_pos` so `±1 bp` clips align in phase.
 fn build_consensus_soft_clip_tail(
     retained: &[RetainedJunctionRead],
     refined_pos: Pos1,
@@ -1356,46 +1428,74 @@ fn build_consensus_soft_clip_tail(
         if soft_usize == 0 || soft_usize > r.seq.len() {
             continue;
         }
-        let tail_slice = if clip_is_right {
-            let start = r.seq.len().saturating_sub(soft_usize);
-            r.seq.get(start..)
-        } else {
-            r.seq.get(..soft_usize)
-        };
-        let Some(tail) = tail_slice else {
-            continue;
-        };
-        let qual_slice = if r.qual_ascii.len() == r.seq.len() {
-            if clip_is_right {
-                let start = r.qual_ascii.len().saturating_sub(soft_usize);
-                r.qual_ascii.get(start..)
-            } else {
-                r.qual_ascii.get(..soft_usize)
-            }
-        } else {
-            None
-        };
+        let has_qual = r.qual_ascii.len() == r.seq.len();
+        let delta = i64::from(clip_pos.0) - i64::from(refined_pos.0);
 
-        let steps = tail.len().min(MAX_TAIL_BP);
+        let steps = if clip_is_right {
+            let tail_start = r.seq.len().saturating_sub(soft_usize);
+            let Ok(tail_start_i64) = i64::try_from(tail_start) else {
+                continue;
+            };
+            let start_idx_i64 = tail_start_i64.saturating_sub(delta);
+            let Ok(start_idx) = usize::try_from(start_idx_i64) else {
+                continue;
+            };
+            r.seq.len().saturating_sub(start_idx).min(MAX_TAIL_BP)
+        } else {
+            let Ok(soft_i64) = i64::try_from(soft_usize) else {
+                continue;
+            };
+            let start_idx_i64 = soft_i64.saturating_sub(1).saturating_sub(delta);
+            if start_idx_i64 < 0 {
+                continue;
+            }
+            let Ok(avail) = usize::try_from(start_idx_i64.saturating_add(1)) else {
+                continue;
+            };
+            avail.min(r.seq.len()).min(MAX_TAIL_BP)
+        };
+        if steps == 0 {
+            continue;
+        }
         if tallies.len() < steps {
             tallies.resize(steps, ([0; 4], [0; 4], [0; 4]));
         }
+        let tail_start = r.seq.len().saturating_sub(soft_usize);
         for d in 0..steps {
-            let idx_in_tail = if clip_is_right {
-                d
-            } else {
-                tail.len().saturating_sub(1).saturating_sub(d)
+            let Ok(d_i64) = i64::try_from(d) else {
+                continue;
             };
-            let Some(&raw_b) = tail.get(idx_in_tail) else {
+            let idx_i64 = if clip_is_right {
+                let Ok(ts_i64) = i64::try_from(tail_start) else {
+                    continue;
+                };
+                ts_i64.saturating_add(d_i64).saturating_sub(delta)
+            } else {
+                let Ok(soft_i64) = i64::try_from(soft_usize) else {
+                    continue;
+                };
+                soft_i64
+                    .saturating_sub(1)
+                    .saturating_sub(d_i64)
+                    .saturating_sub(delta)
+            };
+            let Ok(idx_in_read) = usize::try_from(idx_i64) else {
+                continue;
+            };
+            let Some(&raw_b) = r.seq.get(idx_in_read) else {
                 continue;
             };
             let code = base_2bit(raw_b.to_ascii_uppercase());
             if code >= 4 {
                 continue;
             }
-            let q = qual_slice
-                .and_then(|qs| qs.get(idx_in_tail).copied())
-                .map_or(30u32, |qb| u32::from(qb.saturating_sub(33)));
+            let q = if has_qual {
+                r.qual_ascii
+                    .get(idx_in_read)
+                    .map_or(30u32, |&qb| u32::from(qb.saturating_sub(33)))
+            } else {
+                30u32
+            };
             if q < 10 {
                 continue;
             }
@@ -1465,7 +1565,6 @@ struct StreamedBndSampleSide {
     tier2: Vec<(usize, BndTier2Rank, RetainedJunctionRead)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_bnd_side_sample(
     bam_spec: &str,
     chr: &str,
@@ -1489,8 +1588,10 @@ fn stream_bnd_side_sample(
         cand.orient.bp2_clip_is_right()
     };
     let search_rad = clip_search_radius(cand);
-    let pileup_lo = bp_est.0.saturating_sub(search_rad);
-    let pileup_hi = bp_est.0.saturating_add(search_rad);
+    let pileup_rad = search_rad.saturating_add(MAX_MICROHOM_SHIFT_BP as u32);
+    let pileup_lo = bp_est.0.saturating_sub(pileup_rad);
+    let pileup_hi = bp_est.0.saturating_add(pileup_rad);
+    let pileup_obs_cap = scan_cap.saturating_mul(2);
     let span_lo = bp_est.0.saturating_sub(16).max(win_start.0);
     let span_hi = bp_est.0.saturating_add(16).min(win_end.0);
 
@@ -1573,15 +1674,25 @@ fn stream_bnd_side_sample(
                 }
             }
 
-            if (sa_hit.is_some() || dp_hit) && !rec.name.is_empty() {
+            let sa_is_sr = if is_tumor {
+                sa_hit.is_some()
+            } else {
+                sa_hit.is_some_and(|sa| {
+                    sa.bp1.0.abs_diff(cand.bp1_est.0) <= NORMAL_EXACT_SR_TOL_BP
+                        && sa.bp2.0.abs_diff(cand.bp2_est.0) <= NORMAL_EXACT_SR_TOL_BP
+                })
+            };
+
+            if (sa_is_sr || dp_hit) && !rec.name.is_empty() {
                 let mate_mq = sa_hit
+                    .filter(|_| sa_is_sr)
                     .map(|s| if is_side1 { s.mq2 } else { s.mq1 })
                     .or_else(|| rec.mq.filter(|&m| m != u8::MAX));
                 let mate_rev = ((rec.flags & SAM_FLAG_PAIRED) != 0
                     && (rec.flags & SAM_FLAG_MATE_UNMAPPED) == 0)
                     .then_some((rec.flags & SAM_FLAG_MATE_REVERSE) != 0);
                 if let Some(obs) = frags.get_mut(&qh) {
-                    obs.has_sr |= sa_hit.is_some();
+                    obs.has_sr |= sa_is_sr;
                     obs.has_dp |= dp_hit;
                     obs.mapq = obs.mapq.max(mq);
                     if obs.mean_qual < rec_q {
@@ -1596,7 +1707,7 @@ fn stream_bnd_side_sample(
                 } else {
                     let can_insert = if frags.len() < MAX_PASS2_FRAGS_PER_SIDE {
                         true
-                    } else if sa_hit.is_some() {
+                    } else if sa_is_sr {
                         if let Some(evict_qh) =
                             frags.iter().find_map(|(&k, v)| (!v.has_sr).then_some(k))
                         {
@@ -1612,7 +1723,7 @@ fn stream_bnd_side_sample(
                         frags.insert(
                             qh,
                             SideFragObs {
-                                has_sr: sa_hit.is_some(),
+                                has_sr: sa_is_sr,
                                 has_dp: dp_hit,
                                 is_rev: rec_is_rev,
                                 mapq: mq,
@@ -1628,7 +1739,7 @@ fn stream_bnd_side_sample(
             if !is_supp
                 && aln_end_u32 >= pileup_lo
                 && aln_start.0 <= pileup_hi
-                && pileup_obs.len() < scan_cap
+                && pileup_obs.len() < pileup_obs_cap
             {
                 pileup_obs.push(CompactPileupObs {
                     qname_hash: qh,
@@ -1745,6 +1856,8 @@ fn stream_bnd_side_sample(
 fn summarize_pileup_at_pos(
     pileup_obs: &[CompactPileupObs],
     frags: &BTreeMap<u64, SideFragObs>,
+    extra_alt_qnames: Option<&BTreeMap<u64, PairFragSummary>>,
+    include_sr_from_extra: bool,
     refined_pos: Pos1,
     clip_is_right: bool,
     empty_qual_default: f64,
@@ -1767,7 +1880,10 @@ fn summarize_pileup_at_pos(
             mq_sum = mq_sum.saturating_add(u64::from(obs.mapq));
             local_cnt = local_cnt.saturating_add(1);
 
-            let is_known_alt = frags.contains_key(&obs.qname_hash);
+            let is_known_alt = frags.contains_key(&obs.qname_hash)
+                || extra_alt_qnames
+                    .and_then(|m| m.get(&obs.qname_hash))
+                    .is_some_and(|f| f.has_dp || (include_sr_from_extra && f.has_sr));
             let clips_at_bp = (clip_is_right
                 && u32::from(obs.trail_total) >= MIN_SA_CLIP_BP
                 && obs.aln_end.abs_diff(refined_pos.0) <= 2)
@@ -1803,7 +1919,6 @@ fn summarize_pileup_at_pos(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_and_analyze_side_window(
     is_side1: bool,
     cand: &BndClusterCandidate,
@@ -1811,7 +1926,7 @@ fn stream_and_analyze_side_window(
     chrom2: &str,
     win_start: Pos1,
     win_end: Pos1,
-    ref_seq: Vec<u8>,
+    mut ref_seq: Vec<u8>,
     ref_start: Pos1,
     tumor_bam_spec: &str,
     normal_bam_spec: &str,
@@ -1879,19 +1994,17 @@ fn stream_and_analyze_side_window(
         .or_else(|| pick_mode(&tumor_scan.soft_pos_votes, 2))
         .unwrap_or(bp_est);
 
-    let (
-        raw_tumor_dp_at_pos,
-        raw_tumor_ref_fwd,
-        raw_tumor_ref_rev,
-        tumor_local_mean_qual,
-        tumor_local_mean_mapq,
-    ) = summarize_pileup_at_pos(
-        &tumor_scan.pileup_obs,
-        &tumor_scan.frags,
-        refined_pos,
-        clip_is_right,
-        DEFAULT_MISSING_PHRED,
-    );
+    let keep_lo = refined_pos.0.saturating_sub(MAX_MICROHOM_SHIFT_BP as u32);
+    let keep_hi = refined_pos.0.saturating_add(MAX_MICROHOM_SHIFT_BP as u32);
+    let keep_pileup_obs = |obs: &CompactPileupObs| -> bool {
+        (obs.aln_start <= keep_hi && obs.aln_end >= keep_lo)
+            || (obs.aln_start <= bp_est.0 && bp_est.0 <= obs.aln_end)
+    };
+    let mut tumor_pileup_obs: Vec<CompactPileupObs> = tumor_scan
+        .pileup_obs
+        .into_iter()
+        .filter(keep_pileup_obs)
+        .collect();
 
     let mut ordered_t1 = tumor_scan.tier1;
     ordered_t1.sort_unstable_by_key(|(seq, _, _)| *seq);
@@ -1911,8 +2024,59 @@ fn stream_and_analyze_side_window(
     // Compute consensus soft-clip tail across all Tier-1 Tumor reads before global Wave A byte-budget filtering.
     let tumor_only_reads: Vec<RetainedJunctionRead> =
         tumor_selected.into_iter().map(|(_, r)| r).collect();
-    let consensus_tail =
+    let mut consensus_tail =
         build_consensus_soft_clip_tail(&tumor_only_reads, refined_pos, clip_is_right);
+
+    let (normal_frags, mut normal_pileup_obs, normal_t1, normal_t2) =
+        if is_somatic && !normal_bam_spec.is_empty() {
+            let normal_scan = stream_bnd_side_sample(
+                normal_bam_spec,
+                self_chr,
+                win_start,
+                win_end,
+                false,
+                is_side1,
+                cand,
+                chrom1,
+                chrom2,
+                cluster_radius,
+                max_normal_tlen,
+                scan_cap,
+                config,
+            )?;
+            let n_obs: Vec<CompactPileupObs> = normal_scan
+                .pileup_obs
+                .into_iter()
+                .filter(keep_pileup_obs)
+                .collect();
+            let mut n_t1 = normal_scan.tier1;
+            n_t1.sort_unstable_by_key(|(seq, _, _)| *seq);
+            let mut n_t2 = normal_scan.tier2;
+            n_t2.sort_unstable_by_key(|(seq, _, _)| *seq);
+            (normal_scan.frags, n_obs, n_t1, n_t2)
+        } else {
+            (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
+    if *retained_byte_budget >= MAX_PASS2_RETAINED_READ_BYTES {
+        tumor_pileup_obs.truncate(MAX_PASS2_WINDOW_READS);
+        normal_pileup_obs.truncate(MAX_PASS2_WINDOW_READS);
+    }
+    ref_seq.shrink_to_fit();
+    consensus_tail.shrink_to_fit();
+    tumor_pileup_obs.shrink_to_fit();
+    normal_pileup_obs.shrink_to_fit();
+
+    let tumor_frags = tumor_scan.frags;
+    let base_meta_bytes = SideWindowEvidence::metadata_approx_bytes(
+        ref_seq.capacity(),
+        consensus_tail.capacity(),
+        tumor_frags.len(),
+        normal_frags.len(),
+        tumor_pileup_obs.capacity(),
+        normal_pileup_obs.capacity(),
+    );
+    *retained_byte_budget = retained_byte_budget.saturating_add(base_meta_bytes);
 
     let mut retained_reads: Vec<RetainedJunctionRead> = Vec::new();
     // Admit Tier-1 (`sa_matched` / expected-side clipped) Tumor reads into global byte budget before Tier-2 spanners.
@@ -1935,77 +2099,31 @@ fn stream_and_analyze_side_window(
             retained_reads.push(r);
         }
     }
-
-    let (
-        normal_frags,
-        raw_normal_dp_at_pos,
-        raw_normal_ref_fwd,
-        raw_normal_ref_rev,
-        normal_local_mean_qual,
-        normal_local_mean_mapq,
-    ) = if is_somatic && !normal_bam_spec.is_empty() {
-        let normal_scan = stream_bnd_side_sample(
-            normal_bam_spec,
-            self_chr,
-            win_start,
-            win_end,
-            false,
-            is_side1,
-            cand,
-            chrom1,
-            chrom2,
-            cluster_radius,
-            max_normal_tlen,
-            scan_cap,
-            config,
-        )?;
-        let (ndp, nrf, nrr, nq, nmq) = summarize_pileup_at_pos(
-            &normal_scan.pileup_obs,
-            &normal_scan.frags,
-            refined_pos,
-            clip_is_right,
-            0.0,
-        );
-        let mut n_t1 = normal_scan.tier1;
-        n_t1.sort_unstable_by_key(|(seq, _, _)| *seq);
-        let mut n_t2 = normal_scan.tier2;
-        n_t2.sort_unstable_by_key(|(seq, _, _)| *seq);
-        for (_, _, r) in n_t1 {
-            let rb = r.approx_bytes();
-            if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
-                *retained_byte_budget = retained_byte_budget.saturating_add(rb);
-                retained_reads.push(r);
-            }
+    for (_, _, r) in normal_t1 {
+        let rb = r.approx_bytes();
+        if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
+            *retained_byte_budget = retained_byte_budget.saturating_add(rb);
+            retained_reads.push(r);
         }
-        for (_, _, r) in n_t2 {
-            let rb = r.approx_bytes();
-            if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
-                *retained_byte_budget = retained_byte_budget.saturating_add(rb);
-                retained_reads.push(r);
-            }
+    }
+    for (_, _, r) in normal_t2 {
+        let rb = r.approx_bytes();
+        if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
+            *retained_byte_budget = retained_byte_budget.saturating_add(rb);
+            retained_reads.push(r);
         }
-        (normal_scan.frags, ndp, nrf, nrr, nq, nmq)
-    } else {
-        (BTreeMap::new(), 0, 0, 0, 0.0, 0.0)
-    };
+    }
+    retained_reads.shrink_to_fit();
 
     Ok(SideWindowEvidence {
         refined_pos,
         ref_seq,
         ref_start,
         consensus_tail,
-        tumor_frags: tumor_scan.frags,
+        tumor_frags,
         normal_frags,
-        raw_tumor_dp_at_pos,
-        raw_tumor_ref_fwd,
-        raw_tumor_ref_rev,
-        tumor_local_mean_qual,
-        tumor_local_mean_mapq,
-        raw_normal_dp_at_pos,
-        raw_normal_ref_fwd,
-        raw_normal_ref_rev,
-        normal_local_mean_qual,
-        normal_local_mean_mapq,
+        tumor_pileup_obs,
+        normal_pileup_obs,
         retained_reads,
     })
 }
@@ -2614,65 +2732,97 @@ fn compute_atomic_vcf_filter(
 }
 
 #[derive(Clone, Debug)]
+struct PendingBndSide {
+    tid: u32,
+    chrom: String,
+    pos: Pos1,
+    ref_base: u8,
+    alt: String,
+    orient: BndOrientation,
+    offtarget_mate: bool,
+    dp: u32,
+    vd: u32,
+    ref_fwd: u32,
+    ref_rev: u32,
+    alt_fwd: u32,
+    alt_rev: u32,
+    mean_qual: f64,
+    mean_mapq: f64,
+    sr: u32,
+    sp: u32,
+    normal_dp: u32,
+    normal_vd: u32,
+    normal_ref_fwd: u32,
+    normal_ref_rev: u32,
+    normal_alt_fwd: u32,
+    normal_alt_rev: u32,
+    normal_mean_qual: f64,
+    normal_mean_mapq: f64,
+    normal_sr: u32,
+    normal_sp: u32,
+    qual: f64,
+}
+
+impl PendingBndSide {
+    #[inline]
+    fn into_breakend(
+        self,
+        id: String,
+        mate_id: String,
+        event_id: String,
+        mate_chrom: String,
+        mate_tid: u32,
+        mate_pos: Pos1,
+        imprecise: bool,
+        filter: String,
+        status: String,
+    ) -> Pass2BndBreakend {
+        Pass2BndBreakend {
+            chrom: self.chrom,
+            tid: self.tid,
+            pos: self.pos,
+            ref_base: self.ref_base,
+            alt: self.alt,
+            id,
+            mate_id,
+            event_id,
+            orient: self.orient,
+            mate_chrom,
+            mate_tid,
+            mate_pos,
+            imprecise,
+            offtarget_mate: self.offtarget_mate,
+            dp: self.dp,
+            vd: self.vd,
+            ref_fwd: self.ref_fwd,
+            ref_rev: self.ref_rev,
+            alt_fwd: self.alt_fwd,
+            alt_rev: self.alt_rev,
+            mean_qual: self.mean_qual,
+            mean_mapq: self.mean_mapq,
+            sr: self.sr,
+            sp: self.sp,
+            normal_dp: self.normal_dp,
+            normal_vd: self.normal_vd,
+            normal_ref_fwd: self.normal_ref_fwd,
+            normal_ref_rev: self.normal_ref_rev,
+            normal_alt_fwd: self.normal_alt_fwd,
+            normal_alt_rev: self.normal_alt_rev,
+            normal_mean_qual: self.normal_mean_qual,
+            normal_mean_mapq: self.normal_mean_mapq,
+            normal_sr: self.normal_sr,
+            normal_sp: self.normal_sp,
+            filter,
+            status,
+            qual: self.qual,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct PendingBndEvent {
-    bp1_tid: u32,
-    bp1_chrom: String,
-    bp1_pos: Pos1,
-    bp1_ref: u8,
-    bp1_alt: String,
-    bp1_orient: BndOrientation,
-    bp1_offtarget_mate: bool,
-    bp1_dp: u32,
-    bp1_vd: u32,
-    bp1_ref_fwd: u32,
-    bp1_ref_rev: u32,
-    bp1_alt_fwd: u32,
-    bp1_alt_rev: u32,
-    bp1_mean_qual: f64,
-    bp1_mean_mapq: f64,
-    bp1_sr: u32,
-    bp1_sp: u32,
-    bp1_normal_dp: u32,
-    bp1_normal_vd: u32,
-    bp1_normal_ref_fwd: u32,
-    bp1_normal_ref_rev: u32,
-    bp1_normal_alt_fwd: u32,
-    bp1_normal_alt_rev: u32,
-    bp1_normal_mean_qual: f64,
-    bp1_normal_mean_mapq: f64,
-    bp1_normal_sr: u32,
-    bp1_normal_sp: u32,
-    bp1_qual: f64,
-
-    bp2_tid: u32,
-    bp2_chrom: String,
-    bp2_pos: Pos1,
-    bp2_ref: u8,
-    bp2_alt: String,
-    bp2_orient: BndOrientation,
-    bp2_offtarget_mate: bool,
-    bp2_dp: u32,
-    bp2_vd: u32,
-    bp2_ref_fwd: u32,
-    bp2_ref_rev: u32,
-    bp2_alt_fwd: u32,
-    bp2_alt_rev: u32,
-    bp2_mean_qual: f64,
-    bp2_mean_mapq: f64,
-    bp2_sr: u32,
-    bp2_sp: u32,
-    bp2_normal_dp: u32,
-    bp2_normal_vd: u32,
-    bp2_normal_ref_fwd: u32,
-    bp2_normal_ref_rev: u32,
-    bp2_normal_alt_fwd: u32,
-    bp2_normal_alt_rev: u32,
-    bp2_normal_mean_qual: f64,
-    bp2_normal_mean_mapq: f64,
-    bp2_normal_sr: u32,
-    bp2_normal_sp: u32,
-    bp2_qual: f64,
-
+    bp1: PendingBndSide,
+    bp2: PendingBndSide,
     imprecise: bool,
     filter: String,
     status: String,
@@ -2684,86 +2834,35 @@ impl PendingBndEvent {
         let event_id = format!("VRBND_{event_num}");
         let id1 = format!("VRBND_{event_num}_1");
         let id2 = format!("VRBND_{event_num}_2");
+        let chrom1 = self.bp1.chrom.clone();
+        let tid1 = self.bp1.tid;
+        let pos1 = self.bp1.pos;
+        let chrom2 = self.bp2.chrom.clone();
+        let tid2 = self.bp2.tid;
+        let pos2 = self.bp2.pos;
 
-        let bp1 = Pass2BndBreakend {
-            chrom: self.bp1_chrom.clone(),
-            tid: self.bp1_tid,
-            pos: self.bp1_pos,
-            ref_base: self.bp1_ref,
-            alt: self.bp1_alt,
-            id: id1.clone(),
-            mate_id: id2.clone(),
-            event_id: event_id.clone(),
-            orient: self.bp1_orient,
-            mate_chrom: self.bp2_chrom.clone(),
-            mate_tid: self.bp2_tid,
-            mate_pos: self.bp2_pos,
-            imprecise: self.imprecise,
-            offtarget_mate: self.bp1_offtarget_mate,
-            dp: self.bp1_dp,
-            vd: self.bp1_vd,
-            ref_fwd: self.bp1_ref_fwd,
-            ref_rev: self.bp1_ref_rev,
-            alt_fwd: self.bp1_alt_fwd,
-            alt_rev: self.bp1_alt_rev,
-            mean_qual: self.bp1_mean_qual,
-            mean_mapq: self.bp1_mean_mapq,
-            sr: self.bp1_sr,
-            sp: self.bp1_sp,
-            normal_dp: self.bp1_normal_dp,
-            normal_vd: self.bp1_normal_vd,
-            normal_ref_fwd: self.bp1_normal_ref_fwd,
-            normal_ref_rev: self.bp1_normal_ref_rev,
-            normal_alt_fwd: self.bp1_normal_alt_fwd,
-            normal_alt_rev: self.bp1_normal_alt_rev,
-            normal_mean_qual: self.bp1_normal_mean_qual,
-            normal_mean_mapq: self.bp1_normal_mean_mapq,
-            normal_sr: self.bp1_normal_sr,
-            normal_sp: self.bp1_normal_sp,
-            filter: self.filter.clone(),
-            status: self.status.clone(),
-            qual: self.bp1_qual,
-        };
-
-        let bp2 = Pass2BndBreakend {
-            chrom: self.bp2_chrom,
-            tid: self.bp2_tid,
-            pos: self.bp2_pos,
-            ref_base: self.bp2_ref,
-            alt: self.bp2_alt,
-            id: id2,
-            mate_id: id1,
+        let bp1 = self.bp1.into_breakend(
+            id1.clone(),
+            id2.clone(),
+            event_id.clone(),
+            chrom2,
+            tid2,
+            pos2,
+            self.imprecise,
+            self.filter.clone(),
+            self.status.clone(),
+        );
+        let bp2 = self.bp2.into_breakend(
+            id2,
+            id1,
             event_id,
-            orient: self.bp2_orient,
-            mate_chrom: self.bp1_chrom,
-            mate_tid: self.bp1_tid,
-            mate_pos: self.bp1_pos,
-            imprecise: self.imprecise,
-            offtarget_mate: self.bp2_offtarget_mate,
-            dp: self.bp2_dp,
-            vd: self.bp2_vd,
-            ref_fwd: self.bp2_ref_fwd,
-            ref_rev: self.bp2_ref_rev,
-            alt_fwd: self.bp2_alt_fwd,
-            alt_rev: self.bp2_alt_rev,
-            mean_qual: self.bp2_mean_qual,
-            mean_mapq: self.bp2_mean_mapq,
-            sr: self.bp2_sr,
-            sp: self.bp2_sp,
-            normal_dp: self.bp2_normal_dp,
-            normal_vd: self.bp2_normal_vd,
-            normal_ref_fwd: self.bp2_normal_ref_fwd,
-            normal_ref_rev: self.bp2_normal_ref_rev,
-            normal_alt_fwd: self.bp2_normal_alt_fwd,
-            normal_alt_rev: self.bp2_normal_alt_rev,
-            normal_mean_qual: self.bp2_normal_mean_qual,
-            normal_mean_mapq: self.bp2_normal_mean_mapq,
-            normal_sr: self.bp2_normal_sr,
-            normal_sp: self.bp2_normal_sp,
-            filter: self.filter,
-            status: self.status,
-            qual: self.bp2_qual,
-        };
+            chrom1,
+            tid1,
+            pos1,
+            self.imprecise,
+            self.filter,
+            self.status,
+        );
 
         Pass2BndPair { bp1, bp2 }
     }
@@ -2815,7 +2914,6 @@ impl PairFragSummary {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_and_build_bnd_event(
     cand: &BndClusterCandidate,
     chrom1: &str,
@@ -2830,6 +2928,7 @@ fn evaluate_and_build_bnd_event(
     let mut bp1 = side1.refined_pos;
     let mut bp2 = side2.refined_pos;
     let mut ins_side1: Vec<u8> = Vec::new();
+    let mut tail_resolved = false;
 
     if !side1.consensus_tail.is_empty() {
         if let Some((refined_mate, ins)) = resolve_tail_against_mate_ref(
@@ -2843,8 +2942,10 @@ fn evaluate_and_build_bnd_event(
         ) {
             bp2 = refined_mate;
             ins_side1 = ins;
+            tail_resolved = true;
         }
-    } else if !side2.consensus_tail.is_empty() {
+    }
+    if !tail_resolved && !side2.consensus_tail.is_empty() {
         let recip = cand.orient.reciprocal();
         if let Some((refined_mate, ins2)) = resolve_tail_against_mate_ref(
             &side2.consensus_tail,
@@ -2899,39 +3000,45 @@ fn evaluate_and_build_bnd_event(
     let mut hap_sup1 = HaplotypeSupport::default();
     let mut hap_sup2 = HaplotypeSupport::default();
 
-    if let Some(haps) = build_oriented_bnd_haplotypes(
-        cand.orient,
-        &side1.ref_seq,
-        side1.ref_start,
-        bp1,
-        &side2.ref_seq,
-        side2.ref_start,
-        bp2,
-        &ins_side1,
-    ) {
-        if let Some(s1) = score_reads_against_haplotypes(
-            &haps.ref1_hap,
-            &haps.alt_hap_side1,
-            &score_reads1,
-            &score_cfg,
+    if !(cand.tid1 == cand.tid2 && bp1 == bp2) {
+        if let Some(haps) = build_oriented_bnd_haplotypes(
+            cand.orient,
+            &side1.ref_seq,
+            side1.ref_start,
+            bp1,
+            &side2.ref_seq,
+            side2.ref_start,
+            bp2,
+            &ins_side1,
         ) {
-            hap_sup1 = s1;
-        }
-        if let Some(s2) = score_reads_against_haplotypes(
-            &haps.ref2_hap,
-            &haps.alt_hap_side2,
-            &score_reads2,
-            &score_cfg,
-        ) {
-            hap_sup2 = s2;
-        }
+            let mut detailed1 = Vec::new();
+            let mut detailed2 = Vec::new();
+            if let Some((s1, d1)) = score_reads_against_haplotypes_detailed(
+                &haps.ref1_hap,
+                &haps.alt_hap_side1,
+                &score_reads1,
+                &score_cfg,
+            ) {
+                hap_sup1 = s1;
+                detailed1 = d1;
+            }
+            if let Some((s2, d2)) = score_reads_against_haplotypes_detailed(
+                &haps.ref2_hap,
+                &haps.alt_hap_side2,
+                &score_reads2,
+                &score_cfg,
+            ) {
+                hap_sup2 = s2;
+                detailed2 = d2;
+            }
 
-        // Record every individual read passing `alt_score - ref_score >= 12` into `tumor_pair_frags` /
-        // `normal_pair_frags` so split molecules with or without `SA:Z:` tags deduplicate cleanly by `qname_hash`.
-        let mut verified_tumor_sr_mols: BTreeSet<u64> = BTreeSet::new();
-        for (r, sr) in selected1.iter().zip(score_reads1.iter()) {
-            if let Some(sc) = score_single_read(&haps.ref1_hap, &haps.alt_hap_side1, sr, &score_cfg)
-            {
+            // Record every individual read passing `alt_score - ref_score >= 12` into `tumor_pair_frags` /
+            // `normal_pair_frags` so split molecules with or without `SA:Z:` tags deduplicate cleanly by `qname_hash`.
+            let mut verified_tumor_sr_mols: BTreeSet<u64> = BTreeSet::new();
+            for (&r, sc_opt) in selected1.iter().zip(detailed1.iter()) {
+                let Some((sc, _)) = sc_opt else {
+                    continue;
+                };
                 if sc.class == ReadSupportClass::Alt {
                     let q_val = mean_read_phred(&r.qual_ascii);
                     if r.is_tumor {
@@ -2950,10 +3057,10 @@ fn evaluate_and_build_bnd_event(
                     }
                 }
             }
-        }
-        for (r, sr) in selected2.iter().zip(score_reads2.iter()) {
-            if let Some(sc) = score_single_read(&haps.ref2_hap, &haps.alt_hap_side2, sr, &score_cfg)
-            {
+            for (&r, sc_opt) in selected2.iter().zip(detailed2.iter()) {
+                let Some((sc, _)) = sc_opt else {
+                    continue;
+                };
                 if sc.class == ReadSupportClass::Alt {
                     let q_val = mean_read_phred(&r.qual_ascii);
                     if r.is_tumor {
@@ -2972,31 +3079,85 @@ fn evaluate_and_build_bnd_event(
                     }
                 }
             }
-        }
 
-        let dedup_verified_sr = u32::try_from(verified_tumor_sr_mols.len()).unwrap_or(u32::MAX);
-        let dedup_dp_only = u32::try_from(
-            tumor_pair_frags
-                .values()
-                .filter(|f| !f.has_sr && f.has_dp)
-                .count(),
-        )
-        .unwrap_or(u32::MAX)
-        .max(cand.tumor_dp);
-        let side1_gate_ok = hap_sup1.alt_vd == 0
-            || (hap_sup1.median_alt_margin >= f64::from(PASS2_MIN_SCORE_MARGIN)
-                && hap_sup1.mean_mapq >= 10.0);
-        let side2_gate_ok = hap_sup2.alt_vd == 0
-            || (hap_sup2.median_alt_margin >= f64::from(PASS2_MIN_SCORE_MARGIN)
-                && hap_sup2.mean_mapq >= 10.0);
+            let dedup_verified_sr = u32::try_from(verified_tumor_sr_mols.len()).unwrap_or(u32::MAX);
+            let dedup_dp_only = u32::try_from(
+                tumor_pair_frags
+                    .values()
+                    .filter(|f| !f.has_sr && f.has_dp)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX)
+            .max(cand.tumor_dp);
+            let side1_gate_ok = hap_sup1.alt_vd == 0
+                || (hap_sup1.median_alt_margin >= f64::from(PASS2_MIN_SCORE_MARGIN)
+                    && hap_sup1.mean_mapq >= 10.0);
+            let side2_gate_ok = hap_sup2.alt_vd == 0
+                || (hap_sup2.median_alt_margin >= f64::from(PASS2_MIN_SCORE_MARGIN)
+                    && hap_sup2.mean_mapq >= 10.0);
 
-        if side1_gate_ok
-            && side2_gate_ok
-            && (dedup_verified_sr >= 2 || (dedup_verified_sr >= 1 && dedup_dp_only >= 2))
-        {
-            precise_verified = true;
+            if side1_gate_ok
+                && side2_gate_ok
+                && (dedup_verified_sr >= 2 || (dedup_verified_sr >= 1 && dedup_dp_only >= 2))
+            {
+                precise_verified = true;
+            }
         }
     }
+
+    if !precise_verified {
+        bp1 = cand.bp1_est;
+        bp2 = cand.bp2_est;
+        ins_side1.clear();
+    }
+    if cand.tid1 == cand.tid2 && bp1 == bp2 {
+        return None;
+    }
+
+    let in_norm_bed = |tid: u32, pos: Pos1| -> bool {
+        normalized_bed
+            .get(&tid)
+            .is_some_and(|ivs| sorted_disjoint_contains(ivs, pos))
+    };
+    let (bp1_in_bed, bp2_in_bed) = if unrestricted_bed {
+        (true, true)
+    } else {
+        (in_norm_bed(cand.tid1, bp1), in_norm_bed(cand.tid2, bp2))
+    };
+    if !unrestricted_bed && !bp1_in_bed && !bp2_in_bed {
+        return None;
+    }
+
+    let (
+        raw_tumor_dp1,
+        raw_tumor_ref_fwd1,
+        raw_tumor_ref_rev1,
+        tumor_local_mean_qual1,
+        tumor_local_mean_mapq1,
+    ) = summarize_pileup_at_pos(
+        &side1.tumor_pileup_obs,
+        &side1.tumor_frags,
+        Some(&tumor_pair_frags),
+        precise_verified,
+        bp1,
+        cand.orient.bp1_clip_is_right(),
+        DEFAULT_MISSING_PHRED,
+    );
+    let (
+        raw_tumor_dp2,
+        raw_tumor_ref_fwd2,
+        raw_tumor_ref_rev2,
+        tumor_local_mean_qual2,
+        tumor_local_mean_mapq2,
+    ) = summarize_pileup_at_pos(
+        &side2.tumor_pileup_obs,
+        &side2.tumor_frags,
+        Some(&tumor_pair_frags),
+        precise_verified,
+        bp2,
+        cand.orient.bp2_clip_is_right(),
+        DEFAULT_MISSING_PHRED,
+    );
 
     // Aggregate deduplicated Tumor & Normal fragment counts and per-side MAPQ / QUAL / strand stats.
     let mut tumor_sr = 0u32;
@@ -3120,15 +3281,15 @@ fn evaluate_and_build_bnd_event(
 
     let mean_mapq1 = if t_mq1_cnt > 0 {
         (t_mq1_sum as f64) / f64::from(t_mq1_cnt)
-    } else if side1.tumor_local_mean_mapq > 0.0 {
-        side1.tumor_local_mean_mapq
+    } else if tumor_local_mean_mapq1 > 0.0 {
+        tumor_local_mean_mapq1
     } else {
         cand.mean_mapq1
     };
     let mean_mapq2 = if t_mq2_cnt > 0 {
         (t_mq2_sum as f64) / f64::from(t_mq2_cnt)
-    } else if side2.tumor_local_mean_mapq > 0.0 {
-        side2.tumor_local_mean_mapq
+    } else if tumor_local_mean_mapq2 > 0.0 {
+        tumor_local_mean_mapq2
     } else {
         cand.mean_mapq2
     };
@@ -3138,14 +3299,14 @@ fn evaluate_and_build_bnd_event(
     } else if t_q2_cnt > 0 {
         t_q2_sum / f64::from(t_q2_cnt)
     } else {
-        side1.tumor_local_mean_qual
+        tumor_local_mean_qual1
     };
     let mean_qual2 = if t_q2_cnt > 0 {
         t_q2_sum / f64::from(t_q2_cnt)
     } else if t_q1_cnt > 0 {
         t_q1_sum / f64::from(t_q1_cnt)
     } else {
-        side2.tumor_local_mean_qual
+        tumor_local_mean_qual2
     };
 
     let mut normal_sr = 0u32;
@@ -3207,17 +3368,15 @@ fn evaluate_and_build_bnd_event(
         }
     }
 
+    // Reconcile distant Pass-1 Normal discordant pairs into `normal_sp` only (never back-filling
+    // wide-radius Pass-1 `cand.normal_sr` that failed exact-breakpoint and haplotype verification).
     let pass2_normal_total = normal_sr.saturating_add(normal_sp);
-    let pass1_normal_total = cand.normal_sr.saturating_add(cand.normal_dp);
-    if pass2_normal_total < pass1_normal_total {
-        let missing = pass1_normal_total - pass2_normal_total;
-        let extra_sr = cand.normal_sr.saturating_sub(normal_sr).min(missing);
-        let extra_sp = missing - extra_sr;
-        normal_sr = normal_sr.saturating_add(extra_sr);
-        normal_sp = normal_sp.saturating_add(extra_sp);
+    if cand.normal_dp > pass2_normal_total {
+        let missing_sp = cand.normal_dp - pass2_normal_total;
+        normal_sp = normal_sp.saturating_add(missing_sp);
         add_orient_strand_counts(
             cand.orient,
-            missing,
+            missing_sp,
             &mut n_alt_fwd1,
             &mut n_alt_rev1,
             &mut n_alt_fwd2,
@@ -3237,23 +3396,8 @@ fn evaluate_and_build_bnd_event(
         if !dp_ok {
             return None;
         }
-        bp1 = cand.bp1_est;
-        bp2 = cand.bp2_est;
-        ins_side1.clear();
         true
     };
-
-    let (bp1_in_bed, bp2_in_bed) = if unrestricted_bed {
-        (true, true)
-    } else {
-        (
-            pos_in_bed_intervals(normalized_bed, cand.tid1, bp1),
-            pos_in_bed_intervals(normalized_bed, cand.tid2, bp2),
-        )
-    };
-    if !unrestricted_bed && !bp1_in_bed && !bp2_in_bed {
-        return None;
-    }
 
     let vd = tumor_sr.saturating_add(tumor_sp);
     if vd == 0 {
@@ -3265,16 +3409,14 @@ fn evaluate_and_build_bnd_event(
         0
     };
 
-    let dp1 = side1.raw_tumor_dp_at_pos.max(
-        side1
-            .raw_tumor_ref_fwd
-            .saturating_add(side1.raw_tumor_ref_rev)
+    let dp1 = raw_tumor_dp1.max(
+        raw_tumor_ref_fwd1
+            .saturating_add(raw_tumor_ref_rev1)
             .saturating_add(vd),
     );
-    let dp2 = side2.raw_tumor_dp_at_pos.max(
-        side2
-            .raw_tumor_ref_fwd
-            .saturating_add(side2.raw_tumor_ref_rev)
+    let dp2 = raw_tumor_dp2.max(
+        raw_tumor_ref_fwd2
+            .saturating_add(raw_tumor_ref_rev2)
             .saturating_add(vd),
     );
 
@@ -3282,32 +3424,37 @@ fn evaluate_and_build_bnd_event(
         normal_ref_fwd1,
         normal_ref_rev1,
         normal_dp1,
+        normal_local_mean_qual1,
+        normal_local_mean_mapq1,
         normal_ref_fwd2,
         normal_ref_rev2,
         normal_dp2,
+        normal_local_mean_qual2,
+        normal_local_mean_mapq2,
     ) = if is_somatic {
-        let ndp1 = side1.raw_normal_dp_at_pos.max(
-            side1
-                .raw_normal_ref_fwd
-                .saturating_add(side1.raw_normal_ref_rev)
-                .saturating_add(normal_vd),
+        let (raw_ndp1, nrf1, nrr1, nq1, nmq1) = summarize_pileup_at_pos(
+            &side1.normal_pileup_obs,
+            &side1.normal_frags,
+            Some(&normal_pair_frags),
+            true,
+            bp1,
+            cand.orient.bp1_clip_is_right(),
+            0.0,
         );
-        let ndp2 = side2.raw_normal_dp_at_pos.max(
-            side2
-                .raw_normal_ref_fwd
-                .saturating_add(side2.raw_normal_ref_rev)
-                .saturating_add(normal_vd),
+        let (raw_ndp2, nrf2, nrr2, nq2, nmq2) = summarize_pileup_at_pos(
+            &side2.normal_pileup_obs,
+            &side2.normal_frags,
+            Some(&normal_pair_frags),
+            true,
+            bp2,
+            cand.orient.bp2_clip_is_right(),
+            0.0,
         );
-        (
-            side1.raw_normal_ref_fwd,
-            side1.raw_normal_ref_rev,
-            ndp1,
-            side2.raw_normal_ref_fwd,
-            side2.raw_normal_ref_rev,
-            ndp2,
-        )
+        let ndp1 = raw_ndp1.max(nrf1.saturating_add(nrr1).saturating_add(normal_vd));
+        let ndp2 = raw_ndp2.max(nrf2.saturating_add(nrr2).saturating_add(normal_vd));
+        (nrf1, nrr1, ndp1, nq1, nmq1, nrf2, nrr2, ndp2, nq2, nmq2)
     } else {
-        (0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0)
     };
 
     let normal_mean_mapq1 = if !is_somatic {
@@ -3315,28 +3462,28 @@ fn evaluate_and_build_bnd_event(
     } else if n_mq1_cnt > 0 {
         (n_mq1_sum as f64) / f64::from(n_mq1_cnt)
     } else {
-        side1.normal_local_mean_mapq
+        normal_local_mean_mapq1
     };
     let normal_mean_mapq2 = if !is_somatic {
         0.0
     } else if n_mq2_cnt > 0 {
         (n_mq2_sum as f64) / f64::from(n_mq2_cnt)
     } else {
-        side2.normal_local_mean_mapq
+        normal_local_mean_mapq2
     };
     let normal_mean_qual1 = if !is_somatic {
         0.0
     } else if n_q1_cnt > 0 {
         n_q1_sum / f64::from(n_q1_cnt)
     } else {
-        side1.normal_local_mean_qual
+        normal_local_mean_qual1
     };
     let normal_mean_qual2 = if !is_somatic {
         0.0
     } else if n_q2_cnt > 0 {
         n_q2_sum / f64::from(n_q2_cnt)
     } else {
-        side2.normal_local_mean_qual
+        normal_local_mean_qual2
     };
 
     // Somatic Normal veto: `>= 2` same-orient DP or `>= 1` exact-bp SR in Normal -> `Germline`,
@@ -3418,137 +3565,79 @@ fn evaluate_and_build_bnd_event(
     let qual1 = compute_vcf_qual(vd, mean_qual1, exact_tie);
     let qual2 = compute_vcf_qual(vd, mean_qual2, exact_tie);
 
-    // Ensure canonical ordering `(bp1_tid, bp1_pos) <= (bp2_tid, bp2_pos)` even if microhomology shifted intra-chr coords.
-    let swap_pair = cand.tid1 > cand.tid2 || (cand.tid1 == cand.tid2 && bp1.0 > bp2.0);
-    if !swap_pair {
-        Some(PendingBndEvent {
-            bp1_tid: cand.tid1,
-            bp1_chrom: chrom1.to_string(),
-            bp1_pos: bp1,
-            bp1_ref: ref_base1,
-            bp1_alt: alt1,
-            bp1_orient: cand.orient,
-            bp1_offtarget_mate: !bp2_in_bed,
-            bp1_dp: dp1,
-            bp1_vd: vd,
-            bp1_ref_fwd: side1.raw_tumor_ref_fwd,
-            bp1_ref_rev: side1.raw_tumor_ref_rev,
-            bp1_alt_fwd: t_alt_fwd1,
-            bp1_alt_rev: t_alt_rev1,
-            bp1_mean_qual: mean_qual1,
-            bp1_mean_mapq: mean_mapq1,
-            bp1_sr: tumor_sr,
-            bp1_sp: tumor_sp,
-            bp1_normal_dp: normal_dp1,
-            bp1_normal_vd: normal_vd,
-            bp1_normal_ref_fwd: normal_ref_fwd1,
-            bp1_normal_ref_rev: normal_ref_rev1,
-            bp1_normal_alt_fwd: if is_somatic { n_alt_fwd1 } else { 0 },
-            bp1_normal_alt_rev: if is_somatic { n_alt_rev1 } else { 0 },
-            bp1_normal_mean_qual: normal_mean_qual1,
-            bp1_normal_mean_mapq: normal_mean_mapq1,
-            bp1_normal_sr: if is_somatic { normal_sr } else { 0 },
-            bp1_normal_sp: if is_somatic { normal_sp } else { 0 },
-            bp1_qual: qual1,
+    let mut s1 = PendingBndSide {
+        tid: cand.tid1,
+        chrom: chrom1.to_string(),
+        pos: bp1,
+        ref_base: ref_base1,
+        alt: alt1,
+        orient: cand.orient,
+        offtarget_mate: !bp2_in_bed,
+        dp: dp1,
+        vd,
+        ref_fwd: raw_tumor_ref_fwd1,
+        ref_rev: raw_tumor_ref_rev1,
+        alt_fwd: t_alt_fwd1,
+        alt_rev: t_alt_rev1,
+        mean_qual: mean_qual1,
+        mean_mapq: mean_mapq1,
+        sr: tumor_sr,
+        sp: tumor_sp,
+        normal_dp: normal_dp1,
+        normal_vd,
+        normal_ref_fwd: normal_ref_fwd1,
+        normal_ref_rev: normal_ref_rev1,
+        normal_alt_fwd: if is_somatic { n_alt_fwd1 } else { 0 },
+        normal_alt_rev: if is_somatic { n_alt_rev1 } else { 0 },
+        normal_mean_qual: normal_mean_qual1,
+        normal_mean_mapq: normal_mean_mapq1,
+        normal_sr: if is_somatic { normal_sr } else { 0 },
+        normal_sp: if is_somatic { normal_sp } else { 0 },
+        qual: qual1,
+    };
+    let mut s2 = PendingBndSide {
+        tid: cand.tid2,
+        chrom: chrom2.to_string(),
+        pos: bp2,
+        ref_base: ref_base2,
+        alt: alt2,
+        orient: recip_orient,
+        offtarget_mate: !bp1_in_bed,
+        dp: dp2,
+        vd,
+        ref_fwd: raw_tumor_ref_fwd2,
+        ref_rev: raw_tumor_ref_rev2,
+        alt_fwd: t_alt_fwd2,
+        alt_rev: t_alt_rev2,
+        mean_qual: mean_qual2,
+        mean_mapq: mean_mapq2,
+        sr: tumor_sr,
+        sp: tumor_sp,
+        normal_dp: normal_dp2,
+        normal_vd,
+        normal_ref_fwd: normal_ref_fwd2,
+        normal_ref_rev: normal_ref_rev2,
+        normal_alt_fwd: if is_somatic { n_alt_fwd2 } else { 0 },
+        normal_alt_rev: if is_somatic { n_alt_rev2 } else { 0 },
+        normal_mean_qual: normal_mean_qual2,
+        normal_mean_mapq: normal_mean_mapq2,
+        normal_sr: if is_somatic { normal_sr } else { 0 },
+        normal_sp: if is_somatic { normal_sp } else { 0 },
+        qual: qual2,
+    };
 
-            bp2_tid: cand.tid2,
-            bp2_chrom: chrom2.to_string(),
-            bp2_pos: bp2,
-            bp2_ref: ref_base2,
-            bp2_alt: alt2,
-            bp2_orient: recip_orient,
-            bp2_offtarget_mate: !bp1_in_bed,
-            bp2_dp: dp2,
-            bp2_vd: vd,
-            bp2_ref_fwd: side2.raw_tumor_ref_fwd,
-            bp2_ref_rev: side2.raw_tumor_ref_rev,
-            bp2_alt_fwd: t_alt_fwd2,
-            bp2_alt_rev: t_alt_rev2,
-            bp2_mean_qual: mean_qual2,
-            bp2_mean_mapq: mean_mapq2,
-            bp2_sr: tumor_sr,
-            bp2_sp: tumor_sp,
-            bp2_normal_dp: normal_dp2,
-            bp2_normal_vd: normal_vd,
-            bp2_normal_ref_fwd: normal_ref_fwd2,
-            bp2_normal_ref_rev: normal_ref_rev2,
-            bp2_normal_alt_fwd: if is_somatic { n_alt_fwd2 } else { 0 },
-            bp2_normal_alt_rev: if is_somatic { n_alt_rev2 } else { 0 },
-            bp2_normal_mean_qual: normal_mean_qual2,
-            bp2_normal_mean_mapq: normal_mean_mapq2,
-            bp2_normal_sr: if is_somatic { normal_sr } else { 0 },
-            bp2_normal_sp: if is_somatic { normal_sp } else { 0 },
-            bp2_qual: qual2,
-
-            imprecise,
-            filter,
-            status,
-        })
-    } else {
-        Some(PendingBndEvent {
-            bp1_tid: cand.tid2,
-            bp1_chrom: chrom2.to_string(),
-            bp1_pos: bp2,
-            bp1_ref: ref_base2,
-            bp1_alt: alt2,
-            bp1_orient: recip_orient,
-            bp1_offtarget_mate: !bp1_in_bed,
-            bp1_dp: dp2,
-            bp1_vd: vd,
-            bp1_ref_fwd: side2.raw_tumor_ref_fwd,
-            bp1_ref_rev: side2.raw_tumor_ref_rev,
-            bp1_alt_fwd: t_alt_fwd2,
-            bp1_alt_rev: t_alt_rev2,
-            bp1_mean_qual: mean_qual2,
-            bp1_mean_mapq: mean_mapq2,
-            bp1_sr: tumor_sr,
-            bp1_sp: tumor_sp,
-            bp1_normal_dp: normal_dp2,
-            bp1_normal_vd: normal_vd,
-            bp1_normal_ref_fwd: normal_ref_fwd2,
-            bp1_normal_ref_rev: normal_ref_rev2,
-            bp1_normal_alt_fwd: if is_somatic { n_alt_fwd2 } else { 0 },
-            bp1_normal_alt_rev: if is_somatic { n_alt_rev2 } else { 0 },
-            bp1_normal_mean_qual: normal_mean_qual2,
-            bp1_normal_mean_mapq: normal_mean_mapq2,
-            bp1_normal_sr: if is_somatic { normal_sr } else { 0 },
-            bp1_normal_sp: if is_somatic { normal_sp } else { 0 },
-            bp1_qual: qual2,
-
-            bp2_tid: cand.tid1,
-            bp2_chrom: chrom1.to_string(),
-            bp2_pos: bp1,
-            bp2_ref: ref_base1,
-            bp2_alt: alt1,
-            bp2_orient: cand.orient,
-            bp2_offtarget_mate: !bp2_in_bed,
-            bp2_dp: dp1,
-            bp2_vd: vd,
-            bp2_ref_fwd: side1.raw_tumor_ref_fwd,
-            bp2_ref_rev: side1.raw_tumor_ref_rev,
-            bp2_alt_fwd: t_alt_fwd1,
-            bp2_alt_rev: t_alt_rev1,
-            bp2_mean_qual: mean_qual1,
-            bp2_mean_mapq: mean_mapq1,
-            bp2_sr: tumor_sr,
-            bp2_sp: tumor_sp,
-            bp2_normal_dp: normal_dp1,
-            bp2_normal_vd: normal_vd,
-            bp2_normal_ref_fwd: normal_ref_fwd1,
-            bp2_normal_ref_rev: normal_ref_rev1,
-            bp2_normal_alt_fwd: if is_somatic { n_alt_fwd1 } else { 0 },
-            bp2_normal_alt_rev: if is_somatic { n_alt_rev1 } else { 0 },
-            bp2_normal_mean_qual: normal_mean_qual1,
-            bp2_normal_mean_mapq: normal_mean_mapq1,
-            bp2_normal_sr: if is_somatic { normal_sr } else { 0 },
-            bp2_normal_sp: if is_somatic { normal_sp } else { 0 },
-            bp2_qual: qual1,
-
-            imprecise,
-            filter,
-            status,
-        })
+    // Ensure canonical ordering `(bp1.tid, bp1.pos) <= (bp2.tid, bp2.pos)` even if microhomology shifted intra-chr coords.
+    if (s1.tid, s1.pos.0) > (s2.tid, s2.pos.0) {
+        std::mem::swap(&mut s1, &mut s2);
     }
+
+    Some(PendingBndEvent {
+        bp1: s1,
+        bp2: s2,
+        imprecise,
+        filter,
+        status,
+    })
 }
 
 fn align_assembled_contig_to_insertion(
@@ -3580,7 +3669,6 @@ struct RescuedCandidateMeta<'a> {
     is_unplaced_oea: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_rescued_ins_from_scored_haplotypes(
     tid: u32,
     chrom: &str,
@@ -3603,7 +3691,8 @@ fn build_rescued_ins_from_scored_haplotypes(
     is_somatic: bool,
     config: &Config,
 ) -> Option<Pass2RescuedIns> {
-    let support = score_reads_against_haplotypes(ref_hap, alt_hap, score_reads, score_cfg)?;
+    let (support, detailed_scores) =
+        score_reads_against_haplotypes_detailed(ref_hap, alt_hap, score_reads, score_cfg)?;
     if !support.passes_margin_gate {
         return None;
     }
@@ -3620,8 +3709,12 @@ fn build_rescued_ins_from_scored_haplotypes(
     let mut n_mq_sum = 0u64;
     let mut n_cnt = 0u32;
 
-    for (read, meta) in score_reads.iter().zip(metas.iter()) {
-        let Some(sc) = score_single_read(ref_hap, alt_hap, read, score_cfg) else {
+    for ((read, meta), sc_opt) in score_reads
+        .iter()
+        .zip(metas.iter())
+        .zip(detailed_scores.iter())
+    {
+        let Some((sc, _)) = sc_opt else {
             continue;
         };
         if sc.class != ReadSupportClass::Alt {
@@ -3704,6 +3797,20 @@ fn build_rescued_ins_from_scored_haplotypes(
         0.0
     };
 
+    let sv_len_exceeds_max = usize::try_from(sv_len).is_ok_and(|l| l > MAX_CONTIG_LEN);
+    let (final_ref, final_alt, final_len, final_imprecise) =
+        if imprecise || alt_allele.len() > MAX_CONTIG_LEN || sv_len_exceeds_max {
+            let anchor = ref_allele.first().copied().map_or(b'N', normalize_vcf_base);
+            (
+                vec![anchor],
+                b"<INS>".to_vec(),
+                sv_len.max(SYMBOLIC_LARGE_INS_SVLEN),
+                true,
+            )
+        } else {
+            (ref_allele, alt_allele, sv_len, false)
+        };
+
     let status = if !is_somatic {
         String::new()
     } else if normal_sp >= NORMAL_VETO_MIN_DP || normal_sr >= NORMAL_VETO_MIN_SR {
@@ -3715,7 +3822,7 @@ fn build_rescued_ins_from_scored_haplotypes(
         } else {
             0.05
         };
-        if !imprecise && normal_vd == 0 && vd >= 3 && ptot <= eff_pval {
+        if !final_imprecise && normal_vd == 0 && vd >= 3 && ptot <= eff_pval {
             "StrongSomatic".to_string()
         } else {
             "LikelySomatic".to_string()
@@ -3742,19 +3849,6 @@ fn build_rescued_ins_from_scored_haplotypes(
     };
     let filter = compute_atomic_vcf_filter(fm, None, &status, is_somatic, config);
     let qual = compute_vcf_qual(vd, mean_qual, config.compat.exact_binary_half_even);
-
-    let (final_ref, final_alt, final_len, final_imprecise) =
-        if imprecise || alt_allele.len() > MAX_CONTIG_LEN || (sv_len as usize) > MAX_CONTIG_LEN {
-            let anchor = ref_allele.first().copied().map_or(b'N', normalize_vcf_base);
-            (
-                vec![anchor],
-                b"<INS>".to_vec(),
-                sv_len.max(SYMBOLIC_LARGE_INS_SVLEN),
-                true,
-            )
-        } else {
-            (ref_allele, alt_allele, sv_len, false)
-        };
 
     Some(Pass2RescuedIns {
         tid,
@@ -3816,7 +3910,6 @@ struct StreamedOeaSampleWindow {
     pileup_obs: Vec<CompactOeaPileupObs>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_oea_window_sample(
     bam_spec: &str,
     chr: &str,
@@ -3833,6 +3926,7 @@ fn stream_oea_window_sample(
     let span_hi = pos_est.0.saturating_add(16).min(win_end.0);
     let span_near_lo = pos_est.0.saturating_sub(OEA_FALLBACK_RADIUS_BP);
     let span_near_hi = pos_est.0.saturating_add(OEA_FALLBACK_RADIUS_BP);
+    let pileup_obs_cap = scan_cap.saturating_mul(2);
 
     let mut prio_buf: Vec<(usize, OeaRetainRank, SamRecord)> = Vec::new();
     let mut pileup_obs: Vec<CompactOeaPileupObs> = Vec::new();
@@ -3892,7 +3986,7 @@ fn stream_oea_window_sample(
             if !is_supp
                 && aln_end_u32 >= ref_lo
                 && aln_start.0 <= ref_hi
-                && pileup_obs.len() < scan_cap
+                && pileup_obs.len() < pileup_obs_cap
             {
                 pileup_obs.push(CompactOeaPileupObs {
                     qname_hash: qh,
@@ -4016,14 +4110,17 @@ fn summarize_oea_local_depth(
 
 #[inline]
 fn is_near_existing_sv_pos(
-    existing: Option<&Vec<Pos1>>,
+    existing: Option<&Vec<ExistingLocalSv>>,
     emitted: &[Pass2RescuedIns],
     tid: u32,
     pos: Pos1,
 ) -> bool {
-    if existing.is_some_and(|ps| {
-        ps.iter()
-            .any(|p| p.0.abs_diff(pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP)
+    if existing.is_some_and(|svs| {
+        svs.iter().any(|sv| {
+            sv.is_pass
+                && sv.kind == LocalSvKind::InsDupLike
+                && sv.pos.0.abs_diff(pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+        })
     }) {
         return true;
     }
@@ -4032,7 +4129,53 @@ fn is_near_existing_sv_pos(
         .any(|ins| ins.tid == tid && ins.pos.0.abs_diff(pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn count_active_acgt_bases(seq: &[u8], qual_ascii: &[u8], min_base_q: u8) -> usize {
+    if qual_ascii.is_empty() {
+        seq.iter()
+            .filter(|&&b| base_2bit(b.to_ascii_uppercase()) < 4)
+            .count()
+    } else {
+        seq.iter()
+            .zip(qual_ascii.iter())
+            .filter(|(&b, &qb)| {
+                base_2bit(b.to_ascii_uppercase()) < 4 && qb.saturating_sub(33) >= min_base_q
+            })
+            .count()
+    }
+}
+
+fn is_verified_novel_unplaced_mate(
+    u: &UnplacedOeaRead,
+    anchor_mq: u8,
+    is_tumor: bool,
+    ref_seq: &[u8],
+    score_cfg: &SvScoreConfig,
+) -> bool {
+    let active_bases = count_active_acgt_bases(&u.seq, &u.qual, score_cfg.min_base_q);
+    if active_bases < 30 {
+        return false;
+    }
+    let max_possible = i64::try_from(active_bases)
+        .unwrap_or(0)
+        .saturating_mul(i64::from(score_cfg.scoring.match_score));
+    if max_possible <= 0 {
+        return false;
+    }
+    let probe_sr = ScoreRead::new(
+        &u.seq,
+        QualSlice::Phred33(&u.qual),
+        is_tumor,
+        (u.flags & SAM_FLAG_REVERSE) != 0,
+        0,
+    )
+    .with_placed_oea(true, Some(anchor_mq));
+    let Some(scored) = score_single_read(ref_seq, ref_seq, &probe_sr, score_cfg) else {
+        return false;
+    };
+    i64::from(scored.ref_score).saturating_mul(2) < max_possible
+}
+
 fn rescue_eof_unplaced_oea_insertions(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
@@ -4041,7 +4184,7 @@ fn rescue_eof_unplaced_oea_insertions(
     contigs: &ContigTable,
     normalized_bed: &BTreeMap<u32, Vec<(u32, u32)>>,
     unrestricted_bed: bool,
-    existing_local_sv_positions: &BTreeMap<u32, Vec<Pos1>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
     reference: &mut Reference,
     sink_cfg: &SinkGuardConfig,
     config: &Config,
@@ -4065,7 +4208,13 @@ fn rescue_eof_unplaced_oea_insertions(
         if !contigs.contains_key(&locus.tid) {
             continue;
         }
-        if !unrestricted_bed && !pos_in_bed_intervals(normalized_bed, locus.tid, locus.pos_est) {
+        let iv_lo = Pos1(locus.window_start.0.min(locus.pos_est.0));
+        let iv_hi = Pos1(locus.window_end.0.max(locus.pos_est.0));
+        if !unrestricted_bed
+            && !normalized_bed
+                .get(&locus.tid)
+                .is_some_and(|ivs| sorted_disjoint_overlaps(ivs, iv_lo, iv_hi))
+        {
             continue;
         }
         loci_by_tid.entry(locus.tid).or_default().push(locus);
@@ -4375,7 +4524,11 @@ fn rescue_eof_unplaced_oea_insertions(
                 else {
                     continue;
                 };
-                if !unrestricted_bed && !pos_in_bed_intervals(normalized_bed, tid, ev.pos) {
+                if !unrestricted_bed
+                    && !normalized_bed
+                        .get(&tid)
+                        .is_some_and(|ivs| sorted_disjoint_contains(ivs, ev.pos))
+                {
                     continue;
                 }
                 if is_near_existing_sv_pos(
@@ -4439,10 +4592,14 @@ fn rescue_eof_unplaced_oea_insertions(
 
             // Fallback for unbridged large novel insertions (`> MAX_CONTIG_LEN` = `4,096 bp`):
             // Requires bilateral convergent OEA support (`locus.is_bilateral`, `max_mapq >= 20`)
-            // and either a haplotype-verified novel breakend overhang OR `>= 4` paired unplaced
-            // novel mates that demonstrably fail to align to `ref_seq` (`< 50%` match ceiling).
+            // and `>= 4` paired unplaced novel mates (`>= 30` `Q >= min_base_q` `ACGT` bases) that
+            // demonstrably fail to align to `ref_seq` (`< 50%` active-base match ceiling).
             if locus.is_bilateral
                 && locus.max_mapq >= 20
+                && (unrestricted_bed
+                    || normalized_bed
+                        .get(&tid)
+                        .is_some_and(|ivs| sorted_disjoint_contains(ivs, locus.pos_est)))
                 && !is_near_existing_sv_pos(
                     existing_local_sv_positions.get(&tid),
                     &rescued,
@@ -4457,30 +4614,20 @@ fn rescue_eof_unplaced_oea_insertions(
                 let mut u_rev = 0u32;
 
                 for &(u, anchor_mq) in &paired_tumor_unplaced {
-                    if anchor_mq < 20 || u.seq.len() < 30 {
+                    if anchor_mq < 20
+                        || !is_verified_novel_unplaced_mate(
+                            u, anchor_mq, true, &ref_seq, &score_cfg,
+                        )
+                    {
                         continue;
                     }
-                    let probe_sr = ScoreRead::tumor(
-                        &u.seq,
-                        QualSlice::Phred33(&u.qual),
-                        (u.flags & SAM_FLAG_REVERSE) != 0,
-                        0,
-                    )
-                    .with_placed_oea(true, Some(anchor_mq));
-                    let max_possible = i64::try_from(u.seq.len())
-                        .unwrap_or(0)
-                        .saturating_mul(i64::from(score_cfg.scoring.match_score));
-                    let ref_only = score_single_read(&ref_seq, &ref_seq, &probe_sr, &score_cfg)
-                        .map_or(0, |s| s.ref_score);
-                    if max_possible > 0 && i64::from(ref_only).saturating_mul(2) < max_possible {
-                        novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
-                        u_q_sum += mean_read_phred(&u.qual);
-                        u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
-                        if (u.flags & SAM_FLAG_REVERSE) != 0 {
-                            u_rev = u_rev.saturating_add(1);
-                        } else {
-                            u_fwd = u_fwd.saturating_add(1);
-                        }
+                    novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
+                    u_q_sum += mean_read_phred(&u.qual);
+                    u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
+                    if (u.flags & SAM_FLAG_REVERSE) != 0 {
+                        u_rev = u_rev.saturating_add(1);
+                    } else {
+                        u_fwd = u_fwd.saturating_add(1);
                     }
                 }
 
@@ -4491,31 +4638,18 @@ fn rescue_eof_unplaced_oea_insertions(
                     let mut n_q_sum = 0.0f64;
                     let mut n_mq_sum = 0u64;
                     for &(u, anchor_mq) in &paired_normal_unplaced {
-                        if u.seq.len() < 30 {
+                        if !is_verified_novel_unplaced_mate(
+                            u, anchor_mq, false, &ref_seq, &score_cfg,
+                        ) {
                             continue;
                         }
-                        let probe_sr = ScoreRead::normal(
-                            &u.seq,
-                            QualSlice::Phred33(&u.qual),
-                            (u.flags & SAM_FLAG_REVERSE) != 0,
-                            0,
-                        )
-                        .with_placed_oea(true, Some(anchor_mq));
-                        let max_possible = i64::try_from(u.seq.len())
-                            .unwrap_or(0)
-                            .saturating_mul(i64::from(score_cfg.scoring.match_score));
-                        let ref_only = score_single_read(&ref_seq, &ref_seq, &probe_sr, &score_cfg)
-                            .map_or(0, |s| s.ref_score);
-                        if max_possible > 0 && i64::from(ref_only).saturating_mul(2) < max_possible
-                        {
-                            normal_novel_mates = normal_novel_mates.saturating_add(1);
-                            n_q_sum += mean_read_phred(&u.qual);
-                            n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
-                            if (u.flags & SAM_FLAG_REVERSE) != 0 {
-                                n_rev = n_rev.saturating_add(1);
-                            } else {
-                                n_fwd = n_fwd.saturating_add(1);
-                            }
+                        normal_novel_mates = normal_novel_mates.saturating_add(1);
+                        n_q_sum += mean_read_phred(&u.qual);
+                        n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
+                        if (u.flags & SAM_FLAG_REVERSE) != 0 {
+                            n_rev = n_rev.saturating_add(1);
+                        } else {
+                            n_fwd = n_fwd.saturating_add(1);
                         }
                     }
 
@@ -4620,25 +4754,49 @@ fn rescue_eof_unplaced_oea_insertions(
 #[inline]
 fn is_suppressed_by_local_sv(
     ev: &PendingBndEvent,
-    existing_local_sv_positions: &BTreeMap<u32, Vec<Pos1>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
+    is_somatic: bool,
 ) -> bool {
-    ev.bp1_tid == ev.bp2_tid
-        && matches!(
-            ev.bp1_orient,
-            BndOrientation::PlusMinus | BndOrientation::MinusPlus
-        )
-        && ev.bp2_pos.0.saturating_sub(ev.bp1_pos.0) <= MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP
-        && existing_local_sv_positions
-            .get(&ev.bp1_tid)
-            .is_some_and(|ps| {
-                ps.iter().any(|p| {
-                    p.0.abs_diff(ev.bp1_pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
-                        || p.0.abs_diff(ev.bp2_pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
-                })
-            })
+    if ev.bp1.tid != ev.bp2.tid {
+        return false;
+    }
+    if !matches!(
+        ev.bp1.orient,
+        BndOrientation::PlusMinus | BndOrientation::MinusPlus
+    ) {
+        return false;
+    }
+    let span = ev.bp2.pos.0.saturating_sub(ev.bp1.pos.0);
+    if span > MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP {
+        return false;
+    }
+    let Some(locals) = existing_local_sv_positions.get(&ev.bp1.tid) else {
+        return false;
+    };
+    locals.iter().any(|local| {
+        if !(local.is_pass || ev.filter != "PASS") {
+            return false;
+        }
+        if is_somatic && !local.is_somatic_status && ev.status != "Germline" {
+            return false;
+        }
+        match (ev.bp1.orient, local.kind) {
+            (BndOrientation::PlusMinus, LocalSvKind::DelLike) => {
+                local.pos.0.abs_diff(ev.bp1.pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                    && local.end_pos.0.abs_diff(ev.bp2.pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+            }
+            (BndOrientation::MinusPlus, LocalSvKind::InsDupLike) => {
+                let lo = ev.bp1.pos.0.saturating_sub(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
+                let hi = ev.bp2.pos.0.saturating_add(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
+                local.pos.0 >= lo
+                    && local.pos.0 <= hi
+                    && local.sv_len_abs.abs_diff(span) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+            }
+            _ => false,
+        }
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_pass2_impl(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
@@ -4646,7 +4804,7 @@ fn run_pass2_impl(
     is_somatic: bool,
     contigs: &ContigTable,
     bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
-    existing_local_sv_positions: &BTreeMap<u32, Vec<Pos1>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
@@ -4802,9 +4960,7 @@ fn run_pass2_impl(
             let Some(ev1) = side1_evidence.get_mut(idx).and_then(Option::take) else {
                 continue;
             };
-            for r in &ev1.retained_reads {
-                retained_byte_budget = retained_byte_budget.saturating_sub(r.approx_bytes());
-            }
+            retained_byte_budget = retained_byte_budget.saturating_sub(ev1.approx_bytes());
 
             let win_lo = cand.bp2_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
             let unclamped_hi = cand.bp2_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
@@ -4876,23 +5032,23 @@ fn run_pass2_impl(
                 is_somatic,
                 config,
             ) {
-                if is_suppressed_by_local_sv(&pending, existing_local_sv_positions) {
+                if is_suppressed_by_local_sv(&pending, existing_local_sv_positions, is_somatic) {
                     continue;
                 }
                 let key = (
-                    pending.bp1_tid,
-                    pending.bp1_pos,
-                    pending.bp2_tid,
-                    pending.bp2_pos,
-                    pending.bp1_orient.orient_bits(),
+                    pending.bp1.tid,
+                    pending.bp1.pos,
+                    pending.bp2.tid,
+                    pending.bp2.pos,
+                    pending.bp1.orient.orient_bits(),
                 );
                 match deduped_events.get(&key) {
                     None => {
                         deduped_events.insert(key, pending);
                     }
                     Some(existing) => {
-                        let better = (!pending.imprecise, pending.bp1_vd, pending.bp1_sr)
-                            > (!existing.imprecise, existing.bp1_vd, existing.bp1_sr);
+                        let better = (!pending.imprecise, pending.bp1.vd, pending.bp1.sr)
+                            > (!existing.imprecise, existing.bp1.vd, existing.bp1.sr);
                         if better {
                             deduped_events.insert(key, pending);
                         }
@@ -4946,7 +5102,7 @@ pub fn run_pass2_single(
     bam_spec: &str,
     contigs: &ContigTable,
     bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
-    existing_local_sv_positions: &BTreeMap<u32, Vec<Pos1>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
@@ -4969,14 +5125,13 @@ pub fn run_pass2_single(
 ///
 /// # Errors
 /// Returns [`VardictError`] if alignment, CRAM/BAM index, or reference FASTA I/O fails.
-#[allow(clippy::too_many_arguments)]
 pub fn run_pass2_somatic(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
     normal_bam_spec: &str,
     contigs: &ContigTable,
     bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
-    existing_local_sv_positions: &BTreeMap<u32, Vec<Pos1>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
@@ -6814,9 +6969,24 @@ mod tests {
         assert!(ins.dp >= ins.ref_fwd + ins.ref_rev + ins.vd);
         assert!(ins.is_pass());
 
-        // 3. `±128 bp` deduplication against `existing_local_sv_positions`:
+        // 3. `±128 bp` deduplication against `existing_local_sv_positions` (`is_pass && InsDupLike`):
+        let mk_existing_ins = |p: u32, kind: LocalSvKind, is_pass: bool| ExistingLocalSv {
+            pos: Pos1(p),
+            end_pos: Pos1(p),
+            sv_len_abs: 75,
+            kind,
+            is_pass,
+            is_somatic_status: false,
+        };
         let mut near_128 = BTreeMap::new();
-        near_128.insert(0u32, vec![Pos1(ins.pos.0 + OEA_LOCAL_SV_DEDUP_RADIUS_BP)]);
+        near_128.insert(
+            0u32,
+            vec![mk_existing_ins(
+                ins.pos.0 + OEA_LOCAL_SV_DEDUP_RADIUS_BP,
+                LocalSvKind::InsDupLike,
+                true,
+            )],
+        );
         let out_deduped = run_pass2_single(
             &graph,
             flt3_cram.to_str().unwrap(),
@@ -6829,10 +6999,36 @@ mod tests {
         .unwrap();
         assert!(out_deduped.rescued_ins.is_empty());
 
+        // Non-`PASS` or `DelLike`/`Inv` local SVs at the exact same position must NOT suppress rescued `<INS>`:
+        let mut near_non_ins_or_filtered = BTreeMap::new();
+        near_non_ins_or_filtered.insert(
+            0u32,
+            vec![
+                mk_existing_ins(ins.pos.0, LocalSvKind::InsDupLike, false),
+                mk_existing_ins(ins.pos.0, LocalSvKind::DelLike, true),
+                mk_existing_ins(ins.pos.0, LocalSvKind::Inv, true),
+            ],
+        );
+        let out_not_shadowed = run_pass2_single(
+            &graph,
+            flt3_cram.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &near_non_ins_or_filtered,
+            &mut ref_cache,
+            &full_cfg,
+        )
+        .unwrap();
+        assert_eq!(out_not_shadowed.rescued_ins.len(), 1);
+
         let mut far_129 = BTreeMap::new();
         far_129.insert(
             0u32,
-            vec![Pos1(ins.pos.0 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + 1)],
+            vec![mk_existing_ins(
+                ins.pos.0 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + 1,
+                LocalSvKind::InsDupLike,
+                true,
+            )],
         );
         let out_kept = run_pass2_single(
             &graph,
@@ -6844,7 +7040,33 @@ mod tests {
             &full_cfg,
         )
         .unwrap();
+        let ins_pos = out_kept.rescued_ins[0].pos;
         assert_eq!(out_kept.rescued_ins.len(), 1);
+
+        // Exon-edge BED `[1, ins_pos.0 + 4]` containing assembled `ev.pos` while excluding
+        // `locus.pos_est` (in the flanking downstream intron) still rescues the `+75 bp` ITD via
+        // `[window_start, window_end]` overlap pre-filtering:
+        let locus_0 = graph.collect_oea_ins_loci()[0];
+        let exon_hi = locus_0.window_start.0.max(ins_pos.0) + 4;
+        assert!(
+            locus_0.pos_est.0 > exon_hi,
+            "expected locus_0.pos_est {:?} > exon_hi ({exon_hi})",
+            locus_0.pos_est,
+        );
+        let mut exon_edge_bed = BTreeMap::new();
+        exon_edge_bed.insert(0u32, vec![(1, exon_hi)]);
+        let out_exon_edge = run_pass2_single(
+            &graph,
+            flt3_cram.to_str().unwrap(),
+            &contig_table,
+            &exon_edge_bed,
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &full_cfg,
+        )
+        .unwrap();
+        assert_eq!(out_exon_edge.rescued_ins.len(), 1);
+        assert_eq!(out_exon_edge.rescued_ins[0].pos, ins_pos);
 
         // 4. Unbridged large novel insertion (`> MAX_CONTIG_LEN` = `4,096 bp`) -> `IMPRECISE` `<INS>`!
         // Uses 4 convergent bilateral *FLT3* OEA anchors paired with 4 verbatim `SRR15006376.65` &
@@ -7373,8 +7595,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fb_ev1.refined_pos, Pos1(905));
-        assert_eq!(fb_ev1.raw_tumor_ref_fwd + fb_ev1.raw_tumor_ref_rev, 180);
-        assert_eq!(fb_ev1.raw_normal_dp_at_pos, 180);
+        assert_eq!(fb_budget, fb_ev1.approx_bytes());
+        let (_, fb_t_rf, fb_t_rr, _, _) = summarize_pileup_at_pos(
+            &fb_ev1.tumor_pileup_obs,
+            &fb_ev1.tumor_frags,
+            None,
+            true,
+            fb_ev1.refined_pos,
+            true,
+            DEFAULT_MISSING_PHRED,
+        );
+        let (fb_n_dp, _, _, _, _) = summarize_pileup_at_pos(
+            &fb_ev1.normal_pileup_obs,
+            &fb_ev1.normal_frags,
+            None,
+            true,
+            fb_ev1.refined_pos,
+            true,
+            0.0,
+        );
+        assert_eq!(fb_t_rf + fb_t_rr, 180);
+        assert_eq!(fb_n_dp, 180);
         assert!(fb_ev1.retained_reads.len() <= MAX_PASS2_WINDOW_READS * 2);
         assert!(fb_ev1.retained_reads.iter().any(|r| r.sa_matched));
 
@@ -7580,7 +7821,7 @@ mod tests {
             mq: Some(60),
         }
         .to_sam_record();
-        // `p2 - p1 = 12_550 - 10_150 = 2,400 < max_normal_tlen (3_800)` -> REJECTED!
+        // `abs_tlen = 2_700 < max_normal_tlen (3_800)` -> REJECTED by `is_discordant_intra_pair`!
         assert!(!match_record_dp_to_cluster(
             &base_rec,
             0,
@@ -7592,7 +7833,20 @@ mod tests {
             1_000,
             3_800,
         ));
-        // Under short-insert `max_normal_tlen = 1_000`, `2,400 >= 1_000` -> ACCEPTED!
+        // When `max_normal_tlen = 2_600`: outer `abs_tlen = 2_700 >= 2_600` (even though inner gap
+        // `p2 - p1 = 12_550 - 10_150 = 2_400 < 2_600`!) -> ACCEPTED!
+        assert!(match_record_dp_to_cluster(
+            &base_rec,
+            0,
+            Pos1(10_000),
+            10_150,
+            &cand_pm,
+            "chr21",
+            "chr21",
+            1_000,
+            2_600,
+        ));
+        // Under short-insert `max_normal_tlen = 1_000`, `abs_tlen = 2_700 >= 1_000` -> ACCEPTED!
         assert!(match_record_dp_to_cluster(
             &base_rec,
             0,
@@ -7770,6 +8024,35 @@ mod tests {
                 },
             );
         }
+        let mk_wt_pileup =
+            |pos: u32, n_fwd: u32, n_rev: u32, q_base: u64| -> Vec<CompactPileupObs> {
+                let mut v = Vec::with_capacity((n_fwd + n_rev) as usize);
+                for i in 0..n_fwd {
+                    v.push(CompactPileupObs {
+                        qname_hash: q_base + u64::from(i),
+                        aln_start: pos.saturating_sub(50).max(1),
+                        aln_end: pos + 50,
+                        lead_total: 0,
+                        trail_total: 0,
+                        mean_qual: 35.0,
+                        mapq: 60,
+                        is_rev: false,
+                    });
+                }
+                for i in 0..n_rev {
+                    v.push(CompactPileupObs {
+                        qname_hash: q_base + 10_000 + u64::from(i),
+                        aln_start: pos.saturating_sub(50).max(1),
+                        aln_end: pos + 50,
+                        lead_total: 0,
+                        trail_total: 0,
+                        mean_qual: 35.0,
+                        mapq: 60,
+                        is_rev: true,
+                    });
+                }
+                v
+            };
         // `side1` refines `bp1` to `280` (with empty `consensus_tail`), while `side2` has `refined_pos = 270`
         // (`< 280` -> triggers canonical `swap_pair`!) and non-empty `side2_tail`!
         let ev_s1 = SideWindowEvidence {
@@ -7779,16 +8062,8 @@ mod tests {
             consensus_tail: Vec::new(),
             tumor_frags: t_frags.clone(),
             normal_frags: BTreeMap::new(),
-            raw_tumor_dp_at_pos: 40,
-            raw_tumor_ref_fwd: 18,
-            raw_tumor_ref_rev: 18,
-            tumor_local_mean_qual: 35.0,
-            tumor_local_mean_mapq: 60.0,
-            raw_normal_dp_at_pos: 30,
-            raw_normal_ref_fwd: 15,
-            raw_normal_ref_rev: 15,
-            normal_local_mean_qual: 35.0,
-            normal_local_mean_mapq: 60.0,
+            tumor_pileup_obs: mk_wt_pileup(280, 18, 18, 50_000),
+            normal_pileup_obs: mk_wt_pileup(280, 15, 15, 60_000),
             retained_reads: Vec::new(),
         };
         // Also test precise swap_pair by providing 2 chimeric `RetainedJunctionRead`s matching `280 <-> 270`:
@@ -7829,16 +8104,8 @@ mod tests {
             consensus_tail: side2_tail,
             tumor_frags: t_frags,
             normal_frags: BTreeMap::new(),
-            raw_tumor_dp_at_pos: 36,
-            raw_tumor_ref_fwd: 16,
-            raw_tumor_ref_rev: 16,
-            tumor_local_mean_qual: 35.0,
-            tumor_local_mean_mapq: 60.0,
-            raw_normal_dp_at_pos: 28,
-            raw_normal_ref_fwd: 14,
-            raw_normal_ref_rev: 14,
-            normal_local_mean_qual: 35.0,
-            normal_local_mean_mapq: 60.0,
+            tumor_pileup_obs: mk_wt_pileup(270, 16, 16, 70_000),
+            normal_pileup_obs: mk_wt_pileup(270, 14, 14, 80_000),
             retained_reads: Vec::new(),
         };
         let swapped = evaluate_and_build_bnd_event(
@@ -7858,15 +8125,15 @@ mod tests {
         )
         .expect("precise intra-chr swapped BND event");
         assert!(
-            swapped.bp1_pos <= swapped.bp2_pos,
-            "swap_pair must enforce canonical bp1_pos <= bp2_pos: {:?} vs {:?}",
-            swapped.bp1_pos,
-            swapped.bp2_pos
+            swapped.bp1.pos <= swapped.bp2.pos,
+            "swap_pair must enforce canonical bp1.pos <= bp2.pos: {:?} vs {:?}",
+            swapped.bp1.pos,
+            swapped.bp2.pos
         );
         // Pass 1 had `tumor_sr = 3, tumor_dp = 5` (`total = 8`), Pass 2 window saw `2` SR + `4` DP = `6`
         // -> reconciled cleanly to `vd == 8 == sr + sp`:
-        assert_eq!(swapped.bp1_vd, 8);
-        assert_eq!(swapped.bp1_sr + swapped.bp1_sp, 8);
+        assert_eq!(swapped.bp1.vd, 8);
+        assert_eq!(swapped.bp1.sr + swapped.bp1.sp, 8);
         let pair_swapped = swapped.into_pair(7);
         assert_eq!(pair_swapped.bp1.id, "VRBND_7_1");
         assert_eq!(pair_swapped.bp2.id, "VRBND_7_2");
@@ -8257,148 +8524,1309 @@ mod tests {
         );
     }
 
+    /// Real-data provenance:
+    /// - `C06-D4_MPN_CALRpos_SRR30868984.cram` (*CALR* Type-1 `-52 bp` deletion at
+    ///   `chr19:12943751..12943803`, microhomology-shifted `PlusMinus` BND `chr19:12943752..12943806`),
+    /// - `C08-D3_AML_ITDpos` (*FLT3* exon 14 `+57 bp` `SRR15006484`, `+75 bp` `SRR15006376`,
+    ///   `+126 bp` `SRR15006376`, and `+213 bp` `<DUP>` `SRR15006376` on `chr13:28033946..28034182`),
+    /// - `NIST GIAB HG008-T/N` (`SV_8` `279 bp` `<INV>` `chr2:80401505..80401784` and `SV_1`
+    ///   inter-chromosomal `chr1:23272628 <-> chr5:52747359` from `scratch/m0/m0_bnd_ont.json`).
     #[test]
     fn collinear_local_sv_dedup_suppresses_short_collinear_only() {
-        let mk_pending =
-            |bp1_tid: u32, bp1_pos: u32, bp2_tid: u32, bp2_pos: u32, orient: BndOrientation| {
-                PendingBndEvent {
-                    bp1_tid,
-                    bp1_chrom: format!("chr{}", bp1_tid + 1),
-                    bp1_pos: Pos1(bp1_pos),
-                    bp1_ref: b'A',
-                    bp1_alt: String::new(),
-                    bp1_orient: orient,
-                    bp1_offtarget_mate: false,
-                    bp1_dp: 40,
-                    bp1_vd: 10,
-                    bp1_ref_fwd: 15,
-                    bp1_ref_rev: 15,
-                    bp1_alt_fwd: 5,
-                    bp1_alt_rev: 5,
-                    bp1_mean_qual: 35.0,
-                    bp1_mean_mapq: 60.0,
-                    bp1_sr: 6,
-                    bp1_sp: 4,
-                    bp1_normal_dp: 0,
-                    bp1_normal_vd: 0,
-                    bp1_normal_ref_fwd: 0,
-                    bp1_normal_ref_rev: 0,
-                    bp1_normal_alt_fwd: 0,
-                    bp1_normal_alt_rev: 0,
-                    bp1_normal_mean_qual: 0.0,
-                    bp1_normal_mean_mapq: 0.0,
-                    bp1_normal_sr: 0,
-                    bp1_normal_sp: 0,
-                    bp1_qual: 100.0,
-                    bp2_tid,
-                    bp2_chrom: format!("chr{}", bp2_tid + 1),
-                    bp2_pos: Pos1(bp2_pos),
-                    bp2_ref: b'C',
-                    bp2_alt: String::new(),
-                    bp2_orient: orient.reciprocal(),
-                    bp2_offtarget_mate: false,
-                    bp2_dp: 40,
-                    bp2_vd: 10,
-                    bp2_ref_fwd: 15,
-                    bp2_ref_rev: 15,
-                    bp2_alt_fwd: 5,
-                    bp2_alt_rev: 5,
-                    bp2_mean_qual: 35.0,
-                    bp2_mean_mapq: 60.0,
-                    bp2_sr: 6,
-                    bp2_sp: 4,
-                    bp2_normal_dp: 0,
-                    bp2_normal_vd: 0,
-                    bp2_normal_ref_fwd: 0,
-                    bp2_normal_ref_rev: 0,
-                    bp2_normal_alt_fwd: 0,
-                    bp2_normal_alt_rev: 0,
-                    bp2_normal_mean_qual: 0.0,
-                    bp2_normal_mean_mapq: 0.0,
-                    bp2_normal_sr: 0,
-                    bp2_normal_sp: 0,
-                    bp2_qual: 100.0,
-                    imprecise: false,
-                    filter: "PASS".to_string(),
-                    status: String::new(),
-                }
-            };
+        let mk_side = |tid: u32, pos: u32, orient: BndOrientation| PendingBndSide {
+            tid,
+            chrom: match tid {
+                0 => "chr19".to_string(),
+                1 => "chr13".to_string(),
+                2 => "chr2".to_string(),
+                3 => "chr1".to_string(),
+                _ => "chr5".to_string(),
+            },
+            pos: Pos1(pos),
+            ref_base: b'G',
+            alt: String::new(),
+            orient,
+            offtarget_mate: false,
+            dp: 40,
+            vd: 10,
+            ref_fwd: 15,
+            ref_rev: 15,
+            alt_fwd: 5,
+            alt_rev: 5,
+            mean_qual: 35.0,
+            mean_mapq: 60.0,
+            sr: 6,
+            sp: 4,
+            normal_dp: 30,
+            normal_vd: 0,
+            normal_ref_fwd: 15,
+            normal_ref_rev: 15,
+            normal_alt_fwd: 0,
+            normal_alt_rev: 0,
+            normal_mean_qual: 0.0,
+            normal_mean_mapq: 0.0,
+            normal_sr: 0,
+            normal_sp: 0,
+            qual: 100.0,
+        };
+        let mk_pending = |bp1_tid: u32,
+                          bp1_pos: u32,
+                          bp2_tid: u32,
+                          bp2_pos: u32,
+                          orient: BndOrientation,
+                          filter: &str,
+                          status: &str| {
+            PendingBndEvent {
+                bp1: mk_side(bp1_tid, bp1_pos, orient),
+                bp2: mk_side(bp2_tid, bp2_pos, orient.reciprocal()),
+                imprecise: false,
+                filter: filter.to_string(),
+                status: status.to_string(),
+            }
+        };
 
-        let mut existing: BTreeMap<u32, Vec<Pos1>> = BTreeMap::new();
-        existing.insert(0, vec![Pos1(10_000)]);
+        // 1. `C06-D4 CALR` Type-1 `-52 bp` deletion (`chr19:12943751..12943803`, `DelLike`):
+        let calr_52d = ExistingLocalSv {
+            pos: Pos1(12_943_751),
+            end_pos: Pos1(12_943_803),
+            sv_len_abs: 52,
+            kind: LocalSvKind::DelLike,
+            is_pass: true,
+            is_somatic_status: true,
+        };
+        let mut calr_map: BTreeMap<u32, Vec<ExistingLocalSv>> = BTreeMap::new();
+        calr_map.insert(0, vec![calr_52d]);
 
-        // (a) <= 1,000 bp intra-chr PlusMinus / MinusPlus within +/-128 bp of bp1 or bp2 -> suppressed.
-        for orient in [BndOrientation::PlusMinus, BndOrientation::MinusPlus] {
-            // Exact match at bp1_pos (span 300 bp)
-            let ev_exact = mk_pending(0, 10_000, 0, 10_300, orient);
-            assert!(is_suppressed_by_local_sv(&ev_exact, &existing));
+        let ev_calr_pm = mk_pending(
+            0,
+            12_943_752,
+            0,
+            12_943_806,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "StrongSomatic",
+        );
+        assert!(is_suppressed_by_local_sv(&ev_calr_pm, &calr_map, false));
+        assert!(is_suppressed_by_local_sv(&ev_calr_pm, &calr_map, true));
 
-            // Boundary +128 bp from bp1_pos with exact max span (1,000 bp)
-            let ev_bp1_edge = mk_pending(
+        // Wrong orientation (`MinusPlus`, `PlusPlus`, `MinusMinus`) against `DelLike` -> NOT suppressed:
+        for wrong_orient in [
+            BndOrientation::MinusPlus,
+            BndOrientation::PlusPlus,
+            BndOrientation::MinusMinus,
+        ] {
+            let ev_wrong = mk_pending(
                 0,
-                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP,
+                12_943_752,
                 0,
-                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP,
-                orient,
+                12_943_806,
+                wrong_orient,
+                "PASS",
+                "StrongSomatic",
             );
-            assert!(is_suppressed_by_local_sv(&ev_bp1_edge, &existing));
-
-            // Near bp2_pos only (bp1_pos is 600 bp away, bp2_pos is within -128 bp)
-            let ev_bp2_edge =
-                mk_pending(0, 9_400, 0, 10_000 - OEA_LOCAL_SV_DEDUP_RADIUS_BP, orient);
-            assert!(is_suppressed_by_local_sv(&ev_bp2_edge, &existing));
+            assert!(!is_suppressed_by_local_sv(&ev_wrong, &calr_map, true));
         }
 
-        // (b) Inversion orientations (PlusPlus 70 bp, MinusMinus 279 bp) at the exact same pos -> NOT suppressed.
-        let ev_pp_70 = mk_pending(0, 10_000, 0, 10_070, BndOrientation::PlusPlus);
-        assert!(!is_suppressed_by_local_sv(&ev_pp_70, &existing));
-        let ev_mm_279 = mk_pending(0, 10_000, 0, 10_279, BndOrientation::MinusMinus);
-        assert!(!is_suppressed_by_local_sv(&ev_mm_279, &existing));
+        // `32 bp` local deletion (`chr19:12943751..12943783`) near `bp1` of an unrelated `870 bp`
+        // `PlusMinus` deletion BND (`chr19:12943831..12944701`, `bp2` is `918 bp` away!) -> NOT suppressed!
+        let mut short_del_map: BTreeMap<u32, Vec<ExistingLocalSv>> = BTreeMap::new();
+        short_del_map.insert(
+            0,
+            vec![ExistingLocalSv {
+                pos: Pos1(12_943_751),
+                end_pos: Pos1(12_943_783),
+                sv_len_abs: 32,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: true,
+            }],
+        );
+        let ev_870_del = mk_pending(
+            0,
+            12_943_831,
+            0,
+            12_944_701,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "StrongSomatic",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_870_del,
+            &short_del_map,
+            true
+        ));
+        assert!(!is_suppressed_by_local_sv(
+            &ev_870_del,
+            &short_del_map,
+            false
+        ));
 
-        // (c) > 1,000 bp collinear intra-chr OR inter-chromosomal -> NOT suppressed.
-        for orient in [BndOrientation::PlusMinus, BndOrientation::MinusPlus] {
-            let ev_long = mk_pending(
-                0,
-                10_000,
-                0,
-                10_000 + MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP + 1,
-                orient,
+        // 2. `C08-D3 FLT3` `+57..213 bp` ITDs (`InsDupLike`) vs `MinusPlus` tandem-dup BNDs:
+        for (local_pos, local_end, sv_len_abs, bp1, bp2) in [
+            (
+                28_034_125u32,
+                28_034_125u32,
+                57u32,
+                28_034_126u32,
+                28_034_182u32,
+            ),
+            (28_034_081, 28_034_081, 75, 28_034_082, 28_034_153),
+            (28_034_054, 28_034_054, 126, 28_034_055, 28_034_179),
+            (28_033_946, 28_034_159, 213, 28_033_947, 28_034_152),
+        ] {
+            let mut flt3_map = BTreeMap::new();
+            flt3_map.insert(
+                1u32,
+                vec![ExistingLocalSv {
+                    pos: Pos1(local_pos),
+                    end_pos: Pos1(local_end),
+                    sv_len_abs,
+                    kind: LocalSvKind::InsDupLike,
+                    is_pass: true,
+                    is_somatic_status: true,
+                }],
             );
-            assert!(!is_suppressed_by_local_sv(&ev_long, &existing));
-
-            let ev_inter = mk_pending(0, 10_000, 1, 10_200, orient);
-            assert!(!is_suppressed_by_local_sv(&ev_inter, &existing));
+            let ev_itd_mp = mk_pending(
+                1,
+                bp1,
+                1,
+                bp2,
+                BndOrientation::MinusPlus,
+                "PASS",
+                "StrongSomatic",
+            );
+            assert!(
+                is_suppressed_by_local_sv(&ev_itd_mp, &flt3_map, true),
+                "expected FLT3 +{sv_len_abs} bp ITD to suppress duplicate MinusPlus BND"
+            );
+            let ev_itd_pm = mk_pending(
+                1,
+                bp1,
+                1,
+                bp2,
+                BndOrientation::PlusMinus,
+                "PASS",
+                "StrongSomatic",
+            );
+            assert!(!is_suppressed_by_local_sv(&ev_itd_pm, &flt3_map, true));
         }
 
-        // (d) <= 1,000 bp collinear with no nearby local SV entry -> NOT suppressed.
-        let empty_existing: BTreeMap<u32, Vec<Pos1>> = BTreeMap::new();
-        for orient in [BndOrientation::PlusMinus, BndOrientation::MinusPlus] {
-            let ev_empty = mk_pending(0, 10_000, 0, 10_300, orient);
-            assert!(!is_suppressed_by_local_sv(&ev_empty, &empty_existing));
+        // `32 bp` local insertion (`chr13:28034081`) near an `870 bp` `MinusPlus` BND
+        // (`chr13:28034100..28034970`, `|32 - 870| = 838 > 128`) -> NOT suppressed!
+        let mut short_ins_map = BTreeMap::new();
+        short_ins_map.insert(
+            1u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(28_034_081),
+                end_pos: Pos1(28_034_081),
+                sv_len_abs: 32,
+                kind: LocalSvKind::InsDupLike,
+                is_pass: true,
+                is_somatic_status: true,
+            }],
+        );
+        let ev_870_dup = mk_pending(
+            1,
+            28_034_100,
+            1,
+            28_034_970,
+            BndOrientation::MinusPlus,
+            "PASS",
+            "StrongSomatic",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_870_dup,
+            &short_ins_map,
+            true
+        ));
 
-            // Different contig tid
-            let ev_other_tid = mk_pending(1, 10_000, 1, 10_300, orient);
-            assert!(!is_suppressed_by_local_sv(&ev_other_tid, &existing));
-
-            // Just outside +/-128 bp from both bp1_pos (+129) and bp2_pos (+429)
-            let ev_outside_hi = mk_pending(
-                0,
-                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + 1,
-                0,
-                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + 301,
+        // 3. `HG008 SV_8` `279 bp` `<INV>` (`chr2:80401505..80401784`, `LocalSvKind::Inv`) NEVER
+        //    suppresses `PlusMinus`, `MinusPlus`, `PlusPlus`, or `MinusMinus` BNDs:
+        let mut inv_map = BTreeMap::new();
+        inv_map.insert(
+            2u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(80_401_505),
+                end_pos: Pos1(80_401_784),
+                sv_len_abs: 279,
+                kind: LocalSvKind::Inv,
+                is_pass: true,
+                is_somatic_status: true,
+            }],
+        );
+        for orient in [
+            BndOrientation::PlusMinus,
+            BndOrientation::MinusPlus,
+            BndOrientation::PlusPlus,
+            BndOrientation::MinusMinus,
+        ] {
+            let ev_at_inv = mk_pending(
+                2,
+                80_401_505,
+                2,
+                80_401_784,
                 orient,
+                "PASS",
+                "StrongSomatic",
             );
-            assert!(!is_suppressed_by_local_sv(&ev_outside_hi, &existing));
-
-            // Just outside +/-128 bp below (-429 and -129)
-            let ev_outside_lo = mk_pending(
-                0,
-                10_000 - OEA_LOCAL_SV_DEDUP_RADIUS_BP - 301,
-                0,
-                10_000 - OEA_LOCAL_SV_DEDUP_RADIUS_BP - 1,
-                orient,
-            );
-            assert!(!is_suppressed_by_local_sv(&ev_outside_lo, &existing));
+            assert!(!is_suppressed_by_local_sv(&ev_at_inv, &inv_map, false));
+            assert!(!is_suppressed_by_local_sv(&ev_at_inv, &inv_map, true));
         }
+
+        // 4. Germline-vs-Somatic & `FILTER` tier monotonicity:
+        //    - `PASS` `STATUS=Germline` (`is_somatic_status = false`) local deletion does NOT
+        //      suppress a `StrongSomatic` or `LikelySomatic` tumor BND, but DOES suppress `Germline`;
+        //    - Under `-M` (`--paired-strict`), a `FILTER=MAF0.05;P0.05` (`is_pass = false`) `Germline`
+        //      local deletion suppresses the duplicate `FILTER=MAF0.05;P0.05` `Germline` BND while
+        //      NEVER suppressing a `FILTER=PASS` BND.
+        let mut germ_pass_map = BTreeMap::new();
+        germ_pass_map.insert(
+            0u32,
+            vec![ExistingLocalSv {
+                is_somatic_status: false,
+                ..calr_52d
+            }],
+        );
+        assert!(
+            !is_suppressed_by_local_sv(&ev_calr_pm, &germ_pass_map, true),
+            "Germline Pass-1 SV must not shadow StrongSomatic Pass-2 BND"
+        );
+        let ev_calr_likely = mk_pending(
+            0,
+            12_943_752,
+            0,
+            12_943_806,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "LikelySomatic",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_calr_likely,
+            &germ_pass_map,
+            true
+        ));
+        let ev_calr_germ_pass = mk_pending(
+            0,
+            12_943_752,
+            0,
+            12_943_806,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "Germline",
+        );
+        assert!(is_suppressed_by_local_sv(
+            &ev_calr_germ_pass,
+            &germ_pass_map,
+            true
+        ));
+
+        let mut germ_strict_map = BTreeMap::new();
+        germ_strict_map.insert(
+            0u32,
+            vec![ExistingLocalSv {
+                is_pass: false,
+                is_somatic_status: false,
+                ..calr_52d
+            }],
+        );
+        let ev_calr_germ_strict = mk_pending(
+            0,
+            12_943_752,
+            0,
+            12_943_806,
+            BndOrientation::PlusMinus,
+            "MAF0.05;P0.05",
+            "Germline",
+        );
+        assert!(is_suppressed_by_local_sv(
+            &ev_calr_germ_strict,
+            &germ_strict_map,
+            true
+        ));
+        assert!(!is_suppressed_by_local_sv(
+            &ev_calr_germ_pass,
+            &germ_strict_map,
+            true
+        ));
+
+        // 5. `> 1,000 bp` intra-chr & `HG008 SV_1` inter-chr (`chr1:23272628 <-> chr5:52747359`) never suppressed:
+        let mut long_and_inter_map = BTreeMap::new();
+        long_and_inter_map.insert(
+            3u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(23_272_628),
+                end_pos: Pos1(23_273_629),
+                sv_len_abs: 1_001,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: true,
+            }],
+        );
+        let ev_1001 = mk_pending(
+            3,
+            23_272_628,
+            3,
+            23_273_629,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "StrongSomatic",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_1001,
+            &long_and_inter_map,
+            true
+        ));
+        let ev_sv1_inter = mk_pending(
+            3,
+            23_272_628,
+            4,
+            52_747_359,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "StrongSomatic",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_sv1_inter,
+            &long_and_inter_map,
+            true
+        ));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `NIST GIAB HG008` `SV_26` (`chr3` + `chr11`, `1 bp` `"T"` junction insertion) and
+    /// `SV_8` (`chr2` `MinusMinus` `201 bp` slice) from `scratch/m0/m0_bnd_ont.json`.
+    ///
+    /// Verifies:
+    /// 1. `build_consensus_soft_clip_tail` phase-aligns `±1 bp` staggered soft-clips (`refined_pos - 1`,
+    ///    `refined_pos`, `refined_pos + 1`) on BOTH right-clipped (`clip_is_right = true`) and
+    ///    left-clipped (`clip_is_right = false`) breakends without 1-bp shift corruption;
+    /// 2. `evaluate_and_build_bnd_event` falls back to `side2.consensus_tail` when `side1.consensus_tail`
+    ///    is non-empty (`6 bp < MIN_TAIL_ALIGN_BP = 8`) and returns `None`, recovering the non-templated
+    ///    junction insertion and microhomology coordinate shift;
+    /// 3. `match_record_dp_to_cluster` and `evaluate_and_build_bnd_event` reject zero-span
+    ///    intra-chromosomal self-breakends (`tid1 == tid2 && bp1 == bp2`).
+    #[test]
+    fn consensus_soft_clip_tail_aligns_pm1_offsets_side2_fallback_and_zero_span_guard() {
+        let qual_150: &[u8] =
+            &b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"[..150];
+
+        // 1A. Right-clipped (`clip_is_right = true`) staggered at `99`, `100` (`refined_pos`), `101`:
+        //     Full chimeric molecule on `+` strand: `HG008_SV26_CHR3_201[0..100]` (`pos 1..=100`)
+        //     followed by `b'T'` + `HG008_SV26_CHR11_201[100..135]` (`36 bp` true tail after `pos 100`).
+        let mut true_tail_r = vec![b'T'];
+        true_tail_r.extend_from_slice(&HG008_SV26_CHR11_201[100..135]);
+        let mut mol_r = HG008_SV26_CHR3_201[50..100].to_vec(); // 50 bp aligned `51..=100`
+        mol_r.extend_from_slice(&true_tail_r); // + 36 bp tail = 86 bp total
+        let q_r = &qual_150[..mol_r.len()];
+
+        // Read A (`aln_end = 99`, `delta = -1`): `49M37S` (`tail[0]` is `mol_r[49]` at `pos 100`, `tail[1..]` is `true_tail_r`!)
+        // Read B (`aln_end = 100`, `delta = 0`): `50M36S` (`tail[0..]` is `true_tail_r`)
+        // Read C (`aln_end = 101`, `delta = +1`): `51M35S` (`mol_r[50]` aligned at `101` is `true_tail_r[0]`, `tail[0..]` is `true_tail_r[1..]`)
+        let retained_r = vec![
+            RetainedJunctionRead {
+                qname_hash: 1,
+                seq: mol_r.clone().into_boxed_slice(),
+                qual_ascii: q_r.to_vec().into_boxed_slice(),
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(51),
+                aln_end: Pos1(99),
+                clip_on_expected_side: 37,
+                sa_matched: false,
+            },
+            RetainedJunctionRead {
+                qname_hash: 2,
+                seq: mol_r.clone().into_boxed_slice(),
+                qual_ascii: q_r.to_vec().into_boxed_slice(),
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(51),
+                aln_end: Pos1(100),
+                clip_on_expected_side: 36,
+                sa_matched: false,
+            },
+            RetainedJunctionRead {
+                qname_hash: 3,
+                seq: mol_r.into_boxed_slice(),
+                qual_ascii: q_r.to_vec().into_boxed_slice(),
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(51),
+                aln_end: Pos1(101),
+                clip_on_expected_side: 35,
+                sa_matched: false,
+            },
+        ];
+        // Even using ONLY the two `±1 bp` shifted reads (`aln_end = 99` and `aln_end = 101`),
+        // consensus tail must equal `true_tail_r` byte-for-byte!
+        let only_shifted_r = vec![retained_r[0].clone(), retained_r[2].clone()];
+        assert_eq!(
+            build_consensus_soft_clip_tail(&only_shifted_r, Pos1(100), true),
+            true_tail_r
+        );
+        assert_eq!(
+            build_consensus_soft_clip_tail(&retained_r, Pos1(100), true),
+            true_tail_r
+        );
+
+        // 1B. Left-clipped (`clip_is_right = false`) staggered at `100`, `101` (`refined_pos`), `102`:
+        //     Full chimeric molecule on `+` strand: `true_tail_l` (`34 bp`: `HG008_SV26_CHR3_201[68..101]` + `b'T'`,
+        //     ending at 1-based `chr3:101` + non-templated `'T'`) followed by `HG008_SV26_CHR11_201[100..150]` (`101..=150`).
+        let mut true_tail_l = HG008_SV26_CHR3_201[68..101].to_vec();
+        true_tail_l.push(b'T');
+        let mut mol_l = true_tail_l.clone();
+        mol_l.extend_from_slice(&HG008_SV26_CHR11_201[100..150]);
+        let q_l = &qual_150[..mol_l.len()];
+
+        // Read A (`aln_start = 100`, `delta = -1`): `33S51M` (`mol_l[33]` aligned at `100` is `true_tail_l[33]`)
+        // Read C (`aln_start = 102`, `delta = +1`): `35S49M` (`mol_l[34]` clipped at `101` is anchor base, `mol_l[..34]` is `true_tail_l`)
+        let only_shifted_l = vec![
+            RetainedJunctionRead {
+                qname_hash: 11,
+                seq: mol_l.clone().into_boxed_slice(),
+                qual_ascii: q_l.to_vec().into_boxed_slice(),
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(100),
+                aln_end: Pos1(150),
+                clip_on_expected_side: 33,
+                sa_matched: false,
+            },
+            RetainedJunctionRead {
+                qname_hash: 12,
+                seq: mol_l.into_boxed_slice(),
+                qual_ascii: q_l.to_vec().into_boxed_slice(),
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(102),
+                aln_end: Pos1(150),
+                clip_on_expected_side: 35,
+                sa_matched: false,
+            },
+        ];
+        assert_eq!(
+            build_consensus_soft_clip_tail(&only_shifted_l, Pos1(101), false),
+            true_tail_l
+        );
+
+        // 2. Side 2 tail fallback when Side 1 has a `6 bp` (`< 8 bp`) non-empty `consensus_tail`:
+        //    `HG008 SV_26` (`PlusMinus`, `chr3:100` est -> refined to `101` via Side 2's `34 bp` tail + `"T"` ins!):
+        let cand_sv26 = BndClusterCandidate {
+            tid1: 0,
+            bp1_est: Pos1(100),
+            tid2: 1,
+            bp2_est: Pos1(101),
+            orient: BndOrientation::PlusMinus,
+            tumor_sr: 2,
+            tumor_dp: 2,
+            normal_sr: 0,
+            normal_dp: 0,
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+        let haps_sv26 = build_oriented_bnd_haplotypes(
+            BndOrientation::PlusMinus,
+            HG008_SV26_CHR3_201,
+            Pos1(1),
+            Pos1(101),
+            HG008_SV26_CHR11_201,
+            Pos1(1),
+            Pos1(101),
+            b"T",
+        )
+        .unwrap();
+        let mid26 = haps_sv26.alt_hap_side2.len() / 2;
+        let chim26 = haps_sv26.alt_hap_side2[(mid26 - 55)..(mid26 + 55)].to_vec();
+        let chim26_q = qual_150[..chim26.len()].to_vec();
+
+        let side1_short_clip = SideWindowEvidence {
+            refined_pos: Pos1(100), // 1 bp off true `101`
+            ref_seq: HG008_SV26_CHR3_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail: true_tail_r[..6].to_vec(), // 6 bp non-empty (< MIN_TAIL_ALIGN_BP = 8) -> returns `None`!
+            tumor_frags: BTreeMap::new(),
+            normal_frags: BTreeMap::new(),
+            tumor_pileup_obs: Vec::new(),
+            normal_pileup_obs: Vec::new(),
+            retained_reads: Vec::new(),
+        };
+        let side2_full_clip = SideWindowEvidence {
+            refined_pos: Pos1(101),
+            ref_seq: HG008_SV26_CHR11_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail: true_tail_l, // 34 bp Side 2 tail (`chr3[68..101] + 'T'`) -> refines `bp1 = 101`, `ins = "T"`!
+            tumor_frags: BTreeMap::new(),
+            normal_frags: BTreeMap::new(),
+            tumor_pileup_obs: Vec::new(),
+            normal_pileup_obs: Vec::new(),
+            retained_reads: vec![
+                RetainedJunctionRead {
+                    qname_hash: 201,
+                    seq: chim26.clone().into_boxed_slice(),
+                    qual_ascii: chim26_q.clone().into_boxed_slice(),
+                    is_tumor: true,
+                    is_rev: false,
+                    is_supplementary: false,
+                    mapq: 60,
+                    aln_start: Pos1(101),
+                    aln_end: Pos1(155),
+                    clip_on_expected_side: 55,
+                    sa_matched: true,
+                },
+                RetainedJunctionRead {
+                    qname_hash: 202,
+                    seq: chim26.into_boxed_slice(),
+                    qual_ascii: chim26_q.into_boxed_slice(),
+                    is_tumor: true,
+                    is_rev: true,
+                    is_supplementary: false,
+                    mapq: 60,
+                    aln_start: Pos1(101),
+                    aln_end: Pos1(155),
+                    clip_on_expected_side: 55,
+                    sa_matched: true,
+                },
+            ],
+        };
+        let cfg_graph = Config {
+            sv_mode: SvMode::Graph,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let resolved_ev = evaluate_and_build_bnd_event(
+            &cand_sv26,
+            "chr3",
+            "chr11",
+            &side1_short_clip,
+            &side2_full_clip,
+            &BTreeMap::new(),
+            true,
+            false,
+            &cfg_graph,
+        )
+        .expect("Side 2 tail fallback must recover junction insertion when Side 1 tail < 8 bp");
+        assert_eq!(resolved_ev.bp1.pos, Pos1(101));
+        assert_eq!(resolved_ev.bp2.pos, Pos1(101));
+        assert_eq!(resolved_ev.bp1.alt, "TT[chr11:101[");
+
+        // 3. Zero-span intra-chromosomal self-breakend (`tid1 == tid2 && bp1 == bp2`) rejection:
+        let cand_zero_pp = BndClusterCandidate {
+            tid1: 0,
+            bp1_est: Pos1(120),
+            tid2: 0,
+            bp2_est: Pos1(120),
+            orient: BndOrientation::PlusPlus,
+            tumor_sr: 0,
+            tumor_dp: 6,
+            normal_sr: 0,
+            normal_dp: 0,
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+        let dp_zero_rec = TestReadSpec {
+            qname: "ZERO_SPAN_FF_DP",
+            flags: 65, // paired + R1 (`++` FF, `bp_self = 120`, `bp_mate = 120`)
+            rname: Some("chr2"),
+            pos1: Some(21),
+            mapq: Some(60),
+            cigar: "100M",
+            rnext: Some("="),
+            pnext1: Some(21),
+            tlen: 0,
+            seq: &HG008_SV8_CHR2_BP1_201[20..120],
+            qual: &qual_150[..100],
+            sa: None,
+            mc: Some("100M"),
+            mq: Some(60),
+        }
+        .to_sam_record();
+        assert!(
+            !match_record_dp_to_cluster(
+                &dp_zero_rec,
+                0,
+                Pos1(21),
+                120,
+                &cand_zero_pp,
+                "chr2",
+                "chr2",
+                500,
+                1_000,
+            ),
+            "zero-span intra-chromosomal DP self-edge must be rejected"
+        );
+
+        let mut six_dp_frags = BTreeMap::new();
+        for qh in 1..=6u64 {
+            six_dp_frags.insert(
+                qh,
+                SideFragObs {
+                    has_sr: false,
+                    has_dp: true,
+                    is_rev: false,
+                    mapq: 60,
+                    mate_is_rev: Some(false),
+                    mate_mapq: Some(60),
+                    mean_qual: 36.0,
+                },
+            );
+        }
+        let zero_side = SideWindowEvidence {
+            refined_pos: Pos1(120),
+            ref_seq: HG008_SV8_CHR2_BP1_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail: Vec::new(),
+            tumor_frags: six_dp_frags,
+            normal_frags: BTreeMap::new(),
+            tumor_pileup_obs: Vec::new(),
+            normal_pileup_obs: Vec::new(),
+            retained_reads: Vec::new(),
+        };
+        assert!(
+            evaluate_and_build_bnd_event(
+                &cand_zero_pp,
+                "chr2",
+                "chr2",
+                &zero_side,
+                &zero_side,
+                &BTreeMap::new(),
+                true,
+                false,
+                &cfg_graph,
+            )
+            .is_none(),
+            "zero-span intra-chromosomal BND (tid1 == tid2 && bp1 == bp2) must never emit"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `NIST GIAB HG008` `SV_1` (`chr1` + `chr5` slices from `scratch/m0/m0_bnd_ont.json`)
+    /// and `C08-D3 SRR15006376` *FLT3* exon 14 reference (`FLT3_CHR13_REF_468`).
+    ///
+    /// Verifies:
+    /// 1. `pileup_obs` `2 * scan_cap` capacity retains breakpoint-spanning fallback reads even when
+    ///    upstream reads inside `[pileup_lo, pileup_hi]` completely fill `1 * scan_cap` during the
+    ///    truncated primary scan, AND `b1:b2` per-sub-BAM `scan_cap` budgeting prevents a deep `b1`
+    ///    from starving `b2`, AND Wave B releases `100%` of `SideWindowEvidence::approx_bytes()`;
+    /// 2. Somatic `!is_tumor` wide-radius (`450 bp` from `(bp1, bp2)`) noisy `SA:Z:` read in Normal
+    ///    does NOT trigger `normal_sr >= 1` germline veto (and `cand.normal_sr` is not back-filled),
+    ///    whereas `cand.normal_dp` reconciles strictly into `normal_sp`;
+    /// 3. `build_rescued_ins_from_scored_haplotypes` computes `final_imprecise` (when `sv_len > 4,096`)
+    ///    before `status`, emitting `"LikelySomatic"` rather than `"StrongSomatic"`.
+    #[test]
+    fn deep_fallback_pileup_2x_cap_sub_bam_fairness_normal_wide_sa_guard_and_imprecise_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let chr1_ext = [
+            HG008_SV26_CHR3_201,
+            HG008_SV8_CHR2_BP1_201,
+            HG008_SV54_CHR6_201,
+            HG008_SV136_CHR18_201,
+            HG008_SV1_CHR1_201,
+        ]
+        .concat();
+        let chr5_ext = [
+            HG008_SV26_CHR11_201,
+            HG008_SV8_CHR2_BP2_201,
+            HG008_SV54_CHR11_201,
+            HG008_SV136_CHR20_201,
+            HG008_SV1_CHR5_201,
+        ]
+        .concat();
+        let contigs_raw: &[(&'static str, &[u8])] = &[("chr1", &chr1_ext), ("chr5", &chr5_ext)];
+        let fa_path = dir.path().join("hg008_pileup2x.fa");
+        write_fasta_and_fai(&fa_path, contigs_raw);
+        let qual_151: &'static [u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFF:,FF:FFFF:FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF";
+
+        // 1. Place `150` upstream reads at `pos = 715..729` (`aln_end = 865..879`, inside
+        //    `pileup_lo = 905 - 224 = 681` so ALL `120` reads of the truncated `scan_cap = 120`
+        //    main scan enter `pileup_obs`!) into `b1.bam`, and place the `SV_1` split reads +
+        //    breakpoint-spanning (`pos = 805..955`) wildtype reads into `b2.bam` (`20`) and
+        //    `b1.bam` (`40`):
+        let mut b1_reads: Vec<TestReadSpec> = Vec::new();
+        for idx in 0..150u32 {
+            let up_pos = 715 + (idx % 15);
+            let s1: &'static [u8] = Box::leak(
+                chr1_ext[(up_pos as usize - 1)..(up_pos as usize - 1 + 151)]
+                    .to_vec()
+                    .into_boxed_slice(),
+            );
+            b1_reads.push(TestReadSpec {
+                qname: Box::leak(format!("B1_IN_PILEUP_UP_{idx}").into_boxed_str()),
+                flags: 99,
+                rname: Some("chr1"),
+                pos1: Some(up_pos),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(up_pos),
+                tlen: 151,
+                seq: s1,
+                qual: qual_151,
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+        let span_c1_seq: &'static [u8] =
+            Box::leak(HG008_SV1_CHR1_201[0..151].to_vec().into_boxed_slice());
+        for idx in 0..40u32 {
+            b1_reads.push(TestReadSpec {
+                qname: Box::leak(format!("B1_BP_SPAN_{idx}").into_boxed_str()),
+                flags: if idx % 2 == 0 { 99 } else { 147 },
+                rname: Some("chr1"),
+                pos1: Some(805),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(805),
+                tlen: 151,
+                seq: span_c1_seq,
+                qual: qual_151,
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+
+        let sr1 = TestReadSpec {
+            qname: "SV1_B2_SR1",
+            flags: 147,
+            rname: Some("chr1"),
+            pos1: Some(821),
+            mapq: Some(60),
+            cigar: "85M66S",
+            rnext: Some("chr1"),
+            pnext1: Some(805),
+            tlen: -101,
+            seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA",
+            qual: qual_151,
+            sa: Some("chr5,840,+,66M85S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let mut b2_reads: Vec<TestReadSpec> = vec![sr1];
+        for idx in 0..20u32 {
+            b2_reads.push(TestReadSpec {
+                qname: Box::leak(format!("B2_BP_SPAN_{idx}").into_boxed_str()),
+                flags: if idx % 2 == 0 { 99 } else { 147 },
+                rname: Some("chr1"),
+                pos1: Some(805),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(805),
+                tlen: 151,
+                seq: span_c1_seq,
+                qual: qual_151,
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+
+        let b1_path = dir.path().join("sub_b1.bam");
+        let b2_path = dir.path().join("sub_b2.bam");
+        write_indexed_bam(&b1_path, contigs_raw, b1_reads.clone());
+        write_indexed_bam(&b2_path, contigs_raw, b2_reads);
+
+        let cand = BndClusterCandidate {
+            tid1: 0,
+            bp1_est: Pos1(905),
+            tid2: 1,
+            bp2_est: Pos1(905),
+            orient: BndOrientation::PlusPlus,
+            tumor_sr: 3,
+            tumor_dp: 0,
+            normal_sr: 1, // wide-radius Pass-1 Normal SA hit (must NOT back-fill into `normal_sr`!)
+            normal_dp: 1, // distant Pass-1 Normal DP pair (reconciles into `normal_sp` only!)
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+        let cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Graph,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+
+        // Single-BAM (`b1_path`, `scan_cap = 120`): main scan fills `120` upstream `pileup_obs`,
+        // fallback adds `40` breakpoint-spanning reads (`160 > 120`, proving `2 * scan_cap` cap!):
+        let single_sub_scan = stream_bnd_side_sample(
+            b1_path.to_str().unwrap(),
+            "chr1",
+            Pos1(305),
+            Pos1(1_005),
+            true,
+            true,
+            &cand,
+            "chr1",
+            "chr5",
+            1_000,
+            1_000,
+            120,
+            &cfg,
+        )
+        .unwrap();
+        let (b1_dp, b1_rf, b1_rr, _, _) = summarize_pileup_at_pos(
+            &single_sub_scan.pileup_obs,
+            &single_sub_scan.frags,
+            None,
+            true,
+            Pos1(905),
+            true,
+            DEFAULT_MISSING_PHRED,
+        );
+        assert_eq!(b1_dp, 40);
+        assert_eq!(b1_rf + b1_rr, 40);
+
+        // Multi-sub-BAM (`b1:b2`, `scan_cap = 200` -> `100` per sub-BAM): `b1` (`190` reads total,
+        // `150` upstream + `40` spanning) truncates at `100` upstream reads and falls back to
+        // recover its remaining `50` upstream + `40` spanning reads (`90 <= 100`), while `b2` gets
+        // its own `100` budget and delivers both `SV1_B2_SR1` and all `20` `b2` spanning reads
+        // (`total = 60` WT)!
+        let colon_spec = format!("{}:{}", b1_path.display(), b2_path.display());
+        let mut wave_a_budget = 0usize;
+        let ev_multi = stream_and_analyze_side_window(
+            true,
+            &cand,
+            "chr1",
+            "chr5",
+            Pos1(305),
+            Pos1(1_005),
+            chr1_ext[304..].to_vec(),
+            Pos1(305),
+            &colon_spec,
+            "",
+            false,
+            1_000,
+            1_000,
+            200,
+            &cfg,
+            &mut wave_a_budget,
+        )
+        .unwrap();
+        assert_eq!(ev_multi.refined_pos, Pos1(905));
+        assert!(ev_multi.tumor_frags.values().any(|f| f.has_sr));
+        let (_, multi_rf, multi_rr, _, _) = summarize_pileup_at_pos(
+            &ev_multi.tumor_pileup_obs,
+            &ev_multi.tumor_frags,
+            None,
+            true,
+            Pos1(905),
+            true,
+            DEFAULT_MISSING_PHRED,
+        );
+        assert_eq!(multi_rf + multi_rr, 60);
+        assert_eq!(wave_a_budget, ev_multi.approx_bytes());
+        assert_eq!(wave_a_budget.saturating_sub(ev_multi.approx_bytes()), 0);
+
+        // 2. Somatic `!is_tumor` wide-radius (`450 bp` from `(905, 905)`, i.e. `(455, 455)`) noisy
+        //    Normal `SA:Z:` read inside `cluster_radius = 1_000`: must NOT set `has_sr`!
+        let noisy_n_seq: &'static [u8] =
+            Box::leak(chr1_ext[370..(370 + 151)].to_vec().into_boxed_slice());
+        let noisy_n_sa = TestReadSpec {
+            qname: "NOISY_NORMAL_FLANK_SA",
+            flags: 99,
+            rname: Some("chr1"),
+            pos1: Some(371),
+            mapq: Some(60),
+            cigar: "85M66S",
+            rnext: Some("="),
+            pnext1: Some(371),
+            tlen: 151,
+            seq: noisy_n_seq,
+            qual: qual_151,
+            sa: Some("chr5,390,-,66M85S,60,0;".to_string()), // `bp1 = 455, bp2 = 455` (`450 bp` from `905`!)
+            mc: None,
+            mq: None,
+        };
+        let n_noisy_bam = dir.path().join("n_noisy_sa.bam");
+        write_indexed_bam(&n_noisy_bam, contigs_raw, vec![noisy_n_sa]);
+        let n_scan = stream_bnd_side_sample(
+            n_noisy_bam.to_str().unwrap(),
+            "chr1",
+            Pos1(305),
+            Pos1(1_005),
+            false,
+            true,
+            &cand,
+            "chr1",
+            "chr5",
+            1_000,
+            1_000,
+            500,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            !n_scan.frags.values().any(|f| f.has_sr),
+            "wide-radius (450 bp) Normal SA hit must not set exact-breakpoint has_sr"
+        );
+
+        // Verify `evaluate_and_build_bnd_event` reconciles `cand.normal_dp = 1` into `normal_sp = 1`
+        // only while ignoring unverified `cand.normal_sr = 1` (`normal_sr == 0`, `LikelySomatic` not `Germline`):
+        let haps_sv1 = build_oriented_bnd_haplotypes(
+            BndOrientation::PlusPlus,
+            &chr1_ext,
+            Pos1(1),
+            Pos1(905),
+            &chr5_ext,
+            Pos1(1),
+            Pos1(905),
+            b"",
+        )
+        .unwrap();
+        let mid1 = haps_sv1.alt_hap_side1.len() / 2;
+        let chim1 = haps_sv1.alt_hap_side1[(mid1 - 60)..(mid1 + 60)].to_vec();
+        let chim1_q = qual_151[..chim1.len()].to_vec();
+        let mut ev_t1 = ev_multi;
+        for qh in [901u64, 902, 903] {
+            ev_t1.retained_reads.push(RetainedJunctionRead {
+                qname_hash: qh,
+                seq: chim1.clone().into_boxed_slice(),
+                qual_ascii: chim1_q.clone().into_boxed_slice(),
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(846),
+                aln_end: Pos1(905),
+                clip_on_expected_side: 60,
+                sa_matched: true,
+            });
+        }
+        let ev_t2 = SideWindowEvidence {
+            refined_pos: Pos1(905),
+            ref_seq: chr5_ext[304..].to_vec(),
+            ref_start: Pos1(305),
+            consensus_tail: Vec::new(),
+            tumor_frags: BTreeMap::new(),
+            normal_frags: BTreeMap::new(),
+            tumor_pileup_obs: Vec::new(),
+            normal_pileup_obs: Vec::new(),
+            retained_reads: Vec::new(),
+        };
+        let built_som = evaluate_and_build_bnd_event(
+            &cand,
+            "chr1",
+            "chr5",
+            &ev_t1,
+            &ev_t2,
+            &BTreeMap::new(),
+            true,
+            true,
+            &cfg,
+        )
+        .expect("somatic BND event");
+        assert_eq!(built_som.bp1.normal_sr, 0);
+        assert_eq!(built_som.bp1.normal_sp, 1);
+        assert_eq!(built_som.status, "LikelySomatic");
+
+        // 3. `build_rescued_ins_from_scored_haplotypes` with `imprecise = false` and
+        //    `sv_len = 5_000 > MAX_CONTIG_LEN` promotes `final_imprecise = true` BEFORE `status`
+        //    (emitting `"LikelySomatic"`, never `"StrongSomatic"`):
+        let ins_seq = &FLT3_CHR13_REF_468[150..210];
+        let (r_hap, a_hap) = build_haplotype_pair(
+            FLT3_CHR13_REF_468,
+            Pos1(1),
+            Pos1(230),
+            &FLT3_CHR13_REF_468[229..230],
+            &[&FLT3_CHR13_REF_468[229..230], ins_seq].concat(),
+            120,
+        )
+        .unwrap();
+        let a_mid = a_hap.len() / 2;
+        let a_read_seq = &a_hap[(a_mid - 65)..(a_mid + 65)];
+        let a_read_q = &qual_151[..a_read_seq.len()];
+        let srs: Vec<ScoreRead<'_>> = (0..4)
+            .map(|i| ScoreRead::tumor(a_read_seq, QualSlice::Phred33(a_read_q), i % 2 == 1, 60))
+            .collect();
+        let metas: Vec<RescuedCandidateMeta<'_>> = (0..4)
+            .map(|_| RescuedCandidateMeta {
+                qual_ascii: a_read_q,
+                is_unplaced_oea: false,
+            })
+            .collect();
+        let score_cfg = SvScoreConfig {
+            min_score_margin: PASS2_MIN_SCORE_MARGIN,
+            min_alt_reads: 2,
+            min_mean_mapq: 10.0,
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        let promoted_sym = build_rescued_ins_from_scored_haplotypes(
+            0,
+            "chr13",
+            Pos1(230),
+            FLT3_CHR13_REF_468[229..230].to_vec(),
+            [&FLT3_CHR13_REF_468[229..230], ins_seq].concat(),
+            5_000,
+            false,
+            &r_hap,
+            &a_hap,
+            &srs,
+            &metas,
+            30,
+            13,
+            13,
+            30,
+            15,
+            15,
+            &score_cfg,
+            true,
+            &cfg,
+        )
+        .expect("rescued large symbolic <INS>");
+        assert!(promoted_sym.imprecise);
+        assert!(promoted_sym.is_symbolic_ins());
+        assert_eq!(promoted_sym.status, "LikelySomatic");
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006376` *FLT3* exon 14 reference (`FLT3_CHR13_REF_468`), bilateral OEA
+    /// anchors, `+75 bp` ITD unplaced mates (`SRR15006376.1172037`, `SRR15006376.1300912`,
+    /// `SRR15006376.1338164`, `SRR15006376.321002`), and `SRR15006376.65` / `SRR15006376.545`
+    /// unbridged novel sequences (`scratch/m0/m0_itd_calr.json` & `scratch/m0/m0_bnd_ont.json`).
+    ///
+    /// Verifies:
+    /// 1. Unbridged `> 4,096 bp` `<INS>` fallback rejects `>= 4` `N`-masked or low-Phred (`Q = 2 < 10`)
+    ///    unplaced mates (`0` false-positive `<INS>` calls);
+    /// 2. Exon-edge `OeaInsLocus` BED overlap pre-filter retains assembled `ev.pos` inside the exon
+    ///    even when one OEA anchor shifts `locus.pos_est` a few bp into the flanking intron, while
+    ///    still rejecting unbridged fallback calls whose `locus.pos_est` lies outside the BED exon.
+    #[test]
+    fn unbridged_oea_ins_fallback_rejects_all_n_and_low_q_mates_and_prefilters_exon_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let contigs_raw: &[(&'static str, &[u8])] = &[("chr13", FLT3_CHR13_REF_468)];
+        let fa_path = dir.path().join("flt3_oea_guard.fa");
+        write_fasta_and_fai(&fa_path, contigs_raw);
+        let contig_table =
+            contig_table_from_slice(&[("chr13".to_string(), FLT3_CHR13_REF_468.len() as u32)]);
+        let map_p = |grch38_pos: u32| -> u32 { grch38_pos - 28_033_853 + 1 };
+
+        let bilateral_anchors = vec![
+            TestReadSpec {
+                qname: "SRR15006376.65",
+                flags: 73,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_033_973)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: &FLT3_CHR13_REF_468
+                    [(map_p(28_033_973) as usize - 1)..(map_p(28_033_973) as usize - 1 + 150)],
+                qual: b"AAAAAEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEAEEEEE/EEEEEEE6EEEAE/EEEEEEEAEEEEEEEEEEEEEEEEE<EEEEEEEEEEEAAE<EAEE/EEEAEE6E6AEEEEEE<E</",
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "SRR15006376.545",
+                flags: 73,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_033_994)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: &FLT3_CHR13_REF_468
+                    [(map_p(28_033_994) as usize - 1)..(map_p(28_033_994) as usize - 1 + 150)],
+                qual: b"AAAAAEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE/EEEEEE/<EEEEEEEEEEEAEEEEEEE<EAEEEEEEEEEEAEEEAEEEEAEEEEAEEE/AE/EAEAEEEEAAE/AAEEAE/AAA<6//E/EEEE</",
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "SRR15006414.2391",
+                flags: 89,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_150)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: &FLT3_CHR13_REF_468
+                    [(map_p(28_034_150) as usize - 1)..(map_p(28_034_150) as usize - 1 + 150)],
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEEEAEAEEEEEEEEEEEEEAEE<EEEEEEEEEEEAEEEE<EEEEEEAEEEEAEEEEEE6EEAA",
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "SRR15006414.8812",
+                flags: 89,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_160)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: &FLT3_CHR13_REF_468
+                    [(map_p(28_034_160) as usize - 1)..(map_p(28_034_160) as usize - 1 + 150)],
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEEEAEAEEEEEEEEEEEEEAEE<EEEEEEEEEEEAEEEE<EEEEEEAEEEEAEEEEEE6EEAA",
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ];
+
+        let mut graph = GlobalSvGraph::new();
+        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(FLT3_CHR13_REF_468.len() as u32));
+        for spec in &bilateral_anchors {
+            sk.observe_record(&spec.to_sam_record(), true, true, false, |_| Some(0));
+        }
+        graph.merge_tile_sketch(sk);
+        let loci = graph.collect_oea_ins_loci();
+        assert_eq!(loci.len(), 1);
+        assert!(loci[0].is_bilateral);
+
+        // 1A. All-`N` unplaced mates (`active_bases == 0 < 30`) -> MUST NOT trigger `<INS>` fallback!
+        let n_masked_100: &[u8] = &[b'N'; 100];
+        let hi_q_100: &[u8] = &[b'F'; 100];
+        let low_q2_150: &[u8] = &[b'#'; 150]; // Phred `Q = 2 < min_base_q (10)`!
+        let novel_seq_150: &[u8] = &HG008_SV136_CHR20_201[0..150]; // Verbatim `chr20` DNA unrelated to `chr13`
+
+        let mut all_n_specs = bilateral_anchors.clone();
+        let mut low_q_specs = bilateral_anchors;
+        for qn in [
+            "SRR15006376.65",
+            "SRR15006376.545",
+            "SRR15006414.2391",
+            "SRR15006414.8812",
+        ] {
+            all_n_specs.push(TestReadSpec {
+                qname: qn,
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: n_masked_100,
+                qual: hi_q_100,
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+            low_q_specs.push(TestReadSpec {
+                qname: qn,
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: novel_seq_150,
+                qual: low_q2_150,
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+        let all_n_bam = dir.path().join("oea_all_n.bam");
+        let low_q_bam = dir.path().join("oea_low_q.bam");
+        let valid_novel_bam = dir.path().join("oea_valid_novel.bam");
+        write_indexed_bam(&all_n_bam, contigs_raw, all_n_specs);
+        write_indexed_bam(&low_q_bam, contigs_raw, low_q_specs.clone());
+
+        let mut valid_novel_specs = low_q_specs;
+        for spec in &mut valid_novel_specs[4..] {
+            spec.qual = &[b'F'; 150];
+        }
+        write_indexed_bam(&valid_novel_bam, contigs_raw, valid_novel_specs);
+
+        let full_cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mut ref_cache = Reference::new();
+        let out_all_n = run_pass2_single(
+            &graph,
+            all_n_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &full_cfg,
+        )
+        .unwrap();
+        assert!(
+            out_all_n.rescued_ins.is_empty(),
+            "all-N unplaced mates must never trigger unbridged <INS> fallback"
+        );
+
+        let out_low_q = run_pass2_single(
+            &graph,
+            low_q_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &full_cfg,
+        )
+        .unwrap();
+        assert!(
+            out_low_q.rescued_ins.is_empty(),
+            "low-Q (Q=2 < min_base_q=10) unplaced mates must never trigger unbridged <INS> fallback"
+        );
+
+        // Positive control (`Q = 37 >= 10` on the same 4 novel mates):
+        // - Unrestricted BED -> rescued as `IMPRECISE` `<INS>` at `loci[0].pos_est`;
+        // - Exon-edge BED `[pos_est + 5, 468]` (overlapping `[window_start, window_end]` while
+        //   excluding `pos_est`) -> unbridged fallback rejected because `pos_est` is outside BED!
+        let out_valid = run_pass2_single(
+            &graph,
+            valid_novel_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &full_cfg,
+        )
+        .unwrap();
+        assert_eq!(out_valid.rescued_ins.len(), 1);
+        assert!(out_valid.rescued_ins[0].is_symbolic_ins());
+
+        let mut exon_excluding_pos_est = BTreeMap::new();
+        exon_excluding_pos_est.insert(0u32, vec![(loci[0].pos_est.0 + 5, 468)]);
+        let out_outside_exon = run_pass2_single(
+            &graph,
+            valid_novel_bam.to_str().unwrap(),
+            &contig_table,
+            &exon_excluding_pos_est,
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &full_cfg,
+        )
+        .unwrap();
+        assert!(
+            out_outside_exon.rescued_ins.is_empty(),
+            "unbridged fallback must enforce exact BED containment at locus.pos_est"
+        );
     }
 }
