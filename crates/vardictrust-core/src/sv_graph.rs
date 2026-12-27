@@ -420,12 +420,27 @@ impl TlenHistogram {
         owned_start: Pos1,
         owned_end: Pos1,
     ) -> bool {
-        let Some(aln_start) = record.alignment_start else {
-            return false;
-        };
-        if aln_start.0 == 0 || aln_start < owned_start || aln_start > owned_end {
-            return false;
-        }
+        self.observe_record_owned(
+            record,
+            owned_start.0.saturating_sub(1),
+            owned_start,
+            owned_end,
+        )
+    }
+
+    /// Conditionally records `record` if it is owned by `(prev_covered_end, [owned_start, owned_end])`
+    /// (`aln_start.0 > prev_covered_end && aln_start <= owned_end && aln_end >= owned_start.0`)
+    /// and is a primary mapped `R1` proper pair (`0x2`) with `MAPQ >= 20` and `template_length != 0`.
+    ///
+    /// Returns `true` when the record was incorporated into the histogram.
+    #[inline]
+    pub fn observe_record_owned(
+        &mut self,
+        record: &SamRecord,
+        prev_covered_end: u32,
+        owned_start: Pos1,
+        owned_end: Pos1,
+    ) -> bool {
         let required_flags = SAM_FLAG_PAIRED | SAM_FLAG_PROPER_PAIR | SAM_FLAG_READ1;
         let forbidden_flags = SAM_FLAG_UNMAPPED
             | SAM_FLAG_MATE_UNMAPPED
@@ -441,6 +456,9 @@ impl TlenHistogram {
         }
         let mq = sanitize_mapq(record.mapping_quality);
         if mq < MIN_TLEN_HIST_MAPQ || record.template_length == 0 {
+            return false;
+        }
+        if !record_in_owned_span(record, prev_covered_end, owned_start, owned_end) {
             return false;
         }
         self.observe_tlen(record.template_length.unsigned_abs());
@@ -853,11 +871,49 @@ pub(crate) fn is_discordant_intra_pair(
     }
 }
 
-/// Single-owner Pass 1 per-tile SV breakpoint sketch (`alignment_start ∈ [owned_start, owned_end]`),
-/// holding zero raw nucleotide or quality sequences.
+#[inline]
+pub(crate) fn record_aln_end_u32(record: &SamRecord, aln_start: Pos1) -> u32 {
+    match geom_from_cigar_ops(&record.cigar) {
+        Some(g) => aln_start
+            .0
+            .saturating_add(g.r_aln.saturating_sub(1))
+            .min(i32::MAX as u32),
+        None => record
+            .alignment_end
+            .map_or(aln_start.0, |p| p.0.max(aln_start.0).min(i32::MAX as u32)),
+    }
+}
+
+#[inline]
+pub(crate) fn record_in_owned_span(
+    record: &SamRecord,
+    prev_covered_end: u32,
+    owned_start: Pos1,
+    owned_end: Pos1,
+) -> bool {
+    let Some(aln_start) = record.alignment_start else {
+        return false;
+    };
+    if aln_start.0 == 0
+        || u64::from(aln_start.0) > i32::MAX as u64
+        || aln_start.0 <= prev_covered_end
+        || aln_start > owned_end
+    {
+        return false;
+    }
+    if aln_start >= owned_start {
+        return true;
+    }
+    record_aln_end_u32(record, aln_start) >= owned_start.0
+}
+
+/// Single-owner Pass 1 per-tile SV breakpoint sketch (`aln_start.0 > prev_covered_end`,
+/// `aln_start <= owned_end`, and `aln_end >= owned_start.0`), holding zero raw nucleotide
+/// or quality sequences.
 #[derive(Clone, Debug)]
 pub struct TileSvSketch {
     tile_tid: u32,
+    prev_covered_end: u32,
     owned_start: Pos1,
     owned_end: Pos1,
     tlen_hist: TlenHistogram,
@@ -872,12 +928,15 @@ pub struct TileSvSketch {
 }
 
 impl TileSvSketch {
-    /// Creates an empty single-owner [`TileSvSketch`] for `[owned_start, owned_end]` on `tile_tid`.
+    /// Creates an empty single-owner [`TileSvSketch`] for `[owned_start, owned_end]` on `tile_tid`
+    /// (`prev_covered_end = 0`; chain [`Self::with_prev_covered_end`] when preceding target spans
+    /// exist on `tile_tid`).
     #[inline]
     #[must_use]
     pub fn new(tile_tid: u32, owned_start: Pos1, owned_end: Pos1) -> Self {
         Self {
             tile_tid,
+            prev_covered_end: 0,
             owned_start,
             owned_end,
             tlen_hist: TlenHistogram::new(),
@@ -890,6 +949,24 @@ impl TileSvSketch {
             dropped_edges: 0,
             dropped_oea_anchors: 0,
         }
+    }
+
+    /// Sets the 1-based end coordinate (`0` if none) of the immediately preceding covered target
+    /// span on `tile_tid`, preventing upstream-overlapping reads already owned by an earlier span
+    /// from being double-counted while capturing upstream-starting reads (`aln_start > prev_covered_end`)
+    /// overlapping `[owned_start, owned_end]`.
+    #[inline]
+    #[must_use]
+    pub const fn with_prev_covered_end(mut self, prev_covered_end: u32) -> Self {
+        self.prev_covered_end = prev_covered_end;
+        self
+    }
+
+    /// 1-based end coordinate (`0` when none) of the immediately preceding covered target span on `tile_tid`.
+    #[inline]
+    #[must_use]
+    pub const fn prev_covered_end(&self) -> u32 {
+        self.prev_covered_end
     }
 
     /// Target contig ID owned by this tile sketch.
@@ -1014,13 +1091,15 @@ impl TileSvSketch {
         self.edges.push(edge);
     }
 
-    /// Streams a single [`SamRecord`] into this tile sketch if `alignment_start ∈ [owned_start, owned_end]`
+    /// Streams a single [`SamRecord`] into this tile sketch if owned by
+    /// `(prev_covered_end, [owned_start, owned_end])`
+    /// (`aln_start.0 > prev_covered_end && aln_start <= owned_end && aln_end >= owned_start.0`)
     /// and `!sink_tripped`.
     ///
     /// - Updates [`TlenHistogram`] on Tumor/single-sample primary R1 proper pairs (`MAPQ >= 20`).
-    /// - Captures primary discordant read pairs (inter-chromosomal, `++`/`--`, non-overlapping
-    ///   improper RF `-+` with span `>= 500 bp`, or improper/`> 10,000 bp` intra-chromosomal
-    ///   `+-` span `>= 500 bp`).
+    /// - Captures primary discordant read pairs (inter-chromosomal, `>= 50 bp` `++`/`--`,
+    ///   non-overlapping improper RF `-+` with span `>= 500 bp`, or improper/`> 10,000 bp`
+    ///   intra-chromosomal `+-` span `>= 500 bp`).
     /// - Captures `SA:Z:` split-read transitions (`>= 5 bp` clips on both breakend arms;
     ///   inter-chromosomal or `>= 50 bp` intra-chromosomal span).
     /// - Under `record_full_oea` (`SvMode::Full`), records unmapped-mate (`0x1 | 0x8`, `!0x4`)
@@ -1041,12 +1120,25 @@ impl TileSvSketch {
         };
         if aln_start.0 == 0
             || u64::from(aln_start.0) > i32::MAX as u64
-            || aln_start < self.owned_start
-            || aln_start > self.owned_end
+            || (record.flags & REJECT_NON_PRIMARY_OR_UNMAPPED_MASK) != 0
+            || record.name.is_empty()
         {
             return;
         }
-        if (record.flags & REJECT_NON_PRIMARY_OR_UNMAPPED_MASK) != 0 || record.name.is_empty() {
+        let cigar_geom = geom_from_cigar_ops(&record.cigar);
+        let aln_end_u32 = match cigar_geom {
+            Some(g) => aln_start
+                .0
+                .saturating_add(g.r_aln.saturating_sub(1))
+                .min(i32::MAX as u32),
+            None => record
+                .alignment_end
+                .map_or(aln_start.0, |p| p.0.max(aln_start.0).min(i32::MAX as u32)),
+        };
+        if !(aln_start.0 > self.prev_covered_end
+            && aln_start <= self.owned_end
+            && aln_end_u32 >= self.owned_start.0)
+        {
             return;
         }
 
@@ -1066,23 +1158,16 @@ impl TileSvSketch {
         // Only accumulate insert-size baseline from primary case/Tumor alignments (or single-sample,
         // where `is_tumor == true`) so matched-normal depth variations never shift single-vs-paired clustering.
         if is_tumor {
-            let _ = self
-                .tlen_hist
-                .observe_record(record, self.owned_start, self.owned_end);
+            let _ = self.tlen_hist.observe_record_owned(
+                record,
+                self.prev_covered_end,
+                self.owned_start,
+                self.owned_end,
+            );
         }
 
         let rec_is_rev = (record.flags & SAM_FLAG_REVERSE) != 0;
         let rec_mapq = sanitize_mapq(record.mapping_quality);
-        let cigar_geom = geom_from_cigar_ops(&record.cigar);
-        let aln_end_u32 = match cigar_geom {
-            Some(g) => aln_start
-                .0
-                .saturating_add(g.r_aln.saturating_sub(1))
-                .min(i32::MAX as u32),
-            None => record
-                .alignment_end
-                .map_or(aln_start.0, |p| p.0.max(aln_start.0).min(i32::MAX as u32)),
-        };
 
         let is_supplementary = (record.flags & SAM_FLAG_SUPPLEMENTARY) != 0;
         let is_paired = (record.flags & SAM_FLAG_PAIRED) != 0;
@@ -1218,7 +1303,11 @@ impl TileSvSketch {
                                 });
                             Pos1(mate_end)
                         };
-                        if !(rec_tid == mate_tid && bp_self == bp_mate) {
+                        let reject_intra_dp = !is_inter
+                            && (bp_self == bp_mate
+                                || (rec_is_rev == mate_is_rev
+                                    && bp_self.0.abs_diff(bp_mate.0) < MIN_INTRA_SA_SPAN_BP));
+                        if !reject_intra_dp {
                             let edge_abs_tlen = if is_inter {
                                 0
                             } else {
@@ -3222,8 +3311,11 @@ mod tests {
         ];
         let mut tiled_graph = GlobalSvGraph::new();
         for &(tid, ranges) in tile_splits {
+            let mut prev_end = 0u32;
             for &(s, e) in ranges {
-                let mut sk = TileSvSketch::new(tid, Pos1(s), Pos1(e));
+                let mut sk =
+                    TileSvSketch::new(tid, Pos1(s), Pos1(e)).with_prev_covered_end(prev_end);
+                prev_end = e;
                 // Feed all records TWICE across overlapping halo tiles: only the single owning tile accepts each!
                 for rec in &all_records {
                     sk.observe_record(rec, true, false, false, tid_for_hg008_chr);
@@ -4550,8 +4642,10 @@ mod tests {
         g_normal_first.merge_tile_sketch(sk_normal_first);
 
         let mut g_tiled = GlobalSvGraph::new();
+        let mut prev_end = 0u32;
         for (s, e) in [(28_033_900u32, 28_033_955u32), (28_033_956, 28_035_000)] {
-            let mut sk = TileSvSketch::new(12, Pos1(s), Pos1(e));
+            let mut sk = TileSvSketch::new(12, Pos1(s), Pos1(e)).with_prev_covered_end(prev_end);
+            prev_end = e;
             for r in [&normal_fwd, &normal_rev] {
                 sk.observe_record(r, false, true, false, tid_for_hg008_chr);
             }
@@ -4960,6 +5054,352 @@ mod tests {
         assert_eq!(
             sub_1k.max_normal_tlen(),
             (sub_med + 6 * sub_mad).clamp(MIN_MAX_NORMAL_TLEN_BP, MAX_MAX_NORMAL_TLEN_BP)
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 SV_8` (`chr2:80401505 <-> chr2:80401784`, `--`/`++` sequence & quality bytes
+    /// from `C03-D1_HG008_T_195x.cram`, `scratch/m0/m0_bnd_ont.json`) and `SV_1` (`chr1 <-> chr5`)
+    /// verifying Fix A: intra-chromosomal same-strand (`++` or `--`) discordant pairs with breakpoint
+    /// separation `< MIN_INTRA_SA_SPAN_BP` (`50 bp`, e.g. `1 bp`, `35 bp`, `49 bp`) are rejected in
+    /// [`TileSvSketch::observe_record`], while `>= 50 bp` (`50 bp` and `SV_8` `279 bp`/`346 bp`)
+    /// same-strand DP edges, `SA:Z:` split edges on the same alignment, and inter-chromosomal `< 50 bp`
+    /// coordinate-difference DP edges are preserved.
+    #[test]
+    fn sub_50bp_intra_chr_same_strand_dp_rejected_while_preserving_sv8_sa_and_inter_chr() {
+        const SV8_SEQ: &[u8] = b"TGACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTGTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTA";
+        const SV8_QUAL: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFF,FFF,FFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        let mut sk = TileSvSketch::new(1, Pos1(1), Pos1(250_000_000));
+
+        // 1. `< 50 bp` (`1 bp`, `35 bp`, `49 bp`) intra-chr `--` (`flag = 113`) and `++` (`flag = 65`) DP edges -> rejected:
+        for span in [1u32, 35, 49] {
+            let rev_sub50 = make_verbatim_sam_record(
+                &format!("HG008:SV8:REV_SPAN_{span}"),
+                113,
+                "chr2",
+                80_401_505,
+                80_401_655,
+                60,
+                "151M",
+                Some("="),
+                Some(80_401_505 + span),
+                span as i32,
+                SV8_SEQ,
+                SV8_QUAL,
+                None,
+                Some("151M"),
+                Some(60),
+            );
+            let fwd_mc_sub50 = make_verbatim_sam_record(
+                &format!("HG008:SV8:FWD_MC_SPAN_{span}"),
+                65,
+                "chr2",
+                80_401_505,
+                80_401_655,
+                60,
+                "151M",
+                Some("="),
+                Some(80_401_505 + span),
+                span as i32,
+                SV8_SEQ,
+                SV8_QUAL,
+                None,
+                Some("151M"),
+                Some(60),
+            );
+            let fwd_nomc_sub50 = make_verbatim_sam_record(
+                &format!("HG008:SV8:FWD_NOMC_SPAN_{span}"),
+                65,
+                "chr2",
+                80_401_505,
+                80_401_655,
+                60,
+                "151M",
+                Some("="),
+                Some(80_401_655 + span), // without MC, `bp_mate = mate_start = bp_self + span`
+                span as i32,
+                SV8_SEQ,
+                SV8_QUAL,
+                None,
+                None,
+                Some(60),
+            );
+            sk.observe_record(&rev_sub50, true, false, false, tid_for_hg008_chr);
+            sk.observe_record(&fwd_mc_sub50, true, false, false, tid_for_hg008_chr);
+            sk.observe_record(&fwd_nomc_sub50, true, false, false, tid_for_hg008_chr);
+        }
+        assert!(
+            sk.edges().is_empty(),
+            "intra-chr same-strand DP edges with < 50 bp breakpoint span must be rejected"
+        );
+
+        // 2. Exact `50 bp` boundary (`>= MIN_INTRA_SA_SPAN_BP`) + verbatim `SV_8` (`346 bp` DP) -> kept:
+        let rev_50 = make_verbatim_sam_record(
+            "HG008:SV8:REV_SPAN_50",
+            113,
+            "chr2",
+            80_401_505,
+            80_401_655,
+            60,
+            "151M",
+            Some("="),
+            Some(80_401_555),
+            50,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let sv8_dp = make_verbatim_sam_record(
+            "A00433:815:HM22JDSX7:2:1470:15989:5196",
+            177,
+            "chr2",
+            80_401_505,
+            80_401_647,
+            60,
+            "8S143M",
+            Some("chr2"),
+            Some(80_401_851),
+            355,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        // 3. `< 50 bp` (`35 bp`) `--` DP mate on an alignment carrying a valid `SV_8` `SA:Z:` split -> keeps SR only:
+        let sub50_dp_with_valid_sa = make_verbatim_sam_record(
+            "A00433:815:HM22JDSX7:2:1568:13792:25755",
+            113,
+            "chr2",
+            80_401_505,
+            80_401_578,
+            60,
+            "77S74M",
+            Some("="),
+            Some(80_401_540),
+            35,
+            SV8_SEQ,
+            SV8_QUAL,
+            Some("chr2,80401784,+,80S71M,60,0;"),
+            Some("151M"),
+            Some(60),
+        );
+        sk.observe_record(&rev_50, true, false, false, tid_for_hg008_chr);
+        sk.observe_record(&sv8_dp, true, false, false, tid_for_hg008_chr);
+        sk.observe_record(
+            &sub50_dp_with_valid_sa,
+            true,
+            false,
+            false,
+            tid_for_hg008_chr,
+        );
+        assert_eq!(sk.edges().len(), 3);
+        assert_eq!(sk.edges()[0].kind, EdgeKind::DiscordantPair);
+        assert_eq!(sk.edges()[0].pos2.0 - sk.edges()[0].pos1.0, 50);
+        assert_eq!(sk.edges()[1].kind, EdgeKind::DiscordantPair);
+        assert_eq!(sk.edges()[1].pos2.0 - sk.edges()[1].pos1.0, 346);
+        assert_eq!(sk.edges()[2].kind, EdgeKind::SplitRead);
+        assert_eq!(sk.edges()[2].pos1, Pos1(80_401_505));
+        assert_eq!(sk.edges()[2].pos2, Pos1(80_401_784));
+
+        // 4. Inter-chromosomal (`chr1` <-> `chr5`) `++` pair with `20 bp < 50 bp` numeric coord diff -> kept:
+        let mut inter_sk = TileSvSketch::new(0, Pos1(1), Pos1(250_000_000));
+        let inter_20bp_diff = make_verbatim_sam_record(
+            "HG008:SV1:INTER_20BP_DIFF",
+            65,
+            "chr1",
+            23_272_500,
+            23_272_650,
+            60,
+            "151M",
+            Some("chr5"),
+            Some(23_272_520),
+            0,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        inter_sk.observe_record(&inter_20bp_diff, true, false, false, tid_for_hg008_chr);
+        assert_eq!(inter_sk.edges().len(), 1);
+        assert_eq!(inter_sk.edges()[0].kind, EdgeKind::DiscordantPair);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 SV_1` (`C03-D1_HG008_T_195x.cram`, `scratch/m0/m0_bnd_ont.json`) split reads
+    /// mapped onto the `201 bp` local `chr1` reference window (`15..=101` `87M64S` and `17..=101`
+    /// `85M66S`, breaking right at target start `Pos1(101)`) plus proper-pair `R1` alignments.
+    ///
+    /// Verifies Copilot 5064591156:
+    /// 1. Target starting at `Pos1(101)` (`prev_covered_end == 0`) captures upstream-starting
+    ///    reads `15..=101` and `17..=101` (and upstream-starting overlapping R1 proper pairs in
+    ///    [`TlenHistogram::observe_record_owned`]) while rejecting non-overlapping `1..=100`;
+    /// 2. Split, gapped, overlapping, and out-of-order target intervals with `prev_covered_end`
+    ///    enforce strict single-owner acceptance (`Tiled == Untiled`).
+    #[test]
+    fn hg008_sv1_target_start_101_captures_upstream_overlapping_reads_and_single_owner_topologies()
+    {
+        const SR17_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const SR17_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const SR15_SEQ: &[u8] = b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG";
+        const SR15_QUAL: &[u8] = b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F";
+
+        // Verbatim SV_1 split reads starting at `17` and `15` and ending right at `101` (`>= 101`!):
+        let sv1_sr_17_101 = make_verbatim_sam_record(
+            "A00433:815:HM22JDSX7:2:1367:14425:29982",
+            147,
+            "chr1",
+            17,
+            101,
+            60,
+            "85M66S",
+            Some("chr1"),
+            Some(1),
+            -101,
+            SR17_SEQ,
+            SR17_QUAL,
+            Some("chr5,36,+,66M85S,60,0;"),
+            Some("151M"),
+            None,
+        );
+        let sv1_sr_15_101 = make_verbatim_sam_record(
+            "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+            129,
+            "chr1",
+            15,
+            101,
+            60,
+            "87M64S",
+            Some("chr5"),
+            Some(1),
+            0,
+            SR15_SEQ,
+            SR15_QUAL,
+            Some("chr5,38,-,64M87S,60,0;"),
+            Some("151M"),
+            None,
+        );
+        // Upstream proper-pair R1 (`20..=170`, `151M`, overlaps `101..=201`):
+        let upstream_proper_r1 = make_verbatim_sam_record(
+            "HG008:SV1:PROPER_R1_20_170",
+            99,
+            "chr1",
+            20,
+            170,
+            60,
+            "151M",
+            Some("="),
+            Some(190),
+            321,
+            SR17_SEQ,
+            SR17_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        // Upstream non-overlapping read (`1..=100`, `100M`, ends at `100 < 101`):
+        let non_overlapping_1_100 = make_verbatim_sam_record(
+            "HG008:SV1:NON_OV_1_100",
+            65,
+            "chr1",
+            1,
+            100,
+            60,
+            "100M",
+            Some("chr5"),
+            Some(50),
+            0,
+            &SR17_SEQ[..100],
+            &SR17_QUAL[..100],
+            None,
+            Some("100M"),
+            Some(60),
+        );
+
+        // 1. Standalone target `[101, 201]` (`prev_covered_end == 0`):
+        let mut target_101 = TileSvSketch::new(0, Pos1(101), Pos1(201));
+        assert_eq!(target_101.prev_covered_end(), 0);
+        for rec in [
+            &sv1_sr_17_101,
+            &sv1_sr_15_101,
+            &upstream_proper_r1,
+            &non_overlapping_1_100,
+        ] {
+            target_101.observe_record(rec, true, false, false, tid_for_hg008_chr);
+        }
+        assert_eq!(target_101.tlen_hist().total_observations(), 1);
+        let mut g_101 = GlobalSvGraph::new();
+        g_101.merge_tile_sketch(target_101);
+        let cands_101 = g_101.finalize_clusters(&BTreeMap::new());
+        assert_eq!(
+            cands_101.len(),
+            1,
+            "SV_1 reads 15..101 and 17..101 must be captured on target starting at 101"
+        );
+        assert_eq!(cands_101[0].bp1_est, Pos1(101));
+        assert_eq!(cands_101[0].bp2_est, Pos1(101));
+        assert_eq!(cands_101[0].orient, BndOrientation::PlusPlus);
+        assert_eq!(cands_101[0].tumor_sr, 2);
+
+        // 2. Compare full untiled `[1, 201]` against split, overlapping-claimed, and out-of-order
+        //    `(prev_end, lo, hi)` partitions across all 4 reads:
+        let corpus = [
+            &sv1_sr_17_101,
+            &sv1_sr_15_101,
+            &upstream_proper_r1,
+            &non_overlapping_1_100,
+        ];
+        let run_partition = |spans: &[(u32, u32, u32)]| -> GlobalSvGraph {
+            let mut g = GlobalSvGraph::new();
+            for &(prev_end, lo, hi) in spans {
+                let sk = TileSvSketch::new(0, Pos1(lo), Pos1(hi)).with_prev_covered_end(prev_end);
+                assert_eq!(sk.prev_covered_end(), prev_end);
+                let mut sk = sk;
+                for rec in corpus {
+                    sk.observe_record(rec, true, false, false, tid_for_hg008_chr);
+                }
+                g.merge_tile_sketch(sk);
+            }
+            g
+        };
+
+        let g_untiled = run_partition(&[(0, 1, 201)]);
+        // Split right between `15..101` and `17..101`, and right at `100 | 101`:
+        let g_split = run_partition(&[(0, 1, 16), (16, 17, 100), (100, 101, 201)]);
+        // Out-of-order tile merge (`[101, 201]` with `prev_end=100` merged BEFORE `[1, 100]` with `prev_end=0`):
+        let g_out_of_order = run_partition(&[(100, 101, 201), (0, 1, 100)]);
+
+        assert_eq!(g_untiled.tlen_hist(), g_split.tlen_hist());
+        assert_eq!(g_untiled.tlen_hist(), g_out_of_order.tlen_hist());
+        assert_eq!(
+            g_untiled.finalize_clusters(&BTreeMap::new()),
+            g_split.finalize_clusters(&BTreeMap::new()),
+            "Split == Untiled"
+        );
+        assert_eq!(
+            g_untiled.finalize_clusters(&BTreeMap::new()),
+            g_out_of_order.finalize_clusters(&BTreeMap::new()),
+            "Out-of-order == Untiled"
+        );
+
+        // Gapped BED (`[1, 10]` + `[101, 201]` -> `prev_end` of `[101, 201]` is `10`, so `1..=100`
+        // starts at `1 <= 10` and is owned ONLY by `[1, 10]`, while `15..=101`, `17..=101`, `20..=170`
+        // start `> 10` and overlap `[101, 201]`, owned ONLY by `[101, 201]` in both BED orders!):
+        let g_gap_in_order = run_partition(&[(0, 1, 10), (10, 101, 201)]);
+        let g_gap_out_of_order = run_partition(&[(10, 101, 201), (0, 1, 10)]);
+        assert_eq!(g_gap_in_order.tlen_hist(), g_gap_out_of_order.tlen_hist());
+        assert_eq!(
+            g_gap_in_order.finalize_clusters(&BTreeMap::new()),
+            g_gap_out_of_order.finalize_clusters(&BTreeMap::new()),
+            "Gapped in-order == Gapped out-of-order == Untiled on [1..10, 101..201]"
+        );
+        assert_eq!(
+            g_gap_in_order.finalize_clusters(&BTreeMap::new()),
+            g_untiled.finalize_clusters(&BTreeMap::new())
         );
     }
 }

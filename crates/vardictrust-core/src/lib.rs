@@ -1446,7 +1446,7 @@ pub(crate) fn record_overlaps_region(
 
 struct TileSvSketchCollector<'a> {
     sketch: &'a mut crate::sv_graph::TileSvSketch,
-    spans: &'a [(crate::types::Pos1, crate::types::Pos1)],
+    spans: &'a [(u32, crate::types::Pos1, crate::types::Pos1)],
     name_to_tid: &'a indexmap::IndexMap<String, u32>,
 }
 
@@ -1989,11 +1989,9 @@ fn run_pipeline_on_records_ext_with_sa(
                             );
                             if let Some(ref mut sk_col) = sketch_collector {
                                 if let Some(aln_start) = r.alignment_start {
-                                    if sk_col
-                                        .spans
-                                        .iter()
-                                        .any(|&(lo, hi)| aln_start >= lo && aln_start <= hi)
-                                    {
+                                    if sk_col.spans.iter().any(|&(prev_end, lo, hi)| {
+                                        crate::sv_graph::record_in_owned_span(r, prev_end, lo, hi)
+                                    }) {
                                         let sink_tripped =
                                             sv_ctx.sink_tracker.check_pos(aln_start).is_some();
                                         let is_tumor =
@@ -5186,8 +5184,6 @@ struct SpillableVcfAccumulator<V: SpillableCandidate> {
     preferred_spill_parent: Option<std::path::PathBuf>,
     temp_dir: Option<SpillTempDir>,
     next_spill_id: usize,
-    pass1_local_sv_tracker: Option<(std::sync::Arc<indexmap::IndexMap<String, u32>>, bool)>,
-    pass1_local_svs: std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>>,
 }
 
 thread_local! {
@@ -5265,42 +5261,30 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
             preferred_spill_parent: None,
             temp_dir: None,
             next_spill_id: 0,
-            pass1_local_sv_tracker: None,
-            pass1_local_svs: std::collections::BTreeMap::new(),
         }
     }
 
-    fn enable_pass1_local_sv_tracking(
+    fn collect_final_local_svs(
         &mut self,
-        name_to_tid: std::sync::Arc<indexmap::IndexMap<String, u32>>,
+        name_to_tid: &indexmap::IndexMap<String, u32>,
         pass_only: bool,
-    ) {
-        self.pass1_local_sv_tracker = Some((name_to_tid, pass_only));
-    }
-
-    fn take_pass1_local_svs(
-        &mut self,
-    ) -> std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>> {
-        self.pass1_local_sv_tracker = None;
-        std::mem::take(&mut self.pass1_local_svs)
-    }
-
-    #[inline]
-    fn maybe_record_pass1_local_sv(
-        tracker: Option<&(std::sync::Arc<indexmap::IndexMap<String, u32>>, bool)>,
-        out: &mut std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>>,
-        chr: &str,
-        cand: &V,
-    ) {
-        if let Some((name_to_tid, pass_only)) = tracker {
+    ) -> Result<std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>>, VardictError>
+    where
+        V: Clone,
+    {
+        let mut out: std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>> =
+            std::collections::BTreeMap::new();
+        self.visit_winners(|chr, cand| {
             if let Some(sv) = cand.pass1_local_sv() {
-                if !*pass_only || sv.is_pass {
+                if !pass_only || sv.is_pass {
                     if let Some(&tid) = name_to_tid.get(chr) {
                         out.entry(tid).or_default().push(sv);
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn insert(&mut self, chr: &str, mut cand: V) -> Result<(), VardictError> {
@@ -5331,12 +5315,6 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
             };
             match chr_map.entry(key) {
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    Self::maybe_record_pass1_local_sv(
-                        self.pass1_local_sv_tracker.as_ref(),
-                        &mut self.pass1_local_svs,
-                        chr,
-                        &cand,
-                    );
                     let key_bytes = std::mem::size_of::<AllAllelesKey>().saturating_add(32);
                     let new_bytes = cand.approx_heap_bytes().saturating_add(key_bytes);
                     self.current_bytes = self.current_bytes.saturating_add(new_bytes);
@@ -5349,12 +5327,6 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
                         .then_with(|| e.get().all_alleles_seq().cmp(&cand.all_alleles_seq()))
                         == std::cmp::Ordering::Greater;
                     if cand_beats {
-                        Self::maybe_record_pass1_local_sv(
-                            self.pass1_local_sv_tracker.as_ref(),
-                            &mut self.pass1_local_svs,
-                            chr,
-                            &cand,
-                        );
                         let new_bytes = cand.approx_heap_bytes();
                         let old_bytes = e.get().approx_heap_bytes();
                         self.current_bytes = self
@@ -5390,12 +5362,6 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         };
         match chr_map.entry(bkey) {
             std::collections::btree_map::Entry::Vacant(e) => {
-                Self::maybe_record_pass1_local_sv(
-                    self.pass1_local_sv_tracker.as_ref(),
-                    &mut self.pass1_local_svs,
-                    chr,
-                    &cand,
-                );
                 let new_bytes = cand.approx_heap_bytes().saturating_add(32);
                 self.current_bytes = self.current_bytes.saturating_add(new_bytes);
                 e.insert(cand);
@@ -5408,12 +5374,6 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
                         && !cand.is_dot_alt_ref()
                         && e.get().is_dot_alt_ref());
                 if beats {
-                    Self::maybe_record_pass1_local_sv(
-                        self.pass1_local_sv_tracker.as_ref(),
-                        &mut self.pass1_local_svs,
-                        chr,
-                        &cand,
-                    );
                     let new_bytes = cand.approx_heap_bytes().saturating_add(32);
                     let old_bytes = e.get().approx_heap_bytes().saturating_add(32);
                     self.current_bytes = self
@@ -8240,9 +8200,10 @@ fn parse_target_regions(
 #[derive(Clone, Debug)]
 struct TileSketchPlan {
     tile_tid: u32,
+    prev_covered_end: u32,
     min_pos: crate::types::Pos1,
     max_pos: crate::types::Pos1,
-    spans: Box<[(crate::types::Pos1, crate::types::Pos1)]>,
+    spans: Box<[(u32, crate::types::Pos1, crate::types::Pos1)]>,
 }
 
 fn read_ordered_header_contigs(path: &Path) -> Result<Vec<(String, u64)>, VardictError> {
@@ -8410,6 +8371,24 @@ fn claim_uncovered_tile_spans(
     uncovered
 }
 
+#[inline]
+fn prev_covered_end_before(
+    cov: &std::collections::BTreeMap<u32, u32>,
+    lo: crate::types::Pos1,
+) -> u32 {
+    if lo.0 <= 1 {
+        return 0;
+    }
+    if let Some((&c_lo, &c_hi)) = cov.range(..=lo.0).next_back() {
+        if c_lo < lo.0 && c_hi >= lo.0 - 1 {
+            return lo.0 - 1;
+        }
+    }
+    cov.range(..lo.0)
+        .next_back()
+        .map_or(0, |(_, &prev_hi)| prev_hi)
+}
+
 fn attach_tile_sketch_plans(
     tile_batches: Vec<Vec<crate::regions::Tile>>,
     plan_opt: Option<&GraphSvRunPlan>,
@@ -8424,22 +8403,48 @@ fn attach_tile_sketch_plans(
         String,
         std::collections::BTreeMap<u32, u32>,
     > = std::collections::BTreeMap::new();
-    tile_batches
+    type ClaimedTileEntry = (
+        crate::regions::Tile,
+        Option<(u32, Vec<(crate::types::Pos1, crate::types::Pos1)>)>,
+    );
+    let claimed_batches: Vec<Vec<ClaimedTileEntry>> = tile_batches
         .into_iter()
         .map(|batch| {
             batch
                 .into_iter()
                 .map(|t| {
-                    let sk_plan = plan.name_to_tid.get(&t.chr).and_then(|&tile_tid| {
+                    let claimed = plan.name_to_tid.get(&t.chr).and_then(|&tile_tid| {
                         let cov = covered_by_chr.entry(t.chr.clone()).or_default();
                         let spans = claim_uncovered_tile_spans(cov, t.start, t.end);
-                        let min_pos = spans.first()?.0;
-                        let max_pos = spans.last()?.1;
+                        (!spans.is_empty()).then_some((tile_tid, spans))
+                    });
+                    (t, claimed)
+                })
+                .collect()
+        })
+        .collect();
+
+    claimed_batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|(t, claimed)| {
+                    let sk_plan = claimed.and_then(|(tile_tid, raw_spans)| {
+                        let cov = covered_by_chr.get(&t.chr)?;
+                        let spans_with_prev: Vec<(u32, crate::types::Pos1, crate::types::Pos1)> =
+                            raw_spans
+                                .into_iter()
+                                .map(|(lo, hi)| (prev_covered_end_before(cov, lo), lo, hi))
+                                .collect();
+                        let &(prev_covered_end, min_pos, _) = spans_with_prev.first()?;
+                        let max_pos = spans_with_prev.last()?.2;
                         Some(TileSketchPlan {
                             tile_tid,
+                            prev_covered_end,
                             min_pos,
                             max_pos,
-                            spans: spans.into_boxed_slice(),
+                            spans: spans_with_prev.into_boxed_slice(),
                         })
                     });
                     (t, sk_plan)
@@ -9510,12 +9515,6 @@ fn run_with_writer_inner<W: EngineWriter>(
             || config.pileup_sort_enabled());
     let mut vcf_acc: SpillableVcfAccumulator<RawVcfCandidate> =
         SpillableVcfAccumulator::from_config(config);
-    if let Some(ref plan) = graph_sv_plan {
-        vcf_acc.enable_pass1_local_sv_tracking(
-            std::sync::Arc::clone(&plan.name_to_tid),
-            config.vcf_pass_only,
-        );
-    }
     let mut split_var_deduper: SplitVarDeduper<String> = SplitVarDeduper::default();
     let mut vcf_tile_deduper: SplitVarDeduper<Option<RawVcfCandidate>> = SplitVarDeduper::default();
     let mut cur_vcf_dedup_chr: Option<String> = None;
@@ -9713,9 +9712,10 @@ fn run_with_writer_inner<W: EngineWriter>(
                 } else {
                     (&[] as &[MaxRlStep], None, None, None)
                 };
-            let mut tile_sketch = sketch_plan
-                .as_ref()
-                .map(|p| crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos));
+            let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
+                    .with_prev_covered_end(p.prev_covered_end)
+            });
             let var_data = match (
                 tile_sketch.as_mut(),
                 sketch_plan.as_ref(),
@@ -10323,7 +10323,8 @@ fn run_with_writer_inner<W: EngineWriter>(
 
     if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
         if !plan.bed_intervals.is_empty() {
-            let existing_local_sv_positions = vcf_acc.take_pass1_local_svs();
+            let existing_local_sv_positions =
+                vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
             let mut pass2_ref = crate::reference::Reference::new();
             let pass2_out = crate::sv_pass2::run_pass2_single(
                 graph,
@@ -11203,12 +11204,6 @@ fn run_somatic<W: EngineWriter>(
             || config.compat.somatic_reconcile_split_alleles);
     let mut vcf_acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
         SpillableVcfAccumulator::from_config(config);
-    if let Some(ref plan) = graph_sv_plan {
-        vcf_acc.enable_pass1_local_sv_tracking(
-            std::sync::Arc::clone(&plan.name_to_tid),
-            config.vcf_pass_only,
-        );
-    }
     let mut split_var_deduper: SplitVarDeduper<String> = SplitVarDeduper::default();
     let mut vcf_tile_deduper: SplitVarDeduper<Option<SomaticVcfCandidate>> =
         SplitVarDeduper::default();
@@ -11475,9 +11470,10 @@ fn run_somatic<W: EngineWriter>(
                 None
             };
 
-            let mut tile_sketch = sketch_plan
-                .as_ref()
-                .map(|p| crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos));
+            let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
+                    .with_prev_covered_end(p.prev_covered_end)
+            });
 
             let mut reference = crate::reference::Reference::new();
             let mut var_data1 = run_pipeline_on_records_ext_with_sa(
@@ -12514,7 +12510,8 @@ fn run_somatic<W: EngineWriter>(
 
     if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
         if !plan.bed_intervals.is_empty() {
-            let existing_local_sv_positions = vcf_acc.take_pass1_local_svs();
+            let existing_local_sv_positions =
+                vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
             let mut pass2_ref = crate::reference::Reference::new();
             let pass2_out = crate::sv_pass2::run_pass2_somatic(
                 graph,
@@ -24052,5 +24049,688 @@ mod shared_helper_tests {
         );
         assert_eq!(cov.len(), 1);
         assert_eq!(cov.get(&12_943_600), Some(&12_944_000));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `NIST GIAB HG008-T/N` `SV_1` (`C03-D1_HG008_T_195x.cram`, `scratch/m0/m0_bnd_ont.json`)
+    /// `chr1` (`15..=101` `87M64S`, `17..=101` `85M66S`, plus spanning/proper-pair `R1` alignments)
+    /// and `chr5` (`36..=101` `66M85H`, `38..=101` `64M87H`) breakend records.
+    ///
+    /// Verifies Copilot 5064591156 end-to-end through two-pass [`attach_tile_sketch_plans`],
+    /// [`crate::sv_graph::record_in_owned_span`], and [`crate::sv_graph::TileSvSketch`]:
+    /// 1. Target starting at `Pos1(101)` (`chr1:101-201`) assigns `prev_covered_end == 0` and
+    ///    captures both upstream-starting `SV_1` split reads `15..=101` and `17..=101`;
+    /// 2. Split, gapped, overlapping, bridging, and out-of-order BED tiles enforce strict
+    ///    single-owner acceptance (`owner_count == 1` for every BED-overlapping read) and exact
+    ///    `Tiled == Untiled` cluster & `TlenHistogram` equivalence.
+    #[test]
+    fn two_pass_attach_tile_sketch_plans_hg008_sv1_target_101_and_bed_topologies_tiled_eq_untiled()
+    {
+        const SR17_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const SR17_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const SR15_SEQ: &[u8] = b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG";
+        const SR15_QUAL: &[u8] = b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F";
+        const SUPP36_SEQ: &[u8] =
+            b"TTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT";
+        const SUPP36_QUAL: &[u8] =
+            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F";
+        const SUPP38_SEQ: &[u8] =
+            b"CCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT";
+        const SUPP38_QUAL: &[u8] =
+            b"F:FFF:FF:F:FFF,F:FFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF,";
+
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        let mk_rec = |qname: &str,
+                      flags: u16,
+                      chr: &str,
+                      start: u32,
+                      end: u32,
+                      cigar: Vec<(u32, CigarKind)>,
+                      rnext: &str,
+                      pnext: u32,
+                      tlen: i32,
+                      seq: &[u8],
+                      qual: &[u8],
+                      sa: Option<&str>| {
+            crate::bam::SamRecord {
+                name: qname.as_bytes().to_vec(),
+                flags,
+                reference_name: Some(chr.to_string()),
+                alignment_start: Some(Pos1(start)),
+                alignment_end: Some(Pos1(end)),
+                mapping_quality: Some(60),
+                cigar,
+                mate_reference_name: Some(rnext.to_string()),
+                mate_alignment_start: Some(Pos1(pnext)),
+                template_length: tlen,
+                sequence: seq.to_vec(),
+                quality_scores: qual.to_vec(),
+                sa: sa.map(str::to_string),
+                mc: Some("151M".to_string()),
+                mq: Some(60),
+                ..crate::bam::SamRecord::default()
+            }
+        };
+
+        let reads = vec![
+            mk_rec(
+                "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                147,
+                "chr1",
+                17,
+                101,
+                vec![(85, CigarKind::Match), (66, CigarKind::SoftClip)],
+                "chr1",
+                1,
+                -101,
+                SR17_SEQ,
+                SR17_QUAL,
+                Some("chr5,36,+,66M85S,60,0;"),
+            ),
+            mk_rec(
+                "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                129,
+                "chr1",
+                15,
+                101,
+                vec![(87, CigarKind::Match), (64, CigarKind::SoftClip)],
+                "chr5",
+                1,
+                0,
+                SR15_SEQ,
+                SR15_QUAL,
+                Some("chr5,38,-,64M87S,60,0;"),
+            ),
+            mk_rec(
+                "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                2179,
+                "chr5",
+                36,
+                101,
+                vec![(66, CigarKind::Match), (85, CigarKind::HardClip)],
+                "chr1",
+                1,
+                0,
+                SUPP36_SEQ,
+                SUPP36_QUAL,
+                Some("chr1,17,-,85M66S,60,0;"),
+            ),
+            mk_rec(
+                "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                2193,
+                "chr5",
+                38,
+                101,
+                vec![(64, CigarKind::Match), (87, CigarKind::HardClip)],
+                "chr5",
+                1,
+                -101,
+                SUPP38_SEQ,
+                SUPP38_QUAL,
+                Some("chr1,15,+,87M64S,60,0;"),
+            ),
+            // Spanning proper-pair R1 reads across seams (`5..=155`, `45..=195`, `110..=200`):
+            mk_rec(
+                "HG008:PROPER_R1_5_155",
+                99,
+                "chr1",
+                5,
+                155,
+                vec![(151, CigarKind::Match)],
+                "=",
+                180,
+                326,
+                SR17_SEQ,
+                SR17_QUAL,
+                None,
+            ),
+            mk_rec(
+                "HG008:PROPER_R1_45_195",
+                99,
+                "chr1",
+                45,
+                195,
+                vec![(151, CigarKind::Match)],
+                "=",
+                200,
+                306,
+                SR15_SEQ,
+                SR15_QUAL,
+                None,
+            ),
+            mk_rec(
+                "HG008:PROPER_R1_110_200",
+                99,
+                "chr1",
+                110,
+                200,
+                vec![(91, CigarKind::Match)],
+                "=",
+                201,
+                242,
+                &SR17_SEQ[..91],
+                &SR17_QUAL[..91],
+                None,
+            ),
+        ];
+
+        let mut name_to_tid = indexmap::IndexMap::new();
+        name_to_tid.insert("chr1".to_string(), 0u32);
+        name_to_tid.insert("chr5".to_string(), 1u32);
+        let plan = GraphSvRunPlan {
+            contigs: crate::sv_pass2::contig_table_from_slice(&[
+                ("chr1".to_string(), 201),
+                ("chr5".to_string(), 201),
+            ]),
+            name_to_tid: std::sync::Arc::new(name_to_tid),
+            bed_intervals: std::collections::BTreeMap::new(),
+        };
+
+        let mk_tile = |chr: &str, lo: u32, hi: u32| crate::regions::Tile {
+            chr: chr.to_string(),
+            start: Pos1(lo),
+            end: Pos1(hi),
+            gene: "SV1".to_string(),
+            halo_start: Pos1(1),
+            halo_end: Pos1(201),
+            amplicon: None,
+            original_start: Pos1(lo),
+            original_end: Pos1(hi),
+        };
+
+        let eval_tiles = |tiles: Vec<(&str, u32, u32)>,
+                          expect_chr1_union: &[(u32, u32)]|
+         -> crate::sv_graph::GlobalSvGraph {
+            let batches = vec![tiles
+                .into_iter()
+                .map(|(c, lo, hi)| mk_tile(c, lo, hi))
+                .collect()];
+            let planned = attach_tile_sketch_plans(batches, Some(&plan));
+
+            // Verify EVERY `chr1` read overlapping `expect_chr1_union` is claimed by EXACTLY 1 tile:
+            for rec in &reads {
+                if rec.reference_name.as_deref() != Some("chr1") {
+                    continue;
+                }
+                let rs = rec.alignment_start.unwrap().0;
+                let re = rec.alignment_end.unwrap().0;
+                let overlaps_union = expect_chr1_union
+                    .iter()
+                    .any(|&(ulo, uhi)| rs <= uhi && re >= ulo);
+                let mut owners = 0usize;
+                for (t, sk_plan_opt) in &planned[0] {
+                    if t.chr != "chr1" {
+                        continue;
+                    }
+                    // Simulate BAM index overlap query `[t.start, t.end]`:
+                    if rs <= t.end.0 && re >= t.start.0 {
+                        if let Some(p) = sk_plan_opt {
+                            if p.spans.iter().any(|&(prev_end, lo, hi)| {
+                                crate::sv_graph::record_in_owned_span(rec, prev_end, lo, hi)
+                            }) {
+                                owners += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    owners,
+                    usize::from(overlaps_union),
+                    "read {} ({rs}..={re}) must have exact single owner ({}) across tiles",
+                    String::from_utf8_lossy(&rec.name),
+                    usize::from(overlaps_union)
+                );
+            }
+
+            let mut graph = crate::sv_graph::GlobalSvGraph::new();
+            for (t, sk_plan_opt) in &planned[0] {
+                let Some(p) = sk_plan_opt else {
+                    continue;
+                };
+                let mut sk = crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
+                    .with_prev_covered_end(p.prev_covered_end);
+                for rec in &reads {
+                    if rec.reference_name.as_deref() != Some(t.chr.as_str()) {
+                        continue;
+                    }
+                    let rs = rec.alignment_start.unwrap().0;
+                    let re = rec.alignment_end.unwrap().0;
+                    if rs <= t.end.0
+                        && re >= t.start.0
+                        && p.spans.iter().any(|&(prev_end, lo, hi)| {
+                            crate::sv_graph::record_in_owned_span(rec, prev_end, lo, hi)
+                        })
+                    {
+                        sk.observe_record(rec, true, false, false, |name| {
+                            plan.name_to_tid.get(name).copied()
+                        });
+                    }
+                }
+                graph.merge_tile_sketch(sk);
+            }
+            graph
+        };
+
+        // 1. 1-sided target starting right at `101` (`chr1:101-201`, off-BED `chr5`) captures `15..101` & `17..101`:
+        let g_target_101 = eval_tiles(vec![("chr1", 101, 201)], &[(101, 201)]);
+        let cands_101 = g_target_101.finalize_clusters(&std::collections::BTreeMap::new());
+        assert_eq!(cands_101.len(), 1);
+        assert_eq!(cands_101[0].tumor_sr, 2);
+        assert_eq!(cands_101[0].bp1_est, Pos1(101));
+
+        // 2. Full `[1..201]` coverage across Untiled, Split, Overlapping, Bridging, and Out-of-order BEDs -> `Tiled == Untiled`:
+        let g_untiled = eval_tiles(vec![("chr1", 1, 201), ("chr5", 1, 201)], &[(1, 201)]);
+        let base_cands = g_untiled.finalize_clusters(&std::collections::BTreeMap::new());
+        assert_eq!(base_cands.len(), 1);
+        assert_eq!(base_cands[0].tumor_sr, 2);
+
+        for (label, topo) in [
+            (
+                "split",
+                vec![
+                    ("chr1", 1, 16),
+                    ("chr1", 17, 100),
+                    ("chr1", 101, 201),
+                    ("chr5", 1, 37),
+                    ("chr5", 38, 201),
+                ],
+            ),
+            (
+                "overlapping",
+                vec![
+                    ("chr1", 1, 120),
+                    ("chr1", 80, 201),
+                    ("chr5", 1, 110),
+                    ("chr5", 35, 201),
+                ],
+            ),
+            (
+                "out_of_order_adjacent",
+                vec![
+                    ("chr5", 101, 201),
+                    ("chr1", 101, 201),
+                    ("chr1", 1, 100),
+                    ("chr5", 1, 100),
+                ],
+            ),
+            (
+                "out_of_order_overlapping_and_bridging",
+                vec![
+                    ("chr1", 60, 140),
+                    ("chr1", 130, 201),
+                    ("chr1", 1, 201),
+                    ("chr5", 101, 201),
+                    ("chr5", 1, 120),
+                ],
+            ),
+        ] {
+            let g_topo = eval_tiles(topo, &[(1, 201)]);
+            assert_eq!(
+                g_topo.tlen_hist(),
+                g_untiled.tlen_hist(),
+                "{label} TlenHistogram"
+            );
+            assert_eq!(
+                g_topo.finalize_clusters(&std::collections::BTreeMap::new()),
+                base_cands,
+                "{label} Tiled == Untiled clusters"
+            );
+        }
+
+        // 3. Gapped BEDs (`[10..40]` + `[101..201]`): in-order == out-of-order == split-gapped:
+        let g_gap_in = eval_tiles(
+            vec![("chr1", 10, 40), ("chr1", 101, 201), ("chr5", 101, 201)],
+            &[(10, 40), (101, 201)],
+        );
+        let g_gap_out = eval_tiles(
+            vec![("chr1", 101, 201), ("chr1", 10, 40), ("chr5", 101, 201)],
+            &[(10, 40), (101, 201)],
+        );
+        let g_gap_split = eval_tiles(
+            vec![
+                ("chr1", 101, 150),
+                ("chr1", 26, 40),
+                ("chr1", 151, 201),
+                ("chr1", 10, 25),
+                ("chr5", 101, 201),
+            ],
+            &[(10, 40), (101, 201)],
+        );
+        assert_eq!(g_gap_in.tlen_hist(), g_gap_out.tlen_hist());
+        assert_eq!(g_gap_in.tlen_hist(), g_gap_split.tlen_hist());
+        let gap_cands = g_gap_in.finalize_clusters(&std::collections::BTreeMap::new());
+        assert_eq!(gap_cands.len(), 1);
+        assert_eq!(
+            g_gap_out.finalize_clusters(&std::collections::BTreeMap::new()),
+            gap_cands
+        );
+        assert_eq!(
+            g_gap_split.finalize_clusters(&std::collections::BTreeMap::new()),
+            gap_cands
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C06-D4 SRR30868984` *CALR* exon 9 `52 bp` deletion (`chr19:12943751`, `53 bp` REF
+    /// -> `G`) and `30 bp` sub-slice, plus `C08-D3 SRR15006484` *FLT3* exon 14 `57 bp` ITD
+    /// (`chr13:28034125` `T` -> `58 bp` ALT) from `scratch/m0/m0_itd_calr.json`.
+    ///
+    /// Verifies Copilot 5064591166 (`SpillableVcfAccumulator::collect_final_local_svs` via
+    /// `visit_winners`):
+    /// 1. A Pass-1 local SV (`CALR -52 bp`, `AF = 0.1200`) displaced by a higher-AF co-located
+    ///    winner (`SNV` `G > A` at `AF = 0.5500` in default single-allele mode, or higher-AF
+    ///    duplicate-key record in `--vcf-all-alleles` mode) is **absent** from
+    ///    `collect_final_local_svs`;
+    /// 2. Undisplaced `FLT3 +57 bp` ITD and `pass_only` filtering behave identically across
+    ///    `Spilled == Unspilled` on BOTH `RawVcfCandidate` and `SomaticVcfCandidate`, without
+    ///    disturbing subsequent `emit_all`.
+    #[test]
+    fn collect_final_local_svs_excludes_displaced_svs_and_matches_spilled_eq_unspilled() {
+        use crate::sv_pass2::{ExistingLocalSv, LocalSvKind};
+
+        const CALR_52D_REF_53: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA";
+        const CALR_30D_REF_31: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAAG";
+        const FLT3_57_ITD_ALT_58: &str =
+            "TTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGT";
+
+        let mut name_to_tid = indexmap::IndexMap::new();
+        name_to_tid.insert("chr13".to_string(), 0u32);
+        name_to_tid.insert("chr19".to_string(), 1u32);
+
+        let mk_single = |chr: &str,
+                         pos: i32,
+                         r: &str,
+                         a: &str,
+                         flt: &str,
+                         info: &str,
+                         is_snv: bool,
+                         af: f64,
+                         with_meta: bool|
+         -> RawVcfCandidate {
+            let prefix = format!("{chr}\t{pos}\t.\t{r}\t{a}\t40\t");
+            let fs = prefix.len();
+            let fe = fs + flt.len();
+            let line = format!("{prefix}{flt}\t{info}\tGT\t0/1");
+            let rec = crate::output::vcf::SingleVcfRecord::from_parts_checked(
+                line, fs, fe, pos, is_snv, true, false,
+            )
+            .expect("valid SingleVcfRecord");
+            let end_pos = pos + i32::try_from(r.len().saturating_sub(1)).unwrap_or(0);
+            RawVcfCandidate {
+                start_pos: pos,
+                af_4dp: af,
+                event: crate::output::vcf::SingleVcfEvent::Record(rec),
+                all_alleles: with_meta.then(|| AllAllelesMeta::boxed(end_pos, r, a, 0)),
+            }
+        };
+
+        let mk_somatic = |chr: &str,
+                          pos: i32,
+                          r: &str,
+                          a: &str,
+                          flt: &str,
+                          info: &str,
+                          is_snv: bool,
+                          is_som: bool,
+                          af: f64,
+                          with_meta: bool|
+         -> SomaticVcfCandidate {
+            let prefix = format!("{chr}\t{pos}\t.\t{r}\t{a}\t40\t");
+            let fs = prefix.len();
+            let fe = fs + flt.len();
+            let line = format!("{prefix}{flt}\t{info}\tGT\t0/1\t0/0");
+            let rec = crate::output::vcf::PairedVcfRecord::from_parts_checked(
+                line, fs, fe, pos, is_snv, is_som,
+            )
+            .expect("valid PairedVcfRecord");
+            let end_pos = pos + i32::try_from(r.len().saturating_sub(1)).unwrap_or(0);
+            SomaticVcfCandidate {
+                start_pos: pos,
+                af_4dp: af,
+                record: Some(rec),
+                all_alleles: with_meta.then(|| AllAllelesMeta::boxed(end_pos, r, a, 0)),
+            }
+        };
+
+        // 1. Default single-allele mode (`!vcf_all_alleles`, `multi_sv_buckets = true`):
+        //    - `chr19:12943751`: `CALR -52 bp` (`AF = 0.1200`, `PASS`) inserted FIRST, then displaced
+        //      by co-located `SNV` `G > A` (`AF = 0.5500`, `PASS`) -> MUST BE ABSENT!
+        //    - `chr19:12943760`: non-`PASS` `CALR -30 bp` (`FILTER = f0.01`, `AF = 0.0800`) ->
+        //      present when `pass_only == false`, absent when `pass_only == true`!
+        //    - `chr13:28034125`: undisplaced `FLT3 +57 bp` ITD (`AF = 0.3400`, `PASS`) -> PRESENT!
+        for pass_only in [false, true] {
+            let run_single_mode = |force_spill: bool| {
+                let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                    SpillableVcfAccumulator::with_limits(
+                        if force_spill { 64 } else { usize::MAX },
+                        2,
+                    );
+                acc.multi_sv_buckets = true;
+                acc.insert(
+                    "chr19",
+                    mk_single(
+                        "chr19",
+                        12_943_751,
+                        CALR_52D_REF_53,
+                        "G",
+                        "PASS",
+                        "TYPE=Deletion",
+                        false,
+                        0.1200,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr19",
+                    mk_single(
+                        "chr19", 12_943_751, "G", "A", "PASS", "TYPE=SNV", true, 0.5500, false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr19",
+                    mk_single(
+                        "chr19",
+                        12_943_760,
+                        CALR_30D_REF_31,
+                        "G",
+                        "f0.01",
+                        "TYPE=Deletion",
+                        false,
+                        0.0800,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr13",
+                    mk_single(
+                        "chr13",
+                        28_034_125,
+                        "T",
+                        FLT3_57_ITD_ALT_58,
+                        "PASS",
+                        "TYPE=Insertion",
+                        false,
+                        0.3400,
+                        false,
+                    ),
+                )
+                .unwrap();
+                if force_spill {
+                    assert!(
+                        acc.spilled_runs.get("chr19").map_or(0, Vec::len) >= 2,
+                        "displaced SV and displacing SNV must span separate disk spill runs"
+                    );
+                }
+                let finals = acc
+                    .collect_final_local_svs(&name_to_tid, pass_only)
+                    .unwrap();
+                let mut emitted = Vec::new();
+                acc.emit_all(|_chr, cand| {
+                    if let crate::output::vcf::SingleVcfEvent::Record(rec) = cand.event {
+                        emitted.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                (finals, emitted)
+            };
+
+            let (unspilled_svs, unspilled_emit) = run_single_mode(false);
+            let (spilled_svs, spilled_emit) = run_single_mode(true);
+            assert_eq!(spilled_svs, unspilled_svs, "Spilled == Unspilled local SVs");
+            assert_eq!(spilled_emit, unspilled_emit, "Spilled == Unspilled VCF");
+            assert_eq!(
+                unspilled_svs.get(&0),
+                Some(&vec![ExistingLocalSv {
+                    pos: Pos1(28_034_125),
+                    end_pos: Pos1(28_034_125),
+                    sv_len_abs: 57,
+                    kind: LocalSvKind::InsDupLike,
+                    is_pass: true,
+                    is_somatic_status: false,
+                }])
+            );
+            // Displaced `chr19:12943751` `CALR -52 bp` MUST be absent!
+            let chr19_svs = unspilled_svs.get(&1).cloned().unwrap_or_default();
+            assert!(
+                !chr19_svs.iter().any(|s| s.pos == Pos1(12_943_751)),
+                "displaced CALR -52 bp SV at 12943751 must be absent from collect_final_local_svs"
+            );
+            assert_eq!(chr19_svs.len(), usize::from(!pass_only));
+
+            // Paired somatic (`SomaticVcfCandidate`) check:
+            let run_somatic_mode = |force_spill: bool| {
+                let mut acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
+                    SpillableVcfAccumulator::with_limits(
+                        if force_spill { 64 } else { usize::MAX },
+                        2,
+                    );
+                acc.multi_sv_buckets = true;
+                acc.insert(
+                    "chr19",
+                    mk_somatic(
+                        "chr19",
+                        12_943_751,
+                        CALR_52D_REF_53,
+                        "G",
+                        "PASS",
+                        "STATUS=StrongSomatic;TYPE=Deletion",
+                        false,
+                        true,
+                        0.1200,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr19",
+                    mk_somatic(
+                        "chr19",
+                        12_943_751,
+                        "G",
+                        "A",
+                        "PASS",
+                        "STATUS=StrongSomatic;TYPE=SNV",
+                        true,
+                        true,
+                        0.5500,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr13",
+                    mk_somatic(
+                        "chr13",
+                        28_034_125,
+                        "T",
+                        FLT3_57_ITD_ALT_58,
+                        "PASS",
+                        "STATUS=StrongSomatic;TYPE=Insertion",
+                        false,
+                        true,
+                        0.3400,
+                        false,
+                    ),
+                )
+                .unwrap();
+                if force_spill {
+                    assert!(acc.spilled_runs.get("chr19").map_or(0, Vec::len) >= 2);
+                }
+                acc.collect_final_local_svs(&name_to_tid, pass_only)
+                    .unwrap()
+            };
+            let som_unspilled = run_somatic_mode(false);
+            let som_spilled = run_somatic_mode(true);
+            assert_eq!(som_spilled, som_unspilled);
+            assert!(!som_unspilled.contains_key(&1));
+            assert_eq!(som_unspilled.get(&0).map(Vec::len), Some(1));
+        }
+
+        // 2. `--vcf-all-alleles` mode (`vcf_all_alleles = true`): duplicate `AllAllelesKey` where a
+        //    `PASS` `CALR -52 bp` (`AF = 0.1200`) is displaced by a higher-AF non-`PASS` duplicate
+        //    (`AF = 0.4500`, `FILTER = P0.05`) -> under `pass_only = true`, the displaced `PASS` copy
+        //    is absent (`Spilled == Unspilled`)!
+        let run_all_alleles = |force_spill: bool| {
+            let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                SpillableVcfAccumulator::with_limits(if force_spill { 64 } else { usize::MAX }, 2);
+            acc.vcf_all_alleles = true;
+            acc.insert(
+                "chr19",
+                mk_single(
+                    "chr19",
+                    12_943_751,
+                    CALR_52D_REF_53,
+                    "G",
+                    "PASS",
+                    "TYPE=Deletion",
+                    false,
+                    0.1200,
+                    true,
+                ),
+            )
+            .unwrap();
+            acc.insert(
+                "chr19",
+                mk_single(
+                    "chr19",
+                    12_943_751,
+                    CALR_52D_REF_53,
+                    "G",
+                    "P0.05",
+                    "TYPE=Deletion",
+                    false,
+                    0.4500,
+                    true,
+                ),
+            )
+            .unwrap();
+            if force_spill {
+                assert!(acc.spilled_runs.get("chr19").map_or(0, Vec::len) >= 2);
+            }
+            (
+                acc.collect_final_local_svs(&name_to_tid, true).unwrap(),
+                acc.collect_final_local_svs(&name_to_tid, false).unwrap(),
+            )
+        };
+        let (aa_pass_unspilled, aa_all_unspilled) = run_all_alleles(false);
+        let (aa_pass_spilled, aa_all_spilled) = run_all_alleles(true);
+        assert_eq!(aa_pass_spilled, aa_pass_unspilled);
+        assert_eq!(aa_all_spilled, aa_all_unspilled);
+        assert!(
+            !aa_pass_unspilled.contains_key(&1),
+            "displaced PASS copy must not survive under pass_only=true"
+        );
+        assert_eq!(
+            aa_all_unspilled
+                .get(&1)
+                .and_then(|v| v.first())
+                .map(|s| s.is_pass),
+            Some(false)
+        );
     }
 }

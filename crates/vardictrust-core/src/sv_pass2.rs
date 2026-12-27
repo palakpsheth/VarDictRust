@@ -82,6 +82,10 @@ pub const MIN_IMPRECISE_DP_SUPPORT: u32 = 4;
 /// Minimum per-side mean mapping quality (`20.0`) required for DP-only `IMPRECISE` `BND` emission.
 pub const MIN_IMPRECISE_MEAN_MAPQ: f64 = 20.0;
 
+/// Minimum intra-chromosomal breakpoint separation (`500 bp`) required for discordant-pair-only
+/// (`!precise_verified`) same-strand (`PlusPlus` / `MinusMinus`) `IMPRECISE` `BND` emission.
+pub const MIN_IMPRECISE_INTRA_SAME_STRAND_SPAN_BP: u32 = 500;
+
 /// Matched-normal same-orientation discordant-pair count (`2`) triggering germline `STATUS` veto.
 pub const NORMAL_VETO_MIN_DP: u32 = 2;
 
@@ -944,7 +948,10 @@ fn match_record_dp_to_cluster(
             });
         Pos1(mate_end)
     };
-    if self_tid == mate_tid && bp_self == bp_mate {
+    if self_tid == mate_tid
+        && (bp_self == bp_mate
+            || (rec_is_rev == mate_is_rev && bp_self.0.abs_diff(bp_mate.0) < MIN_INTRA_SA_SPAN_BP))
+    {
         return false;
     }
     let raw_orient = BndOrientation::from_dp_strands(rec_is_rev, mate_is_rev);
@@ -1934,8 +1941,8 @@ fn stream_and_analyze_side_window(
     cluster_radius: u32,
     max_normal_tlen: u32,
     scan_cap: usize,
+    max_window_bytes: usize,
     config: &Config,
-    retained_byte_budget: &mut usize,
 ) -> Result<SideWindowEvidence, VardictError> {
     let self_chr = if is_side1 { chrom1 } else { chrom2 };
     let bp_est = if is_side1 { cand.bp1_est } else { cand.bp2_est };
@@ -2058,17 +2065,25 @@ fn stream_and_analyze_side_window(
             (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
-    if *retained_byte_budget >= MAX_PASS2_RETAINED_READ_BYTES {
+    ref_seq.shrink_to_fit();
+    consensus_tail.shrink_to_fit();
+    let tumor_frags = tumor_scan.frags;
+    let raw_meta_bytes = SideWindowEvidence::metadata_approx_bytes(
+        ref_seq.capacity(),
+        consensus_tail.capacity(),
+        tumor_frags.len(),
+        normal_frags.len(),
+        tumor_pileup_obs.len(),
+        normal_pileup_obs.len(),
+    );
+    if raw_meta_bytes > max_window_bytes {
         tumor_pileup_obs.truncate(MAX_PASS2_WINDOW_READS);
         normal_pileup_obs.truncate(MAX_PASS2_WINDOW_READS);
     }
-    ref_seq.shrink_to_fit();
-    consensus_tail.shrink_to_fit();
     tumor_pileup_obs.shrink_to_fit();
     normal_pileup_obs.shrink_to_fit();
 
-    let tumor_frags = tumor_scan.frags;
-    let base_meta_bytes = SideWindowEvidence::metadata_approx_bytes(
+    let mut base_meta_bytes = SideWindowEvidence::metadata_approx_bytes(
         ref_seq.capacity(),
         consensus_tail.capacity(),
         tumor_frags.len(),
@@ -2076,16 +2091,46 @@ fn stream_and_analyze_side_window(
         tumor_pileup_obs.capacity(),
         normal_pileup_obs.capacity(),
     );
-    *retained_byte_budget = retained_byte_budget.saturating_add(base_meta_bytes);
+    if base_meta_bytes > max_window_bytes {
+        let fixed_bytes = SideWindowEvidence::metadata_approx_bytes(
+            ref_seq.capacity(),
+            consensus_tail.capacity(),
+            tumor_frags.len(),
+            normal_frags.len(),
+            0,
+            0,
+        );
+        let obs_size = std::mem::size_of::<CompactPileupObs>().max(1);
+        let avail_obs = max_window_bytes.saturating_sub(fixed_bytes) / obs_size;
+        let t_cap = if normal_pileup_obs.is_empty() {
+            avail_obs
+        } else {
+            avail_obs / 2
+        };
+        let n_cap = avail_obs.saturating_sub(t_cap.min(tumor_pileup_obs.len()));
+        tumor_pileup_obs.truncate(t_cap);
+        normal_pileup_obs.truncate(n_cap);
+        tumor_pileup_obs.shrink_to_fit();
+        normal_pileup_obs.shrink_to_fit();
+        base_meta_bytes = SideWindowEvidence::metadata_approx_bytes(
+            ref_seq.capacity(),
+            consensus_tail.capacity(),
+            tumor_frags.len(),
+            normal_frags.len(),
+            tumor_pileup_obs.capacity(),
+            normal_pileup_obs.capacity(),
+        );
+    }
 
+    let mut window_bytes = base_meta_bytes;
     let mut retained_reads: Vec<RetainedJunctionRead> = Vec::new();
-    // Admit Tier-1 (`sa_matched` / expected-side clipped) Tumor reads into global byte budget before Tier-2 spanners.
+    // Admit Tier-1 (`sa_matched` / expected-side clipped) Tumor reads into single-window byte budget before Tier-2 spanners.
     let mut deferred_t2: Vec<RetainedJunctionRead> = Vec::new();
     for r in tumor_only_reads {
         if r.sa_matched || r.clip_on_expected_side >= MIN_SA_CLIP_BP {
             let rb = r.approx_bytes();
-            if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
-                *retained_byte_budget = retained_byte_budget.saturating_add(rb);
+            if window_bytes.saturating_add(rb) <= max_window_bytes {
+                window_bytes = window_bytes.saturating_add(rb);
                 retained_reads.push(r);
             }
         } else {
@@ -2094,22 +2139,22 @@ fn stream_and_analyze_side_window(
     }
     for r in deferred_t2 {
         let rb = r.approx_bytes();
-        if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
-            *retained_byte_budget = retained_byte_budget.saturating_add(rb);
+        if window_bytes.saturating_add(rb) <= max_window_bytes {
+            window_bytes = window_bytes.saturating_add(rb);
             retained_reads.push(r);
         }
     }
     for (_, _, r) in normal_t1 {
         let rb = r.approx_bytes();
-        if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
-            *retained_byte_budget = retained_byte_budget.saturating_add(rb);
+        if window_bytes.saturating_add(rb) <= max_window_bytes {
+            window_bytes = window_bytes.saturating_add(rb);
             retained_reads.push(r);
         }
     }
     for (_, _, r) in normal_t2 {
         let rb = r.approx_bytes();
-        if retained_byte_budget.saturating_add(rb) <= MAX_PASS2_RETAINED_READ_BYTES {
-            *retained_byte_budget = retained_byte_budget.saturating_add(rb);
+        if window_bytes.saturating_add(rb) <= max_window_bytes {
+            window_bytes = window_bytes.saturating_add(rb);
             retained_reads.push(r);
         }
     }
@@ -3388,10 +3433,18 @@ fn evaluate_and_build_bnd_event(
         false
     } else {
         // DP-only `IMPRECISE` gate (`SV_140/SV_187`):
-        // `tumor_dp >= 4 && mean_mapq1 >= 20.0 && mean_mapq2 >= 20.0` (and `normal_dp == 0` in somatic).
+        // `tumor_dp >= 4 && mean_mapq1 >= 20.0 && mean_mapq2 >= 20.0` (and `normal_dp == 0` in somatic),
+        // plus `>= 500 bp` breakpoint span for intra-chromosomal same-strand (`++`/`--`) clusters.
+        let same_strand_span_ok = cand.tid1 != cand.tid2
+            || !matches!(
+                cand.orient,
+                BndOrientation::PlusPlus | BndOrientation::MinusMinus
+            )
+            || bp2.0.abs_diff(bp1.0) >= MIN_IMPRECISE_INTRA_SAME_STRAND_SPAN_BP;
         let dp_ok = tumor_sp >= MIN_IMPRECISE_DP_SUPPORT
             && mean_mapq1 >= MIN_IMPRECISE_MEAN_MAPQ
             && mean_mapq2 >= MIN_IMPRECISE_MEAN_MAPQ
+            && same_strand_span_ok
             && (!is_somatic || (normal_sp == 0 && normal_sr == 0));
         if !dp_ok {
             return None;
@@ -4797,7 +4850,186 @@ fn is_suppressed_by_local_sv(
     })
 }
 
-fn run_pass2_impl(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pass2BatchStats {
+    wave_b_flushes: usize,
+    peak_retained_bytes: usize,
+}
+
+struct WaveBFlushCtx<'a> {
+    candidates: &'a [BndClusterCandidate],
+    tumor_bam_spec: &'a str,
+    normal_bam_spec: &'a str,
+    is_somatic: bool,
+    contigs: &'a ContigTable,
+    normalized_bed: &'a BTreeMap<u32, Vec<(u32, u32)>>,
+    unrestricted_bed: bool,
+    existing_local_sv_positions: &'a BTreeMap<u32, Vec<ExistingLocalSv>>,
+    cluster_radius: u32,
+    max_normal_tlen: u32,
+    max_window_bytes: usize,
+    sink_cfg: &'a SinkGuardConfig,
+    config: &'a Config,
+}
+
+type DedupedBndEventsMap = BTreeMap<(u32, Pos1, u32, Pos1, u8), (usize, PendingBndEvent)>;
+
+fn flush_wave_b_batch(
+    pending_batch: &mut Vec<(usize, SideWindowEvidence)>,
+    retained_byte_budget: &mut usize,
+    reference: &mut Reference,
+    ctx: &WaveBFlushCtx<'_>,
+    windows_sunk: &mut usize,
+    windows_refined: &mut usize,
+    deduped_events: &mut DedupedBndEventsMap,
+) -> Result<(), VardictError> {
+    if pending_batch.is_empty() {
+        *retained_byte_budget = 0;
+        return Ok(());
+    }
+    // Group surviving Wave A evidence by `tid2` ascending (pinning contig `tid2` once per group).
+    let mut wave_b_by_tid2: BTreeMap<u32, Vec<(usize, SideWindowEvidence)>> = BTreeMap::new();
+    for (idx, ev1) in pending_batch.drain(..) {
+        *retained_byte_budget = retained_byte_budget.saturating_sub(ev1.approx_bytes());
+        if let Some(cand) = ctx.candidates.get(idx) {
+            wave_b_by_tid2
+                .entry(cand.tid2)
+                .or_default()
+                .push((idx, ev1));
+        }
+    }
+    *retained_byte_budget = 0;
+
+    for (tid2, items) in wave_b_by_tid2 {
+        let Some((chrom2, chr2_len)) = ctx.contigs.get(&tid2) else {
+            continue;
+        };
+        if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom2) {
+            *reference = Reference::new();
+        }
+        let _pin_t = pin_cram_contig_for_spec(ctx.tumor_bam_spec, chrom2, ctx.config);
+        let _pin_n = (ctx.is_somatic && !ctx.normal_bam_spec.is_empty())
+            .then(|| pin_cram_contig_for_spec(ctx.normal_bam_spec, chrom2, ctx.config));
+
+        for (idx, ev1) in items {
+            let Some(cand) = ctx.candidates.get(idx) else {
+                continue;
+            };
+            let Some((chrom1, _)) = ctx.contigs.get(&cand.tid1) else {
+                continue;
+            };
+
+            let win_lo = cand.bp2_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
+            let unclamped_hi = cand.bp2_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
+            let win_hi = if *chr2_len > 0 {
+                unclamped_hi.min(*chr2_len).max(win_lo)
+            } else {
+                unclamped_hi.max(win_lo)
+            };
+            let win_start = Pos1(win_lo);
+            let win_end = Pos1(win_hi);
+
+            if window_trips_crai_sink(
+                ctx.tumor_bam_spec,
+                chrom2,
+                win_start,
+                win_end,
+                ctx.sink_cfg,
+                ctx.config,
+            ) || (ctx.is_somatic
+                && !ctx.normal_bam_spec.is_empty()
+                && window_trips_crai_sink(
+                    ctx.normal_bam_spec,
+                    chrom2,
+                    win_start,
+                    win_end,
+                    ctx.sink_cfg,
+                    ctx.config,
+                ))
+            {
+                *windows_sunk = windows_sunk.saturating_add(1);
+                continue;
+            }
+
+            let Some((ref_seq2, ref_start2)) = load_pinned_reference_window(
+                reference, chrom2, *chr2_len, win_lo, win_hi, ctx.config,
+            )?
+            else {
+                continue;
+            };
+
+            let ev2 = stream_and_analyze_side_window(
+                false,
+                cand,
+                chrom1,
+                chrom2,
+                win_start,
+                win_end,
+                ref_seq2,
+                ref_start2,
+                ctx.tumor_bam_spec,
+                ctx.normal_bam_spec,
+                ctx.is_somatic,
+                ctx.cluster_radius,
+                ctx.max_normal_tlen,
+                MAX_PASS2_SCAN_READS,
+                ctx.max_window_bytes,
+                ctx.config,
+            )?;
+            *windows_refined = windows_refined.saturating_add(1);
+
+            if let Some(pending) = evaluate_and_build_bnd_event(
+                cand,
+                chrom1,
+                chrom2,
+                &ev1,
+                &ev2,
+                ctx.normalized_bed,
+                ctx.unrestricted_bed,
+                ctx.is_somatic,
+                ctx.config,
+            ) {
+                if is_suppressed_by_local_sv(
+                    &pending,
+                    ctx.existing_local_sv_positions,
+                    ctx.is_somatic,
+                ) {
+                    continue;
+                }
+                let key = (
+                    pending.bp1.tid,
+                    pending.bp1.pos,
+                    pending.bp2.tid,
+                    pending.bp2.pos,
+                    pending.bp1.orient.orient_bits(),
+                );
+                let rank = (
+                    !pending.imprecise,
+                    pending.bp1.vd,
+                    pending.bp1.sr,
+                    std::cmp::Reverse(idx),
+                );
+                let replace = match deduped_events.get(&key) {
+                    None => true,
+                    Some((existing_idx, existing)) => {
+                        rank > (
+                            !existing.imprecise,
+                            existing.bp1.vd,
+                            existing.bp1.sr,
+                            std::cmp::Reverse(*existing_idx),
+                        )
+                    }
+                };
+                if replace {
+                    deduped_events.insert(key, (idx, pending));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_pass2_internal(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
     normal_bam_spec: &str,
@@ -4806,10 +5038,11 @@ fn run_pass2_impl(
     bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
     existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
     reference: &mut Reference,
+    max_retained_bytes: usize,
     config: &Config,
-) -> Result<Pass2Output, VardictError> {
+) -> Result<(Pass2Output, Pass2BatchStats), VardictError> {
     if config.no_sv || !config.sv_mode.is_graph_enabled() {
-        return Ok(Pass2Output::default());
+        return Ok((Pass2Output::default(), Pass2BatchStats::default()));
     }
 
     let unrestricted_bed = bed_intervals.is_empty();
@@ -4834,6 +5067,7 @@ fn run_pass2_impl(
     let mut windows_sunk = 0usize;
     let mut windows_refined = 0usize;
     let mut retained_byte_budget = 0usize;
+    let mut stats = Pass2BatchStats::default();
 
     // Group candidates for Wave A by `tid1` ascending (pinning contig `tid1` once per group).
     let mut wave_a_by_tid1: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -4846,18 +5080,30 @@ fn run_pass2_impl(
         }
     }
 
-    let mut side1_evidence: Vec<Option<SideWindowEvidence>> = vec![None; candidates.len()];
+    let flush_ctx = WaveBFlushCtx {
+        candidates: &candidates,
+        tumor_bam_spec,
+        normal_bam_spec,
+        is_somatic,
+        contigs,
+        normalized_bed: &normalized_bed,
+        unrestricted_bed,
+        existing_local_sv_positions,
+        cluster_radius,
+        max_normal_tlen,
+        max_window_bytes: max_retained_bytes,
+        sink_cfg: &sink_cfg,
+        config,
+    };
+
+    let mut pending_batch: Vec<(usize, SideWindowEvidence)> = Vec::new();
+    let mut deduped_events: DedupedBndEventsMap = BTreeMap::new();
 
     for (tid1, indices) in wave_a_by_tid1 {
         let Some((chrom1, chr1_len)) = contigs.get(&tid1) else {
             continue;
         };
-        if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom1) {
-            *reference = Reference::new();
-        }
-        let _pin_t = pin_cram_contig_for_spec(tumor_bam_spec, chrom1, config);
-        let _pin_n = (is_somatic && !normal_bam_spec.is_empty())
-            .then(|| pin_cram_contig_for_spec(normal_bam_spec, chrom1, config));
+        let mut active_pins = None;
 
         for idx in indices {
             let Some(cand) = candidates.get(idx) else {
@@ -4866,6 +5112,15 @@ fn run_pass2_impl(
             let Some((chrom2, _)) = contigs.get(&cand.tid2) else {
                 continue;
             };
+            if active_pins.is_none() {
+                if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom1) {
+                    *reference = Reference::new();
+                }
+                let pt = pin_cram_contig_for_spec(tumor_bam_spec, chrom1, config);
+                let pn = (is_somatic && !normal_bam_spec.is_empty())
+                    .then(|| pin_cram_contig_for_spec(normal_bam_spec, chrom1, config));
+                active_pins = Some((pt, pn));
+            }
             let win_lo = cand.bp1_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
             let unclamped_hi = cand.bp1_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
             let win_hi = if *chr1_len > 0 {
@@ -4919,149 +5174,49 @@ fn run_pass2_impl(
                 cluster_radius,
                 max_normal_tlen,
                 MAX_PASS2_SCAN_READS,
+                max_retained_bytes,
                 config,
-                &mut retained_byte_budget,
             )?;
             windows_refined = windows_refined.saturating_add(1);
-            if let Some(slot) = side1_evidence.get_mut(idx) {
-                *slot = Some(ev1);
-            }
-        }
-    }
-
-    // Group surviving candidates for Wave B by `tid2` ascending (pinning contig `tid2` once per group).
-    let mut wave_b_by_tid2: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (idx, cand) in candidates.iter().enumerate() {
-        if side1_evidence.get(idx).and_then(Option::as_ref).is_some() {
-            wave_b_by_tid2.entry(cand.tid2).or_default().push(idx);
-        }
-    }
-
-    let mut deduped_events: BTreeMap<(u32, Pos1, u32, Pos1, u8), PendingBndEvent> = BTreeMap::new();
-
-    for (tid2, indices) in wave_b_by_tid2 {
-        let Some((chrom2, chr2_len)) = contigs.get(&tid2) else {
-            continue;
-        };
-        if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom2) {
-            *reference = Reference::new();
-        }
-        let _pin_t = pin_cram_contig_for_spec(tumor_bam_spec, chrom2, config);
-        let _pin_n = (is_somatic && !normal_bam_spec.is_empty())
-            .then(|| pin_cram_contig_for_spec(normal_bam_spec, chrom2, config));
-
-        for idx in indices {
-            let Some(cand) = candidates.get(idx) else {
-                continue;
-            };
-            let Some((chrom1, _)) = contigs.get(&cand.tid1) else {
-                continue;
-            };
-            let Some(ev1) = side1_evidence.get_mut(idx).and_then(Option::take) else {
-                continue;
-            };
-            retained_byte_budget = retained_byte_budget.saturating_sub(ev1.approx_bytes());
-
-            let win_lo = cand.bp2_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
-            let unclamped_hi = cand.bp2_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
-            let win_hi = if *chr2_len > 0 {
-                unclamped_hi.min(*chr2_len).max(win_lo)
-            } else {
-                unclamped_hi.max(win_lo)
-            };
-            let win_start = Pos1(win_lo);
-            let win_end = Pos1(win_hi);
-
-            if window_trips_crai_sink(
-                tumor_bam_spec,
-                chrom2,
-                win_start,
-                win_end,
-                &sink_cfg,
-                config,
-            ) || (is_somatic
-                && !normal_bam_spec.is_empty()
-                && window_trips_crai_sink(
-                    normal_bam_spec,
-                    chrom2,
-                    win_start,
-                    win_end,
-                    &sink_cfg,
-                    config,
-                ))
+            let ev1_bytes = ev1.approx_bytes();
+            if !pending_batch.is_empty()
+                && retained_byte_budget.saturating_add(ev1_bytes) > max_retained_bytes
             {
-                windows_sunk = windows_sunk.saturating_add(1);
-                continue;
+                active_pins = None;
+                flush_wave_b_batch(
+                    &mut pending_batch,
+                    &mut retained_byte_budget,
+                    reference,
+                    &flush_ctx,
+                    &mut windows_sunk,
+                    &mut windows_refined,
+                    &mut deduped_events,
+                )?;
+                stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
             }
-
-            let Some((ref_seq2, ref_start2)) =
-                load_pinned_reference_window(reference, chrom2, *chr2_len, win_lo, win_hi, config)?
-            else {
-                continue;
-            };
-
-            let mut local_side2_budget = 0usize;
-            let ev2 = stream_and_analyze_side_window(
-                false,
-                cand,
-                chrom1,
-                chrom2,
-                win_start,
-                win_end,
-                ref_seq2,
-                ref_start2,
-                tumor_bam_spec,
-                normal_bam_spec,
-                is_somatic,
-                cluster_radius,
-                max_normal_tlen,
-                MAX_PASS2_SCAN_READS,
-                config,
-                &mut local_side2_budget,
-            )?;
-            windows_refined = windows_refined.saturating_add(1);
-
-            if let Some(pending) = evaluate_and_build_bnd_event(
-                cand,
-                chrom1,
-                chrom2,
-                &ev1,
-                &ev2,
-                &normalized_bed,
-                unrestricted_bed,
-                is_somatic,
-                config,
-            ) {
-                if is_suppressed_by_local_sv(&pending, existing_local_sv_positions, is_somatic) {
-                    continue;
-                }
-                let key = (
-                    pending.bp1.tid,
-                    pending.bp1.pos,
-                    pending.bp2.tid,
-                    pending.bp2.pos,
-                    pending.bp1.orient.orient_bits(),
-                );
-                match deduped_events.get(&key) {
-                    None => {
-                        deduped_events.insert(key, pending);
-                    }
-                    Some(existing) => {
-                        let better = (!pending.imprecise, pending.bp1.vd, pending.bp1.sr)
-                            > (!existing.imprecise, existing.bp1.vd, existing.bp1.sr);
-                        if better {
-                            deduped_events.insert(key, pending);
-                        }
-                    }
-                }
-            }
+            retained_byte_budget = retained_byte_budget.saturating_add(ev1_bytes);
+            stats.peak_retained_bytes = stats.peak_retained_bytes.max(retained_byte_budget);
+            pending_batch.push((idx, ev1));
         }
+    }
+
+    if !pending_batch.is_empty() {
+        flush_wave_b_batch(
+            &mut pending_batch,
+            &mut retained_byte_budget,
+            reference,
+            &flush_ctx,
+            &mut windows_sunk,
+            &mut windows_refined,
+            &mut deduped_events,
+        )?;
+        stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
     }
 
     let bnd_pairs: Vec<Pass2BndPair> = deduped_events
         .into_values()
         .enumerate()
-        .map(|(i, ev)| ev.into_pair(i.saturating_add(1)))
+        .map(|(i, (_, ev))| ev.into_pair(i.saturating_add(1)))
         .collect();
 
     let rescued_ins = rescue_eof_unplaced_oea_insertions(
@@ -5084,12 +5239,15 @@ fn run_pass2_impl(
         *reference = Reference::new();
     }
 
-    Ok(Pass2Output {
-        bnd_pairs,
-        rescued_ins,
-        windows_sunk,
-        windows_refined,
-    })
+    Ok((
+        Pass2Output {
+            bnd_pairs,
+            rescued_ins,
+            windows_sunk,
+            windows_refined,
+        },
+        stats,
+    ))
 }
 
 /// Runs single-sample Pass 2 single-contig-pinned Wave A + Wave B `BND` refinement and
@@ -5106,7 +5264,7 @@ pub fn run_pass2_single(
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
-    run_pass2_impl(
+    run_pass2_internal(
         graph,
         bam_spec,
         "",
@@ -5115,8 +5273,10 @@ pub fn run_pass2_single(
         bed_intervals,
         existing_local_sv_positions,
         reference,
+        MAX_PASS2_RETAINED_READ_BYTES,
         config,
     )
+    .map(|(out, _)| out)
 }
 
 /// Runs paired Tumor+Normal somatic Pass 2 single-contig-pinned Wave A + Wave B `BND` refinement
@@ -5135,7 +5295,7 @@ pub fn run_pass2_somatic(
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
-    run_pass2_impl(
+    run_pass2_internal(
         graph,
         tumor_bam_spec,
         normal_bam_spec,
@@ -5144,8 +5304,10 @@ pub fn run_pass2_somatic(
         bed_intervals,
         existing_local_sv_positions,
         reference,
+        MAX_PASS2_RETAINED_READ_BYTES,
         config,
     )
+    .map(|(out, _)| out)
 }
 
 #[cfg(test)]
@@ -7574,7 +7736,6 @@ mod tests {
 
         // 2. Directly exercise focused fallback query when `scan_cap = 300` truncates inside the 450
         //    upstream reads (`last_aln_start < 905 + 16`):
-        let mut fb_budget = 0usize;
         let fb_ev1 = stream_and_analyze_side_window(
             true,
             &cands_180[0],
@@ -7590,12 +7751,12 @@ mod tests {
             1_000,
             1_000,
             300,
+            MAX_PASS2_RETAINED_READ_BYTES,
             &cfg,
-            &mut fb_budget,
         )
         .unwrap();
         assert_eq!(fb_ev1.refined_pos, Pos1(905));
-        assert_eq!(fb_budget, fb_ev1.approx_bytes());
+        assert!(fb_ev1.approx_bytes() <= MAX_PASS2_RETAINED_READ_BYTES);
         let (_, fb_t_rf, fb_t_rr, _, _) = summarize_pileup_at_pos(
             &fb_ev1.tumor_pileup_obs,
             &fb_ev1.tumor_frags,
@@ -9400,7 +9561,6 @@ mod tests {
         // its own `100` budget and delivers both `SV1_B2_SR1` and all `20` `b2` spanning reads
         // (`total = 60` WT)!
         let colon_spec = format!("{}:{}", b1_path.display(), b2_path.display());
-        let mut wave_a_budget = 0usize;
         let ev_multi = stream_and_analyze_side_window(
             true,
             &cand,
@@ -9416,8 +9576,8 @@ mod tests {
             1_000,
             1_000,
             200,
+            MAX_PASS2_RETAINED_READ_BYTES,
             &cfg,
-            &mut wave_a_budget,
         )
         .unwrap();
         assert_eq!(ev_multi.refined_pos, Pos1(905));
@@ -9432,8 +9592,7 @@ mod tests {
             DEFAULT_MISSING_PHRED,
         );
         assert_eq!(multi_rf + multi_rr, 60);
-        assert_eq!(wave_a_budget, ev_multi.approx_bytes());
-        assert_eq!(wave_a_budget.saturating_sub(ev_multi.approx_bytes()), 0);
+        assert!(ev_multi.approx_bytes() <= MAX_PASS2_RETAINED_READ_BYTES);
 
         // 2. Somatic `!is_tumor` wide-radius (`450 bp` from `(905, 905)`, i.e. `(455, 455)`) noisy
         //    Normal `SA:Z:` read inside `cluster_radius = 1_000`: must NOT set `has_sr`!
@@ -9827,6 +9986,888 @@ mod tests {
         assert!(
             out_outside_exon.rescued_ins.is_empty(),
             "unbridged fallback must enforce exact BED containment at locus.pos_est"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 SV_8 / SV_195` (`HG008_SV8_CHR2_BP1_201` + `HG008_SV8_CHR2_BP2_201`,
+    /// `MinusMinus` `[p[t` inversion with `SA:Z:` split reads from `C03-D1_HG008_T_195x.cram`) and
+    /// `HG008 SV_140 / SV_187` (`HG008_SV140_CHR19_BP1_351` + `HG008_SV1_CHR1_201` +
+    /// `HG008_SV187_CHR19_BP2_401`, `MinusPlus` DP-only Alu-Alu tandem duplication).
+    ///
+    /// Verifies Fix A in Pass 2:
+    /// 1. `< 50 bp` (`35 bp`) intra-chr same-strand (`--` and `++`) DP pairs are rejected by
+    ///    [`match_record_dp_to_cluster`];
+    /// 2. `65 bp` (`< MIN_IMPRECISE_INTRA_SAME_STRAND_SPAN_BP = 500 bp`) intra-chr same-strand
+    ///    (`MinusMinus` and `PlusPlus`) DP-only (`4` high-MAPQ DP pairs, `0` SR) clusters are
+    ///    rejected in `!precise_verified` `dp_ok`, whereas `>= 500 bp` (`550 bp`) same-strand
+    ///    DP-only clusters pass as `IMPRECISE`;
+    /// 3. `HG008 SV_8 / SV_195` (`201 bp < 500 bp` local intra-chr `MinusMinus` verified precisely
+    ///    by `2` SR + `1` DP) and `HG008 SV_140 / SV_187` (`MinusPlus` DP-only) both pass.
+    #[test]
+    fn sub_50bp_same_strand_dp_and_65bp_imprecise_rejected_while_hg008_sv8_sv195_and_sv140_sv187_pass(
+    ) {
+        assert_eq!(MIN_IMPRECISE_INTRA_SAME_STRAND_SPAN_BP, 500);
+
+        let dir = tempfile::tempdir().unwrap();
+        // Build `chr2` (`804 bp` = `2x` `(BP1_201 + BP2_201)`) so both `65 bp`, `201 bp` (`SV_8/195`),
+        // and `550 bp` intra-chromosomal spans fit cleanly on real GIABv3 `chr2` DNA:
+        let chr2_seq: &'static [u8] = Box::leak(
+            [
+                HG008_SV8_CHR2_BP1_201,
+                HG008_SV8_CHR2_BP2_201,
+                HG008_SV8_CHR2_BP1_201,
+                HG008_SV8_CHR2_BP2_201,
+            ]
+            .concat()
+            .into_boxed_slice(),
+        );
+        let mut chr19_seq = Vec::new();
+        chr19_seq.extend_from_slice(HG008_SV140_CHR19_BP1_351);
+        for _ in 0..10 {
+            chr19_seq.extend_from_slice(HG008_SV1_CHR1_201);
+        }
+        let bp2_base_off = chr19_seq.len() as u32;
+        chr19_seq.extend_from_slice(HG008_SV187_CHR19_BP2_401);
+
+        let contigs_raw: &[(&'static str, &[u8])] = &[("chr2", chr2_seq), ("chr19", &chr19_seq)];
+        let fa_path = dir.path().join("fix_a_pass2.fa");
+        write_fasta_and_fai(&fa_path, contigs_raw);
+        let contig_table = contig_table_from_slice(&[
+            ("chr2".to_string(), chr2_seq.len() as u32),
+            ("chr19".to_string(), chr19_seq.len() as u32),
+        ]);
+
+        // 1. Direct `match_record_dp_to_cluster` `< 50 bp` (`35 bp`) intra-chr same-strand rejection:
+        let cand_mm_short = BndClusterCandidate {
+            tid1: 0,
+            bp1_est: Pos1(101),
+            tid2: 0,
+            bp2_est: Pos1(136),
+            orient: BndOrientation::MinusMinus,
+            tumor_sr: 0,
+            tumor_dp: 4,
+            normal_sr: 0,
+            normal_dp: 0,
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+        let dp_rev_35 = TestReadSpec {
+            qname: "HG008:SV8:DP_35BP",
+            flags: 113,
+            rname: Some("chr2"),
+            pos1: Some(101),
+            mapq: Some(60),
+            cigar: "100M",
+            rnext: Some("="),
+            pnext1: Some(136),
+            tlen: 35,
+            seq: &HG008_SV8_CHR2_BP1_201[100..200],
+            qual: &[b'F'; 100],
+            sa: None,
+            mc: Some("100M"),
+            mq: Some(60),
+        };
+        assert!(
+            !match_record_dp_to_cluster(
+                &dp_rev_35.to_sam_record(),
+                0,
+                Pos1(101),
+                200,
+                &cand_mm_short,
+                "chr2",
+                "chr2",
+                500,
+                1_000,
+            ),
+            "< 50 bp (35 bp) intra-chr `--` DP read must be rejected in Pass 2 cluster matching"
+        );
+
+        let cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Graph,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let n_empty_bam = dir.path().join("n_empty.bam");
+        write_indexed_bam(&n_empty_bam, contigs_raw, Vec::new());
+
+        // 2. `65 bp` (`101 <-> 166`, `< 500 bp`) intra-chr `MinusMinus` & `PlusPlus` DP-only (`4` DP pairs, `0` SR):
+        //    Pass 1 admits (`65 >= 50`), Pass 2 `!precise_verified` `dp_ok` REJECTS (`65 < 500`)!
+        let mut dp65_specs = Vec::new();
+        for i in 0..4u32 {
+            let p1 = 101 + i;
+            let p2 = 166 + i;
+            let qn_mm = format!("HG008:CHR2:MM65:{i}");
+            let qn_pp = format!("HG008:CHR2:PP65:{i}");
+            for (qn, fl1, fl2) in [
+                (
+                    Box::leak(qn_mm.into_boxed_str()) as &'static str,
+                    113u16,
+                    177u16,
+                ),
+                (
+                    Box::leak(qn_pp.into_boxed_str()) as &'static str,
+                    65u16,
+                    129u16,
+                ),
+            ] {
+                dp65_specs.push(TestReadSpec {
+                    qname: qn,
+                    flags: fl1,
+                    rname: Some("chr2"),
+                    pos1: Some(p1),
+                    mapq: Some(60),
+                    cigar: "90M",
+                    rnext: Some("="),
+                    pnext1: Some(p2),
+                    tlen: 65,
+                    seq: &chr2_seq[(p1 as usize - 1)..(p1 as usize - 1 + 90)],
+                    qual: &[b'F'; 90],
+                    sa: None,
+                    mc: Some("90M"),
+                    mq: Some(60),
+                });
+                dp65_specs.push(TestReadSpec {
+                    qname: qn,
+                    flags: fl2,
+                    rname: Some("chr2"),
+                    pos1: Some(p2),
+                    mapq: Some(60),
+                    cigar: "90M",
+                    rnext: Some("="),
+                    pnext1: Some(p1),
+                    tlen: -65,
+                    seq: &chr2_seq[(p2 as usize - 1)..(p2 as usize - 1 + 90)],
+                    qual: &[b'F'; 90],
+                    sa: None,
+                    mc: Some("90M"),
+                    mq: Some(60),
+                });
+            }
+        }
+        let dp65_bam = dir.path().join("dp65.bam");
+        write_indexed_bam(&dp65_bam, contigs_raw, dp65_specs.clone());
+        let mut g_dp65 = GlobalSvGraph::new();
+        let mut sk_dp65 = TileSvSketch::new(0, Pos1(1), Pos1(chr2_seq.len() as u32));
+        for r in &dp65_specs {
+            sk_dp65.observe_record(&r.to_sam_record(), true, false, false, |_| Some(0));
+        }
+        g_dp65.merge_tile_sketch(sk_dp65);
+        assert_eq!(
+            g_dp65.finalize_clusters(&BTreeMap::new()).len(),
+            2,
+            "65 bp >= 50 bp DP clusters must enter Pass 2 so SR-backed inversions remain eligible"
+        );
+        let mut ref_cache = Reference::new();
+        let out_dp65 = run_pass2_somatic(
+            &g_dp65,
+            dp65_bam.to_str().unwrap(),
+            n_empty_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            out_dp65.bnd_pairs.is_empty(),
+            "65 bp (< 500 bp) DP-only intra-chr ++/-- IMPRECISE clusters must be rejected"
+        );
+
+        // 3. `550 bp` (`101 <-> 651 >= 500 bp`) intra-chr `MinusMinus` DP-only + verbatim `HG008 SV_8 / SV_195`
+        //    (`101 <-> 302`, `201 bp < 500 bp` SR-verified precise `MinusMinus`) + verbatim `HG008 SV_140 / SV_187`
+        //    (`chr19` `MinusPlus` DP-only `4` pairs): ALL THREE MUST PASS!
+        let map_bp1 = |gpos: u32| -> u32 { gpos - 11_196_040 + 1 };
+        let map_bp2 = |gpos: u32| -> u32 { bp2_base_off + (gpos - 11_218_759) + 1 };
+        let mut combined_specs = vec![
+            // Verbatim `HG008 SV_8 / SV_195` (`chr2:101 <-> chr2:302`, `2` SR molecules + `1` DP):
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 113,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "77S74M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 280,
+                seq: b"TGACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTGTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTA",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFF,FFF,FFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: Some("chr2,302,+,80S71M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 2145,
+                rname: Some("chr2"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "80H71M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 200,
+                seq: b"TTGTAAGAGACAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTCA",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFF,FFF,FFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: Some("chr2,101,-,77S74M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 163,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "76S75M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: 120,
+                seq: b"GACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTTTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTAT",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,F,F,:,FFF,FFFF,F:F:FFFFF::FFFFFF,F,FFFFFF:,FFF:F:F,FF,F:FFFFFFFFFF,::F,F,FFFF,FF,:F,:,FFFF,FF",
+                sa: Some("chr2,302,-,81S70M,60,1;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 2227,
+                rname: Some("chr2"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "81H70M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: -120,
+                seq: b"TTGTAAGAAACAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTC",
+                qual: b",FFF,:,FF,F,F,::,FFFFFFFFFF:F,FF,F:FFF,:FFFFFF,F,FFFFFF::FFFFF:F:F,FFF",
+                sa: Some("chr2,101,+,76S75M,60,1;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            // Verbatim `HG008 SV_140 / SV_187` (`4` high-MAPQ `MinusPlus` DP pairs on `chr19`):
+            TestReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1169:8793:17722",
+                flags: 145,
+                rname: Some("chr19"),
+                pos1: Some(map_bp1(11_196_165)),
+                mapq: Some(51),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp2(11_218_772)),
+                tlen: 2300,
+                seq: b"TCTCCTGCCTCAGCCTCCCAAGTAGCTGGGATTACAGGCACCTGCCACCACGCCTAGCTAATTCTGTATTTTTAGTAGAGATGGTGTTTCTCCATGTTGGTCAGGCTGGTCTCGAACTCCTGACCTCAGGTGATCCGCCCGCCTTGGCCTC",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1169:8793:17722",
+                flags: 97,
+                rname: Some("chr19"),
+                pos1: Some(map_bp2(11_218_772)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp1(11_196_165)),
+                tlen: -2300,
+                seq: b"TCAGCACTTATATGGTATCTCCTATGTGCCAGATGCTGTTCTAAGGACTTTAAAAATATTCACTCTTTCAAATCATAGGAGCTCAAGAAAAAAAAAAAATCACTTTTTTTTTTTTTTTTTTTTTTGAGGCGGTGTCTAACTCTGTTGCCCA",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFF,F:FFFFFFFFFFFFFFFFFFFFFFF:,F:FF,:FFF,:,FFFFFFFF:FF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1550:30870:22044",
+                flags: 145,
+                rname: Some("chr19"),
+                pos1: Some(map_bp1(11_196_186)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp2(11_218_825)),
+                tlen: 2350,
+                seq: b"GTAGCTGGGATTACAGGCACCTGCCACCACGCCTAGCTAATTCTGTATTTTTAGTAGAGATGGTGTTTCTCCATGTTGGTCAGGCTGGTCTCGAACTCCTGACCTCAGGTGATCCGCCCGCCTTGGCCTCCCAAAGTGCTGGGATTACAGG",
+                qual: b"FF:FFF:F:FFF:FFF::FFFFF:FFF:FFF,FFFFFFFFFFFFFFFFFFFFFFF:FF,F:FFF,,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:F,F:FFFFFFFFFFFFFFFFF:F:FFFFFFFFFF,FFFFFFFFFFFFFFFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1550:30870:22044",
+                flags: 97,
+                rname: Some("chr19"),
+                pos1: Some(map_bp2(11_218_825)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp1(11_196_186)),
+                tlen: -2350,
+                seq: b"AAATATTCACTCTTTCAAATCATAGTAGCTCAAGAAAAAAAAAAAATCACTTTTTTTTTTTTTTTTTTTTTTGATGCGGAGTCTCACTCTGTTGCCCAGGCTTGAGTTCAGTAGAATTATAATGGCTCACAACAACCTCCGCCAACCAGGT",
+                qual: b"FFFFF,,:F:FFFF,FFFF,,FFF,,F,F,FFF,FFFFFFFFFFFFF:F:FFFFFFFFFFFFFF:FFF:FFF,F,F:F,F,,,:FF:F:,,,:,FF,F:,F,,,FFF,F,F,F,FFF,FFF,F,,:,FFF,F,FF:F:,:,:F,,FFF,,:",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2168:20410:25942",
+                flags: 81,
+                rname: Some("chr19"),
+                pos1: Some(map_bp1(11_196_188)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp2(11_218_759)),
+                tlen: 2290,
+                seq: b"AGCTGGGATTACAGGCACCTGCCACCACGCCTAGCTAATTCTGTATTTTTAGTAGAGATGGTGTTTCTCCATGTTGTTCAGGCTGGTCTCGAACTCCTGACCTCAGGTGATCCGCCCGCCTTGGCCTCCCAAAGTGCTGGGATTACAGGCT",
+                qual: b"FF,,FFFFF::FF,FFFFF,:FFF:::,,FFFFFFFFF:::FFFFFFFFFF:FFFFFFFF:FFFFFFFFFF,FFF:,FFF:FFFFFF:FFFF:FFF:FFF,,F:F,FFFFF::F,::,FF:FFFF,FFFFFFFFFF,FFF,F:FF,,FF:,",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2168:20410:25942",
+                flags: 161,
+                rname: Some("chr19"),
+                pos1: Some(map_bp2(11_218_759)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp1(11_196_188)),
+                tlen: -2290,
+                seq: b"ACTATAGCATCAATCAGCACTTATATGGTATCTCATATGTGCCAGATGCTGTTCTAAGGACTTTAAAAATATTCACTCTTTCAAATCATAGGAGCTCAAGAAAAAAAAAAAATCACTTTTTTTTTTTTTTTTTGTTTTGAGGCGTAGTATC",
+                qual: b"FFFF::FFFFFFFFF,FF:F:FFFFFFFF:FF,,F,FF,FF,FF,FFF:FF::,FFFFF::FF:FFFFFFFFF::FFFFFFFFFFF,FFFFFFFFFF,FF,:FF:,FFF,:FFF,FF:::FF:FFFF,:,FF:F,:,,FF,,F,,,,,,F,",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1645:1208:16924",
+                flags: 145,
+                rname: Some("chr19"),
+                pos1: Some(map_bp1(11_196_193)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp2(11_218_892)),
+                tlen: 2420,
+                seq: b"GGATTACAGGCACCTGCCACCACGCCTAGCTAATTCTGTATTTTTAGTAGAGATGGTGTTTCTCCATGTTGGTCAGGCTGGTCTCGAACTCCTGACCTCAGGTGATCCGCCCGCCTTGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGC",
+                qual: b"FF::,FF:,FFFFFFFFFFFF:FFFF,:FFFF:FFFFFF,F,,:FFFF:FFF::FFFFFFFFFFFFFFFFFF:FFFFF:FFFFFFFFFFFFF:FFFF,FFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF:FFFFFFF,FFF:",
+                sa: None,
+                mc: Some("124M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1645:1208:16924",
+                flags: 97,
+                rname: Some("chr19"),
+                pos1: Some(map_bp2(11_218_892)),
+                mapq: Some(60),
+                cigar: "124M",
+                rnext: Some("="),
+                pnext1: Some(map_bp1(11_196_193)),
+                tlen: -2420,
+                seq: &b"TTTTTGAGGCGGAGTCTCACTCTGTTGCCCAGGCTGGAGTGCAGTAGAATGATCCTGGCTCACCACAACCTCCGCCTCCCAGGTTCTAGTGATTCTCCTGCCTCAGCCTCCCAAGTAGCTGGGATTACAGGCACCTGCCACCACGCCTAGC"[0..124],
+                qual: &b"FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:"[0..124],
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+        ];
+        // Add `550 bp` (`150 <-> 700 >= 500 bp`) intra-chr `PlusPlus` DP-only (`4` pairs) on `chr2`:
+        for i in 0..4u32 {
+            let p1 = 60 + i; // `aln_end = p1 + 89 = 149..152`
+            let p2 = 610 + i; // `mate_end = p2 + 89 = 699..702` (`span = 550 >= 500`!)
+            let qn: &'static str = Box::leak(format!("HG008:CHR2:PP550:{i}").into_boxed_str());
+            combined_specs.push(TestReadSpec {
+                qname: qn,
+                flags: 65,
+                rname: Some("chr2"),
+                pos1: Some(p1),
+                mapq: Some(60),
+                cigar: "90M",
+                rnext: Some("="),
+                pnext1: Some(p2),
+                tlen: 550,
+                seq: &chr2_seq[(p1 as usize - 1)..(p1 as usize - 1 + 90)],
+                qual: &[b'F'; 90],
+                sa: None,
+                mc: Some("90M"),
+                mq: Some(60),
+            });
+            combined_specs.push(TestReadSpec {
+                qname: qn,
+                flags: 129,
+                rname: Some("chr2"),
+                pos1: Some(p2),
+                mapq: Some(60),
+                cigar: "90M",
+                rnext: Some("="),
+                pnext1: Some(p1),
+                tlen: -550,
+                seq: &chr2_seq[(p2 as usize - 1)..(p2 as usize - 1 + 90)],
+                qual: &[b'F'; 90],
+                sa: None,
+                mc: Some("90M"),
+                mq: Some(60),
+            });
+        }
+
+        let pos_bam = dir.path().join("pos_controls.bam");
+        write_indexed_bam(&pos_bam, contigs_raw, combined_specs.clone());
+        let mut g_pos = GlobalSvGraph::new();
+        for (tid, cname, clen) in [
+            (0u32, "chr2", chr2_seq.len() as u32),
+            (1u32, "chr19", chr19_seq.len() as u32),
+        ] {
+            let mut sk = TileSvSketch::new(tid, Pos1(1), Pos1(clen));
+            for r in &combined_specs {
+                if r.rname == Some(cname) {
+                    sk.observe_record(&r.to_sam_record(), true, false, false, |n| match n {
+                        "chr2" => Some(0),
+                        "chr19" => Some(1),
+                        _ => None,
+                    });
+                }
+            }
+            g_pos.merge_tile_sketch(sk);
+        }
+        let out_pos = run_pass2_somatic(
+            &g_pos,
+            pos_bam.to_str().unwrap(),
+            n_empty_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out_pos.bnd_pairs.len(), 3);
+        // 1. Verbatim `SV_8 / SV_195` (`chr2:101 <-> chr2:302`, `imprecise == false`):
+        assert_eq!(out_pos.bnd_pairs[0].bp1.alt, "[chr2:302[ATGAGGC");
+        assert_eq!(out_pos.bnd_pairs[0].bp2.alt, "[chr2:101[CCTCATT");
+        assert!(!out_pos.bnd_pairs[0].bp1.imprecise);
+        // 2. `550 bp >= 500 bp` intra-chr `PlusPlus` DP-only (`imprecise == true`):
+        assert_eq!(out_pos.bnd_pairs[1].bp1.orient, BndOrientation::PlusPlus);
+        assert!(out_pos.bnd_pairs[1].bp1.imprecise);
+        // 3. Verbatim `SV_140 / SV_187` (`chr19`, `MinusPlus` DP-only `imprecise == true`):
+        assert_eq!(out_pos.bnd_pairs[2].bp1.chrom, "chr19");
+        assert_eq!(out_pos.bnd_pairs[2].bp1.orient, BndOrientation::MinusPlus);
+        assert!(out_pos.bnd_pairs[2].bp1.imprecise);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008` `SV_1` (`chr1 <-> chr5`), `SV_8 / SV_195` (`chr2 <-> chr2`),
+    /// `SV_26 / SV_93` (`chr3 <-> chr11`), and `SV_136` (`chr18 <-> chr20`) reference slices and
+    /// split/spanning reads (`scratch/m0/m0_bnd_ont.json`) across `BAM + CRAM` inputs.
+    ///
+    /// Verifies Copilot 5064591183:
+    /// 1. Parameterized [`run_pass2_internal`] with a tiny `max_retained_bytes` budget forces
+    ///    `>= 2` Wave A -> Wave B batch flushes (including mid-`tid1` CRAM pin drop & re-pin across
+    ///    multiple `chr1` clusters), bounds `peak_retained_bytes <= max_retained_bytes`, and
+    ///    produces **exact `Pass2Output` parity** vs `MAX_PASS2_RETAINED_READ_BYTES` (`128 MiB`),
+    ///    including deterministic `(!imprecise, vd, sr, Reverse(idx))` tie-breaking across batches;
+    /// 2. Single-window [`stream_and_analyze_side_window`] caps `base_meta_bytes + retained_reads <= max_window_bytes`,
+    ///    prioritizing Tier-1 junction reads ahead of Tier-2 spanners.
+    #[test]
+    fn tiny_max_retained_bytes_forces_multiple_wave_b_flushes_bounds_peak_and_matches_128_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        // `chr1` holds TWO `SV_1` segments separated by `2,010 bp` real GIABv3 spacer so `tid1 = 0`
+        // has 2 distinct Wave A clusters (`bp1 = 101` and `bp1 = 2,312`), exercising mid-`tid1`
+        // CRAM pin drop & re-pin when `max_retained_bytes` flushes between them!
+        let mut chr1_two = Vec::new();
+        chr1_two.extend_from_slice(HG008_SV1_CHR1_201);
+        for _ in 0..10 {
+            chr1_two.extend_from_slice(HG008_SV26_CHR3_201);
+        }
+        let c1_second_off = chr1_two.len() as u32; // 2,211 (second `SV_1` block starts at `2,212`, bp at `2,312`)
+        chr1_two.extend_from_slice(HG008_SV1_CHR1_201);
+
+        let chr2_seq = [HG008_SV8_CHR2_BP1_201, HG008_SV8_CHR2_BP2_201].concat();
+        let contigs_raw: &[(&'static str, &[u8])] = &[
+            ("chr1", &chr1_two),
+            ("chr2", &chr2_seq),
+            ("chr3", HG008_SV26_CHR3_201),
+            ("chr5", HG008_SV1_CHR5_201),
+            ("chr11", HG008_SV26_CHR11_201),
+            ("chr18", HG008_SV136_CHR18_201),
+            ("chr20", HG008_SV136_CHR20_201),
+        ];
+        let fa_path = dir.path().join("hg008_wave_flush.fa");
+        write_fasta_and_fai(&fa_path, contigs_raw);
+        let contig_vec: Vec<(String, u32)> = contigs_raw
+            .iter()
+            .map(|&(n, s)| (n.to_string(), s.len() as u32))
+            .collect();
+        let contig_table = contig_table_from_slice(&contig_vec);
+        let tid_of = |name: &str| -> Option<u32> {
+            contig_vec
+                .iter()
+                .position(|(n, _)| n == name)
+                .map(|i| i as u32)
+        };
+
+        let reads = vec![
+            // Cluster 1 on `chr1` (`tid1 = 0`, `bp1 = 101 -> chr5:101`):
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                flags: 147,
+                rname: Some("chr1"),
+                pos1: Some(17),
+                mapq: Some(60),
+                cigar: "85M66S",
+                rnext: Some("chr1"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA",
+                qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                flags: 2179,
+                rname: Some("chr5"),
+                pos1: Some(36),
+                mapq: Some(60),
+                cigar: "66M85H",
+                rnext: Some("chr1"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"TTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F",
+                sa: Some("chr1,17,-,85M66S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                flags: 129,
+                rname: Some("chr1"),
+                pos1: Some(15),
+                mapq: Some(60),
+                cigar: "87M64S",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG",
+                qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F",
+                sa: Some("chr5,38,-,64M87S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                flags: 2193,
+                rname: Some("chr5"),
+                pos1: Some(38),
+                mapq: Some(60),
+                cigar: "64M87H",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"CCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT",
+                qual: b"F:FFF:FF:F:FFF,F:FFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF,",
+                sa: Some("chr1,15,+,87M64S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            // Cluster 2 ALSO on `chr1` (`tid1 = 0`, `bp1 = 2,312 -> chr5:101`, forcing mid-`chr1` CRAM flush!):
+            TestReadSpec {
+                qname: "HG008:SV1_SECOND:SR1",
+                flags: 147,
+                rname: Some("chr1"),
+                pos1: Some(c1_second_off + 17),
+                mapq: Some(60),
+                cigar: "85M66S",
+                rnext: Some("chr1"),
+                pnext1: Some(c1_second_off + 1),
+                tlen: -101,
+                seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA",
+                qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "HG008:SV1_SECOND:SR2",
+                flags: 129,
+                rname: Some("chr1"),
+                pos1: Some(c1_second_off + 15),
+                mapq: Some(60),
+                cigar: "87M64S",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG",
+                qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F",
+                sa: Some("chr5,38,-,64M87S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            // Cluster 3 (`SV_8 / SV_195` on `chr2:101 <-> chr2:302`):
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 113,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "77S74M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 280,
+                seq: b"TGACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTGTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTA",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFF,FFF,FFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: Some("chr2,302,+,80S71M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 163,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "76S75M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: 120,
+                seq: b"GACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTTTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTAT",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,F,F,:,FFF,FFFF,F:F:FFFFF::FFFFFF,F,FFFFFF:,FFF:F:F,FF,F:FFFFFFFFFF,::F,F,FFFF,FF,:F,:,FFFF,FF",
+                sa: Some("chr2,302,-,81S70M,60,1;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            // Cluster 4 (`SV_26 / SV_93` on `chr3:101 <-> chr11:101`):
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2303:10447:36276",
+                flags: 97,
+                rname: Some("chr3"),
+                pos1: Some(27),
+                mapq: Some(60),
+                cigar: "75M76S",
+                rnext: Some("chr11"),
+                pnext1: Some(115),
+                tlen: 0,
+                seq: b"ATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTA",
+                qual: b"F:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFF,FFFF",
+                sa: Some("chr11,101,+,76S75M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1156:15040:37027",
+                flags: 83,
+                rname: Some("chr3"),
+                pos1: Some(24),
+                mapq: Some(60),
+                cigar: "78M73S",
+                rnext: Some("chr3"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"TTAATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATT",
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: Some("chr11,101,-,79S72M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            // Cluster 5 (`SV_136` on `chr18:101 <-> chr20:101`):
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2456:8449:1814",
+                flags: 177,
+                rname: Some("chr18"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "47S95M",
+                rnext: Some("chr20"),
+                pnext1: Some(115),
+                tlen: 0,
+                seq: &b"GGGAAGTGGGCAGTGTGGAAAGTCAGCCCCTACTTCACAGGAGACTCTAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATACAA"[0..142],
+                qual: &b"FFFFF:FFF:FFFFFFF:F:FFFFFFFFFFF,FFF:F:FFFFFFF:FFFFFFFFF:FFFFFFFFFFFFFFFFFFF,FF:FFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF"[0..142],
+                sa: Some("chr20,100,+,94S48M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2578:16170:18787",
+                flags: 99,
+                rname: Some("chr18"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "43S95M",
+                rnext: Some("chr18"),
+                pnext1: Some(110),
+                tlen: 100,
+                seq: &b"AGTGGGCAGTGTGGAAAGTCAGCCCCTACTTCACAGGAGACTCTAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATACAAAAAT"[0..138],
+                qual: &b"FF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FF:F:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF,FFFFFFFFF,FFF:"[0..138],
+                sa: Some("chr20,100,-,94S44M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+        ];
+
+        // Write as CRAM so mid-`tid1` Wave B flushes directly exercise CRAM contig pin drop & re-pin!
+        let tumor_cram = dir.path().join("tumor_wave_flush.cram");
+        let _ = write_indexed_cram(&tumor_cram, &fa_path, contigs_raw, reads.clone());
+        let normal_cram = dir.path().join("normal_wave_flush.cram");
+        let _ = write_indexed_cram(&normal_cram, &fa_path, contigs_raw, Vec::new());
+
+        let mut graph = GlobalSvGraph::new();
+        for (tid_idx, &(cname, cseq)) in contigs_raw.iter().enumerate() {
+            let mut sk = TileSvSketch::new(tid_idx as u32, Pos1(1), Pos1(cseq.len() as u32));
+            for spec in &reads {
+                if spec.rname == Some(cname) {
+                    sk.observe_record(&spec.to_sam_record(), true, false, false, tid_of);
+                }
+            }
+            graph.merge_tile_sketch(sk);
+        }
+        let cands = graph.finalize_clusters(&BTreeMap::new());
+        assert_eq!(cands.len(), 5);
+
+        let cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Graph,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+
+        // 1. Baseline `128 MiB` run (`1` Wave B flush at end of Wave A):
+        let mut ref_128m = Reference::new();
+        let (out_128m, stats_128m) = run_pass2_internal(
+            &graph,
+            tumor_cram.to_str().unwrap(),
+            normal_cram.to_str().unwrap(),
+            true,
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_128m,
+            MAX_PASS2_RETAINED_READ_BYTES,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out_128m.bnd_pairs.len(), 5);
+        assert_eq!(stats_128m.wave_b_flushes, 1);
+
+        // Measure the single largest `ev1` window (~3-5 KiB) so `tiny_max_bytes` fits any `1` window
+        // without truncating reads while `2` windows exceed `tiny_max_bytes` (forcing `5` Wave B flushes!):
+        let mut max_single_ev1_bytes = 0usize;
+        for cand in &cands {
+            let (c1, l1) = contig_table.get(&cand.tid1).unwrap();
+            let (c2, _) = contig_table.get(&cand.tid2).unwrap();
+            let lo = cand.bp1_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
+            let hi = cand
+                .bp1_est
+                .0
+                .saturating_add(PASS2_WINDOW_FLANK_BP)
+                .min(*l1)
+                .max(lo);
+            let mut rtmp = Reference::new();
+            let (rseq, rstart) = load_pinned_reference_window(&mut rtmp, c1, *l1, lo, hi, &cfg)
+                .unwrap()
+                .unwrap();
+            let ev = stream_and_analyze_side_window(
+                true,
+                cand,
+                c1,
+                c2,
+                Pos1(lo),
+                Pos1(hi),
+                rseq,
+                rstart,
+                tumor_cram.to_str().unwrap(),
+                normal_cram.to_str().unwrap(),
+                true,
+                1_000,
+                1_000,
+                MAX_PASS2_SCAN_READS,
+                MAX_PASS2_RETAINED_READ_BYTES,
+                &cfg,
+            )
+            .unwrap();
+            max_single_ev1_bytes = max_single_ev1_bytes.max(ev.approx_bytes());
+        }
+        let tiny_max_bytes = max_single_ev1_bytes + 64;
+        assert!(
+            tiny_max_bytes < stats_128m.peak_retained_bytes,
+            "tiny_max_bytes ({tiny_max_bytes}) must be well below unbatched peak ({})",
+            stats_128m.peak_retained_bytes
+        );
+
+        let mut ref_tiny = Reference::new();
+        let (out_tiny, stats_tiny) = run_pass2_internal(
+            &graph,
+            tumor_cram.to_str().unwrap(),
+            normal_cram.to_str().unwrap(),
+            true,
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_tiny,
+            tiny_max_bytes,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            stats_tiny.wave_b_flushes >= 2,
+            "expected >= 2 Wave B flushes under tiny budget, got {}",
+            stats_tiny.wave_b_flushes
+        );
+        assert!(
+            stats_tiny.peak_retained_bytes <= tiny_max_bytes,
+            "peak_retained_bytes ({}) exceeded tiny_max_bytes ({tiny_max_bytes})",
+            stats_tiny.peak_retained_bytes
+        );
+        assert_eq!(
+            out_tiny, out_128m,
+            "tiny max_retained_bytes batched Wave A/B output must match 128 MiB byte-for-byte"
+        );
+
+        // 2. Single-window cap (`base_meta_bytes + retained_reads <= max_window_bytes`) in
+        //    `stream_and_analyze_side_window` when `max_window_bytes` allows only 1 retained read:
+        let mut rtmp = Reference::new();
+        let (rseq1, rstart1) =
+            load_pinned_reference_window(&mut rtmp, "chr1", chr1_two.len() as u32, 1, 650, &cfg)
+                .unwrap()
+                .unwrap();
+        let one_read_cap =
+            SideWindowEvidence::metadata_approx_bytes(rseq1.len(), 80, 2, 0, 4, 0) + 420;
+        let ev_capped = stream_and_analyze_side_window(
+            true,
+            &cands[0],
+            "chr1",
+            "chr5",
+            Pos1(1),
+            Pos1(650),
+            rseq1,
+            rstart1,
+            tumor_cram.to_str().unwrap(),
+            "",
+            false,
+            1_000,
+            1_000,
+            MAX_PASS2_SCAN_READS,
+            one_read_cap,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            ev_capped.approx_bytes() <= one_read_cap,
+            "single window approx_bytes ({}) must respect max_window_bytes ({one_read_cap})",
+            ev_capped.approx_bytes()
+        );
+        assert_eq!(ev_capped.retained_reads.len(), 1);
+        assert!(
+            ev_capped.retained_reads[0].sa_matched,
+            "Tier-1 SA junction read must be retained first under tight single-window byte cap"
         );
     }
 }

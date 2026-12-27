@@ -257,6 +257,34 @@ pub(crate) fn observe_record_for_local_sv(
         .observe_sam_record_with_index(record, color, None);
 }
 
+/// Default minimum supporting read count (`3`) required for low-VAF (`AF < 0.20`) `--sv=local`
+/// assembly calls when `-r` / `config.min_reads` is left at its default `2`.
+pub(crate) const LOCAL_SV_DEFAULT_MIN_VD: i32 = 3;
+
+/// Minimum allele frequency (`0.20`) required to emit a `2`-read (`cnt < 3 || hicnt < 3`)
+/// `--sv=local` call when `-r` / `config.min_reads == 2`.
+pub(crate) const LOCAL_SV_TWO_READ_MIN_AF: f64 = 0.20;
+
+#[inline]
+fn passes_local_sv_vd_af_gate(
+    cnt: i32,
+    hicnt: i32,
+    af: f64,
+    min_reads_i32: i32,
+    eff_min_af: f64,
+) -> bool {
+    if cnt < min_reads_i32 || hicnt < min_reads_i32 || af < eff_min_af {
+        return false;
+    }
+    if min_reads_i32 == 2
+        && (cnt < LOCAL_SV_DEFAULT_MIN_VD || hicnt < LOCAL_SV_DEFAULT_MIN_VD)
+        && af < LOCAL_SV_TWO_READ_MIN_AF
+    {
+        return false;
+    }
+    true
+}
+
 /// Runs single-sample local assembly, alignment, scoring, and planting into `var_data`.
 ///
 /// # Errors
@@ -333,7 +361,13 @@ pub(crate) fn run_local_sv_single(
             win_downsampled,
         );
         let af = f64::from(scaled_tumor_accum.variation.cnt) / f64::from(est_dp.max(1));
-        if af < eff_min_af {
+        if !passes_local_sv_vd_af_gate(
+            scaled_tumor_accum.variation.cnt,
+            scaled_tumor_accum.variation.hicnt,
+            af,
+            min_reads_i32,
+            eff_min_af,
+        ) {
             continue;
         }
 
@@ -468,8 +502,14 @@ pub(crate) fn run_local_sv_somatic(
         );
         let tumor_af =
             f64::from(scaled_tumor_at_target.variation.cnt) / f64::from(tumor_est_dp.max(1));
-        let tumor_passes =
-            cand.tumor_passes_intrinsic(min_reads_i32, config) && tumor_af >= eff_min_af;
+        let tumor_passes = cand.tumor_passes_intrinsic(min_reads_i32, config)
+            && passes_local_sv_vd_af_gate(
+                scaled_tumor_at_target.variation.cnt,
+                scaled_tumor_at_target.variation.hicnt,
+                tumor_af,
+                min_reads_i32,
+                eff_min_af,
+            );
 
         let normal_raw_cov = var_data2
             .ref_coverage
@@ -490,11 +530,18 @@ pub(crate) fn run_local_sv_somatic(
         );
         let normal_af =
             f64::from(scaled_normal_accum.variation.cnt) / f64::from(normal_est_dp.max(1));
-        let normal_passes_primary =
-            cand.normal_passes_intrinsic(min_reads_i32, eff_min_mapq, config)
-                && normal_af >= eff_min_af;
+        let normal_passes_veto = cand.normal_passes_intrinsic(min_reads_i32, eff_min_mapq, config);
+        let normal_passes_primary = normal_passes_veto
+            && passes_local_sv_vd_af_gate(
+                scaled_normal_accum.variation.cnt,
+                scaled_normal_accum.variation.hicnt,
+                normal_af,
+                min_reads_i32,
+                eff_min_af,
+            );
+        let normal_veto_for_tumor = (tumor_passes || tumor_already_covered) && normal_passes_veto;
 
-        if !tumor_passes && !normal_passes_primary {
+        if !tumor_passes && !normal_passes_primary && !normal_veto_for_tumor {
             continue;
         }
 
@@ -605,7 +652,9 @@ pub(crate) fn run_local_sv_somatic(
 
         // Plant matched-normal SV evidence into `var_data2` under the exact same canonical
         // `(somatic_spec.target_pos, somatic_spec.desc_key)` as Tumor in `aligned1`.
-        if scaled_normal_accum.variation.cnt > 0 && (tumor_passes || normal_passes_primary) {
+        if scaled_normal_accum.variation.cnt > 0
+            && (tumor_passes || normal_passes_primary || normal_veto_for_tumor)
+        {
             let mut normal_same_pos_removed_prior = 0i32;
             if let Some((ep2, eins2, edesc2, ecnt2)) = find_existing_inline_match(
                 var_data2,
@@ -8466,5 +8515,346 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sum_explicit.events_planted_tumor, 0);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD mutant and spanning wildtype alignments on
+    /// `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`m0_itd_calr.json`).
+    ///
+    /// Verifies Fix B (`LOCAL_SV_DEFAULT_MIN_VD = 3`, `LOCAL_SV_TWO_READ_MIN_AF = 0.20`,
+    /// [`passes_local_sv_vd_af_gate`]):
+    /// 1. `2 / 108` (`AF = 0.0185 < 0.20`) is rejected at default `-r 2` in single-sample, somatic
+    ///    Tumor, and standalone somatic Normal-only LOH emission (while allowed if `-r 1` is explicit);
+    /// 2. `2 / 8` (`AF = 0.25 >= 0.20`) passes at `-r 2` in single-sample, somatic Tumor, and
+    ///    Normal-only LOH emission;
+    /// 3. `3 / 111` (`cnt = 3, hicnt = 3, AF = 0.0270 >= 0.01`) passes at `-r 2`;
+    /// 4. Matched-normal germline veto at `VD = 2` (`2 / 108`, `AF = 0.0185 < 0.20`) still plants
+    ///    into `var_data2` at `-r 2` whenever `tumor_passes || tumor_already_covered`, vetoing
+    ///    somatic status to `Germline`.
+    #[test]
+    fn local_sv_two_read_vaf_gate_rejects_2_of_108_and_preserves_2_of_8_3_of_111_and_normal_vd2_veto(
+    ) {
+        assert_eq!(LOCAL_SV_DEFAULT_MIN_VD, 3);
+        assert!((LOCAL_SV_TWO_READ_MIN_AF - 0.20).abs() < f64::EPSILON);
+
+        // Direct boundary checks on `passes_local_sv_vd_af_gate`:
+        assert!(!passes_local_sv_vd_af_gate(2, 2, 2.0 / 108.0, 2, 0.01));
+        assert!(!passes_local_sv_vd_af_gate(3, 2, 3.0 / 108.0, 2, 0.01));
+        assert!(!passes_local_sv_vd_af_gate(2, 2, 2.0 / 11.0, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(2, 2, 0.20, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(2, 2, 2.0 / 8.0, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(3, 3, 3.0 / 111.0, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(2, 2, 2.0 / 108.0, 1, 0.01));
+
+        let mut cfg = compat_off_config();
+        cfg.min_reads = 2;
+        cfg.freq = 0.01;
+
+        let mut som_cfg = cfg.clone();
+        som_cfg.bam = "tumor.cram|normal.cram".to_string();
+
+        let region = Region {
+            chr: "chr13".to_string(),
+            start: FLT3_START1,
+            end: FLT3_END1,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr13".to_string(), 114_364_328usize);
+
+        // Verbatim 150 bp spanning WT alignment at `chr13:28034105..=28034254` from `FLT3_REF_SEQ`
+        // (crossing BOTH junctions `28_034_124` and `28_034_181` of the `57 bp` tandem repeat):
+        let wt_start_pos: u32 = 28_034_105;
+        let wt_off = (wt_start_pos - FLT3_START1.0) as usize;
+        let wt_seq_150 = &FLT3_REF_SEQ[wt_off..(wt_off + 150)];
+        let wt_qual_150 = SRR15006504_69BP_MUT[0].qual;
+        let mk_wt = |tag: &str, idx: usize| -> SamRecord {
+            SamRecord {
+                name: format!("SRR15006418.{tag}.{idx}").into_bytes(),
+                flags: if idx.is_multiple_of(2) { 99 } else { 147 },
+                reference_name: Some("chr13".to_string()),
+                alignment_start: Some(Pos1(wt_start_pos)),
+                alignment_end: Some(Pos1(wt_start_pos + 149)),
+                mapping_quality: Some(60),
+                cigar: vec![(150, CigarKind::Match)],
+                sequence: wt_seq_150.to_vec(),
+                quality_scores: wt_qual_150.to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(wt_start_pos)),
+                mq: Some(60),
+                nm: Some(0),
+                ..SamRecord::default()
+            }
+        };
+
+        let run_single_counts = |mut_n: usize, wt_n: usize, run_cfg: &Config| -> LocalSvSummary {
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, run_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..mut_n] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    run_cfg,
+                );
+            }
+            for i in 0..wt_n {
+                observe_record_for_local_sv(&mut ctx, &mk_wt("S", i), SampleColor::Tumor, run_cfg);
+            }
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut vd = VariationData::new();
+            vd.max_read_length = 150;
+            run_local_sv_single(&ctx, &mut vd, &mut reference, "chr13", 114_364_328, run_cfg)
+                .unwrap()
+        };
+
+        // 1. `2 / 108` (`2` mut + `106` WT = `108` DP, `AF = 0.0185 < 0.20`) REJECTED at `-r 2`:
+        let single_2_108 = run_single_counts(2, 106, &cfg);
+        assert_eq!(
+            single_2_108.events_planted_tumor, 0,
+            "2/108 must be rejected at default -r 2"
+        );
+        // Same `2 / 108` passes when user explicitly requests `-r 1`:
+        let mut r1_cfg = cfg.clone();
+        r1_cfg.min_reads = 1;
+        assert_eq!(run_single_counts(2, 106, &r1_cfg).events_planted_tumor, 1);
+
+        // 2. `2 / 8` (`2` mut + `6` WT = `8` DP, `AF = 0.25 >= 0.20`) PASSES at `-r 2`:
+        assert_eq!(
+            run_single_counts(2, 6, &cfg).events_planted_tumor,
+            1,
+            "2/8 (AF=0.25 >= 0.20) must pass at -r 2"
+        );
+
+        // 3. `3 / 111` (`3` mut + `108` WT = `111` DP, `AF = 0.0270 >= 0.01`) PASSES at `-r 2`:
+        assert_eq!(
+            run_single_counts(3, 108, &cfg).events_planted_tumor,
+            1,
+            "3/111 (VD=3 >= 3) must pass at -r 2"
+        );
+
+        // 4. Somatic mode checks:
+        // 4a. Somatic Tumor `2 / 108` + clean Normal (`108` WT) -> REJECTED (`0` planted):
+        // 4b. Somatic standalone Normal-only LOH (`0 / 108` Tumor + `2 / 108` Normal) -> REJECTED (`0` planted):
+        // 4c. Somatic standalone Normal-only LOH (`0 / 8` Tumor + `2 / 8` Normal) -> PASSES (`1` planted):
+        for (t_mut, t_wt, n_mut, n_wt, exp_t, exp_n, label) in [
+            (
+                2usize,
+                106usize,
+                0usize,
+                108usize,
+                0usize,
+                0usize,
+                "somatic Tumor 2/108",
+            ),
+            (0, 108, 2, 106, 0, 0, "somatic Normal-only LOH 2/108"),
+            (0, 40, 2, 38, 0, 0, "somatic Normal-only LOH 2/40"),
+            (0, 8, 2, 6, 0, 1, "somatic Normal-only LOH 2/8"),
+            (3, 108, 0, 108, 1, 0, "somatic Tumor 3/111"),
+        ] {
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &som_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..t_mut] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    &som_cfg,
+                );
+            }
+            for i in 0..t_wt {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("ST", i),
+                    SampleColor::Tumor,
+                    &som_cfg,
+                );
+            }
+            for t in &SRR15006484_57BP_COHORT[..n_mut] {
+                let mut nr = tuple_to_sam_record("chr13", t);
+                nr.name = format!("NORM_{}", t.qname).into_bytes();
+                observe_record_for_local_sv(&mut ctx, &nr, SampleColor::Normal, &som_cfg);
+            }
+            for i in 0..n_wt {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("SN", i),
+                    SampleColor::Normal,
+                    &som_cfg,
+                );
+            }
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut aligned1 = JavaHashMap::default();
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            let sum = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut reference,
+                &region,
+                &chr_lens,
+                &som_cfg,
+            )
+            .unwrap();
+            assert_eq!(sum.events_planted_tumor, exp_t, "{label} tumor");
+            assert_eq!(sum.events_planted_normal, exp_n, "{label} normal");
+        }
+
+        // 4d. Normal germline veto at `VD = 2` (`AF < 0.20`!) MUST still plant into `var_data2`
+        //     BOTH when `tumor_passes` (`4 / 108` Tumor) AND when `tumor_already_covered`
+        //     (`aligned1` pre-populated with inline `+57 bp` ITD at `4 / 108` while `sv_local`
+        //     Tumor only saw `2 / 108`):
+        //     - `2 / 40` Normal (`AF = 0.05 >= VEXT_FREQ 0.025`, `< 0.20` so standalone `0/40`+`2/40`
+        //       LOH is rejected) vetoes `StrongSomatic` -> `Germline`;
+        //     - `2 / 108` Normal (`AF = 0.0185 < VEXT_FREQ 0.025`) plants `VD = 2` and downgrades
+        //       `StrongSomatic` -> `LikelySomatic` (even under `-f 0.03` where `normal_af < freq`).
+        let veto_cfg = som_cfg.clone();
+
+        // Build baseline Tumor `Vars` at `28_034_124` from `4 / 108` single-sample run for `tumor_already_covered`:
+        let mut pre_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &veto_cfg).unwrap();
+        for t in &SRR15006484_57BP_COHORT[..4] {
+            observe_record_for_local_sv(
+                &mut pre_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &veto_cfg,
+            );
+        }
+        for i in 0..104 {
+            observe_record_for_local_sv(
+                &mut pre_ctx,
+                &mk_wt("PRE", i),
+                SampleColor::Tumor,
+                &veto_cfg,
+            );
+        }
+        let mut pre_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+        let mut pre_vd = VariationData::new();
+        pre_vd.max_read_length = 150;
+        run_local_sv_single(
+            &pre_ctx,
+            &mut pre_vd,
+            &mut pre_ref,
+            "chr13",
+            114_364_328,
+            &veto_cfg,
+        )
+        .unwrap();
+        let pre_aligned = ToVarsBuilder::new(&pre_ref, &region, &chr_lens, &veto_cfg)
+            .build_aligned_variants(&pre_vd);
+        assert!(pre_aligned.contains_key(&28_034_124));
+
+        for (t_mut, n_wt, pre_seed_aligned1, freq_override, exp_status, label) in [
+            (
+                4usize,
+                38usize,
+                false,
+                0.01f64,
+                "Germline",
+                "tumor_passes (4/108) + Normal veto VD=2 (2/40, AF=0.05 < 0.20)",
+            ),
+            (
+                2usize,
+                38usize,
+                true,
+                0.01f64,
+                "Germline",
+                "tumor_already_covered (inline 4/108, sv_local 2/108) + Normal veto VD=2 (2/40)",
+            ),
+            (
+                4usize,
+                106usize,
+                false,
+                0.03f64,
+                "LikelySomatic",
+                "tumor_passes (4/108) + sub-freq Normal veto VD=2 (2/108) at -f 0.03",
+            ),
+        ] {
+            let mut case_cfg = veto_cfg.clone();
+            case_cfg.freq = freq_override;
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &case_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..t_mut] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    &case_cfg,
+                );
+            }
+            for i in 0..(108 - t_mut) {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("VT", i),
+                    SampleColor::Tumor,
+                    &case_cfg,
+                );
+            }
+            for t in &SRR15006484_57BP_COHORT[..2] {
+                let mut nr = tuple_to_sam_record("chr13", t);
+                nr.name = format!("VETO_NORM_{}", t.qname).into_bytes();
+                observe_record_for_local_sv(&mut ctx, &nr, SampleColor::Normal, &case_cfg);
+            }
+            for i in 0..n_wt {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("VN", i),
+                    SampleColor::Normal,
+                    &case_cfg,
+                );
+            }
+
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut aligned1 = if pre_seed_aligned1 {
+                pre_aligned.clone()
+            } else {
+                JavaHashMap::default()
+            };
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            let sum = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut reference,
+                &region,
+                &chr_lens,
+                &case_cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                sum.events_planted_normal, 1,
+                "{label}: Normal VD=2 veto must plant into var_data2"
+            );
+            let aligned2 = ToVarsBuilder::new(&reference, &region, &chr_lens, &case_cfg)
+                .build_aligned_variants(&vd2);
+            let out_rows = somatic_post_process_at(
+                &case_cfg,
+                &region,
+                &aligned1,
+                &aligned2,
+                &rustc_hash::FxHashSet::default(),
+                None,
+                150,
+            );
+            let hit = out_rows
+                .iter()
+                .find(|sv| sv.variant1.start_pos == 28_034_124)
+                .expect(label);
+            assert_eq!(
+                hit.status, exp_status,
+                "{label}: Normal VD=2 veto expected {exp_status}"
+            );
+            assert_eq!(
+                hit.variant2.as_ref().map(|v| v.pos_coverage),
+                Some(2),
+                "{label}: Normal VD must be 2"
+            );
+        }
     }
 }
