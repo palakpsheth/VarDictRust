@@ -2192,6 +2192,11 @@ fn run_pipeline_on_records_ext_with_sa(
             break;
         }
     }
+    if let (Some(sv_ctx), Some(sk_col)) = (owned_local_sv_ctx.as_ref(), sketch_collector.as_mut()) {
+        sk_col
+            .sketch
+            .prune_sunk_bins(|pos| sv_ctx.sink_tracker.check_pos(pos).is_some());
+    }
     if config.compat.live_duprate {
         if let Some((parent_total, parent_dup)) = parent_live_read_counts {
             parser.set_live_read_counts(parent_total, parent_dup);
@@ -11615,6 +11620,9 @@ fn run_somatic<W: EngineWriter>(
             drop(bam2_sa_candidates);
 
             if let Some(sv_ctx) = local_sv_ctx.take() {
+                if let Some(sk) = tile_sketch.as_mut() {
+                    sk.prune_sunk_bins(|pos| sv_ctx.sink_tracker.check_pos(pos).is_some());
+                }
                 crate::sv_local::run_local_sv_somatic(
                     &sv_ctx,
                     &ref_sites1,

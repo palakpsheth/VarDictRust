@@ -5109,9 +5109,49 @@ fn run_pass2_internal(
             let Some(cand) = candidates.get(idx) else {
                 continue;
             };
-            let Some((chrom2, _)) = contigs.get(&cand.tid2) else {
+            let Some((chrom2, chr2_len)) = contigs.get(&cand.tid2) else {
                 continue;
             };
+
+            let win1_lo = cand.bp1_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
+            let unclamped1_hi = cand.bp1_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
+            let win1_hi = if *chr1_len > 0 {
+                unclamped1_hi.min(*chr1_len).max(win1_lo)
+            } else {
+                unclamped1_hi.max(win1_lo)
+            };
+            let win1_start = Pos1(win1_lo);
+            let win1_end = Pos1(win1_hi);
+
+            let win2_lo = cand.bp2_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
+            let unclamped2_hi = cand.bp2_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
+            let win2_hi = if *chr2_len > 0 {
+                unclamped2_hi.min(*chr2_len).max(win2_lo)
+            } else {
+                unclamped2_hi.max(win2_lo)
+            };
+            let win2_start = Pos1(win2_lo);
+            let win2_end = Pos1(win2_hi);
+
+            let trips_sink = |chrom: &str, w_start: Pos1, w_end: Pos1| {
+                window_trips_crai_sink(tumor_bam_spec, chrom, w_start, w_end, &sink_cfg, config)
+                    || (is_somatic
+                        && !normal_bam_spec.is_empty()
+                        && window_trips_crai_sink(
+                            normal_bam_spec,
+                            chrom,
+                            w_start,
+                            w_end,
+                            &sink_cfg,
+                            config,
+                        ))
+            };
+            if trips_sink(chrom1, win1_start, win1_end) || trips_sink(chrom2, win2_start, win2_end)
+            {
+                windows_sunk = windows_sunk.saturating_add(1);
+                continue;
+            }
+
             if active_pins.is_none() {
                 if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom1) {
                     *reference = Reference::new();
@@ -5121,40 +5161,10 @@ fn run_pass2_internal(
                     .then(|| pin_cram_contig_for_spec(normal_bam_spec, chrom1, config));
                 active_pins = Some((pt, pn));
             }
-            let win_lo = cand.bp1_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
-            let unclamped_hi = cand.bp1_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
-            let win_hi = if *chr1_len > 0 {
-                unclamped_hi.min(*chr1_len).max(win_lo)
-            } else {
-                unclamped_hi.max(win_lo)
-            };
-            let win_start = Pos1(win_lo);
-            let win_end = Pos1(win_hi);
 
-            if window_trips_crai_sink(
-                tumor_bam_spec,
-                chrom1,
-                win_start,
-                win_end,
-                &sink_cfg,
-                config,
-            ) || (is_somatic
-                && !normal_bam_spec.is_empty()
-                && window_trips_crai_sink(
-                    normal_bam_spec,
-                    chrom1,
-                    win_start,
-                    win_end,
-                    &sink_cfg,
-                    config,
-                ))
-            {
-                windows_sunk = windows_sunk.saturating_add(1);
-                continue;
-            }
-
-            let Some((ref_seq, ref_start)) =
-                load_pinned_reference_window(reference, chrom1, *chr1_len, win_lo, win_hi, config)?
+            let Some((ref_seq, ref_start)) = load_pinned_reference_window(
+                reference, chrom1, *chr1_len, win1_lo, win1_hi, config,
+            )?
             else {
                 continue;
             };
@@ -5164,8 +5174,8 @@ fn run_pass2_internal(
                 cand,
                 chrom1,
                 chrom2,
-                win_start,
-                win_end,
+                win1_start,
+                win1_end,
                 ref_seq,
                 ref_start,
                 tumor_bam_spec,
@@ -10869,5 +10879,224 @@ mod tests {
             ev_capped.retained_reads[0].sa_matched,
             "Tier-1 SA junction read must be retained first under tight single-window byte cap"
         );
+    }
+
+    /// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, `HG008 SV_1` `chr1 <-> chr5`):
+    /// Verifies Wave A pre-checks `window_trips_crai_sink` on BOTH Side 1 (`chrom1`) AND Side 2
+    /// (`chrom2`) before pinning/loading/decoding `chrom1`:
+    /// 1. Single-sample: clean `chr1` + CRAI-sunk `chr5` (`>= 64` overlapping slices) ->
+    ///    `windows_sunk == 1`, `windows_refined == 0`, `wave_b_flushes == 0`, `peak_retained_bytes == 0`;
+    /// 2. Somatic: clean Tumor `chr1` & `chr5` + CRAI-sunk Normal `chr5` ->
+    ///    `windows_sunk == 1`, `windows_refined == 0`, `wave_b_flushes == 0`, `peak_retained_bytes == 0`;
+    /// 3. Baseline control: clean Tumor & Normal CRAMs refine both windows (`windows_refined == 2`,
+    ///    `windows_sunk == 0`, `bnd_pairs.len() == 1`).
+    #[test]
+    fn wave_a_prechecks_side2_crai_sink_before_pinning_or_decoding_chrom1() {
+        let dir = tempfile::tempdir().unwrap();
+        let contigs_raw: &[(&'static str, &[u8])] =
+            &[("chr1", HG008_SV1_CHR1_201), ("chr5", HG008_SV1_CHR5_201)];
+        let fa_path = dir.path().join("hg008_sv1_side2_sink.fa");
+        write_fasta_and_fai(&fa_path, contigs_raw);
+        let contig_table = contig_table_from_slice(&[
+            ("chr1".to_string(), HG008_SV1_CHR1_201.len() as u32),
+            ("chr5".to_string(), HG008_SV1_CHR5_201.len() as u32),
+        ]);
+        let tid_of = |c: &str| match c {
+            "chr1" => Some(0),
+            "chr5" => Some(1),
+            _ => None,
+        };
+
+        let sr1 = TestReadSpec {
+            qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+            flags: 147,
+            rname: Some("chr1"),
+            pos1: Some(17),
+            mapq: Some(60),
+            cigar: "85M66S",
+            rnext: Some("chr1"),
+            pnext1: Some(1),
+            tlen: -101,
+            seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA",
+            qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let sr2 = TestReadSpec {
+            qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+            flags: 129,
+            rname: Some("chr1"),
+            pos1: Some(15),
+            mapq: Some(60),
+            cigar: "87M64S",
+            rnext: Some("chr5"),
+            pnext1: Some(1),
+            tlen: 0,
+            seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG",
+            qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F",
+            sa: Some("chr5,38,-,64M87S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let mut wt_reads = Vec::new();
+        for idx in 0..4u8 {
+            wt_reads.push(TestReadSpec {
+                qname: Box::leak(format!("HG008_S2SINK_WT_C1_{idx}").into_boxed_str()),
+                flags: 99,
+                rname: Some("chr1"),
+                pos1: Some(1),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(1),
+                tlen: 151,
+                seq: &HG008_SV1_CHR1_201[0..151],
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFF:,FF:FFFF:FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF",
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+            wt_reads.push(TestReadSpec {
+                qname: Box::leak(format!("HG008_S2SINK_WT_C5_{idx}").into_boxed_str()),
+                flags: 99,
+                rname: Some("chr5"),
+                pos1: Some(1),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(1),
+                tlen: 151,
+                seq: &HG008_SV1_CHR5_201[0..151],
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:F:FFFFFFF",
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+
+        let mut tumor_reads = vec![sr1, sr2];
+        tumor_reads.extend(wt_reads.clone());
+
+        let clean_tumor_cram = dir.path().join("tumor_clean.cram");
+        let base_t_crai = write_indexed_cram(
+            &clean_tumor_cram,
+            &fa_path,
+            contigs_raw,
+            tumor_reads.clone(),
+        );
+        let clean_normal_cram = dir.path().join("normal_clean.cram");
+        let base_n_crai = write_indexed_cram(&clean_normal_cram, &fa_path, contigs_raw, wt_reads);
+
+        let mut graph = GlobalSvGraph::new();
+        for (tid, &(cn, cs)) in contigs_raw.iter().enumerate() {
+            let mut sk = TileSvSketch::new(tid as u32, Pos1(1), Pos1(cs.len() as u32));
+            for r in &tumor_reads {
+                if r.rname == Some(cn) {
+                    sk.observe_record(&r.to_sam_record(), true, false, false, tid_of);
+                }
+            }
+            graph.merge_tile_sketch(sk);
+        }
+        assert_eq!(graph.finalize_clusters(&BTreeMap::new()).len(), 1);
+
+        let cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Graph,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+
+        let make_side2_sunk_copy =
+            |src_cram: &Path, dst_name: &str, base_crai: &[noodles::cram::crai::Record]| {
+                let dst = dir.path().join(dst_name);
+                std::fs::copy(src_cram, &dst).unwrap();
+                let mut dense = base_crai.to_vec();
+                let ref_rec = &base_crai[0];
+                for step in 0..64u32 {
+                    dense.push(noodles::cram::crai::Record::new(
+                        Some(1), // chr5 (Side 2!)
+                        Position::new((1 + (step % 50)) as usize),
+                        120,
+                        ref_rec.offset(),
+                        ref_rec.landmark(),
+                        ref_rec.slice_length(),
+                    ));
+                }
+                let mut crai_os = dst.as_os_str().to_os_string();
+                crai_os.push(".crai");
+                noodles::cram::crai::fs::write(Path::new(&crai_os), &dense).unwrap();
+                dst
+            };
+
+        // 1. Single-sample: Side 1 (`chr1`) clean, Side 2 (`chr5`) CRAI-sunk in Tumor:
+        let sunk_tumor_cram =
+            make_side2_sunk_copy(&clean_tumor_cram, "tumor_side2_sunk.cram", &base_t_crai);
+        let mut ref_cache = Reference::new();
+        let (out_single, stats_single) = run_pass2_internal(
+            &graph,
+            sunk_tumor_cram.to_str().unwrap(),
+            "",
+            false,
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            MAX_PASS2_RETAINED_READ_BYTES,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out_single.windows_sunk, 1);
+        assert_eq!(
+            out_single.windows_refined, 0,
+            "Wave A must skip Side 1 (chr1) without pinning/decoding when Side 2 (chr5) is a CRAI sink"
+        );
+        assert!(out_single.bnd_pairs.is_empty());
+        assert_eq!(stats_single.wave_b_flushes, 0);
+        assert_eq!(stats_single.peak_retained_bytes, 0);
+
+        // 2. Somatic: Tumor clean on both sides, Side 2 (`chr5`) CRAI-sunk in Matched Normal:
+        let sunk_normal_cram =
+            make_side2_sunk_copy(&clean_normal_cram, "normal_side2_sunk.cram", &base_n_crai);
+        let (out_somatic, stats_somatic) = run_pass2_internal(
+            &graph,
+            clean_tumor_cram.to_str().unwrap(),
+            sunk_normal_cram.to_str().unwrap(),
+            true,
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            MAX_PASS2_RETAINED_READ_BYTES,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out_somatic.windows_sunk, 1);
+        assert_eq!(
+            out_somatic.windows_refined, 0,
+            "Somatic Wave A must skip Side 1 (chr1) when Normal Side 2 (chr5) is a CRAI sink"
+        );
+        assert!(out_somatic.bnd_pairs.is_empty());
+        assert_eq!(stats_somatic.wave_b_flushes, 0);
+        assert_eq!(stats_somatic.peak_retained_bytes, 0);
+
+        // 3. Baseline control: both Tumor and Normal clean -> refines both sides (`2`) and calls SV_1:
+        let (out_clean, stats_clean) = run_pass2_internal(
+            &graph,
+            clean_tumor_cram.to_str().unwrap(),
+            clean_normal_cram.to_str().unwrap(),
+            true,
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            MAX_PASS2_RETAINED_READ_BYTES,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out_clean.windows_sunk, 0);
+        assert_eq!(out_clean.windows_refined, 2);
+        assert_eq!(out_clean.bnd_pairs.len(), 1);
+        assert_eq!(stats_clean.wave_b_flushes, 1);
     }
 }

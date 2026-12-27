@@ -1541,6 +1541,18 @@ impl TileSvSketch {
             });
         }
     }
+
+    /// Retroactively prunes pre-trip edges and `SvMode::Full` [`OeaAnchorBucket`]s whose
+    /// coordinates on `self.tile_tid` fall in a bin that subsequently tripped the collapsed-repeat
+    /// sink guard (`Issue #229`).
+    pub fn prune_sunk_bins(&mut self, is_sunk: impl Fn(Pos1) -> bool) {
+        let tid = self.tile_tid;
+        self.edges.retain(|e| {
+            !((e.tid1 == tid && is_sunk(e.pos1)) || (e.tid2 == tid && is_sunk(e.pos2)))
+        });
+        self.oea_anchors
+            .retain(|_, b| !(b.tid == tid && (is_sunk(b.bin_pos) || is_sunk(b.inner_pos_est))));
+    }
 }
 
 /// Admitted Pass 2 canonical breakend cluster candidate emitted by [`GlobalSvGraph::finalize_clusters`].
@@ -5401,5 +5413,276 @@ mod tests {
             g_gap_in_order.finalize_clusters(&BTreeMap::new()),
             g_untiled.finalize_clusters(&BTreeMap::new())
         );
+    }
+
+    /// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, `HG008 SV_1` `chr1 <-> chr5` & `SV_8` `chr2`):
+    /// Verifies [`TileSvSketch::prune_sunk_bins`] retroactively removes pre-trip edges (on both
+    /// `tid1 == tile_tid` and `tid2 == tile_tid`, inter- and intra-chromosomal) and `SvMode::Full`
+    /// [`OeaAnchorBucket`]s (matching either `bin_pos` or `inner_pos_est`) in bins that later
+    /// tripped [`crate::sv_sink::BinDensityTracker`], while preserving non-sunk edges and OEA
+    /// anchors (including when a mate on a different contig shares a sunk numeric coordinate).
+    #[test]
+    fn prune_sunk_bins_removes_pre_trip_edges_and_oea_anchors_while_preserving_non_sunk() {
+        use crate::sv_sink::{BinDensityTracker, SinkGuardConfig};
+
+        const SV1_DP_SEQ: &[u8] = b"CTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTAT";
+        const SV1_DP_QUAL: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const SV1_SR_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const SV1_SR_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const SV8_SEQ: &[u8] = b"TCTGTACTGCAGCACTCATGGGGTCACTACTCACAAAGGCCACTGCTTTCTCCAGGGACACTTTCCTAACATCCTGCTTTGCTCCTTATCTGGCAGCTTGTTCTTCCTTTTGTCTGGCTCTTTTGTCCAGTTAAGGTCCTTGGTTATTCT";
+        const SV8_QUAL: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        // 1. `chr1` (`tid = 0`): pre-trip `SV_1` DP + SR edges & OEA anchor in bin `90_908`
+        //    (`23_272_448..=23_272_703`), boundary-straddling OEA anchor (`bin_pos = 23_272_641`
+        //    in bin `90_908`, `inner_pos_est = 23_272_704` in bin `90_909`), plus non-sunk `chr1`
+        //    DP edge and non-sunk OEA anchor in clean bin `90_914` (`23_273_984..=23_274_239`).
+        let sv1_dp_sunk = make_verbatim_sam_record(
+            "A00593:751:HVWWFDSX7:2:1352:30743:27461",
+            65,
+            "chr1",
+            23_272_491,
+            23_272_628,
+            60,
+            "138M13S",
+            Some("chr5"),
+            Some(52_747_078),
+            0,
+            SV1_DP_SEQ,
+            SV1_DP_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let sv1_sr_sunk = make_verbatim_sam_record(
+            "A00433:815:HM22JDSX7:2:1367:14425:29982",
+            147,
+            "chr1",
+            23_272_544,
+            23_272_628,
+            60,
+            "85M66S",
+            Some("chr1"),
+            Some(23_272_262),
+            -367,
+            SV1_SR_SEQ,
+            SV1_SR_QUAL,
+            Some("chr5,52747294,+,66M85S,60,0;"),
+            Some("151M"),
+            Some(60),
+        );
+        let oea_sunk_in_bin = make_verbatim_sam_record(
+            "HG008:SV1:OEA_SUNK_90908",
+            73, // paired + mate_unmapped + read1
+            "chr1",
+            23_272_544,
+            23_272_628,
+            60,
+            "85M66S",
+            Some("*"),
+            Some(0),
+            0,
+            SV1_SR_SEQ,
+            SV1_SR_QUAL,
+            None,
+            None,
+            None,
+        );
+        // `inner_pos_est = 23_272_704` (`bin 90_909`), `bin_pos = 23_272_641` (`bin 90_908`).
+        let oea_straddle_boundary = make_verbatim_sam_record(
+            "HG008:SV1:OEA_STRADDLE_90908_90909",
+            73,
+            "chr1",
+            23_272_620,
+            23_272_704,
+            60,
+            "85M66S",
+            Some("*"),
+            Some(0),
+            0,
+            SV1_SR_SEQ,
+            SV1_SR_QUAL,
+            None,
+            None,
+            None,
+        );
+        let chr1_dp_clean = make_verbatim_sam_record(
+            "HG008:SV1:DP_CLEAN_90914",
+            65,
+            "chr1",
+            23_274_000,
+            23_274_150,
+            60,
+            "151M",
+            Some("chr5"),
+            Some(52_747_078),
+            0,
+            SV1_DP_SEQ,
+            SV1_DP_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let chr1_oea_clean = make_verbatim_sam_record(
+            "HG008:SV1:OEA_CLEAN_90914",
+            73,
+            "chr1",
+            23_274_000,
+            23_274_150,
+            60,
+            "151M",
+            Some("*"),
+            Some(0),
+            0,
+            SV1_DP_SEQ,
+            SV1_DP_QUAL,
+            None,
+            None,
+            None,
+        );
+
+        let mut sk_chr1 = TileSvSketch::new(0, Pos1(23_270_000), Pos1(23_275_000));
+        for rec in [
+            &sv1_dp_sunk,
+            &sv1_sr_sunk,
+            &oea_sunk_in_bin,
+            &oea_straddle_boundary,
+            &chr1_dp_clean,
+            &chr1_oea_clean,
+        ] {
+            sk_chr1.observe_record(rec, true, true, false, tid_for_hg008_chr);
+        }
+        assert_eq!(sk_chr1.edges().len(), 3);
+        assert_eq!(sk_chr1.oea_anchors().len(), 3);
+
+        // Trip bin `90_908` (`23_272_448..=23_272_703`) in a real `BinDensityTracker`:
+        let mut tracker = BinDensityTracker::new(SinkGuardConfig::default());
+        assert!(tracker
+            .observe_batch(Pos1(23_272_544), 25_000, 10_000)
+            .is_some());
+        assert!(tracker.check_pos(Pos1(23_272_628)).is_some());
+        assert!(tracker.check_pos(Pos1(23_274_150)).is_none());
+
+        sk_chr1.prune_sunk_bins(|pos| tracker.check_pos(pos).is_some());
+        assert_eq!(sk_chr1.edges().len(), 1);
+        assert_eq!(sk_chr1.edges()[0].pos1, Pos1(23_274_150));
+        assert_eq!(sk_chr1.edges()[0].tid1, 0);
+        assert_eq!(sk_chr1.edges()[0].tid2, 4);
+        assert_eq!(sk_chr1.oea_anchors().len(), 1);
+        let retained_oea = sk_chr1.oea_anchors().values().next().unwrap();
+        assert_eq!(retained_oea.inner_pos_est, Pos1(23_274_150));
+
+        // Verify the `is_sunk(b.inner_pos_est)` branch independently when ONLY bin `90_909`
+        // (containing `inner_pos_est = 23_272_704`, NOT `bin_pos = 23_272_641`) trips:
+        let mut sk_inner = TileSvSketch::new(0, Pos1(23_270_000), Pos1(23_275_000));
+        sk_inner.observe_record(&oea_straddle_boundary, true, true, false, tid_for_hg008_chr);
+        sk_inner.observe_record(&chr1_oea_clean, true, true, false, tid_for_hg008_chr);
+        let mut tracker_90909 = BinDensityTracker::new(SinkGuardConfig::default());
+        assert!(tracker_90909
+            .observe_batch(Pos1(23_272_704), 25_000, 10_000)
+            .is_some());
+        assert!(tracker_90909.check_pos(Pos1(23_272_641)).is_none());
+        assert!(tracker_90909.check_pos(Pos1(23_272_704)).is_some());
+        sk_inner.prune_sunk_bins(|pos| tracker_90909.check_pos(pos).is_some());
+        assert_eq!(sk_inner.oea_anchors().len(), 1);
+        assert_eq!(
+            sk_inner
+                .oea_anchors()
+                .values()
+                .next()
+                .unwrap()
+                .inner_pos_est,
+            Pos1(23_274_150)
+        );
+
+        // 2. `chr5` (`tile_tid = 4`, so canonical inter-chromosomal `chr1 <-> chr5` edges place
+        //    `chr5` on `tid2 == 4`): verifies `e.tid2 == tid && is_sunk(e.pos2)` prunes the sunk
+        //    `chr5` edge while NOT pruning a clean `chr5` edge whose `chr1` mate (`tid1 == 0`)
+        //    happens to share a numeric coordinate with a sunk bin on `chr5`.
+        let chr5_dp_sunk = make_verbatim_sam_record(
+            "HG008:SV1:CHR5_SUNK",
+            65,
+            "chr5",
+            52_747_209,
+            52_747_359,
+            60,
+            "151M",
+            Some("chr1"),
+            Some(23_272_628),
+            0,
+            SV1_DP_SEQ,
+            SV1_DP_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let chr5_dp_clean = make_verbatim_sam_record(
+            "HG008:SV1:CHR5_CLEAN",
+            65,
+            "chr5",
+            52_749_000,
+            52_749_150,
+            60,
+            "151M",
+            Some("chr1"),
+            Some(23_272_628),
+            0,
+            SV1_DP_SEQ,
+            SV1_DP_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let mut sk_chr5 = TileSvSketch::new(4, Pos1(52_746_000), Pos1(52_750_000));
+        sk_chr5.observe_record(&chr5_dp_sunk, true, false, false, tid_for_hg008_chr);
+        sk_chr5.observe_record(&chr5_dp_clean, true, false, false, tid_for_hg008_chr);
+        assert_eq!(sk_chr5.edges().len(), 2);
+
+        let mut tracker_chr5 = BinDensityTracker::new(SinkGuardConfig::default());
+        assert!(tracker_chr5
+            .observe_batch(Pos1(52_747_359), 25_000, 10_000)
+            .is_some());
+        // Also trip the numeric coordinate of `chr1`'s mate (`23_272_628`) in `tracker_chr5` to
+        // prove `tid1 != tile_tid` prevents cross-contig false pruning:
+        assert!(tracker_chr5
+            .observe_batch(Pos1(23_272_628), 25_000, 10_000)
+            .is_some());
+        sk_chr5.prune_sunk_bins(|pos| tracker_chr5.check_pos(pos).is_some());
+        assert_eq!(sk_chr5.edges().len(), 1);
+        assert_eq!(sk_chr5.edges()[0].tid1, 0);
+        assert_eq!(sk_chr5.edges()[0].tid2, 4);
+        assert_eq!(sk_chr5.edges()[0].pos2, Pos1(52_749_150));
+
+        // 3. Intra-chromosomal `HG008 SV_8` (`chr2`, `tid = 1`: `80_401_505 <-> 80_401_784`):
+        //    trip ONLY the bin containing `pos2 = 80_401_784` while `pos1 = 80_401_505` is clean.
+        let sv8_sr = make_verbatim_sam_record(
+            "A00433:815:HM22JDSX7:2:1568:13792:25755",
+            113,
+            "chr2",
+            80_401_505,
+            80_401_578,
+            60,
+            "77S74M",
+            Some("="),
+            Some(80_401_540),
+            35,
+            SV8_SEQ,
+            SV8_QUAL,
+            Some("chr2,80401784,+,80S71M,60,0;"),
+            Some("151M"),
+            Some(60),
+        );
+        let mut sk_chr2 = TileSvSketch::new(1, Pos1(80_400_000), Pos1(80_405_000));
+        sk_chr2.observe_record(&sv8_sr, true, false, false, tid_for_hg008_chr);
+        assert_eq!(sk_chr2.edges().len(), 1);
+        assert_eq!(sk_chr2.edges()[0].pos1, Pos1(80_401_505));
+        assert_eq!(sk_chr2.edges()[0].pos2, Pos1(80_401_784));
+
+        let mut tracker_chr2 = BinDensityTracker::new(SinkGuardConfig::default());
+        assert!(tracker_chr2
+            .observe_batch(Pos1(80_401_784), 25_000, 10_000)
+            .is_some());
+        assert!(tracker_chr2.check_pos(Pos1(80_401_505)).is_none());
+        sk_chr2.prune_sunk_bins(|pos| tracker_chr2.check_pos(pos).is_some());
+        assert!(sk_chr2.edges().is_empty());
     }
 }
