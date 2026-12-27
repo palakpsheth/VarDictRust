@@ -1407,9 +1407,9 @@ class TestPlane0ChunkedBwa(unittest.TestCase):
         calls = [json.loads(ln) for ln in fq_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(calls), 2, calls)
         probe_args, stream_args = calls
-        for expected_tok in ("--split-spot", "--stdout", "-x", "-e", "16", "-m", "8G", "-b", "4M", "-c", "100M"):
+        for expected_tok in ("--split-spot", "--stdout", "-x", "-e", "16", "-m", "1G", "-b", "4M", "-c", "50M"):
             self.assertIn(expected_tok, probe_args)
-        for expected_tok in ("--split-spot", "--stdout", "off", "-e", "16", "-m", "8G", "-b", "4M", "-c", "100M"):
+        for expected_tok in ("--split-spot", "--stdout", "off", "-e", "16", "-m", "1G", "-b", "4M", "-c", "50M"):
             self.assertIn(expected_tok, stream_args)
         self.assertIn("--size-check", stream_args)
         self.assertEqual(stream_args[stream_args.index("--size-check") + 1], "off")
@@ -1618,6 +1618,51 @@ class TestPlane0ChunkedBwa(unittest.TestCase):
         self.assertFalse(samdump_log.exists(), "sam-dump must NOT run after SIGTERM preemption")
         self.assertFalse((resume_dir / "fasterq_tmp").exists())
         self.assertFalse((resume_dir / "chunks" / ".split_done").exists())
+
+    def test_13_vdb_ok_stamp_skips_repeat_validate_and_invalidates_on_change(self):
+        vdb_dir = self.td_path / "vdb_stamp_test"
+        vdb_dir.mkdir(parents=True, exist_ok=True)
+        sra_p = vdb_dir / "ERR4093259.sra"
+        sra_p.write_bytes(self.na12878_bam.read_bytes())
+        vdb_log = vdb_dir / "vdb_calls.log"
+        fail_flag = vdb_dir / "fail_vdb"
+        vdb_shim = vdb_dir / "vdb-validate"
+        vdb_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"with open({str(vdb_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write('call\\n')\n"
+            f"if pathlib.Path({str(fail_flag)!r}).exists():\n"
+            "    sys.stderr.write('corrupt sra\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        vdb_shim.chmod(0o755)
+        stamp_p = pathlib.Path(f"{sra_p}.vdb_ok")
+        sup = self.mod.ProcessGroupSupervisor()
+
+        # 1st call runs vdb-validate and creates .vdb_ok stamp
+        self.assertTrue(self.mod._is_reusable_sra_archive(sra_p, vdb_val=str(vdb_shim), supervisor=sup))
+        self.assertTrue(stamp_p.is_file())
+        self.assertEqual(len(vdb_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 2nd call on unchanged file skips vdb-validate
+        self.assertTrue(self.mod._is_reusable_sra_archive(sra_p, vdb_val=str(vdb_shim), supervisor=sup))
+        self.assertEqual(len(vdb_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Modifying mtime_ns invalidates the stamp and re-runs vdb-validate
+        st = sra_p.stat()
+        os.utime(sra_p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        self.assertTrue(self.mod._is_reusable_sra_archive(sra_p, vdb_val=str(vdb_shim), supervisor=sup))
+        self.assertEqual(len(vdb_log.read_text(encoding="utf-8").splitlines()), 2)
+
+        # Failed vdb-validate unlinks .vdb_ok and returns False
+        fail_flag.write_text("1", encoding="utf-8")
+        sra_p.write_bytes(self.na12878_bam.read_bytes() + b"x")
+        self.assertFalse(self.mod._is_reusable_sra_archive(sra_p, vdb_val=str(vdb_shim), supervisor=sup))
+        self.assertFalse(stamp_p.exists())
+        self.assertEqual(len(vdb_log.read_text(encoding="utf-8").splitlines()), 3)
 
 
 if __name__ == "__main__":

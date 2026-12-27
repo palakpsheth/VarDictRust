@@ -3078,7 +3078,9 @@ def _is_reusable_sra_archive(
     if pathlib.Path(f"{sra_path}.aria2").exists():
         return False
     try:
-        sz = sra_path.stat().st_size
+        st = sra_path.stat()
+        sz = st.st_size
+        mtime_ns = st.st_mtime_ns
     except OSError:
         return False
     if sz <= 0:
@@ -3092,10 +3094,24 @@ def _is_reusable_sra_archive(
         except OSError:
             return False
     if vdb_val is not None:
+        vdb_stamp = pathlib.Path(f"{sra_path}.vdb_ok")
+        if vdb_stamp.is_file():
+            try:
+                meta = json.loads(vdb_stamp.read_text(encoding="utf-8"))
+                if (
+                    isinstance(meta, dict)
+                    and meta.get("size") == sz
+                    and meta.get("mtime_ns") == mtime_ns
+                ):
+                    return True
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
         sup = supervisor or ProcessGroupSupervisor()
         vr = sup.run([vdb_val, str(sra_path)], env=env)
         if vr.returncode != 0:
+            vdb_stamp.unlink(missing_ok=True)
             return False
+        _atomic_write_json(vdb_stamp, {"size": sz, "mtime_ns": mtime_ns})
     return True
 
 
@@ -3238,9 +3254,15 @@ def run_chunked_sra_bwa_cram(
         )
 
         fq_threads = min(16, max(int(plan.dump_threads), int(plan.threads) // 2))
-        fq_mem_arg = "8G" if int(plan.mem_gib) >= 64 else ("4G" if int(plan.mem_gib) >= 32 else f"{int(plan.fasterq_mem_mb)}M")
+        fq_total_budget_mib = max(256, min(16 * 1024, int(int(plan.mem_gib) * 1024 * 0.15)))
+        fq_per_thread_mib = max(100, min(1024, fq_total_budget_mib // max(1, fq_threads)))
+        fq_mem_arg = (
+            f"{fq_per_thread_mib // 1024}G"
+            if fq_per_thread_mib >= 1024 and fq_per_thread_mib % 1024 == 0
+            else f"{fq_per_thread_mib}M"
+        )
         fq_buf_arg = "4M" if int(plan.mem_gib) >= 32 else "1M"
-        fq_cache_arg = "100M" if int(plan.mem_gib) >= 32 else "10M"
+        fq_cache_arg = "50M" if int(plan.mem_gib) >= 32 else "10M"
 
         fasterq_bin: str | None = None
         if not preserve_rx_tags:
@@ -3364,6 +3386,7 @@ def run_chunked_sra_bwa_cram(
             return False, "step sra_chunked_split_fq_gz produced invalid .split_done metadata", 0
 
         _remove_path_and_aria2(sra_path)
+        pathlib.Path(f"{sra_path}.vdb_ok").unlink(missing_ok=True)
         shutil.rmtree(fasterq_tmp, ignore_errors=True)
         for stale_col in resume_dir.glob("collate_sra*"):
             _remove_path_and_aria2(stale_col)
@@ -3371,6 +3394,8 @@ def run_chunked_sra_bwa_cram(
     else:
         if sra_path is not None and sra_path.exists():
             _remove_path_and_aria2(sra_path)
+        if sra_path is not None:
+            pathlib.Path(f"{sra_path}.vdb_ok").unlink(missing_ok=True)
         shutil.rmtree(fasterq_tmp, ignore_errors=True)
         for stale_col in resume_dir.glob("collate_sra*"):
             _remove_path_and_aria2(stale_col)
