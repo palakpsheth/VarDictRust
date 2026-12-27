@@ -56,6 +56,7 @@ from lib.extended_evaluators import (  # noqa: E402
     C15_C16_METHYLATION_EXTENDED_2MB_BED,
     compute_tin_degradation_curve,
     evaluate_ga4gh_stratifications,
+    evaluate_sv_bnd_stratifications,
     load_methylation_panel_bed,
     resolve_ga4gh_stratification_beds,
     resolve_giab_phased_vcf_for_dataset,
@@ -702,3 +703,95 @@ def test_vaf_indel_bins_tin_curve_live_java_spot_check_and_plane2a_wiring(
     assert "Extended Plane 2A receipts" in digest_txt
     shard_json = json.loads((shards_dir / "C08_shard.json").read_text(encoding="utf-8"))
     assert shard_json["extended_evaluators"] == {"ga4gh_strat": 1, "paired_significance": 1, "truvari_sv": 1}
+
+
+def test_08_sv_bnd_stratification_ucsc_and_encode_tracks(media_tmp_dir: pathlib.Path) -> None:
+    """Verify optional UCSC rmsk + ENCODE blacklist discovery and SV/BND stratification math."""
+    # Optional BEDs resolve when present and are cleanly omitted when absent
+    empty_prestage = media_tmp_dir / "empty_prestage"
+    assert resolve_ga4gh_stratification_beds(empty_prestage, genome_build="GRCh38", include_ucsc=True) == {}
+
+    ga4gh_only_beds = resolve_ga4gh_stratification_beds(PRESTAGE_DIR, genome_build="GRCh38", include_ucsc=False)
+    assert len(ga4gh_only_beds) == 12
+    live_beds = resolve_ga4gh_stratification_beds(PRESTAGE_DIR, genome_build="GRCh38", include_ucsc=True)
+    assert len(live_beds) == 17
+    for key in (
+        "LowMappability",
+        "ENCODE_Blacklist",
+        "UCSC_rmsk_LINE",
+        "UCSC_rmsk_SINE",
+        "UCSC_rmsk_LTR",
+        "UCSC_rmsk_Satellite",
+    ):
+        assert key in live_beds, f"Missing expected staged track {key}"
+
+    # Synthetic deterministic VCF/BED/FASTA validating BND mate parsing, asymmetric partner-only
+    # LowMap/LINE membership, non-BND shadow-BND anchoring, TP/FP/FN matching, and GC extremes.
+    lowmap_bed = media_tmp_dir / "lowmap.bed"
+    lowmap_bed.write_text("chr14\t58749000\t58751000\n", encoding="utf-8")
+    line_bed = media_tmp_dir / "line.bed"
+    line_bed.write_text("chr14\t58749500\t58750500\n", encoding="utf-8")
+    bl_bed = media_tmp_dir / "blacklist.bed"
+    bl_bed.write_text("chr2\t100\t200\n", encoding="utf-8")
+
+    # Reference FASTA with AT-rich chr1:1..300 (0% GC) and GC-rich chr2:1..300 (100% GC)
+    ref_fa = media_tmp_dir / "mini.fa"
+    seq1 = "A" * 300
+    seq2 = "G" * 300
+    ref_fa.write_text(f">chr1\n{seq1}\n>chr2\n{seq2}\n", encoding="utf-8")
+    subprocess.check_call(["samtools", "faidx", str(ref_fa)])
+
+    truth_vcf = media_tmp_dir / "truth.vcf"
+    truth_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\tSV_INS1\tA\t<INS>\t.\tPASS\tSVTYPE=INS;END=100;SVLEN=120\n"
+        "chr1\t200\tSV_BND1\tA\tA[chr2:150[\t.\tPASS\tSVTYPE=BND\n"
+        "chr2\t150\tSV_DEL_MISS\tG\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=210;SVLEN=-60\n",
+        encoding="utf-8",
+    )
+    query_vcf = media_tmp_dir / "query.vcf"
+    query_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t110\tQ_INS1\tA\t<INS>\t.\tPASS\tSVTYPE=INS;END=110;SVLEN=120;STATUS=StrongSomatic\n"
+        "chr1\t105\tQ_MEI_SHADOW\tA\tA[chr14:58750000[\t.\tPASS\tSVTYPE=BND;STATUS=StrongSomatic\n"
+        "chr1\t205\tQ_BND_TP\tA\tA[chr2:155[\t.\tPASS\tSVTYPE=BND;STATUS=StrongSomatic\n"
+        "chr1\t250\tQ_BND_NON_SOM\tA\tA[chr14:58750000[\t.\tPASS\tSVTYPE=BND;STATUS=Germline\n"
+        "chr2\t50\tQ_DEL_FILT\tG\t<DEL>\t.\tLowQual\tSVTYPE=DEL;END=120;SVLEN=-70;STATUS=StrongSomatic\n",
+        encoding="utf-8",
+    )
+
+    res = evaluate_sv_bnd_stratifications(
+        query_vcf,
+        {"LowMappability": lowmap_bed, "UCSC_rmsk_LINE": line_bed, "ENCODE_Blacklist": bl_bed},
+        truth_vcf=truth_vcf,
+        ref_fa=ref_fa,
+        paired_somatic=True,
+        pass_only=True,
+        sizemin=50,
+        tol_bp=500,
+        gc_window_bp=50,
+    )
+    assert res["evaluator"] == "sv_bnd_genomic_stratification"
+    assert res["all"]["query_bnd"] == 2
+    assert res["all"]["query_non_bnd"] == 1
+    assert res["all"]["truth_bnd"] == 1
+    assert res["all"]["truth_non_bnd"] == 2
+    assert res["all"]["query_bnd_anchored_on_non_bnd_truth"] == 2  # both within 500bp of chr1:100
+    assert res["all"]["bnd_metrics"]["tp"] == 1
+    assert res["all"]["bnd_metrics"]["fp"] == 1
+    assert res["all"]["bnd_metrics"]["fn"] == 0
+    assert res["all"]["non_bnd_metrics"]["tp"] == 1
+    assert res["all"]["non_bnd_metrics"]["fn"] == 1
+
+    lm = res["strata"]["LowMappability"]
+    assert lm["query_bnd_anchor_in"] == 0
+    assert lm["query_bnd_partner_in"] == 1
+    assert lm["asymmetric_unique_anchor_partner_in"] == 1
+    assert lm["query_bnd_fp_in_stratum"] == 1
+    assert res["strata"]["UCSC_rmsk_LINE"]["asymmetric_unique_anchor_partner_in"] == 1
+    assert res["strata"]["ENCODE_Blacklist"]["truth_non_bnd_in_stratum"] == 1
+    assert res["strata"]["ENCODE_Blacklist"]["truth_non_bnd_breakpoint_in"] == 1
+    assert res["strata"]["GC_Extreme_Low_lt25"]["query_non_bnd_in"] == 1
+    assert res["strata"]["GC_Extreme_High_gt65"]["query_bnd_partner_in"] == 1

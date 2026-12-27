@@ -118,6 +118,18 @@ GA4GH_STRATIFICATION_SPECS: dict[str, dict[str, str]] = {
     },
 }
 
+# Optional UCSC RepeatMasker & ENCODE blacklist tracks (kept separate from the 12 GA4GH v3.6 keys)
+UCSC_ENCODE_STRATIFICATION_SPECS: dict[str, dict[str, str]] = {
+    "GRCh38": {
+        "ENCODE_Blacklist": "strat/ucsc/GRCh38_encode_blacklist_v2.bed.gz",
+        "UCSC_rmsk_LINE": "strat/ucsc/GRCh38_ucsc_rmsk_LINE.bed.gz",
+        "UCSC_rmsk_SINE": "strat/ucsc/GRCh38_ucsc_rmsk_SINE.bed.gz",
+        "UCSC_rmsk_LTR": "strat/ucsc/GRCh38_ucsc_rmsk_LTR.bed.gz",
+        "UCSC_rmsk_Satellite": "strat/ucsc/GRCh38_ucsc_rmsk_Satellite.bed.gz",
+    },
+    "GRCh37": {},
+}
+
 # Canonical MET exon 14 skipping splice coordinates on GRCh38 (NM_000245.4, + strand)
 DEFAULT_MET_EX14_GRCH38: dict[str, Any] = {
     "chrom": "chr7",
@@ -946,8 +958,9 @@ def resolve_ga4gh_stratification_beds(
     prestage_dir: Path | str | None = None,
     *,
     genome_build: str = "GRCh38",
+    include_ucsc: bool = False,
 ) -> dict[str, Path]:
-    """Resolve existing staged GA4GH v3.6 stratification BEDs (+ CMRG) under `prestage/static/`."""
+    """Resolve existing staged GA4GH v3.6 stratification BEDs (+ CMRG, and optional UCSC/ENCODE) under `prestage/static/`."""
     pdir = Path(prestage_dir) if prestage_dir is not None else (DEFAULT_CACHE_DIR / "prestage")
     static_dir = pdir / "static"
     build_key = "GRCh37" if "37" in str(genome_build) else "GRCh38"
@@ -956,6 +969,11 @@ def resolve_ga4gh_stratification_beds(
         cand = static_dir / rel
         if cand.is_file():
             resolved[name] = cand
+    if include_ucsc:
+        for name, rel in UCSC_ENCODE_STRATIFICATION_SPECS[build_key].items():
+            cand = static_dir / rel
+            if cand.is_file():
+                resolved[name] = cand
     return resolved
 
 
@@ -1109,6 +1127,365 @@ def evaluate_ga4gh_stratifications(
         "truth_vcf": str(t_p),
         "eval_bed": str(bed_p),
         "total_eval_bases": total_eval_bases,
+        "strata_evaluated": sorted(strata.keys()),
+        "strata": strata,
+    }
+
+
+_BND_MATE_RE = re.compile(r"[\[\]]([^\[\]:]+):(\d+)[\[\]]")
+
+
+def _parse_bnd_mate(alt: str) -> tuple[str, int] | None:
+    """Parse breakend mate `(chrom, pos1)` from VCF breakend ALT notation (e.g. `N[chr14:58750000[`)."""
+    m = _BND_MATE_RE.search(alt)
+    if m is None:
+        return None
+    try:
+        return m.group(1), int(m.group(2))
+    except ValueError:
+        return None
+
+
+def _pos0_in_bed_entry(pos1: int, entry: tuple[list[int], list[int]]) -> bool:
+    starts, ends = entry
+    p0 = pos1 - 1
+    idx = bisect_left(starts, p0 + 1) - 1
+    return idx >= 0 and p0 < ends[idx]
+
+
+def _span_overlaps_bed_entry(start1: int, end1: int, entry: tuple[list[int], list[int]]) -> bool:
+    starts, ends = entry
+    s0 = max(0, start1 - 1)
+    e0 = max(s0 + 1, end1)
+    idx = bisect_left(starts, e0) - 1
+    return idx >= 0 and ends[idx] > s0
+
+
+def _extract_sv_bnd_records(
+    vcf_path: Path,
+    *,
+    require_pass: bool = False,
+    require_somatic: bool = False,
+    sizemin: int = 50,
+    allowed_contigs: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract normalized SV (`>=sizemin` or symbolic) and BND records from a VCF/VCF.GZ."""
+    if not vcf_path.is_file():
+        return []
+    allowed = set(allowed_contigs) if allowed_contigs else None
+    out: list[dict[str, Any]] = []
+    with _open_text_maybe_gz(vcf_path) as fh:
+        for raw in fh:
+            if not raw or raw.startswith("#"):
+                continue
+            cols = raw.rstrip("\r\n").split("\t")
+            if len(cols) < 8:
+                continue
+            filt = cols[6]
+            if require_pass and filt not in ("PASS", "."):
+                continue
+            chrom = cols[0]
+            if allowed is not None and chrom not in allowed:
+                continue
+            try:
+                pos1 = int(cols[1])
+            except ValueError:
+                continue
+            ref = cols[3]
+            alt = cols[4].split(",", 1)[0]
+            info_map = _parse_info_map(cols[7])
+            status = info_map.get("STATUS")
+            if require_somatic and status not in SOMATIC_PASS_STATUSES:
+                continue
+            svtype_raw = info_map.get("SVTYPE")
+            svtype = str(svtype_raw).upper() if isinstance(svtype_raw, str) else ""
+            mate = _parse_bnd_mate(alt)
+            is_bnd = svtype == "BND" or mate is not None
+            svlen = _sv_record_size_bp(pos1, ref, alt, info_map) if not is_bnd else 0
+            if not is_bnd and not (alt.startswith("<") or svlen >= int(sizemin)):
+                continue
+            end_raw = _safe_int(info_map.get("END"))
+            end1 = max(pos1, end_raw if end_raw is not None else (pos1 + max(0, len(ref) - 1)))
+            if not svtype:
+                if is_bnd:
+                    svtype = "BND"
+                elif alt.startswith("<") and alt.endswith(">"):
+                    svtype = alt[1:-1].split(":", 1)[0].upper()
+                else:
+                    svtype = "INS" if len(alt) > len(ref) else "DEL"
+            out.append(
+                {
+                    "chrom": chrom,
+                    "pos": pos1,
+                    "end": end1,
+                    "svtype": svtype,
+                    "is_bnd": is_bnd,
+                    "mate_chrom": mate[0] if mate is not None else None,
+                    "mate_pos": mate[1] if mate is not None else None,
+                    "svlen": svlen,
+                    "filter": filt,
+                    "somatic_status": status if isinstance(status, str) else None,
+                }
+            )
+    return out
+
+
+def _sv_prf(tp: int, fp: int, fn: int) -> dict[str, Any]:
+    prec = float(tp) / float(tp + fp) if (tp + fp) > 0 else 0.0
+    rec = float(tp) / float(tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+    return {"tp": tp, "fp": fp, "fn": fn, "precision": prec, "recall": rec, "f1": f1}
+
+
+def evaluate_sv_bnd_stratifications(
+    query_vcf: Path | str,
+    strat_beds: Mapping[str, Path | str],
+    *,
+    truth_vcf: Path | str | None = None,
+    ref_fa: Path | str | None = None,
+    paired_somatic: bool = False,
+    pass_only: bool = True,
+    sizemin: int = 50,
+    tol_bp: int = 500,
+    gc_window_bp: int = 100,
+    allowed_contigs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Stratify SV (`non_bnd`) and breakend (`bnd`) calls and optional truth concordance
+    across genomic-context tracks (GA4GH v3.6, UCSC RepeatMasker classes, ENCODE blacklist)
+    plus FASTA-computed local GC extremes (`<25%` / `>65%`), explicitly tracking asymmetric
+    `1-anchor -> partner_in` BNDs and BNDs anchored on truth non-BND SVs (MEI shadow BNDs).
+    """
+    q_p = Path(query_vcf)
+    if not q_p.is_file():
+        raise FileNotFoundError(f"Missing query_vcf: {q_p}")
+    t_p = Path(truth_vcf) if truth_vcf is not None else None
+    if t_p is not None and not t_p.is_file():
+        raise FileNotFoundError(f"Missing truth_vcf: {t_p}")
+
+    tol = max(0, int(tol_bp))
+    q_recs = _extract_sv_bnd_records(
+        q_p,
+        require_pass=pass_only,
+        require_somatic=paired_somatic,
+        sizemin=sizemin,
+        allowed_contigs=allowed_contigs,
+    )
+    q_bnds = [r for r in q_recs if r["is_bnd"]]
+    q_non_bnds = [r for r in q_recs if not r["is_bnd"]]
+
+    t_bnds: list[dict[str, Any]] = []
+    t_non_bnds: list[dict[str, Any]] = []
+    q_bnd_tp = [False] * len(q_bnds)
+    t_bnd_tp = [False] * 0
+    q_nb_tp = [False] * len(q_non_bnds)
+    t_nb_tp = [False] * 0
+    q_bnd_on_nb_truth = 0
+
+    def _near_pt(c1: str, p1: int, c2: str | None, p2: int | None) -> bool:
+        return c2 is not None and p2 is not None and c1 == c2 and abs(p1 - p2) <= tol
+
+    if t_p is not None:
+        t_recs = _extract_sv_bnd_records(
+            t_p,
+            require_pass=False,
+            require_somatic=False,
+            sizemin=sizemin,
+            allowed_contigs=allowed_contigs,
+        )
+        t_bnds = [r for r in t_recs if r["is_bnd"]]
+        t_non_bnds = [r for r in t_recs if not r["is_bnd"]]
+        t_bnd_tp = [False] * len(t_bnds)
+        t_nb_tp = [False] * len(t_non_bnds)
+
+        t_bnd_by_chrom: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for ti, tr in enumerate(t_bnds):
+            t_bnd_by_chrom.setdefault(tr["chrom"], []).append((ti, tr))
+            if tr["mate_chrom"] is not None and tr["mate_chrom"] != tr["chrom"]:
+                t_bnd_by_chrom.setdefault(tr["mate_chrom"], []).append((ti, tr))
+
+        t_nb_by_chrom: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for ti, tr in enumerate(t_non_bnds):
+            t_nb_by_chrom.setdefault(tr["chrom"], []).append((ti, tr))
+
+        for qi, qr in enumerate(q_bnds):
+            cands = t_bnd_by_chrom.get(qr["chrom"], [])
+            if qr["mate_chrom"] is not None and qr["mate_chrom"] != qr["chrom"]:
+                cands = cands + t_bnd_by_chrom.get(qr["mate_chrom"], [])
+            for ti, tr in cands:
+                fwd = _near_pt(qr["chrom"], qr["pos"], tr["chrom"], tr["pos"]) and _near_pt(
+                    qr["mate_chrom"] or "", qr["mate_pos"] or -10**9, tr["mate_chrom"], tr["mate_pos"]
+                )
+                rev = _near_pt(qr["chrom"], qr["pos"], tr["mate_chrom"], tr["mate_pos"]) and _near_pt(
+                    qr["mate_chrom"] or "", qr["mate_pos"] or -10**9, tr["chrom"], tr["pos"]
+                )
+                # Also match single-end BND truth records without parsed mate coordinates
+                single = (
+                    (qr["mate_chrom"] is None or tr["mate_chrom"] is None)
+                    and (
+                        _near_pt(qr["chrom"], qr["pos"], tr["chrom"], tr["pos"])
+                        or _near_pt(qr["chrom"], qr["pos"], tr["mate_chrom"], tr["mate_pos"])
+                    )
+                )
+                if fwd or rev or single:
+                    q_bnd_tp[qi] = True
+                    t_bnd_tp[ti] = True
+
+            # Check if query BND anchor or mate hits within +/- tol_bp of a truth non-BND SV
+            anchored_nb = False
+            for _ti, tr in t_nb_by_chrom.get(qr["chrom"], []):
+                if _near_pt(qr["chrom"], qr["pos"], tr["chrom"], tr["pos"]) or _near_pt(
+                    qr["chrom"], qr["pos"], tr["chrom"], tr["end"]
+                ):
+                    anchored_nb = True
+                    break
+            if not anchored_nb and qr["mate_chrom"] is not None and qr["mate_pos"] is not None:
+                for _ti, tr in t_nb_by_chrom.get(qr["mate_chrom"], []):
+                    if _near_pt(qr["mate_chrom"], qr["mate_pos"], tr["chrom"], tr["pos"]) or _near_pt(
+                        qr["mate_chrom"], qr["mate_pos"], tr["chrom"], tr["end"]
+                    ):
+                        anchored_nb = True
+                        break
+            if anchored_nb:
+                q_bnd_on_nb_truth += 1
+
+        for qi, qr in enumerate(q_non_bnds):
+            for ti, tr in t_nb_by_chrom.get(qr["chrom"], []):
+                if abs(qr["pos"] - tr["pos"]) <= tol or abs(qr["end"] - tr["end"]) <= tol:
+                    q_nb_tp[qi] = True
+                    t_nb_tp[ti] = True
+
+    all_block: dict[str, Any] = {
+        "query_bnd": len(q_bnds),
+        "query_non_bnd": len(q_non_bnds),
+    }
+    if t_p is not None:
+        all_block["truth_bnd"] = len(t_bnds)
+        all_block["truth_non_bnd"] = len(t_non_bnds)
+        all_block["query_bnd_anchored_on_non_bnd_truth"] = q_bnd_on_nb_truth
+        all_block["bnd_metrics"] = _sv_prf(
+            sum(q_bnd_tp), len(q_bnds) - sum(q_bnd_tp), len(t_bnds) - sum(t_bnd_tp)
+        )
+        all_block["non_bnd_metrics"] = _sv_prf(
+            sum(q_nb_tp), len(q_non_bnds) - sum(q_nb_tp), len(t_non_bnds) - sum(t_nb_tp)
+        )
+
+    def _score_membership(
+        q_bnd_flags: list[tuple[bool, bool]],
+        q_nb_flags: list[bool],
+        t_bnd_flags: list[bool],
+        t_nb_flags: list[bool],
+        q_nb_bp_flags: list[bool] | None = None,
+        t_nb_bp_flags: list[bool] | None = None,
+    ) -> dict[str, Any]:
+        anchor_in = sum(1 for a, _ in q_bnd_flags if a)
+        partner_in = sum(1 for _, p in q_bnd_flags if p)
+        either_in = sum(1 for a, p in q_bnd_flags if a or p)
+        both_in = sum(1 for a, p in q_bnd_flags if a and p)
+        asym_partner = sum(1 for a, p in q_bnd_flags if (not a) and p)
+        nb_in = sum(1 for x in q_nb_flags if x)
+        nb_bp_in = sum(1 for x in (q_nb_bp_flags if q_nb_bp_flags is not None else q_nb_flags) if x)
+        entry: dict[str, Any] = {
+            "query_bnd_anchor_in": anchor_in,
+            "query_bnd_partner_in": partner_in,
+            "query_bnd_either_end_in": either_in,
+            "query_bnd_both_ends_in": both_in,
+            "asymmetric_unique_anchor_partner_in": asym_partner,
+            "query_bnd_either_frac": (float(either_in) / float(len(q_bnds))) if q_bnds else 0.0,
+            "query_non_bnd_in": nb_in,
+            "query_non_bnd_frac": (float(nb_in) / float(len(q_non_bnds))) if q_non_bnds else 0.0,
+            "query_non_bnd_breakpoint_in": nb_bp_in,
+        }
+        if t_p is not None:
+            t_b_in = sum(1 for x in t_bnd_flags if x)
+            t_nb_in = sum(1 for x in t_nb_flags if x)
+            t_nb_bp_in = sum(1 for x in (t_nb_bp_flags if t_nb_bp_flags is not None else t_nb_flags) if x)
+            q_b_tp_in = sum(1 for i, (a, p) in enumerate(q_bnd_flags) if (a or p) and q_bnd_tp[i])
+            q_b_fp_in = sum(1 for i, (a, p) in enumerate(q_bnd_flags) if (a or p) and not q_bnd_tp[i])
+            t_b_fn_in = sum(1 for i, x in enumerate(t_bnd_flags) if x and not t_bnd_tp[i])
+            q_nb_tp_in = sum(1 for i, x in enumerate(q_nb_flags) if x and q_nb_tp[i])
+            q_nb_fp_in = sum(1 for i, x in enumerate(q_nb_flags) if x and not q_nb_tp[i])
+            t_nb_fn_in = sum(1 for i, x in enumerate(t_nb_flags) if x and not t_nb_tp[i])
+            total_b_fp = len(q_bnds) - sum(q_bnd_tp)
+            total_nb_fp = len(q_non_bnds) - sum(q_nb_tp)
+            entry["truth_bnd_in_stratum"] = t_b_in
+            entry["truth_bnd_frac"] = (float(t_b_in) / float(len(t_bnds))) if t_bnds else 0.0
+            entry["truth_non_bnd_in_stratum"] = t_nb_in
+            entry["truth_non_bnd_frac"] = (float(t_nb_in) / float(len(t_non_bnds))) if t_non_bnds else 0.0
+            entry["truth_non_bnd_breakpoint_in"] = t_nb_bp_in
+            entry["truth_non_bnd_breakpoint_frac"] = (float(t_nb_bp_in) / float(len(t_non_bnds))) if t_non_bnds else 0.0
+            entry["query_bnd_fp_in_stratum"] = q_b_fp_in
+            entry["query_bnd_fp_frac"] = (float(q_b_fp_in) / float(total_b_fp)) if total_b_fp > 0 else 0.0
+            entry["query_non_bnd_fp_in_stratum"] = q_nb_fp_in
+            entry["query_non_bnd_fp_frac"] = (float(q_nb_fp_in) / float(total_nb_fp)) if total_nb_fp > 0 else 0.0
+            entry["bnd_metrics"] = _sv_prf(q_b_tp_in, q_b_fp_in, t_b_fn_in)
+            entry["non_bnd_metrics"] = _sv_prf(q_nb_tp_in, q_nb_fp_in, t_nb_fn_in)
+        return entry
+
+    strata: dict[str, dict[str, Any]] = {}
+    for strat_name, s_path_raw in sorted(strat_beds.items()):
+        s_p = Path(s_path_raw)
+        if not s_p.is_file():
+            continue
+        s_idx = _build_bed_index(_parse_bed_maybe_gz(s_p))
+
+        def _pt_in(c: str | None, p: int | None) -> bool:
+            if c is None or p is None:
+                return False
+            e = s_idx.get(c)
+            return e is not None and _pos0_in_bed_entry(p, e)
+
+        def _span_in(c: str, s1: int, e1: int) -> bool:
+            e = s_idx.get(c)
+            return e is not None and _span_overlaps_bed_entry(s1, e1, e)
+
+        qb_flags = [(_pt_in(r["chrom"], r["pos"]), _pt_in(r["mate_chrom"], r["mate_pos"])) for r in q_bnds]
+        qnb_flags = [_span_in(r["chrom"], r["pos"], r["end"]) for r in q_non_bnds]
+        qnb_bp_flags = [_pt_in(r["chrom"], r["pos"]) or _pt_in(r["chrom"], r["end"]) for r in q_non_bnds]
+        tb_flags = [_pt_in(r["chrom"], r["pos"]) or _pt_in(r["mate_chrom"], r["mate_pos"]) for r in t_bnds]
+        tnb_flags = [_span_in(r["chrom"], r["pos"], r["end"]) for r in t_non_bnds]
+        tnb_bp_flags = [_pt_in(r["chrom"], r["pos"]) or _pt_in(r["chrom"], r["end"]) for r in t_non_bnds]
+        strata[strat_name] = _score_membership(qb_flags, qnb_flags, tb_flags, tnb_flags, qnb_bp_flags, tnb_bp_flags)
+
+    if ref_fa is not None and Path(ref_fa).is_file():
+        ref_p = Path(ref_fa)
+        fai_map = _read_fai_map(ref_p)
+        if fai_map:
+            gc_cache: dict[tuple[str, int], float | None] = {}
+            with open(ref_p, "rb") as fa_fh:
+                def _get_gc(c: str | None, p: int | None) -> float | None:
+                    if c is None or p is None:
+                        return None
+                    key = (c, p)
+                    if key not in gc_cache:
+                        gc_cache[key] = _fetch_window_gc(fa_fh, fai_map, c, p, int(gc_window_bp))
+                    return gc_cache[key]
+
+                qb_gc = [(_get_gc(r["chrom"], r["pos"]), _get_gc(r["mate_chrom"], r["mate_pos"])) for r in q_bnds]
+                qnb_gc = [_get_gc(r["chrom"], r["pos"]) for r in q_non_bnds]
+                tb_gc = [(_get_gc(r["chrom"], r["pos"]), _get_gc(r["mate_chrom"], r["mate_pos"])) for r in t_bnds]
+                tnb_gc = [_get_gc(r["chrom"], r["pos"]) for r in t_non_bnds]
+
+            for label, pred in (
+                ("GC_Extreme_Low_lt25", lambda g: g is not None and g < 0.25),
+                ("GC_Extreme_High_gt65", lambda g: g is not None and g > 0.65),
+            ):
+                qb_flags = [(pred(ga), pred(gp)) for ga, gp in qb_gc]
+                qnb_flags = [pred(g) for g in qnb_gc]
+                tb_flags = [pred(ga) or pred(gp) for ga, gp in tb_gc]
+                tnb_flags = [pred(g) for g in tnb_gc]
+                strata[label] = _score_membership(qb_flags, qnb_flags, tb_flags, tnb_flags)
+
+    return {
+        "evaluator": "sv_bnd_genomic_stratification",
+        "query_vcf": str(q_p),
+        "truth_vcf": str(t_p) if t_p is not None else None,
+        "paired_somatic": bool(paired_somatic),
+        "pass_only": bool(pass_only),
+        "sizemin": int(sizemin),
+        "tol_bp": tol,
+        "gc_window_bp": int(gc_window_bp),
+        "all": all_block,
         "strata_evaluated": sorted(strata.keys()),
         "strata": strata,
     }
@@ -1915,8 +2292,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_ga.add_argument("--eval-bed", required=True)
     p_ga.add_argument("--reference", default=None)
     p_ga.add_argument("--genome-build", default="GRCh38")
+    p_ga.add_argument("--include-ucsc", action="store_true", default=False)
     p_ga.add_argument("--out-json", required=True)
     p_ga.add_argument("--paired-somatic", action="store_true")
+
+    p_svs = sub.add_parser("sv-strat", help="Run SV/BND genomic-context stratification.")
+    p_svs.add_argument("--query-vcf", required=True)
+    p_svs.add_argument("--truth-vcf", default=None)
+    p_svs.add_argument("--reference", default=None)
+    p_svs.add_argument("--genome-build", default="GRCh38")
+    p_svs.add_argument("--out-json", required=True)
+    p_svs.add_argument("--paired-somatic", action="store_true")
+    p_svs.add_argument("--sizemin", type=int, default=50)
+    p_svs.add_argument("--tol-bp", type=int, default=500)
 
     p_ps = sub.add_parser("paired-sig", help="Run span-matched McNemar + 1 Mb block bootstrap.")
     p_ps.add_argument("--arm-a-vcf", required=True)
@@ -1970,7 +2358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             paired_somatic=bool(args.paired_somatic),
         )
     elif args.cmd == "ga4gh-strat":
-        beds = resolve_ga4gh_stratification_beds(genome_build=args.genome_build)
+        beds = resolve_ga4gh_stratification_beds(
+            genome_build=args.genome_build,
+            include_ucsc=bool(args.include_ucsc),
+        )
         res = evaluate_ga4gh_stratifications(
             args.query_vcf,
             args.truth_vcf,
@@ -1978,6 +2369,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             beds,
             ref_fa=args.reference,
             paired_somatic=bool(args.paired_somatic),
+        )
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif args.cmd == "sv-strat":
+        beds = resolve_ga4gh_stratification_beds(genome_build=args.genome_build, include_ucsc=True)
+        res = evaluate_sv_bnd_stratifications(
+            args.query_vcf,
+            beds,
+            truth_vcf=args.truth_vcf,
+            ref_fa=args.reference,
+            paired_somatic=bool(args.paired_somatic),
+            sizemin=int(args.sizemin),
+            tol_bp=int(args.tol_bp),
         )
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2032,6 +2437,7 @@ __all__ = [
     "DEFAULT_MET_EX14_GRCH38",
     "DEFAULT_SPAN_MATCHED_CONTIGS",
     "GA4GH_STRATIFICATION_SPECS",
+    "UCSC_ENCODE_STRATIFICATION_SPECS",
     "HPC1_1000G_MANIFEST_JSON",
     "MAX_METHYLATION_INTERVAL_BP",
     "MIN_METHYLATION_GAP_BP",
@@ -2040,6 +2446,7 @@ __all__ = [
     "compute_tin_degradation_curve",
     "compute_vaf_and_indel_length_bins",
     "evaluate_ga4gh_stratifications",
+    "evaluate_sv_bnd_stratifications",
     "load_methylation_panel_bed",
     "main",
     "resolve_ga4gh_stratification_beds",
