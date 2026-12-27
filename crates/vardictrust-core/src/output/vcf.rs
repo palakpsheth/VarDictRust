@@ -5115,18 +5115,6 @@ pub(crate) struct SomaticBndVcfFormatInput<'a> {
     pub normal_mean_qual: f64,
     /// Matched-normal mean mapping quality (`FORMAT/MQ`).
     pub normal_mean_mapq: f64,
-    /// Matched-normal supporting split-read count.
-    #[expect(
-        dead_code,
-        reason = "removed together with lib.rs call site in Wave D2b"
-    )]
-    pub normal_sr: u32,
-    /// Matched-normal supporting discordant spanning-pair count.
-    #[expect(
-        dead_code,
-        reason = "removed together with lib.rs call site in Wave D2b"
-    )]
-    pub normal_sp: u32,
 }
 
 #[inline]
@@ -13359,8 +13347,6 @@ mod tests {
                 normal_alt_rev: norm_vd - (norm_vd / 2),
                 normal_mean_qual: if *norm_vd > 0 { 35.0 } else { 0.0 },
                 normal_mean_mapq: if *norm_vd > 0 { 60.0 } else { 0.0 },
-                normal_sr: 0,
-                normal_sp: *norm_vd,
             };
             let prec = build_somatic_bnd_vcf_event(&mut buf, &som_inp, &cfg);
             assert!(!prec.type_snv);
@@ -13442,8 +13428,6 @@ mod tests {
                 normal_alt_rev: 0,
                 normal_mean_qual: 0.0,
                 normal_mean_mapq: 0.0,
-                normal_sr: 0,
-                normal_sp: 0,
             };
             let p_rec = build_somatic_bnd_vcf_event(&mut buf, &som_inp, &p_cfg);
             let pcols: Vec<&str> = p_rec.as_str().split('\t').collect();
@@ -13620,8 +13604,6 @@ mod tests {
                 normal_alt_rev: 0,
                 normal_mean_qual: 0.0,
                 normal_mean_mapq: 0.0,
-                normal_sr: 0,
-                normal_sp: 0,
             },
             &off_cfg,
         );
