@@ -535,6 +535,46 @@ pub(crate) fn sv_tag_from_alt(var_allele: &str) -> Option<SvTag> {
 pub(crate) type SingleAlleleSvSubKey = (i32, SvTag, Option<BndBucketMeta>);
 pub(crate) type SingleAlleleBucketKey = (i32, Option<SingleAlleleSvSubKey>);
 
+/// Minimum explicit indel size (`|REF| - |ALT|`) granted an orthogonal
+/// `SvTag::Del` / `SvTag::Ins` single-allele VCF sub-bucket when `--sv`
+/// (`SvMode::is_new_engine() && !no_sv`) is active alongside `multi_sv_enabled` (LR-A2).
+pub(crate) const EXPLICIT_SV_BUCKET_MIN_LEN_BP: usize = 50;
+
+/// Classify an explicit `>= 50 bp` deletion or insertion into its orthogonal
+/// `(discriminant, SvTag)` sub-bucket key:
+/// - Explicit deletions (`ref_len > alt_len`, `ref_len - alt_len >= 50`): `(end_pos, SvTag::Del)`
+/// - Explicit insertions (`alt_len > ref_len`, `alt_len - ref_len >= 50`): `(-svlen, SvTag::Ins)`
+///   (matching [`crate::variations::Variant::symbolic_sv_discriminant`] for `<INS>`).
+///
+/// Returns `None` for empty/`.` alleles, symbolic/BND alleles (handled by [`sv_tag_from_alt`]),
+/// and indels `< 50 bp` or SNVs/MNVs.
+#[inline]
+pub(crate) fn explicit_sv_bucket_disc_and_tag(
+    end_pos: i32,
+    ref_allele: &str,
+    var_allele: &str,
+) -> Option<(i32, SvTag)> {
+    if ref_allele.is_empty()
+        || var_allele.is_empty()
+        || var_allele == "."
+        || sv_tag_from_alt(var_allele).is_some()
+    {
+        return None;
+    }
+    let ref_len = ref_allele.len();
+    let alt_len = var_allele.len();
+    let diff = ref_len.abs_diff(alt_len);
+    if diff < EXPLICIT_SV_BUCKET_MIN_LEN_BP {
+        return None;
+    }
+    if ref_len > alt_len {
+        Some((end_pos, SvTag::Del))
+    } else {
+        let neg_svlen = i32::try_from(diff).unwrap_or(i32::MAX).saturating_neg();
+        Some((neg_svlen, SvTag::Ins))
+    }
+}
+
 #[inline]
 pub(crate) fn single_allele_sv_bucket(
     end_pos: i32,
@@ -545,6 +585,27 @@ pub(crate) fn single_allele_sv_bucket(
         return None;
     }
     sv_tag_from_alt(var_allele).map(|tag| (end_pos, tag, None))
+}
+
+#[inline]
+pub(crate) fn single_allele_sv_bucket_with_explicit(
+    end_pos: i32,
+    ref_allele: &str,
+    var_allele: &str,
+    multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
+) -> Option<SingleAlleleSvSubKey> {
+    if !multi_sv_enabled {
+        return None;
+    }
+    if let Some(tag) = sv_tag_from_alt(var_allele) {
+        return Some((end_pos, tag, None));
+    }
+    if !explicit_sv_enabled {
+        return None;
+    }
+    explicit_sv_bucket_disc_and_tag(end_pos, ref_allele, var_allele)
+        .map(|(disc, tag)| (disc, tag, None))
 }
 
 #[inline]
@@ -570,6 +631,24 @@ pub(crate) fn single_allele_bucket_key_for_variant(
         v.symbolic_sv_discriminant(),
         &v.var_allele,
         multi_sv_enabled,
+    )
+}
+
+#[inline]
+pub(crate) fn single_allele_bucket_key_for_variant_with_explicit(
+    v: &crate::variations::Variant,
+    multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
+) -> SingleAlleleBucketKey {
+    (
+        v.start_pos,
+        single_allele_sv_bucket_with_explicit(
+            v.symbolic_sv_discriminant(),
+            &v.ref_allele,
+            &v.var_allele,
+            multi_sv_enabled,
+            explicit_sv_enabled,
+        ),
     )
 }
 
@@ -622,26 +701,58 @@ pub(crate) fn select_vcf_rows<T, K: Ord>(
 }
 
 #[inline]
+fn explicit_sv_buckets_enabled(config: &config::Config, multi_sv_enabled: bool) -> bool {
+    multi_sv_enabled && config.sv_mode.is_new_engine() && !config.no_sv
+}
+
+#[cfg(test)]
+#[inline]
 fn single_allele_sv_meta_opt(
     sv_disc: i32,
     var_allele: &str,
     multi_sv_enabled: bool,
 ) -> Option<Box<AllAllelesMeta>> {
-    if !multi_sv_enabled || sv_tag_from_alt(var_allele).is_none() {
+    single_allele_sv_meta_opt_with_explicit(sv_disc, "", var_allele, multi_sv_enabled, false)
+}
+
+#[inline]
+fn single_allele_sv_meta_opt_with_explicit(
+    sv_disc: i32,
+    ref_allele: &str,
+    var_allele: &str,
+    multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
+) -> Option<Box<AllAllelesMeta>> {
+    if !multi_sv_enabled {
         return None;
     }
-    Some(AllAllelesMeta::boxed(sv_disc, "", var_allele, 0))
+    if sv_tag_from_alt(var_allele).is_some() {
+        return Some(AllAllelesMeta::boxed(sv_disc, "", var_allele, 0));
+    }
+    if !explicit_sv_enabled {
+        return None;
+    }
+    let (disc, tag) = explicit_sv_bucket_disc_and_tag(sv_disc, ref_allele, var_allele)?;
+    let tag_alt = match tag {
+        SvTag::Del => "<DEL>",
+        SvTag::Ins => "<INS>",
+        _ => return None,
+    };
+    Some(AllAllelesMeta::boxed(disc, "", tag_alt, 0))
 }
 
 #[inline]
 fn single_allele_sv_meta_opt_for_variant(
     v: &crate::variations::Variant,
     multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
 ) -> Option<Box<AllAllelesMeta>> {
-    single_allele_sv_meta_opt(
+    single_allele_sv_meta_opt_with_explicit(
         v.symbolic_sv_discriminant(),
+        &v.ref_allele,
         &v.var_allele,
         multi_sv_enabled,
+        explicit_sv_enabled,
     )
 }
 
@@ -8826,6 +8937,7 @@ fn insert_pass2_single_into_vcf_acc(
         && (config.compat.canonical_sv_vcf_anchoring
             || config.compat.standard_dup_symbolic_alt
             || config.sv_mode.is_graph_enabled());
+    let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
     let mut scratch = String::with_capacity(512);
 
     // 1. Atomic reciprocal `BND` pairs (`OFFTARGET_MATE` partner breakends are explicitly exempt
@@ -8980,7 +9092,13 @@ fn insert_pass2_single_into_vcf_acc(
                 0,
             ))
         } else {
-            single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+            single_allele_sv_meta_opt_with_explicit(
+                sv_disc,
+                &v.ref_allele,
+                &v.var_allele,
+                multi_sv,
+                explicit_sv,
+            )
         };
         vcf_acc.insert(
             &ins.chrom,
@@ -9005,6 +9123,7 @@ fn insert_pass2_somatic_into_vcf_acc(
         && (config.compat.canonical_sv_vcf_anchoring
             || config.compat.standard_dup_symbolic_alt
             || config.sv_mode.is_graph_enabled());
+    let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
     let mut scratch = String::with_capacity(512);
 
     // 1. Atomic reciprocal somatic `BND` pairs (exempt from `strict_region_bounds`).
@@ -9173,7 +9292,13 @@ fn insert_pass2_somatic_into_vcf_acc(
                 0,
             ))
         } else {
-            single_allele_sv_meta_opt(sv_disc, &sv.variant1.var_allele, multi_sv)
+            single_allele_sv_meta_opt_with_explicit(
+                sv_disc,
+                &sv.variant1.ref_allele,
+                &sv.variant1.var_allele,
+                multi_sv,
+                explicit_sv,
+            )
         };
         vcf_acc.insert(
             &ins.chrom,
@@ -9548,6 +9673,7 @@ fn run_with_writer_inner<W: EngineWriter>(
             let multi_sv = !config.vcf_all_alleles
                 && (config.compat.canonical_sv_vcf_anchoring
                     || config.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
             if config.emit_intermediate {
                 let mut rows = Vec::with_capacity(variants.len());
                 let ids = build_simple_seam_split_var_identities(&variants);
@@ -9619,7 +9745,13 @@ fn run_with_writer_inner<W: EngineWriter>(
                                 0,
                             ))
                         } else {
-                            single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+                            single_allele_sv_meta_opt_with_explicit(
+                                sv_disc,
+                                &v.ref_allele,
+                                &v.var_allele,
+                                multi_sv,
+                                explicit_sv,
+                            )
                         };
                         Some(RawVcfCandidate {
                             start_pos,
@@ -9896,7 +10028,11 @@ fn run_with_writer_inner<W: EngineWriter>(
                     tile_sketch,
                 ));
             }
-            let variants = if is_split_tile
+            let multi_sv = !config_clone.vcf_all_alleles
+                && (config_clone.compat.canonical_sv_vcf_anchoring
+                    || config_clone.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(&config_clone, multi_sv);
+            let variants = if (is_split_tile || explicit_sv)
                 && !config_clone.emit_intermediate
                 && !config_clone.vcf_all_alleles
             {
@@ -9918,10 +10054,6 @@ fn run_with_writer_inner<W: EngineWriter>(
                     Some((&reference, chr_len_i32)),
                 )
             };
-
-            let multi_sv = !config_clone.vcf_all_alleles
-                && (config_clone.compat.canonical_sv_vcf_anchoring
-                    || config_clone.compat.standard_dup_symbolic_alt);
             if config_clone.emit_intermediate {
                 if !is_split_tile {
                     let mut block = String::with_capacity(variants.len().saturating_mul(256));
@@ -10023,7 +10155,13 @@ fn run_with_writer_inner<W: EngineWriter>(
                                 0,
                             ))
                         } else {
-                            single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+                            single_allele_sv_meta_opt_with_explicit(
+                                sv_disc,
+                                &v.ref_allele,
+                                &v.var_allele,
+                                multi_sv,
+                                explicit_sv,
+                            )
                         };
                         Some(RawVcfCandidate {
                             start_pos,
@@ -10078,7 +10216,13 @@ fn run_with_writer_inner<W: EngineWriter>(
                             0,
                         ))
                     } else {
-                        single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+                        single_allele_sv_meta_opt_with_explicit(
+                            sv_disc,
+                            &v.ref_allele,
+                            &v.var_allele,
+                            multi_sv,
+                            explicit_sv,
+                        )
                     };
                     records.push(RawVcfCandidate {
                         start_pos,
@@ -10786,7 +10930,8 @@ fn run_amplicon<W: EngineWriter>(
             let multi_sv = !config_clone.vcf_all_alleles
                 && (config_clone.compat.canonical_sv_vcf_anchoring
                     || config_clone.compat.standard_dup_symbolic_alt);
-            if !config_clone.emit_intermediate && !config_clone.vcf_all_alleles {
+            let explicit_sv = explicit_sv_buckets_enabled(&config_clone, multi_sv);
+            if !config_clone.emit_intermediate && !config_clone.vcf_all_alleles && !explicit_sv {
                 results = crate::postprocess::amplicon::amplicon_select_vcf_rows_for_config(
                     results,
                     &config_clone,
@@ -10839,7 +10984,13 @@ fn run_amplicon<W: EngineWriter>(
                             0,
                         ))
                     } else {
-                        single_allele_sv_meta_opt(sv_disc, &av.variant.var_allele, multi_sv)
+                        single_allele_sv_meta_opt_with_explicit(
+                            sv_disc,
+                            &av.variant.ref_allele,
+                            &av.variant.var_allele,
+                            multi_sv,
+                            explicit_sv,
+                        )
                     };
                     records.push(RawVcfCandidate {
                         start_pos,
@@ -10896,6 +11047,7 @@ fn run_amplicon<W: EngineWriter>(
                     let multi_sv = !config.vcf_all_alleles
                         && (config.compat.canonical_sv_vcf_anchoring
                             || config.compat.standard_dup_symbolic_alt);
+                    let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
                     if config.emit_intermediate {
                         let mut row_buf = String::new();
                         crate::postprocess::amplicon::amplicon_post_process_streaming_with_ref(
@@ -10977,10 +11129,12 @@ fn run_amplicon<W: EngineWriter>(
                                         0,
                                     ))
                                 } else {
-                                    single_allele_sv_meta_opt(
+                                    single_allele_sv_meta_opt_with_explicit(
                                         sv_disc,
+                                        &av.variant.ref_allele,
                                         &av.variant.var_allele,
                                         multi_sv,
+                                        explicit_sv,
                                     )
                                 };
                                 vcf_acc.insert(
@@ -11244,6 +11398,7 @@ fn run_somatic<W: EngineWriter>(
         let multi_sv = !config.vcf_all_alleles
             && (config.compat.canonical_sv_vcf_anchoring
                 || config.compat.standard_dup_symbolic_alt);
+        let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
         if config.emit_intermediate {
             let mut rows = Vec::with_capacity(somatic_variants.len());
             for (origin_pos, sv) in somatic_variants {
@@ -11335,7 +11490,13 @@ fn run_somatic<W: EngineWriter>(
                             0,
                         ))
                     } else {
-                        single_allele_sv_meta_opt(sv_disc, &sv.variant1.var_allele, multi_sv)
+                        single_allele_sv_meta_opt_with_explicit(
+                            sv_disc,
+                            &sv.variant1.ref_allele,
+                            &sv.variant1.var_allele,
+                            multi_sv,
+                            explicit_sv,
+                        )
                     };
                     Some(SomaticVcfCandidate {
                         start_pos,
@@ -12082,6 +12243,7 @@ fn run_somatic<W: EngineWriter>(
             let multi_sv = !config_clone.vcf_all_alleles
                 && (config_clone.compat.canonical_sv_vcf_anchoring
                     || config_clone.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(&config_clone, multi_sv);
             if config_clone.emit_intermediate {
                 if !is_split_tile {
                     let block = format_unsplit_somatic_var_block(
@@ -12189,7 +12351,13 @@ fn run_somatic<W: EngineWriter>(
                                 0,
                             ))
                         } else {
-                            single_allele_sv_meta_opt(sv_disc, &sv.variant1.var_allele, multi_sv)
+                            single_allele_sv_meta_opt_with_explicit(
+                                sv_disc,
+                                &sv.variant1.ref_allele,
+                                &sv.variant1.var_allele,
+                                multi_sv,
+                                explicit_sv,
+                            )
                         };
                         Some(SomaticVcfCandidate {
                             start_pos,
@@ -12613,19 +12781,27 @@ fn build_unsplit_somatic_vcf_candidates(
         // by `(end_pos, SvTag)`.
         let multi_sv =
             config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
+        let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
         let prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
         select_vcf_rows(
             somatic_variants,
             exact_tie,
             prefer_nonref_zero,
             |sv| &sv.variant1,
-            |sv| single_allele_bucket_key_for_variant(&sv.variant1, multi_sv),
+            |sv| {
+                single_allele_bucket_key_for_variant_with_explicit(
+                    &sv.variant1,
+                    multi_sv,
+                    explicit_sv,
+                )
+            },
         )
         .into_iter()
         .map(|sv| {
             let start_pos = sv.variant1.start_pos;
             let af_4dp = crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
-            let all_alleles = single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv);
+            let all_alleles =
+                single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv, explicit_sv);
             let record = if crate::output::vcf::perl_row_skipped(&sv.variant1.ref_allele) {
                 None
             } else {
@@ -24741,5 +24917,319 @@ mod shared_helper_tests {
                 .map(|s| s.is_pass),
             Some(false)
         );
+    }
+
+    /// Real-data provenance: `HG008 C15-D3` Revio HiFi somatic locus `SV_125`
+    /// (`chr16:50928456-50928624`, explicit `-168 bp DEL`, `VD=45/105`, `AF=0.4286`,
+    /// `StrongSomatic PASS`) co-located with `+42 bp` `StrongLOH` VNTR insertion
+    /// (`VD=104/105`, `AF=0.9905`), plus `SV_80` (`+587 bp`) & `SV_100` (`+268 bp`) sizes
+    /// from `p4_rca/rca-hifi-ont-bnd.md`.
+    ///
+    /// Verifies LR-A2:
+    /// 1. Under `--sv=local|graph|full` (`SvMode::is_new_engine() && !no_sv`) && `multi_sv`,
+    ///    explicit `>= 50 bp` deletions/insertions receive orthogonal `SvTag::Del` / `SvTag::Ins`
+    ///    sub-buckets in `select_vcf_rows`, `build_unsplit_somatic_vcf_candidates`, and
+    ///    `SpillableVcfAccumulator` (`Spilled == Unspilled`), rescuing `SV_125` alongside `+42 bp`.
+    /// 2. Under `--sv` omitted (`SvMode::Legacy`, even with `COMPAT_OFF`), `SvMode::Off`,
+    ///    `no_sv = true`, or `multi_sv = false`, explicit `>= 50 bp` indels stay in `(pos, None)`
+    ///    (100% Legacy-identical).
+    /// 3. Boundary (`49 bp` vs `50 bp`), MNV (`abs_diff == 0`), multi-SV separation, and
+    ///    explicit-vs-symbolic `<INS>` `-svlen` bucket equivalence hold cleanly.
+    #[test]
+    fn lr_a2_explicit_50bp_sv_orthogonal_buckets_under_sv_mode_and_legacy_unchanged() {
+        let pos: i32 = 50_928_456;
+        let mk_var = |start: i32, ref_a: String, var_a: String, af: f64| -> Variant {
+            let mut v = Variant::new();
+            v.start_pos = start;
+            v.end_pos = start + (ref_a.len() as i32) - 1;
+            v.ref_allele = ref_a;
+            v.var_allele = var_a;
+            v.frequency = af;
+            v.pos_coverage = 45;
+            v.total_pos_cov = 105;
+            v.hicnt = 45;
+            v.hicov = 105;
+            v.mean_quality = 39.0;
+            v.mean_mapping_quality = 60.0;
+            v.mean_position = 1500.0;
+            v.hq_lq_ratio = 45.0;
+            v.var_type = v.var_type_cow().into_owned();
+            v
+        };
+        let mk_som = |v: Variant, status: &str| crate::postprocess::somatic::SomaticVariant {
+            variant1: v,
+            variant2: None,
+            status: status.to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+
+        // Co-located +42 bp VNTR StrongLOH (AF=0.9905) and SV_125 -168 bp DEL (AF=0.4286)
+        let vntr_42 = mk_var(pos, "A".to_string(), format!("A{}", "G".repeat(42)), 0.9905);
+        let sv125_del168 = mk_var(
+            pos,
+            format!("A{}", "C".repeat(168)),
+            "A".to_string(),
+            0.4286,
+        );
+        let del49 = mk_var(pos, format!("A{}", "C".repeat(49)), "A".to_string(), 0.3000);
+        let del50 = mk_var(pos, format!("A{}", "C".repeat(50)), "A".to_string(), 0.3000);
+        let ins49 = mk_var(pos, "A".to_string(), format!("A{}", "T".repeat(49)), 0.3000);
+        let ins50 = mk_var(pos, "A".to_string(), format!("A{}", "T".repeat(50)), 0.3000);
+        let mnv60 = mk_var(pos, "A".repeat(60), "G".repeat(60), 0.3000);
+        let del300 = mk_var(
+            pos,
+            format!("A{}", "T".repeat(300)),
+            "A".to_string(),
+            0.2500,
+        );
+        let ins268 = mk_var(
+            pos,
+            "A".to_string(),
+            format!("A{}", "T".repeat(268)),
+            0.2100,
+        );
+        let ins587 = mk_var(
+            pos,
+            "A".to_string(),
+            format!("A{}", "T".repeat(587)),
+            0.2286,
+        );
+        let mut sym_ins587 = mk_var(pos, "A".to_string(), "<INS>".to_string(), 0.2286);
+        sym_ins587.genotype = Some("A/<INS587>".to_string());
+        sym_ins587.description = "+<ins587>".to_string();
+
+        // 1. Boundary & classification checks on `single_allele_bucket_key_for_variant_with_explicit`
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&vntr_42, true, true),
+            (pos, None)
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&del49, true, true),
+            (pos, None),
+            "49bp DEL (< 50bp) must stay in scalar bucket"
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&ins49, true, true),
+            (pos, None),
+            "49bp INS (< 50bp) must stay in scalar bucket"
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&mnv60, true, true),
+            (pos, None),
+            "60bp MNV (abs_diff == 0) must stay in scalar bucket"
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&del50, true, true),
+            (pos, Some((pos + 50, SvTag::Del, None)))
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&ins50, true, true),
+            (pos, Some((-50, SvTag::Ins, None)))
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&sv125_del168, true, true),
+            (pos, Some((50_928_624, SvTag::Del, None)))
+        );
+        // Explicit +587 bp INS and symbolic <INS587> share the exact same (-587, SvTag::Ins) bucket.
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&ins587, true, true),
+            single_allele_bucket_key_for_variant_with_explicit(&sym_ins587, true, true)
+        );
+        // When explicit_sv_enabled == false OR multi_sv_enabled == false, explicit >=50bp collapses.
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&sv125_del168, true, false),
+            (pos, None)
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&sv125_del168, false, true),
+            (pos, None)
+        );
+
+        // 2. Legacy (--sv omitted, under BOTH COMPAT_VARDICTJAVA and COMPAT_OFF), SvMode::Off,
+        //    no_sv=true, and multi_sv=false: build_unsplit_somatic_vcf_candidates + SpillableVcfAccumulator
+        //    must stay 100% unchanged (SV_125 shadowed by higher-AF +42bp VNTR).
+        for (sv_mode, compat, no_sv) in [
+            (
+                config::SvMode::Legacy,
+                config::COMPAT_VARDICTJAVA_1_8_3,
+                false,
+            ),
+            (config::SvMode::Legacy, config::COMPAT_OFF, false),
+            (config::SvMode::Off, config::COMPAT_OFF, true),
+            (config::SvMode::Full, config::COMPAT_OFF, true),
+            (
+                config::SvMode::Full,
+                config::COMPAT_VARDICTJAVA_1_8_3,
+                false,
+            ),
+        ] {
+            let mut cfg = config::Config::default();
+            cfg.sv_mode = sv_mode;
+            cfg.compat = compat;
+            cfg.no_sv = no_sv;
+            cfg.vcf_all_alleles = false;
+
+            let cands = build_unsplit_somatic_vcf_candidates(
+                vec![
+                    mk_som(vntr_42.clone(), "StrongLOH"),
+                    mk_som(sv125_del168.clone(), "StrongSomatic"),
+                ],
+                "chr16",
+                &cfg,
+            );
+            assert_eq!(
+                cands.len(),
+                1,
+                "Legacy/non-SV/non-multi_sv must keep single-allele collapse (sv_mode={sv_mode:?}, compat_anchor={}, no_sv={no_sv})",
+                compat.canonical_sv_vcf_anchoring
+            );
+            assert_eq!(cands[0].af_4dp, 0.9905);
+            assert!(
+                cands[0].all_alleles.is_none(),
+                "non-SV scalar winner must not carry SV AllAllelesMeta"
+            );
+        }
+
+        // 3. Active --sv=local|graph|full with COMPAT_OFF: rescues SV_125 alongside +42bp VNTR,
+        //    separates all 5 co-located alleles (+42bp, -168bp, -300bp, +268bp, +587bp), and
+        //    preserves Spilled == Unspilled across SpillableVcfAccumulator for BOTH
+        //    SomaticVcfCandidate and RawVcfCandidate.
+        for sv_mode in [
+            config::SvMode::Local,
+            config::SvMode::Graph,
+            config::SvMode::Full,
+        ] {
+            let mut cfg = config::Config::default();
+            cfg.compat = config::COMPAT_OFF;
+            cfg.sv_mode = sv_mode;
+            cfg.no_sv = false;
+            cfg.vcf_all_alleles = false;
+
+            let som_inputs = vec![
+                mk_som(vntr_42.clone(), "StrongLOH"),
+                mk_som(sv125_del168.clone(), "StrongSomatic"),
+                mk_som(del300.clone(), "StrongSomatic"),
+                mk_som(ins268.clone(), "StrongSomatic"),
+                mk_som(ins587.clone(), "StrongSomatic"),
+            ];
+            let cands = build_unsplit_somatic_vcf_candidates(som_inputs, "chr16", &cfg);
+            assert_eq!(
+                cands.len(),
+                5,
+                "--sv={sv_mode} must emit +42bp scalar plus all 4 explicit >=50bp SVs orthogonally"
+            );
+
+            // Feed those candidates into SpillableVcfAccumulator (both unspilled and disk-spilled)
+            let run_som_acc = |force_spill: bool| -> Vec<String> {
+                let mut acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
+                    SpillableVcfAccumulator::from_config(&cfg);
+                if force_spill {
+                    acc.max_bytes = 64;
+                    acc.max_fanin = 2;
+                }
+                for c in cands.clone() {
+                    acc.insert("chr16", c).unwrap();
+                }
+                if force_spill {
+                    assert!(
+                        acc.spilled_runs.get("chr16").map_or(0, Vec::len) >= 2,
+                        "expected >= 2 spill runs under --sv={sv_mode}"
+                    );
+                }
+                let mut lines = Vec::new();
+                acc.emit_all(|_chr, winner| {
+                    if let Some(rec) = winner.record {
+                        lines.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                lines
+            };
+            let som_unspilled = run_som_acc(false);
+            let som_spilled = run_som_acc(true);
+            assert_eq!(
+                som_spilled, som_unspilled,
+                "SomaticVcfCandidate Spilled == Unspilled failed for explicit >=50bp SVs (--sv={sv_mode})"
+            );
+            assert_eq!(som_unspilled.len(), 5);
+            // Verify SV_125 (-168 bp DEL, REF len 169, ALT "A") is present alongside +42 bp VNTR!
+            assert!(
+                som_unspilled.iter().any(|l| {
+                    let mut cols = l.split('\t');
+                    cols.nth(3).is_some_and(|r| r.len() == 169) && cols.next() == Some("A")
+                }),
+                "SV_125 (-168bp DEL) must be emitted under --sv={sv_mode}"
+            );
+            assert!(
+                som_unspilled.iter().any(|l| {
+                    let mut cols = l.split('\t');
+                    cols.nth(3) == Some("A") && cols.next().is_some_and(|a| a.len() == 43)
+                }),
+                "co-located +42bp VNTR must also be emitted under --sv={sv_mode}"
+            );
+
+            // Also verify RawVcfCandidate (single-sample / split-tile accumulator path)
+            // preserves both +42bp and SV_125 across unspilled and spilled runs.
+            let reg = crate::regions::Region {
+                chr: "chr16".to_string(),
+                start: crate::types::Pos1(pos as u32),
+                end: crate::types::Pos1((pos + 200) as u32),
+                gene: "chr16".to_string(),
+                amplicon: None,
+            };
+            let multi_sv = !cfg.vcf_all_alleles
+                && (cfg.compat.canonical_sv_vcf_anchoring || cfg.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(&cfg, multi_sv);
+            let mk_raw = |v: &Variant| {
+                let mut scratch = String::new();
+                let event =
+                    crate::output::vcf::build_single_vcf_event(&mut scratch, v, &reg, &cfg, None);
+                RawVcfCandidate {
+                    start_pos: v.start_pos,
+                    af_4dp: crate::types::round_half_even_compat(
+                        v.frequency,
+                        4,
+                        cfg.compat.exact_binary_half_even,
+                    ),
+                    event,
+                    all_alleles: single_allele_sv_meta_opt_for_variant(v, multi_sv, explicit_sv),
+                }
+            };
+            let raw_cands = vec![mk_raw(&vntr_42), mk_raw(&sv125_del168), mk_raw(&ins587)];
+            let run_raw_acc = |force_spill: bool| -> Vec<String> {
+                let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                    SpillableVcfAccumulator::from_config(&cfg);
+                if force_spill {
+                    acc.max_bytes = 64;
+                    acc.max_fanin = 2;
+                }
+                for c in raw_cands.clone() {
+                    acc.insert("chr16", c).unwrap();
+                }
+                let mut lines = Vec::new();
+                acc.emit_all(|_chr, winner| {
+                    if let crate::output::vcf::SingleVcfEvent::Record(rec) = winner.event {
+                        lines.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                lines
+            };
+            let raw_unspilled = run_raw_acc(false);
+            let raw_spilled = run_raw_acc(true);
+            assert_eq!(raw_spilled, raw_unspilled);
+            assert_eq!(
+                raw_unspilled.len(),
+                3,
+                "RawVcfCandidate must preserve +42bp, -168bp DEL, and +587bp INS under --sv={sv_mode}"
+            );
+        }
     }
 }

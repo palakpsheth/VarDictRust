@@ -2050,12 +2050,20 @@ impl Variant {
             return false;
         }
 
-        if self.msi >= 15.0 && self.frequency <= config.mfreq && self.msint == 1 {
-            return false;
-        }
+        const SV_MSI_EXEMPT_MIN_LEN_BP: usize = 30;
+        let sv_msi_exempt = config.sv_mode.is_new_engine()
+            && !config.no_sv
+            && (self.ref_allele.len().abs_diff(self.var_allele.len()) >= SV_MSI_EXEMPT_MIN_LEN_BP
+                || self.var_allele.starts_with('<'));
 
-        if self.msi >= 12.0 && self.frequency <= config.nmfreq && self.msint > 1 {
-            return false;
+        if !sv_msi_exempt {
+            if self.msi >= 15.0 && self.frequency <= config.mfreq && self.msint == 1 {
+                return false;
+            }
+
+            if self.msi >= 12.0 && self.frequency <= config.nmfreq && self.msint > 1 {
+                return false;
+            }
         }
 
         if self.bias == "2;1"
@@ -4529,5 +4537,161 @@ mod debug_tests {
             dom_m >= 0.85,
             "merged dom_ps must stay >= 0.85, got {dom_m}"
         );
+    }
+
+    /// Real-data provenance: `HG008 C15-D3` Revio HiFi somatic `INS:ME` loci from
+    /// `p4_rca/rca-hifi-ont-bnd.md` — `SV_80` (`chr10:25515229 +587 bp`, L1 3' poly-A
+    /// `MSI=86.0`, `MSILEN=1`, `AF=0.2286 <= mfreq=0.25`) and `SV_100` (`chr12:16630818
+    /// +268 bp`, `MSI=118.0`, `MSILEN=1`, `AF=0.2100 <= mfreq=0.25`).
+    ///
+    /// Verifies LR-A1:
+    /// 1. Under `--sv=local|graph|full` (`SvMode::is_new_engine() && !no_sv`), structural
+    ///    indels (`|REF - ALT| >= 30`) and symbolic `<...>` SVs are exempt from the short-indel
+    ///    `mfreq`/`nmfreq` MSI pre-filter in `Variant::is_good_var`, while `< 30 bp` indels
+    ///    and other quality/MAPQ/AF gates remain strictly enforced.
+    /// 2. Under `--sv` omitted (`SvMode::Legacy`, both `--compat=vardictjava` and `--compat=off`),
+    ///    `SvMode::Off`, or `no_sv = true`, `is_good_var` stays 100% unchanged.
+    #[test]
+    fn lr_a1_sv_mode_exempts_structural_indels_from_msi_prefilter_and_keeps_legacy_unchanged() {
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_var = |ref_a: String, var_a: String, freq: f64, msi: f64, msint: i32| {
+            let mut v = Variant::new();
+            v.start_pos = 25_515_229;
+            v.end_pos = 25_515_229;
+            v.ref_allele = ref_a;
+            v.var_allele = var_a;
+            v.frequency = freq;
+            v.hicnt = 16;
+            v.pos_coverage = 16;
+            v.total_pos_cov = 70;
+            v.mean_position = 1500.0;
+            v.mean_quality = 39.0;
+            v.mean_mapping_quality = 60.0;
+            v.hq_lq_ratio = 16.0;
+            v.msi = msi;
+            v.msint = msint;
+            v
+        };
+
+        // HG008 C15-D3 SV_80 (+587 bp INS:ME, MSI=86.0, msint=1, AF=0.2286 <= 0.25)
+        let sv80 = mk_var(
+            "A".to_string(),
+            format!("A{}", "T".repeat(587)),
+            0.2286,
+            86.0,
+            1,
+        );
+        // HG008 C15-D3 SV_100 (+268 bp INS:ME, MSI=118.0, msint=1, AF=0.2100 <= 0.25)
+        let sv100 = mk_var(
+            "C".to_string(),
+            format!("C{}", "A".repeat(268)),
+            0.2100,
+            118.0,
+            1,
+        );
+        // Exact 30 bp deletion with dinucleotide MSI >= 12 (nmfreq=0.10)
+        let del30_nm = mk_var(
+            format!("G{}", "AT".repeat(15)),
+            "G".to_string(),
+            0.08,
+            14.0,
+            2,
+        );
+        // Symbolic <INS> with high monomer MSI
+        let sym_ins = mk_var("A".to_string(), "<INS>".to_string(), 0.20, 40.0, 1);
+        // 29 bp short indel (< 30 bp boundary) must NEVER be exempted even under --sv=full
+        let short29 = mk_var(
+            "A".to_string(),
+            format!("A{}", "A".repeat(29)),
+            0.20,
+            29.0,
+            1,
+        );
+
+        // 1. Legacy (--sv omitted) under BOTH default compat and --compat=off, plus SvMode::Off
+        //    and no_sv=true: 100% unchanged (all rejected by mfreq/nmfreq MSI pre-filter).
+        for (sv_mode, compat, no_sv) in [
+            (
+                crate::config::SvMode::Legacy,
+                crate::config::COMPAT_VARDICTJAVA_1_8_3,
+                false,
+            ),
+            (
+                crate::config::SvMode::Legacy,
+                crate::config::COMPAT_OFF,
+                false,
+            ),
+            (crate::config::SvMode::Off, crate::config::COMPAT_OFF, true),
+            (crate::config::SvMode::Full, crate::config::COMPAT_OFF, true),
+        ] {
+            let mut cfg = crate::config::Config::default();
+            cfg.sv_mode = sv_mode;
+            cfg.compat = compat;
+            cfg.no_sv = no_sv;
+            assert!(
+                !sv80.is_good_var(None, "", &splice, &cfg),
+                "SV_80 must stay rejected when sv_mode={sv_mode:?}, no_sv={no_sv}"
+            );
+            assert!(
+                !sv100.is_good_var(None, "", &splice, &cfg),
+                "SV_100 must stay rejected when sv_mode={sv_mode:?}, no_sv={no_sv}"
+            );
+            assert!(
+                !del30_nm.is_good_var(None, "", &splice, &cfg),
+                "30bp DEL nmfreq must stay rejected when sv_mode={sv_mode:?}, no_sv={no_sv}"
+            );
+            assert!(
+                !sym_ins.is_good_var(None, "", &splice, &cfg),
+                "symbolic <INS> must stay rejected when sv_mode={sv_mode:?}, no_sv={no_sv}"
+            );
+            assert!(
+                !short29.is_good_var(None, "", &splice, &cfg),
+                "29bp indel must stay rejected when sv_mode={sv_mode:?}, no_sv={no_sv}"
+            );
+        }
+
+        // 2. Active unified SV engine (--sv=local|graph|full, no_sv=false): rescues SV_80,
+        //    SV_100, 30bp DEL, and symbolic <INS>, while keeping 29bp indel rejected and
+        //    non-MSI quality/MAPQ gates intact.
+        for sv_mode in [
+            crate::config::SvMode::Local,
+            crate::config::SvMode::Graph,
+            crate::config::SvMode::Full,
+        ] {
+            let mut cfg = crate::config::Config::default();
+            cfg.compat = crate::config::COMPAT_OFF;
+            cfg.sv_mode = sv_mode;
+            cfg.no_sv = false;
+
+            assert!(
+                sv80.is_good_var(None, "", &splice, &cfg),
+                "SV_80 (+587bp, MSI=86, AF=0.2286) must be rescued under --sv={sv_mode}"
+            );
+            assert!(
+                sv100.is_good_var(None, "", &splice, &cfg),
+                "SV_100 (+268bp, MSI=118, AF=0.2100) must be rescued under --sv={sv_mode}"
+            );
+            assert!(
+                del30_nm.is_good_var(None, "", &splice, &cfg),
+                "30bp DEL (MSI=14, msint=2, AF=0.08) must be rescued under --sv={sv_mode}"
+            );
+            assert!(
+                sym_ins.is_good_var(None, "", &splice, &cfg),
+                "symbolic <INS> (MSI=40, AF=0.20) must be rescued under --sv={sv_mode}"
+            );
+            assert!(
+                !short29.is_good_var(None, "", &splice, &cfg),
+                "29bp short indel (< 30bp) must remain filtered by MSI under --sv={sv_mode}"
+            );
+
+            // Non-MSI gates (e.g. out_mapq, base_qual) still filter bad structural indels.
+            let mut low_mapq_sv80 = sv80.clone();
+            low_mapq_sv80.mean_mapping_quality = 1.0;
+            cfg.out_mapq = 10.0;
+            assert!(
+                !low_mapq_sv80.is_good_var(None, "", &splice, &cfg),
+                "low-MAPQ structural indel must still fail out_mapq under --sv={sv_mode}"
+            );
+        }
     }
 }
