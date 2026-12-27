@@ -10,7 +10,9 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use crate::bam::{is_placed_oea_flags, SamRecord};
+use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+use crate::bam::{is_placed_oea_flags, mate_reference_is_equal, SamRecord};
 use crate::config::Config;
 use crate::javamap::JavaHashMap;
 use crate::reference::{ensure_overhang_reference_loaded, Reference};
@@ -303,6 +305,87 @@ pub(crate) fn new_local_sv_context(
     })
 }
 
+/// Identifies proper-pair short-insert adapter read-through alignments (`0 < |TLEN| < seq.len()`,
+/// `|POS - PNEXT| <= 4`, `|r_aln - |TLEN|| <= 4`, 3'-only soft/hard clip `>= min_clip`, no `SA:Z`,
+/// and no internal CIGAR `I`/`D` `>= 15 bp`) so universal sequencing adapter tails cannot bridge
+/// unrelated short fragments in the local `k`-mer De Bruijn graph.
+fn is_short_insert_adapter_readthrough(record: &SamRecord, min_clip: u32) -> bool {
+    if record.sequence.is_empty()
+        || record.sequence.len() > MAX_READ_LEN_BP
+        || record.sequence.as_slice() == b"*"
+    {
+        return false;
+    }
+    if (record.flags & 0x0003) != 0x0003 || (record.flags & 0x080C) != 0 {
+        return false;
+    }
+    let is_rev = (record.flags & 0x0010) != 0;
+    let mate_is_rev = (record.flags & 0x0020) != 0;
+    if is_rev == mate_is_rev {
+        return false;
+    }
+    if !record
+        .reference_name
+        .as_deref()
+        .is_some_and(|r| !r.is_empty() && r != "*")
+        || !mate_reference_is_equal(record)
+    {
+        return false;
+    }
+    if record.sa.as_deref().is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    let Ok(seq_len_u32) = u32::try_from(record.sequence.len()) else {
+        return false;
+    };
+    let tlen_abs = record.template_length.unsigned_abs();
+    if tlen_abs == 0 || tlen_abs >= seq_len_u32 {
+        return false;
+    }
+    let (Some(aln_start), Some(mate_start)) = (record.alignment_start, record.mate_alignment_start)
+    else {
+        return false;
+    };
+    if aln_start.0 == 0 || mate_start.0 == 0 || aln_start.0.abs_diff(mate_start.0) > 4 {
+        return false;
+    }
+
+    let mut r_aln = 0u32;
+    for &(op_len, kind) in &record.cigar {
+        if matches!(kind, CigarKind::Insertion | CigarKind::Deletion)
+            && op_len >= LOCAL_SV_COLLECT_MIN_INDEL_BP
+        {
+            return false;
+        }
+        if kind.consumes_reference() {
+            r_aln = r_aln.saturating_add(op_len);
+        }
+    }
+    if r_aln == 0 || r_aln.abs_diff(tlen_abs) > 4 {
+        return false;
+    }
+
+    let mut lead = 0u32;
+    for &(op_len, kind) in &record.cigar {
+        if matches!(kind, CigarKind::SoftClip | CigarKind::HardClip) {
+            lead = lead.saturating_add(op_len);
+        } else {
+            break;
+        }
+    }
+    let mut trail = 0u32;
+    for &(op_len, kind) in record.cigar.iter().rev() {
+        if matches!(kind, CigarKind::SoftClip | CigarKind::HardClip) {
+            trail = trail.saturating_add(op_len);
+        } else {
+            break;
+        }
+    }
+
+    (!is_rev && trail >= min_clip && lead < min_clip)
+        || (is_rev && lead >= min_clip && trail < min_clip)
+}
+
 /// Streams a single mapped or placed-OEA alignment record into `ctx`.
 pub(crate) fn observe_record_for_local_sv(
     ctx: &mut LocalSvContext,
@@ -352,6 +435,11 @@ pub(crate) fn observe_record_for_local_sv(
             }
         }
         if (record.flags & 0x0800) == 0 {
+            if record.sequence.len() <= MAX_READ_LEN_BP
+                && is_short_insert_adapter_readthrough(record, DEFAULT_MIN_CLIP_BP)
+            {
+                return;
+            }
             if ctx.long_read_collector.is_none() && record.sequence.len() > MAX_READ_LEN_BP {
                 ctx.long_read_collector = build_long_read_collector(
                     ctx.collector.chr(),
@@ -366,8 +454,7 @@ pub(crate) fn observe_record_for_local_sv(
                     lr_collector.observe_sam_record(record, color)
                 {
                     let has_soft_clip = record.cigar.iter().any(|&(len, kind)| {
-                        kind == noodles::sam::alignment::record::cigar::op::Kind::SoftClip
-                            && len >= DEFAULT_MIN_CLIP_BP
+                        kind == CigarKind::SoftClip && len >= DEFAULT_MIN_CLIP_BP
                     });
                     if sv_events_recorded > 0 && !has_soft_clip {
                         return;
@@ -805,6 +892,13 @@ pub(crate) fn run_local_sv_somatic(
             if !tumor_passes && !normal_passes_primary && !normal_veto_for_tumor {
                 continue;
             }
+            if !tumor_already_covered
+                && normal_passes_veto
+                && normal_af >= tumor_af
+                && normal_af < config.lofreq
+            {
+                continue;
+            }
 
             if !owns_pos(somatic_spec.target_pos, somatic_spec.pre_anchored_dup) {
                 if !tumor_already_covered && cand.tumor_accum.variation.cnt > 0 {
@@ -1059,6 +1153,13 @@ pub(crate) fn run_local_sv_somatic(
         let normal_veto_for_tumor = (tumor_passes || tumor_already_covered) && normal_passes_veto;
 
         if !tumor_passes && !normal_passes_primary && !normal_veto_for_tumor {
+            continue;
+        }
+        if !tumor_already_covered
+            && normal_passes_veto
+            && normal_af >= tumor_af
+            && normal_af < config.lofreq
+        {
             continue;
         }
 
@@ -11248,5 +11349,648 @@ mod tests {
         let (_, calr_cand) = poa_cands.into_iter().next().unwrap();
         assert_eq!(calr_cand.event.sv_len, -52);
         assert_eq!(calr_cand.support.alt_vd, 6);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim PacBio Onso SBB alignments from `C11-D1_HG008_Onso_T_136x.cram` (`Suite 4D`
+    /// negative-control locus `chr21:25010880-25011300` on `GRCh38_GIABv3.fasta`):
+    /// - Short-insert adapter read-through pairs `OSQ010:60:FC1008036-BCC:2:03017:3584:1370`
+    ///   (`83 71S79M TLEN=-78` / `163 78M72S TLEN=78` at `25010951..25010952`),
+    ///   `OSQ010:60:FC1008036-BCC:2:03017:3583:1372`,
+    ///   `OSQ010:58:FC1007800-BCC:2:05022:2175:429` (`163 54M96S TLEN=54` / `83 96S54M TLEN=-54`
+    ///   at `25011261`), and `OSQ010:60:FC1008036-BCC:2:05008:3218:568` (`99 120M30S TLEN=118` /
+    ///   `147 32S118M TLEN=-118` at `25011278`);
+    /// - Co-located genuine discordant inter-chromosomal `SA:Z` split read
+    ///   `OSQ010:60:FC1008036-BCC:1:01017:92:3037` (`145 65S85M` at `25011214`, mate `chr2:82164269`,
+    ///   `SA:Z:chr2,82164404,-,66M84S,60,0;`).
+    #[test]
+    fn onso_short_insert_adapter_readthrough_filter_suppresses_adapter_bridge_fps_and_preserves_sv_reads(
+    ) {
+        const ONSO_CHR21_START1: Pos1 = Pos1(25_010_880);
+        const ONSO_CHR21_END1: Pos1 = Pos1(25_011_300);
+        const ONSO_CHR21_REF: &[u8] = b"AAAGATGAAGGAGTGAAAAGGAGTGTTCCTTTCTTAGGGCTGCTGTAACAAAGAACCACAAGCTGAGTGACTTAAAGAAACAAACATTTATTCTCTCACAGTTCTATAGGATAGAAGTCTTGTGATGGAGCAAGTAGGGGCATTTGATATGGAAAGGGTTGATTTAGGGAGACCAATTAGTGAACCAGAATTGTAAAGGATTGAGATGTAGTTAGACATAAAATGACAGGTTCTGGAAATGGATTAGTAAAAGGTATGAGGAAAATAGAGTTATCAAGAATGATTCAGTGTTCCTTGGCTTGTGGCAGCCAAGATGTTCCAATCTTGGCCTTCATCATGACATGGCATTCTCCCCTTGTATCTCCACATTATCTTTTGTGCATGCATGCCTCTGTGTCCAAATTTTCCCTTATCCTAACAA";
+
+        let r1_rev = SamRecord {
+            name: b"OSQ010:60:FC1008036-BCC:2:03017:3584:1370".to_vec(),
+            flags: 83,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(25_010_951)),
+            alignment_end: Some(Pos1(25_011_029)),
+            mapping_quality: Some(60),
+            cigar: vec![(71, CigarKind::SoftClip), (79, CigarKind::Match)],
+            sequence: b"TGGCCATCTCATCCCTGCGTGTCTCCGACTCAGCAACTGTATGCCGAGTACCACGGACAAGCACGAATCGATTAAAGAAACAAACATTTATTCTCTCACAGTTCTATAGGATAGAAGTCTTGTGATGGAGCAAGTAGGGGCATTTGATAT".to_vec(),
+            quality_scores: b"WWWWWWWWWWWWWVWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW".to_vec(),
+            mate_reference_name: Some("=".to_string()),
+            mate_alignment_start: Some(Pos1(25_010_952)),
+            template_length: -78,
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+        let r2_fwd = SamRecord {
+            name: b"OSQ010:60:FC1008036-BCC:2:03017:3584:1370".to_vec(),
+            flags: 163,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(25_010_952)),
+            alignment_end: Some(Pos1(25_011_029)),
+            mapping_quality: Some(60),
+            cigar: vec![(78, CigarKind::Match), (72, CigarKind::SoftClip)],
+            sequence: b"TAAAGAAACAAACATTTATTCTCTCACAGTTCTATAGGATAGAAGTCTTGTGATGGAGCAAGTAGGGGCATTTGATATATCGATTCGTGCTCGATGAACCGGGCGCTTACTCAGACAATCACCGACTGCCCATAGAGAGGAAAGCGGAGG".to_vec(),
+            quality_scores: b"VVWVWWWWWVWWWWWWVWWWWWWWWWWWWWWWWVWWWWWWWVVWVVVVVVVWVVWVWWWVVVVWVWWWWVWVWVVVVVVVVVVVVVVVVVWWWWWWWWWWWWWVVVNVVVWVVVVUVTUVTIPVVUVVVVVVVVVUVVUVVUVVVVVUVV".to_vec(),
+            mate_reference_name: Some("chr21".to_string()),
+            mate_alignment_start: Some(Pos1(25_010_951)),
+            template_length: 78,
+            nm: Some(0),
+            // `SamRecord::clear()` retains `Some("")` after streaming an earlier `SA:Z` record:
+            sa: Some(String::new()),
+            ..SamRecord::default()
+        };
+        let down_fwd = SamRecord {
+            name: b"OSQ010:58:FC1007800-BCC:2:05022:2175:429".to_vec(),
+            flags: 163,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(25_011_261)),
+            alignment_end: Some(Pos1(25_011_314)),
+            mapping_quality: Some(60),
+            cigar: vec![(54, CigarKind::Match), (96, CigarKind::SoftClip)],
+            sequence: b"ATGCATGCCTCTGTGTCCAAATTTTCCCTTATCCTAACAACAGTCATATTGAATATCGATTCGTGCTCGATGAACCGGGCGCTTACTCAGACAATCACCGACTGCCCATAGAGAGGAAAGCGGAGGCGTAGTGGCCATCTCATCCCTGCG".to_vec(),
+            quality_scores: b"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVWVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVWVVVVVVVMVVVVVVVVVVTTVULSVVUVVVVVVVVVVVVVVVUVVUVVVVVVUUSUUUVUVVUUVTTVTUUUTUU".to_vec(),
+            mate_reference_name: Some("chr21".to_string()),
+            mate_alignment_start: Some(Pos1(25_011_261)),
+            template_length: 54,
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+        let down_rev = SamRecord {
+            name: b"OSQ010:58:FC1007800-BCC:2:05022:2175:429".to_vec(),
+            flags: 83,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(25_011_261)),
+            alignment_end: Some(Pos1(25_011_314)),
+            mapping_quality: Some(60),
+            cigar: vec![(96, CigarKind::SoftClip), (54, CigarKind::Match)],
+            sequence: b"ATAGAGAGGAAAGCGGAGGCGTAGTGGCCATCTCATCCCTGCGTGTCTCCGACTCAGCAACTGTATGCCGAGTACCACGGACAAGCACGAATCGATATGCATGCCTCTGTGTCCAAATTTTCCCTTATCCTAACAACAGTCATATTGAAT".to_vec(),
+            quality_scores: b"WWWWWWWWWWWWWWWWWWWWWWWUWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW".to_vec(),
+            mate_reference_name: Some("=".to_string()),
+            mate_alignment_start: Some(Pos1(25_011_261)),
+            template_length: -54,
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+        let f99_fwd = SamRecord {
+            name: b"OSQ010:60:FC1008036-BCC:2:05008:3218:568".to_vec(),
+            flags: 99,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(25_011_278)),
+            alignment_end: Some(Pos1(25_011_397)),
+            mapping_quality: Some(60),
+            cigar: vec![(120, CigarKind::Match), (30, CigarKind::SoftClip)],
+            sequence: b"CAAATTTTCCCTTATCCTAACAACAGTCATATTGAATTCAGGCCCATCCTAATGACCTCATTGCAACTTGATTACATCTGTGAAGATCTTATTCTGAAATAAGCTCACATTCACAGATATCGATTCGTGCTTGTCCGTGGTACTCGGCAT".to_vec(),
+            quality_scores: b"VVKSVVVVMTRVVVWWWWWWWWWWWWWWWWVWVVVWVVVWVWWVUHTTVVVWVVVWVVUVVVVWTVTWVWVVVWWVVHVTVVVWVVUQPKUVVUVTUWWWWWVUVSOTVVUSVTVWVVUVVVWVVWWWVVVUSVVWVWUUUWVVVVVVUS".to_vec(),
+            mate_reference_name: Some("=".to_string()),
+            mate_alignment_start: Some(Pos1(25_011_278)),
+            template_length: 118,
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+        let discordant_sa = SamRecord {
+            name: b"OSQ010:60:FC1008036-BCC:1:01017:92:3037".to_vec(),
+            flags: 145,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(25_011_214)),
+            alignment_end: Some(Pos1(25_011_298)),
+            mapping_quality: Some(60),
+            cigar: vec![(65, CigarKind::SoftClip), (85, CigarKind::Match)],
+            sequence: b"GTGAAGCTAGGCAGGCTTGAAAAAGAATGATTTTGAGTTACAAGGCCCTAAAAAGATGGGCAAGGTCATGACATGGCATTCTCCCCTTGTATCTCCACATTATCTTTTGTGCATGCATGCCTCTGTGTCCAAATTTTCCCTTATCCTAAC".to_vec(),
+            quality_scores: b"PURTUTUUUUVUUUUUTRUUUVUVTUUUSTRUUTTTTUSUUVUUVVVVUVVVVUVVVUVVUUVUUVVVVUUVUUVUUVVVVVVVVVUVVVVUUVUUUUVVVUUVVVVVVVVVVVVVVVUUVVUVVVVVVVVVVVVVVVUUVVVVVVVVVV".to_vec(),
+            mate_reference_name: Some("chr2".to_string()),
+            mate_alignment_start: Some(Pos1(82_164_269)),
+            template_length: 0,
+            sa: Some("chr2,82164404,-,66M84S,60,0;".to_string()),
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+
+        assert!(is_short_insert_adapter_readthrough(
+            &r1_rev,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        assert!(is_short_insert_adapter_readthrough(
+            &r2_fwd,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        assert!(is_short_insert_adapter_readthrough(
+            &down_fwd,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        assert!(is_short_insert_adapter_readthrough(
+            &down_rev,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        assert!(is_short_insert_adapter_readthrough(
+            &f99_fwd,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        assert!(!is_short_insert_adapter_readthrough(
+            &discordant_sa,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        // Exhaustive boundary checks on `is_short_insert_adapter_readthrough`:
+        let mut probe = r2_fwd.clone();
+        probe.flags = 161; // !0x0002 improper pair
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.flags |= 0x0800; // supplementary
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.flags = 131; // both + strand (`is_rev == mate_is_rev`)
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.mate_reference_name = Some("chr2".to_string());
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.sa = Some("chr21,25011261,+,78S72M,60,0;".to_string());
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.template_length = 0;
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.template_length = 150; // `|TLEN| == seq.len()` -> not `< seq.len()`
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.mate_alignment_start = Some(Pos1(25_010_956)); // `|POS - PNEXT| == 4`
+        assert!(is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        probe.mate_alignment_start = Some(Pos1(25_010_957)); // `|POS - PNEXT| == 5 > 4`
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        probe = r2_fwd.clone();
+        probe.template_length = 82; // `|r_aln(78) - 82| == 4`
+        assert!(is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        probe.template_length = 83; // `|r_aln(78) - 83| == 5 > 4`
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        // Internal CIGAR indel `< 15 bp` (`14I`) still qualifies; `>= 15 bp` (`15I` or `15D`) does not:
+        probe = r2_fwd.clone();
+        probe.cigar = vec![
+            (40, CigarKind::Match),
+            (14, CigarKind::Insertion),
+            (38, CigarKind::Match),
+            (58, CigarKind::SoftClip),
+        ];
+        assert!(is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        probe.cigar = vec![
+            (40, CigarKind::Match),
+            (15, CigarKind::Insertion),
+            (38, CigarKind::Match),
+            (57, CigarKind::SoftClip),
+        ];
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        // 5'-clipped forward read (`72S78M`) and dual-clipped (`6S78M66S`) must NOT be treated as 3'-only readthrough:
+        probe = r2_fwd.clone();
+        probe.cigar = vec![(72, CigarKind::SoftClip), (78, CigarKind::Match)];
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+        probe.cigar = vec![
+            (6, CigarKind::SoftClip),
+            (78, CigarKind::Match),
+            (66, CigarKind::SoftClip),
+        ];
+        assert!(!is_short_insert_adapter_readthrough(
+            &probe,
+            DEFAULT_MIN_CLIP_BP
+        ));
+
+        // Streaming check via `observe_record_for_local_sv`:
+        // Raw bin density is still recorded in `sink_tracker`, adapter read-throughs are excluded
+        // from `collector`, and genuine discordant `SA:Z` split reads are retained.
+        let cfg = compat_off_config();
+        let mut ctx =
+            new_local_sv_context("chr21", ONSO_CHR21_START1, ONSO_CHR21_END1, &cfg).unwrap();
+        let mut low_mq_adapter = r1_rev.clone();
+        low_mq_adapter.mapping_quality = Some(0);
+        for idx in 0..3u32 {
+            let mut a1 = r1_rev.clone();
+            a1.name = format!("OSQ010:60:FC1008036-BCC:2:03017:3584:{}", 1370 + idx).into_bytes();
+            let mut a2 = r2_fwd.clone();
+            a2.name = a1.name.clone();
+            let mut d1 = down_fwd.clone();
+            d1.name = format!("OSQ010:58:FC1007800-BCC:2:05022:2175:{}", 429 + idx).into_bytes();
+            let mut d2 = down_rev.clone();
+            d2.name = d1.name.clone();
+            observe_record_for_local_sv(&mut ctx, &a1, SampleColor::Tumor, &cfg);
+            observe_record_for_local_sv(&mut ctx, &a2, SampleColor::Tumor, &cfg);
+            observe_record_for_local_sv(&mut ctx, &d1, SampleColor::Tumor, &cfg);
+            observe_record_for_local_sv(&mut ctx, &d2, SampleColor::Tumor, &cfg);
+        }
+        observe_record_for_local_sv(&mut ctx, &low_mq_adapter, SampleColor::Tumor, &cfg);
+        assert_eq!(
+            ctx.collector.windows().len(),
+            0,
+            "adapter read-through pairs must not populate LocalSvCollector windows"
+        );
+        assert!(
+            ctx.sink_tracker
+                .counters_at(Pos1(25_010_951))
+                .is_some_and(|b| b.raw_reads == 7 && b.mq_le5_reads == 1),
+            "sink_tracker must observe raw and low-MAPQ density BEFORE adapter read-through return"
+        );
+        assert!(
+            ctx.sink_tracker
+                .counters_at(Pos1(25_011_261))
+                .is_some_and(|b| b.raw_reads == 6 && b.mq_le5_reads == 0),
+            "downstream bin must also record adapter read-through pairs in sink_tracker"
+        );
+
+        observe_record_for_local_sv(&mut ctx, &discordant_sa, SampleColor::Tumor, &cfg);
+        assert_eq!(
+            ctx.collector
+                .windows()
+                .values()
+                .map(|w| w.sv_count())
+                .sum::<usize>(),
+            1,
+            "genuine discordant SA:Z split read must still be collected"
+        );
+        let mut reference = make_in_memory_reference("chr21", ONSO_CHR21_START1, ONSO_CHR21_REF);
+        let mut vd = VariationData::new();
+        vd.max_read_length = 150;
+        let sum = run_local_sv_single(&ctx, &mut vd, &mut reference, "chr21", 46_709_983, &cfg)
+            .expect("onso single-sample local SV");
+        assert_eq!(sum.events_planted_tumor, 0);
+    }
+
+    /// Real-data provenance:
+    /// - Short-read DBG path: verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD mutant and spanning
+    ///   wildtype reads on `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`m0_itd_calr.json`);
+    /// - Long-read POA path: verbatim `C06-D4 SRR30868984` Type-1 *CALR* `52D` reads (`55M52D95M`)
+    ///   on `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`m0_itd_calr.json`).
+    ///
+    /// Verifies Fix 1b (`!tumor_already_covered && normal_passes_veto && normal_af >= tumor_af &&
+    /// normal_af < config.lofreq`, where `config.lofreq` is `-V` / `--min-normal-af = 0.05`, the
+    /// exact `determinate_type` `LikelySomatic` vs `Germline` threshold) in BOTH
+    /// `run_local_sv_somatic` loops (POA & DBG):
+    /// 1. Skips planting brand-new `sv_local` candidate (`0` Tumor, `0` Normal planted) when
+    ///    Normal passes veto, `normal_af >= tumor_af` (strict `>` and `==`), and `normal_af < config.lofreq`;
+    /// 2. Preserves Normal veto planting (`events_planted_normal == 1`) when `tumor_already_covered`
+    ///    is `true` (pre-existing inline Tumor call in `aligned1`);
+    /// 3. Preserves Tumor-enriched somatic candidates (`normal_af < tumor_af`);
+    /// 4. Preserves `Germline` (`normal_af >= config.lofreq`) and `LOH` (`#106 M1`) planting.
+    #[test]
+    fn somatic_sub_lofreq_normal_enriched_veto_skips_new_candidates_and_preserves_inline_veto_and_loh(
+    ) {
+        use crate::config::WorkflowPreset;
+
+        // --- Part A: Short-read DBG somatic loop (`FLT3` `57 bp` ITD, default `lofreq = 0.05`) ---
+        let mut som_cfg = compat_off_config();
+        som_cfg.min_reads = 2;
+        som_cfg.freq = 0.01;
+        som_cfg.lofreq = 0.05;
+        som_cfg.bam = "tumor.cram|normal.cram".to_string();
+
+        let flt3_region = Region {
+            chr: "chr13".to_string(),
+            start: FLT3_START1,
+            end: FLT3_END1,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let mut flt3_chr_lens = HashMap::new();
+        flt3_chr_lens.insert("chr13".to_string(), 114_364_328usize);
+
+        let wt_start_pos: u32 = 28_034_105;
+        let wt_off = (wt_start_pos - FLT3_START1.0) as usize;
+        let wt_seq_150 = &FLT3_REF_SEQ[wt_off..(wt_off + 150)];
+        let wt_qual_150 = SRR15006504_69BP_MUT[0].qual;
+        let mk_flt3_wt = |tag: &str, idx: usize| -> SamRecord {
+            SamRecord {
+                name: format!("SRR15006418.1b.{tag}.{idx}").into_bytes(),
+                flags: if idx.is_multiple_of(2) { 99 } else { 147 },
+                reference_name: Some("chr13".to_string()),
+                alignment_start: Some(Pos1(wt_start_pos)),
+                alignment_end: Some(Pos1(wt_start_pos + 149)),
+                mapping_quality: Some(60),
+                cigar: vec![(150, CigarKind::Match)],
+                sequence: wt_seq_150.to_vec(),
+                quality_scores: wt_qual_150.to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(wt_start_pos)),
+                mq: Some(60),
+                nm: Some(0),
+                ..SamRecord::default()
+            }
+        };
+
+        // Pre-build inline-equivalent `aligned1` (`4 / 100`) for `tumor_already_covered == true`:
+        let mut pre_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &som_cfg).unwrap();
+        for t in &SRR15006484_57BP_COHORT[..4] {
+            observe_record_for_local_sv(
+                &mut pre_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &som_cfg,
+            );
+        }
+        for i in 0..96 {
+            observe_record_for_local_sv(
+                &mut pre_ctx,
+                &mk_flt3_wt("PRE", i),
+                SampleColor::Tumor,
+                &som_cfg,
+            );
+        }
+        let mut pre_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+        let mut pre_vd = VariationData::new();
+        pre_vd.max_read_length = 150;
+        run_local_sv_single(
+            &pre_ctx,
+            &mut pre_vd,
+            &mut pre_ref,
+            "chr13",
+            114_364_328,
+            &som_cfg,
+        )
+        .unwrap();
+        let pre_aligned1 = ToVarsBuilder::new(&pre_ref, &flt3_region, &flt3_chr_lens, &som_cfg)
+            .build_aligned_variants(&pre_vd);
+
+        for (t_mut, t_dp, n_mut, n_dp, seed_inline, exp_t, exp_n, label) in [
+            // 1. Sub-lofreq Normal > Tumor (`T=3/100=0.030`, `N=4/100=0.040 < 0.05`) -> SKIPPED (`0, 0`):
+            (
+                3usize,
+                100usize,
+                4usize,
+                100usize,
+                false,
+                0usize,
+                0usize,
+                "DBG N_af(0.04) > T_af(0.03) < lofreq",
+            ),
+            // 2. Sub-lofreq Normal == Tumor (`T=3/100=0.030`, `N=3/100=0.030 < 0.05`) -> SKIPPED (`0, 0`):
+            (
+                3,
+                100,
+                3,
+                100,
+                false,
+                0,
+                0,
+                "DBG N_af(0.03) == T_af(0.03) < lofreq",
+            ),
+            // 3. Sub-lofreq Normal-only (`T=0/100=0.00`, `N=4/100=0.040 < 0.05`) -> SKIPPED (`0, 0`):
+            (0, 100, 4, 100, false, 0, 0, "DBG T=0, N_af(0.04) < lofreq"),
+            // 4. `tumor_already_covered == true` (`inline T=4/100`, `sv_local T=3/100`, `N=4/100=0.04 < 0.05`) -> Normal veto PLANTED (`0, 1`):
+            (
+                3,
+                100,
+                4,
+                100,
+                true,
+                0,
+                1,
+                "DBG tumor_already_covered keeps Normal veto",
+            ),
+            // 5. Tumor-enriched (`T=5/100=0.050`, `N=2/100=0.020 < T_af`) -> BOTH PLANTED (`1, 1`):
+            (
+                5,
+                100,
+                2,
+                100,
+                false,
+                1,
+                1,
+                "DBG T_af(0.05) > N_af(0.02) kept",
+            ),
+            // 6. Germline boundary (`normal_af == lofreq`: `T=4/100=0.04`, `N=5/100=0.05 >= 0.05`) -> BOTH PLANTED (`1, 1`):
+            (
+                4,
+                100,
+                5,
+                100,
+                false,
+                1,
+                1,
+                "DBG Germline N_af(0.05) >= lofreq(0.05) kept",
+            ),
+            // 7. Germline / LOH (`normal_af >= lofreq`: `T=0/50`, `N=6/50=0.12 >= 0.05`, `#106 M1`) -> Normal PLANTED (`0, 1`):
+            (
+                0,
+                50,
+                6,
+                50,
+                false,
+                0,
+                1,
+                "DBG LOH N_af(0.12) >= lofreq(0.05) kept",
+            ),
+        ] {
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &som_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..t_mut] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    &som_cfg,
+                );
+            }
+            for i in 0..(t_dp - t_mut) {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_flt3_wt("DT", i),
+                    SampleColor::Tumor,
+                    &som_cfg,
+                );
+            }
+            for t in &SRR15006484_57BP_COHORT[..n_mut] {
+                let mut nr = tuple_to_sam_record("chr13", t);
+                nr.name = format!("NORM_1B_{}", t.qname).into_bytes();
+                observe_record_for_local_sv(&mut ctx, &nr, SampleColor::Normal, &som_cfg);
+            }
+            for i in 0..(n_dp - n_mut) {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_flt3_wt("DN", i),
+                    SampleColor::Normal,
+                    &som_cfg,
+                );
+            }
+
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut aligned1 = if seed_inline {
+                pre_aligned1.clone()
+            } else {
+                JavaHashMap::default()
+            };
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            let sum = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut reference,
+                &flt3_region,
+                &flt3_chr_lens,
+                &som_cfg,
+            )
+            .unwrap();
+            assert_eq!(sum.events_planted_tumor, exp_t, "{label} tumor planted");
+            assert_eq!(sum.events_planted_normal, exp_n, "{label} normal planted");
+        }
+
+        // --- Part B: Long-read POA somatic loop (`CALR` `52D`, `WorkflowPreset::Hifi`, `lofreq = 0.05`) ---
+        let mut poa_cfg = Config::from_preset(WorkflowPreset::Hifi);
+        poa_cfg.compat = COMPAT_OFF;
+        poa_cfg.min_reads = 2;
+        poa_cfg.freq = 0.01;
+        poa_cfg.lofreq = 0.05;
+        poa_cfg.bam = "tumor.cram|normal.cram".to_string();
+
+        let calr_region = Region {
+            chr: "chr19".to_string(),
+            start: CALR_START1,
+            end: CALR_END1,
+            gene: "CALR".to_string(),
+            amplicon: None,
+        };
+        let mut calr_chr_lens = HashMap::new();
+        calr_chr_lens.insert("chr19".to_string(), 58_617_616usize);
+
+        let mk_calr_lr = |tag: &str, idx: usize, is_mut: bool| -> SamRecord {
+            let src = &SRR30868984_CALR_52D[if is_mut { idx % 6 } else { 6 + (idx % 2) }];
+            let (cigar, aln_end) = if is_mut {
+                (
+                    vec![
+                        (55, CigarKind::Match),
+                        (52, CigarKind::Deletion),
+                        (95, CigarKind::Match),
+                    ],
+                    Pos1(src.pos + 55 + 52 + 95 - 1),
+                )
+            } else {
+                (vec![(151, CigarKind::Match)], Pos1(src.pos + 150))
+            };
+            SamRecord {
+                name: format!("POA_CALR_{tag}_{idx}_{}", src.qname).into_bytes(),
+                flags: src.flags & 0x0010,
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(src.pos)),
+                alignment_end: Some(aln_end),
+                mapping_quality: Some(src.mapq),
+                cigar,
+                sequence: src.seq.to_vec(),
+                quality_scores: src.qual.to_vec(),
+                ..SamRecord::default()
+            }
+        };
+
+        for (t_mut, t_dp, n_mut, n_dp, exp_t, exp_n, label) in [
+            // Sub-lofreq Normal >= Tumor (`T=3/100=0.030`, `N=4/100=0.040 < 0.05`) -> SKIPPED (`0, 0`):
+            (
+                3usize,
+                100usize,
+                4usize,
+                100usize,
+                0usize,
+                0usize,
+                "POA N_af(0.04) >= T_af(0.03) < lofreq",
+            ),
+            // Tumor-enriched (`T=5/80=0.0625`, `N=2/80=0.025 < T_af`) -> PLANTED (`1, 1`):
+            (5, 80, 2, 80, 1, 1, "POA T_af(0.0625) > N_af(0.025) kept"),
+            // LOH (`T=0/40`, `N=6/40=0.15 >= 0.05`) -> Normal PLANTED (`0, 1`):
+            (
+                0,
+                40,
+                6,
+                40,
+                0,
+                1,
+                "POA LOH N_af(0.15) >= lofreq(0.05) kept",
+            ),
+        ] {
+            let mut ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &poa_cfg).unwrap();
+            let lr = ctx.long_read_collector.as_mut().unwrap();
+            for i in 0..t_mut {
+                lr.observe_sam_record(&mk_calr_lr("T_M", i, true), SampleColor::Tumor);
+            }
+            for i in 0..(t_dp - t_mut) {
+                lr.observe_sam_record(&mk_calr_lr("T_W", i, false), SampleColor::Tumor);
+            }
+            for i in 0..n_mut {
+                lr.observe_sam_record(&mk_calr_lr("N_M", i, true), SampleColor::Normal);
+            }
+            for i in 0..(n_dp - n_mut) {
+                lr.observe_sam_record(&mk_calr_lr("N_W", i, false), SampleColor::Normal);
+            }
+            let mut reference = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+            let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut aligned1 = JavaHashMap::default();
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 200;
+            let sum = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut reference,
+                &calr_region,
+                &calr_chr_lens,
+                &poa_cfg,
+            )
+            .unwrap();
+            assert_eq!(sum.events_planted_tumor, exp_t, "{label} tumor planted");
+            assert_eq!(sum.events_planted_normal, exp_n, "{label} normal planted");
+        }
     }
 }

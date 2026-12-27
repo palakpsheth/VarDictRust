@@ -46,6 +46,24 @@ const MAX_SEED_HITS_PER_KMER: usize = 32;
 /// Maximum deduplicated candidate diagonals probed per read on the stack.
 const MAX_PROBED_DIAGONALS: usize = 64;
 
+/// Maximum spaced pairwise-disjoint 15-mer probes evaluated per read (`7`).
+const MAX_SPACED_SEED_PROBES: usize = 7;
+
+/// Stack buffer cap (`32`) on raw spaced disjoint 15-mers scanned across a read before subsampling.
+const MAX_RAW_SPACED_CANDIDATES: usize = 32;
+
+/// Minimum active (`!= 0`) read bases (`2`) required strictly between consecutive spaced 15-mers.
+const MIN_INTER_PROBE_ACTIVE_GAP: usize = 2;
+
+/// Minimum `active_count` (`130`) at which spaced 15-mer scanning insets `5` active bases from each end.
+const MIN_ACTIVE_FOR_END_INSET: usize = 130;
+
+/// End inset in active bases (`5`) applied on `>= 130`-active-base reads to tighten 1-probe clip bounds.
+const END_INSET_ACTIVE_BASES: usize = 5;
+
+/// Vertical indel drift padding (`24 bp`) around seed diagonals for exact local-window gapped certification.
+const LOCAL_CERT_DRIFT_BP: usize = 24;
+
 /// Hard cap on total cached `active_read` entries (`cache_mapped + cache_oea`) per haplotype pair.
 const MAX_HAP_PAIR_CACHE_ENTRIES: usize = 4_096;
 
@@ -923,6 +941,169 @@ fn probe_read_15mers(active_read: &[u8]) -> ([Option<SeedProbe>; 3], usize, bool
     ([Some(p0), Some(p_end), None], 2, false)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SpacedSeedProbe {
+    read_pos: usize,
+    key: u32,
+    left_clip_active: usize,
+    right_clip_active: usize,
+}
+
+/// Scans `active_read` in `O(M)` for pairwise-disjoint valid `15`-mers separated by at least
+/// [`MIN_INTER_PROBE_ACTIVE_GAP`] (`2`) active (`!= 0`) bases (with a `5`-active-base end inset
+/// when `active_count >= 130`) and subsamples up to [`MAX_SPACED_SEED_PROBES`] (`7`) evenly
+/// distributed probes across the read.
+fn probe_spaced_disjoint_15mers(
+    active_read: &[u8],
+    active_count: usize,
+) -> ([Option<SpacedSeedProbe>; MAX_SPACED_SEED_PROBES], usize) {
+    let mut out = [None; MAX_SPACED_SEED_PROBES];
+    if active_read.len() < SEED_K.saturating_mul(3) || active_count < SEED_K.saturating_mul(3) {
+        return (out, 0);
+    }
+    let inset = if active_count >= MIN_ACTIVE_FOR_END_INSET {
+        END_INSET_ACTIVE_BASES
+    } else {
+        0
+    };
+    let max_last_active = active_count.saturating_sub(inset);
+
+    let mut raw = [SpacedSeedProbe {
+        read_pos: 0,
+        key: 0,
+        left_clip_active: 0,
+        right_clip_active: 0,
+    }; MAX_RAW_SPACED_CANDIDATES];
+    let mut raw_len = 0usize;
+
+    let mut roll = 0u32;
+    let mut valid_run = 0usize;
+    let mut active_so_far = 0usize;
+    let mut min_next_start_active = inset.saturating_add(1);
+
+    for (idx, &b) in active_read.iter().enumerate() {
+        let code = base_2bit(b);
+        if code >= 4 {
+            valid_run = 0;
+            roll = 0;
+            continue;
+        }
+        active_so_far = active_so_far.saturating_add(1);
+        if active_so_far > max_last_active {
+            break;
+        }
+        roll = ((roll << 2) | u32::from(code)) & SEED_MASK_30;
+        valid_run = valid_run.saturating_add(1);
+        if valid_run >= SEED_K {
+            let start_active = active_so_far.saturating_sub(SEED_K - 1);
+            if start_active >= min_next_start_active {
+                let read_pos = idx.saturating_add(1).saturating_sub(SEED_K);
+                let right_clip_active =
+                    active_count.saturating_sub(active_so_far.saturating_sub(1));
+                if let Some(slot) = raw.get_mut(raw_len) {
+                    *slot = SpacedSeedProbe {
+                        read_pos,
+                        key: roll,
+                        left_clip_active: start_active,
+                        right_clip_active,
+                    };
+                    raw_len = raw_len.saturating_add(1);
+                    min_next_start_active = active_so_far
+                        .saturating_add(MIN_INTER_PROBE_ACTIVE_GAP)
+                        .saturating_add(1);
+                    valid_run = 0;
+                    roll = 0;
+                    if raw_len >= MAX_RAW_SPACED_CANDIDATES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_len < 3 {
+        return (out, 0);
+    }
+    let k = raw_len.min(MAX_SPACED_SEED_PROBES);
+    let denom = k.saturating_sub(1);
+    let span = raw_len.saturating_sub(1);
+    for (i, out_slot) in out.iter_mut().take(k).enumerate() {
+        let pick = i.saturating_mul(span).checked_div(denom).unwrap_or(0);
+        *out_slot = raw.get(pick).copied();
+    }
+    (out, k)
+}
+
+/// Exact lower bound on `max_possible - score(A)` for ANY alignment `A` (gapped or ungapped)
+/// that fails to match every probe in `probes[..k]` (when all `k` probes had complete hit lists).
+fn compute_spaced_unvisited_loss(
+    probes: &[Option<SpacedSeedProbe>; MAX_SPACED_SEED_PROBES],
+    k: usize,
+    has_n: bool,
+    scoring: &ConvexAffineScoring,
+) -> Option<i32> {
+    if k == 0 {
+        return Some(0);
+    }
+    let m = scoring.match_score;
+    let g1 = scoring.gap_open1.checked_add(scoring.gap_extend1)?;
+    let g2 = scoring.gap_open2.checked_add(scoring.gap_extend2)?;
+    let g_min = g1.min(g2);
+    let sub_loss = if has_n {
+        m
+    } else {
+        m.checked_add(scoring.mismatch_penalty)?
+    };
+    let mut delta_eff = sub_loss.min(g_min);
+    for s in 2..=k {
+        let active_swallowed = 2usize
+            .saturating_add(SEED_K.saturating_mul(s.saturating_sub(2)))
+            .saturating_add(MIN_INTER_PROBE_ACTIVE_GAP.saturating_mul(s.saturating_sub(1)));
+        let gap_pen = scoring.gap_penalty(active_swallowed)?;
+        let a_i64 = i64::try_from(active_swallowed).ok()?;
+        let s_i64 = i64::try_from(s).ok()?;
+        let h_s = i64::from(gap_pen).checked_add(a_i64.checked_mul(i64::from(m))?)?;
+        let per_probe = i32::try_from(h_s / s_i64).unwrap_or(i32::MAX);
+        delta_eff = delta_eff.min(per_probe);
+    }
+
+    let mut min_loss = i32::MAX;
+    for c_l in 0..=k {
+        let left_active = if c_l == 0 {
+            0
+        } else {
+            probes
+                .get(c_l.saturating_sub(1))
+                .and_then(Option::as_ref)
+                .map_or(0, |p| p.left_clip_active)
+        };
+        let left_cost = i32::try_from(left_active)
+            .unwrap_or(i32::MAX)
+            .saturating_mul(m);
+        for c_r in 0..=(k.saturating_sub(c_l)) {
+            let right_active = if c_r == 0 {
+                0
+            } else {
+                probes
+                    .get(k.saturating_sub(c_r))
+                    .and_then(Option::as_ref)
+                    .map_or(0, |p| p.right_clip_active)
+            };
+            let right_cost = i32::try_from(right_active)
+                .unwrap_or(i32::MAX)
+                .saturating_mul(m);
+            let interior = i32::try_from(k.saturating_sub(c_l).saturating_sub(c_r)).unwrap_or(0);
+            let tot = left_cost
+                .saturating_add(right_cost)
+                .saturating_add(interior.saturating_mul(delta_eff));
+            if tot < min_loss {
+                min_loss = tot;
+            }
+        }
+    }
+    Some(if min_loss == i32::MAX { 0 } else { min_loss })
+}
+
 #[inline]
 fn kadane_diagonal_score(
     hap_upper: &[u8],
@@ -989,7 +1170,10 @@ fn kadane_diagonal_score(
 #[derive(Clone, Copy, Debug)]
 enum SeededOutcome {
     Exact(i32),
-    NeedDp { can_hit_gapless_max: bool },
+    NeedDp {
+        can_hit_gapless_max: bool,
+        local_cert: Option<(usize, i32)>,
+    },
 }
 
 fn seeded_kadane_probe(
@@ -998,61 +1182,142 @@ fn seeded_kadane_probe(
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
+    diags: &mut [isize; MAX_PROBED_DIAGONALS],
 ) -> Option<SeededOutcome> {
     if active_count == 0 {
         return Some(SeededOutcome::Exact(0));
     }
-    let (probes, probe_count, has_three_disjoint) = probe_read_15mers(active_read);
-    if probe_count == 0 {
-        return Some(SeededOutcome::NeedDp {
-            can_hit_gapless_max: true,
-        });
-    }
 
-    let mut diags = [0isize; MAX_PROBED_DIAGONALS];
+    let (spaced_probes, spaced_k) = probe_spaced_disjoint_15mers(active_read, active_count);
     let mut num_diags = 0usize;
-    let mut disjoint_complete = 0usize;
     let mut any_overflowed = false;
+    let mut absent_probes = [None; MAX_SPACED_SEED_PROBES];
+    let mut absent_k = 0usize;
+    let unvisited_loss;
 
-    for probe in probes.get(..probe_count)?.iter().flatten() {
-        let r_pos_isize = isize::try_from(probe.read_pos).ok()?;
-        match hap_index.map.get(&probe.key) {
-            Some(hits) => {
-                if hits.overflowed {
-                    any_overflowed = true;
+    if spaced_k >= 3 {
+        let index_covers_all_positions = hap_upper.len() <= usize::from(u16::MAX);
+        let mut complete = 0usize;
+        for probe in spaced_probes.get(..spaced_k)?.iter().flatten() {
+            let r_pos_isize = isize::try_from(probe.read_pos).ok()?;
+            match hap_index.map.get(&probe.key) {
+                Some(hits) => {
+                    if hits.overflowed {
+                        any_overflowed = true;
+                    }
+                    let mut probe_diag_dropped = false;
+                    let slice = hits.positions.get(..usize::from(hits.len))?;
+                    for &h_pos_u16 in slice {
+                        let h_pos_isize = isize::try_from(usize::from(h_pos_u16)).ok()?;
+                        let d = h_pos_isize.checked_sub(r_pos_isize)?;
+                        let seen = diags.get(..num_diags).is_some_and(|s| s.contains(&d));
+                        if !seen {
+                            if let Some(slot) = diags.get_mut(num_diags) {
+                                *slot = d;
+                                num_diags = num_diags.saturating_add(1);
+                            } else {
+                                any_overflowed = true;
+                                probe_diag_dropped = true;
+                            }
+                        }
+                    }
+                    if !hits.overflowed && !probe_diag_dropped {
+                        complete = complete.saturating_add(1);
+                    }
                 }
-                let mut probe_diag_dropped = false;
-                let slice = hits.positions.get(..usize::from(hits.len))?;
-                for &h_pos_u16 in slice {
-                    let h_pos_isize = isize::try_from(usize::from(h_pos_u16)).ok()?;
-                    let d = h_pos_isize.checked_sub(r_pos_isize)?;
-                    let seen = diags.get(..num_diags).is_some_and(|s| s.contains(&d));
-                    if !seen {
-                        if let Some(slot) = diags.get_mut(num_diags) {
-                            *slot = d;
-                            num_diags = num_diags.saturating_add(1);
-                        } else {
-                            any_overflowed = true;
-                            probe_diag_dropped = true;
+                None => {
+                    complete = complete.saturating_add(1);
+                    if index_covers_all_positions {
+                        if let Some(slot) = absent_probes.get_mut(absent_k) {
+                            *slot = Some(*probe);
+                            absent_k = absent_k.saturating_add(1);
                         }
                     }
                 }
-                if probe.is_disjoint && !hits.overflowed && !probe_diag_dropped {
-                    disjoint_complete = disjoint_complete.saturating_add(1);
-                }
             }
-            None => {
-                if probe.is_disjoint {
-                    disjoint_complete = disjoint_complete.saturating_add(1);
+        }
+        if num_diags == 0 {
+            return Some(SeededOutcome::NeedDp {
+                can_hit_gapless_max: any_overflowed,
+                local_cert: None,
+            });
+        }
+        unvisited_loss = if !any_overflowed && complete == spaced_k {
+            compute_spaced_unvisited_loss(
+                &spaced_probes,
+                spaced_k,
+                hap_index.has_n,
+                &config.scoring,
+            )?
+        } else {
+            i32::try_from(complete)
+                .ok()?
+                .checked_mul(config.scoring.match_score)?
+        };
+    } else {
+        let (probes, probe_count, has_three_disjoint) = probe_read_15mers(active_read);
+        if probe_count == 0 {
+            return Some(SeededOutcome::NeedDp {
+                can_hit_gapless_max: true,
+                local_cert: None,
+            });
+        }
+        let mut disjoint_complete = 0usize;
+        for probe in probes.get(..probe_count)?.iter().flatten() {
+            let r_pos_isize = isize::try_from(probe.read_pos).ok()?;
+            match hap_index.map.get(&probe.key) {
+                Some(hits) => {
+                    if hits.overflowed {
+                        any_overflowed = true;
+                    }
+                    let mut probe_diag_dropped = false;
+                    let slice = hits.positions.get(..usize::from(hits.len))?;
+                    for &h_pos_u16 in slice {
+                        let h_pos_isize = isize::try_from(usize::from(h_pos_u16)).ok()?;
+                        let d = h_pos_isize.checked_sub(r_pos_isize)?;
+                        let seen = diags.get(..num_diags).is_some_and(|s| s.contains(&d));
+                        if !seen {
+                            if let Some(slot) = diags.get_mut(num_diags) {
+                                *slot = d;
+                                num_diags = num_diags.saturating_add(1);
+                            } else {
+                                any_overflowed = true;
+                                probe_diag_dropped = true;
+                            }
+                        }
+                    }
+                    if probe.is_disjoint && !hits.overflowed && !probe_diag_dropped {
+                        disjoint_complete = disjoint_complete.saturating_add(1);
+                    }
+                }
+                None => {
+                    if probe.is_disjoint {
+                        disjoint_complete = disjoint_complete.saturating_add(1);
+                    }
                 }
             }
         }
-    }
-
-    if num_diags == 0 {
-        return Some(SeededOutcome::NeedDp {
-            can_hit_gapless_max: any_overflowed,
-        });
+        if num_diags == 0 {
+            return Some(SeededOutcome::NeedDp {
+                can_hit_gapless_max: any_overflowed,
+                local_cert: None,
+            });
+        }
+        let match_score = config.scoring.match_score;
+        let mismatch_penalty = config.scoring.mismatch_penalty;
+        unvisited_loss = if has_three_disjoint && disjoint_complete == 3 {
+            let three_m = match_score.checked_mul(3)?;
+            if hap_index.has_n {
+                three_m
+            } else {
+                let internal_bound = three_m.checked_add(mismatch_penalty)?;
+                let clip_bound = match_score.checked_mul(CLIP_BOUND_BASES)?;
+                internal_bound.min(clip_bound)
+            }
+        } else {
+            let dc_i32 = i32::try_from(disjoint_complete).ok()?;
+            dc_i32.checked_mul(match_score)?
+        };
     }
 
     let match_score = config.scoring.match_score;
@@ -1071,41 +1336,60 @@ fn seeded_kadane_probe(
         .checked_add(config.scoring.gap_extend2)?;
     let min_gap = g1.min(g2);
     let gap_ceiling = max_possible.checked_sub(min_gap)?;
-
-    let unvisited_loss = if has_three_disjoint && disjoint_complete == 3 {
-        let three_m = match_score.checked_mul(3)?;
-        if hap_index.has_n {
-            three_m
-        } else {
-            let internal_bound = three_m.checked_add(mismatch_penalty)?;
-            let clip_bound = match_score.checked_mul(CLIP_BOUND_BASES)?;
-            internal_bound.min(clip_bound)
-        }
-    } else {
-        let dc_i32 = i32::try_from(disjoint_complete).ok()?;
-        dc_i32.checked_mul(match_score)?
-    };
     let unvisited_ceiling = max_possible.checked_sub(unvisited_loss)?;
+
+    let global_absent_ub = if absent_k > 0 {
+        let absent_loss = compute_spaced_unvisited_loss(
+            &absent_probes,
+            absent_k,
+            hap_index.has_n,
+            &config.scoring,
+        )?;
+        max_possible.saturating_sub(absent_loss)
+    } else {
+        max_possible
+    };
 
     let mut best_gapless = 0i32;
     for &d in diags.get(..num_diags)? {
         let score = kadane_diagonal_score(hap_upper, active_read, d, match_score, neg_mismatch);
         if score > best_gapless {
             best_gapless = score;
-            if best_gapless >= max_possible {
+            if best_gapless >= global_absent_ub {
                 break;
             }
         }
     }
 
-    if best_gapless == max_possible {
-        return Some(SeededOutcome::Exact(max_possible));
+    if best_gapless >= global_absent_ub {
+        return Some(SeededOutcome::Exact(best_gapless.min(max_possible)));
     }
     if !any_overflowed && best_gapless >= gap_ceiling && best_gapless >= unvisited_ceiling {
         return Some(SeededOutcome::Exact(best_gapless));
     }
+
+    let local_cert = if !any_overflowed && spaced_k >= 3 && unvisited_loss > 0 {
+        let drift_plus_1 = i32::try_from(LOCAL_CERT_DRIFT_BP.saturating_add(1)).ok()?;
+        let p1_escape = config
+            .scoring
+            .gap_open1
+            .saturating_add(config.scoring.gap_extend1.saturating_mul(drift_plus_1));
+        let escape_loss = g2.min(p1_escape);
+        let cert_loss = escape_loss.min(unvisited_loss);
+        if cert_loss > 0 {
+            let cert_floor = max_possible.saturating_sub(cert_loss);
+            (global_absent_ub >= cert_floor)
+                .then_some((num_diags, cert_floor.min(global_absent_ub)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Some(SeededOutcome::NeedDp {
-        can_hit_gapless_max: any_overflowed,
+        can_hit_gapless_max: any_overflowed && global_absent_ub == max_possible,
+        local_cert,
     })
 }
 
@@ -1117,7 +1401,15 @@ fn seeded_kadane_exact_score(
     active_count: usize,
     config: &SvScoreConfig,
 ) -> Option<i32> {
-    match seeded_kadane_probe(hap_upper, hap_index, active_read, active_count, config)? {
+    let mut diags = [0isize; MAX_PROBED_DIAGONALS];
+    match seeded_kadane_probe(
+        hap_upper,
+        hap_index,
+        active_read,
+        active_count,
+        config,
+        &mut diags,
+    )? {
         SeededOutcome::Exact(score) => Some(score),
         SeededOutcome::NeedDp { .. } => None,
     }
@@ -1246,6 +1538,280 @@ struct DpStepParamsI32<'a> {
     need_final_h: bool,
 }
 
+/// Plateau-SIMD lazy-`F` horizontal sweep for `e2 == 0` (`i16` row), bit-for-bit identical to
+/// column-by-column two-piece convex-affine recurrence while replacing plateau runs (`next_i1 <= run_i2`)
+/// with loop-dependency-free SIMD `max` fills and skipping zero-contribution spans.
+#[inline]
+fn sweep_horiz_e2_zero_i16(
+    ch_slice: &mut [i16],
+    row_max_v: i16,
+    thresh1: i16,
+    e1: i16,
+    o2: i16,
+    min_open_thresh: i16,
+) {
+    if e1 == 0 {
+        let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
+            return;
+        };
+        let Some(&first_h) = ch_slice.get(first_open) else {
+            return;
+        };
+        let mut run_p = (first_h - min_open_thresh).max(0);
+        let mut pos = first_open.saturating_add(1);
+        while let Some(rem) = ch_slice.get_mut(pos..) {
+            if rem.is_empty() {
+                break;
+            }
+            let wake = run_p.saturating_add(min_open_thresh);
+            match rem.iter().position(|&v| v > wake) {
+                Some(rel) => {
+                    if run_p > 0 && rel > 0 {
+                        if let Some(seg) = rem.get_mut(..rel) {
+                            for slot in seg {
+                                *slot = (*slot).max(run_p);
+                            }
+                        }
+                    }
+                    let peak_idx = pos.saturating_add(rel);
+                    let Some(&peak_h) = ch_slice.get(peak_idx) else {
+                        break;
+                    };
+                    run_p = run_p.max(peak_h - min_open_thresh);
+                    pos = peak_idx.saturating_add(1);
+                }
+                None => {
+                    if run_p > 0 {
+                        for slot in rem {
+                            *slot = (*slot).max(run_p);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    if row_max_v <= o2 {
+        let mut pos = 0usize;
+        while let Some(tail) = ch_slice.get(pos..) {
+            let Some(rel) = tail.iter().position(|&v| v > thresh1) else {
+                break;
+            };
+            let open_idx = pos.saturating_add(rel);
+            let Some(&first_h) = ch_slice.get(open_idx) else {
+                break;
+            };
+            let mut run_i1 = first_h - thresh1;
+            pos = open_idx.saturating_add(1);
+            while let Some(h_slot) = ch_slice.get_mut(pos) {
+                let h = (*h_slot).max(run_i1);
+                *h_slot = h;
+                pos = pos.saturating_add(1);
+                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                if run_i1 == 0 {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
+        return;
+    };
+    let Some(&first_h) = ch_slice.get(first_open) else {
+        return;
+    };
+    let mut next_i1 = (first_h - thresh1).max(0);
+    let mut run_i2 = (first_h - o2).max(0);
+    let mut pos = first_open.saturating_add(1);
+
+    while pos < ch_slice.len() {
+        while next_i1 > run_i2 {
+            let dec1 = (next_i1 - e1).max(0);
+            let Some(h_slot) = ch_slice.get_mut(pos) else {
+                return;
+            };
+            let h = (*h_slot).max(next_i1);
+            *h_slot = h;
+            pos = pos.saturating_add(1);
+            next_i1 = dec1.max(h - thresh1);
+            run_i2 = run_i2.max(h - o2);
+        }
+        let Some(rem) = ch_slice.get_mut(pos..) else {
+            break;
+        };
+        if rem.is_empty() {
+            break;
+        }
+        let wake = run_i2.saturating_add(min_open_thresh);
+        match rem.iter().position(|&v| v > wake) {
+            Some(rel) => {
+                if run_i2 > 0 && rel > 0 {
+                    if let Some(seg) = rem.get_mut(..rel) {
+                        for slot in seg {
+                            *slot = (*slot).max(run_i2);
+                        }
+                    }
+                }
+                let peak_idx = pos.saturating_add(rel);
+                let Some(&peak_h) = ch_slice.get(peak_idx) else {
+                    break;
+                };
+                run_i2 = run_i2.max(peak_h - o2);
+                next_i1 = (peak_h - thresh1).max(0);
+                pos = peak_idx.saturating_add(1);
+            }
+            None => {
+                if run_i2 > 0 {
+                    for slot in rem {
+                        *slot = (*slot).max(run_i2);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Plateau-SIMD lazy-`F` horizontal sweep for `e2 == 0` (`i32` row).
+#[inline]
+fn sweep_horiz_e2_zero_i32(
+    ch_slice: &mut [i32],
+    row_max_v: i32,
+    thresh1: i32,
+    e1: i32,
+    o2: i32,
+    min_open_thresh: i32,
+) {
+    if e1 == 0 {
+        let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
+            return;
+        };
+        let Some(&first_h) = ch_slice.get(first_open) else {
+            return;
+        };
+        let mut run_p = (first_h - min_open_thresh).max(0);
+        let mut pos = first_open.saturating_add(1);
+        while let Some(rem) = ch_slice.get_mut(pos..) {
+            if rem.is_empty() {
+                break;
+            }
+            let wake = run_p.saturating_add(min_open_thresh);
+            match rem.iter().position(|&v| v > wake) {
+                Some(rel) => {
+                    if run_p > 0 && rel > 0 {
+                        if let Some(seg) = rem.get_mut(..rel) {
+                            for slot in seg {
+                                *slot = (*slot).max(run_p);
+                            }
+                        }
+                    }
+                    let peak_idx = pos.saturating_add(rel);
+                    let Some(&peak_h) = ch_slice.get(peak_idx) else {
+                        break;
+                    };
+                    run_p = run_p.max(peak_h - min_open_thresh);
+                    pos = peak_idx.saturating_add(1);
+                }
+                None => {
+                    if run_p > 0 {
+                        for slot in rem {
+                            *slot = (*slot).max(run_p);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    if row_max_v <= o2 {
+        let mut pos = 0usize;
+        while let Some(tail) = ch_slice.get(pos..) {
+            let Some(rel) = tail.iter().position(|&v| v > thresh1) else {
+                break;
+            };
+            let open_idx = pos.saturating_add(rel);
+            let Some(&first_h) = ch_slice.get(open_idx) else {
+                break;
+            };
+            let mut run_i1 = first_h - thresh1;
+            pos = open_idx.saturating_add(1);
+            while let Some(h_slot) = ch_slice.get_mut(pos) {
+                let h = (*h_slot).max(run_i1);
+                *h_slot = h;
+                pos = pos.saturating_add(1);
+                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                if run_i1 == 0 {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
+        return;
+    };
+    let Some(&first_h) = ch_slice.get(first_open) else {
+        return;
+    };
+    let mut next_i1 = (first_h - thresh1).max(0);
+    let mut run_i2 = (first_h - o2).max(0);
+    let mut pos = first_open.saturating_add(1);
+
+    while pos < ch_slice.len() {
+        while next_i1 > run_i2 {
+            let dec1 = (next_i1 - e1).max(0);
+            let Some(h_slot) = ch_slice.get_mut(pos) else {
+                return;
+            };
+            let h = (*h_slot).max(next_i1);
+            *h_slot = h;
+            pos = pos.saturating_add(1);
+            next_i1 = dec1.max(h - thresh1);
+            run_i2 = run_i2.max(h - o2);
+        }
+        let Some(rem) = ch_slice.get_mut(pos..) else {
+            break;
+        };
+        if rem.is_empty() {
+            break;
+        }
+        let wake = run_i2.saturating_add(min_open_thresh);
+        match rem.iter().position(|&v| v > wake) {
+            Some(rel) => {
+                if run_i2 > 0 && rel > 0 {
+                    if let Some(seg) = rem.get_mut(..rel) {
+                        for slot in seg {
+                            *slot = (*slot).max(run_i2);
+                        }
+                    }
+                }
+                let peak_idx = pos.saturating_add(rel);
+                let Some(&peak_h) = ch_slice.get(peak_idx) else {
+                    break;
+                };
+                run_i2 = run_i2.max(peak_h - o2);
+                next_i1 = (peak_h - thresh1).max(0);
+                pos = peak_idx.saturating_add(1);
+            }
+            None => {
+                if run_i2 > 0 {
+                    for slot in rem {
+                        *slot = (*slot).max(run_i2);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// Two-pass (`Farrar 2007` exact lazy-`F`) 8-aligned SIMD-friendly `i16` row stepper with
 /// provably exact `best == max_possible` and remaining-rows upper-bound early exits.
 fn run_dp_rows_i16<'a>(
@@ -1328,32 +1894,7 @@ fn run_dp_rows_i16<'a>(
             }
             if row_max_v > min_open_thresh {
                 let ch_slice = curr_h.get_mut(1..h_len)?;
-                if row_max_v <= o2 {
-                    if let Some(first_open) = ch_slice.iter().position(|&v| v > thresh1) {
-                        let first_h = *ch_slice.get(first_open)?;
-                        let mut run_i1 = first_h - thresh1;
-                        for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
-                            let h = (*h_slot).max(run_i1);
-                            *h_slot = h;
-                            run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
-                        }
-                    }
-                } else if let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh)
-                {
-                    let first_h = *ch_slice.get(first_open)?;
-                    let init_i1 = (first_h - thresh1).max(0);
-                    let mut run_i2 = (first_h - o2).max(0);
-                    let mut run_best = init_i1.max(run_i2);
-                    let mut dec1 = (init_i1 - e1).max(0);
-                    for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
-                        let h = (*h_slot).max(run_best);
-                        *h_slot = h;
-                        let next_i1 = dec1.max(h - thresh1);
-                        run_i2 = run_i2.max(h - o2);
-                        run_best = next_i1.max(run_i2);
-                        dec1 = (next_i1 - e1).max(0);
-                    }
-                }
+                sweep_horiz_e2_zero_i16(ch_slice, row_max_v, thresh1, e1, o2, min_open_thresh);
             }
             state_is_zero = row_max_v == 0;
             std::mem::swap(&mut prev_h, &mut curr_h);
@@ -1529,32 +2070,7 @@ fn run_dp_rows_i32<'a>(
             }
             if row_max_v > min_open_thresh {
                 let ch_slice = curr_h.get_mut(1..h_len)?;
-                if row_max_v <= o2 {
-                    if let Some(first_open) = ch_slice.iter().position(|&v| v > thresh1) {
-                        let first_h = *ch_slice.get(first_open)?;
-                        let mut run_i1 = first_h - thresh1;
-                        for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
-                            let h = (*h_slot).max(run_i1);
-                            *h_slot = h;
-                            run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
-                        }
-                    }
-                } else if let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh)
-                {
-                    let first_h = *ch_slice.get(first_open)?;
-                    let init_i1 = (first_h - thresh1).max(0);
-                    let mut run_i2 = (first_h - o2).max(0);
-                    let mut run_best = init_i1.max(run_i2);
-                    let mut dec1 = (init_i1 - e1).max(0);
-                    for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
-                        let h = (*h_slot).max(run_best);
-                        *h_slot = h;
-                        let next_i1 = dec1.max(h - thresh1);
-                        run_i2 = run_i2.max(h - o2);
-                        run_best = next_i1.max(run_i2);
-                        dec1 = (next_i1 - e1).max(0);
-                    }
-                }
+                sweep_horiz_e2_zero_i32(ch_slice, row_max_v, thresh1, e1, o2, min_open_thresh);
             }
             state_is_zero = row_max_v == 0;
             std::mem::swap(&mut prev_h, &mut curr_h);
@@ -2064,6 +2580,94 @@ fn sw_local_2piece_dp_pair(
     Some((ref_best, alt_best))
 }
 
+/// Evaluates bounded `[d - LOCAL_CERT_DRIFT_BP .. d + M + LOCAL_CERT_DRIFT_BP]` mini-windows
+/// around complete non-overflowed seed diagonals and returns `Some(best_local)` iff
+/// `best_local >= cert_floor` (provably equal to the global `hap_upper` maximum).
+fn try_certified_local_gapped_dp(
+    hap_upper: &[u8],
+    diags: &[isize; MAX_PROBED_DIAGONALS],
+    num_diags: usize,
+    cert_floor: i32,
+    active_read: &[u8],
+    active_count: usize,
+    config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
+) -> Option<i32> {
+    let hap_len = hap_upper.len();
+    if num_diags == 0 || hap_len == 0 {
+        return None;
+    }
+    let hap_len_isize = isize::try_from(hap_len).ok()?;
+    let read_len_isize = isize::try_from(active_read.len()).ok()?;
+    let drift_isize = isize::try_from(LOCAL_CERT_DRIFT_BP).ok()?;
+
+    let mut spans = [(0usize, 0usize); MAX_PROBED_DIAGONALS];
+    let mut n_spans = 0usize;
+    for &d in diags.get(..num_diags)? {
+        let lo_isize = d.saturating_sub(drift_isize).clamp(0, hap_len_isize);
+        let hi_isize = d
+            .saturating_add(read_len_isize)
+            .saturating_add(drift_isize)
+            .clamp(0, hap_len_isize);
+        let lo = usize::try_from(lo_isize).ok()?;
+        let hi = usize::try_from(hi_isize).ok()?;
+        if lo < hi {
+            if let Some(slot) = spans.get_mut(n_spans) {
+                *slot = (lo, hi);
+                n_spans = n_spans.saturating_add(1);
+            }
+        }
+    }
+    if n_spans == 0 {
+        return None;
+    }
+    spans
+        .get_mut(..n_spans)?
+        .sort_unstable_by_key(|&(lo, _)| lo);
+
+    let mut merged = [(0usize, 0usize); MAX_PROBED_DIAGONALS];
+    let mut n_merged = 0usize;
+    let mut total_rows = 0usize;
+    for &(lo, hi) in spans.get(..n_spans)? {
+        if n_merged > 0 {
+            if let Some(prev) = merged.get_mut(n_merged - 1) {
+                if lo <= prev.1 {
+                    if hi > prev.1 {
+                        total_rows = total_rows.saturating_add(hi - prev.1);
+                        prev.1 = hi;
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(slot) = merged.get_mut(n_merged) {
+            *slot = (lo, hi);
+            n_merged = n_merged.saturating_add(1);
+            total_rows = total_rows.saturating_add(hi - lo);
+        }
+    }
+
+    if total_rows == 0 || total_rows.saturating_mul(2) >= hap_len {
+        return None;
+    }
+
+    let mut best_local = 0i32;
+    for &(lo, hi) in merged.get(..n_merged)? {
+        let sub_hap = hap_upper.get(lo..hi)?;
+        let sc = sw_local_2piece_dp_with_count(
+            sub_hap,
+            active_read,
+            Some(active_count),
+            config,
+            dp_cells,
+        )?;
+        if sc > best_local {
+            best_local = sc;
+        }
+    }
+    (best_local >= cert_floor).then_some(best_local)
+}
+
 #[inline]
 fn try_fast_gapless_score(
     hap_upper: &[u8],
@@ -2071,18 +2675,30 @@ fn try_fast_gapless_score(
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
 ) -> Option<Option<i32>> {
     if active_count == 0 {
         return Some(Some(0));
     }
     let mut check_exact_ub = true;
+    let mut diags = [0isize; MAX_PROBED_DIAGONALS];
+    let mut pending_local_cert = None;
     if let Some(idx) = hap_index {
-        match seeded_kadane_probe(hap_upper, idx, active_read, active_count, config)? {
+        match seeded_kadane_probe(
+            hap_upper,
+            idx,
+            active_read,
+            active_count,
+            config,
+            &mut diags,
+        )? {
             SeededOutcome::Exact(seeded) => return Some(Some(seeded)),
             SeededOutcome::NeedDp {
                 can_hit_gapless_max,
+                local_cert,
             } => {
                 check_exact_ub = can_hit_gapless_max;
+                pending_local_cert = local_cert;
             }
         }
     }
@@ -2096,6 +2712,20 @@ fn try_fast_gapless_score(
             config.scoring.match_score,
         ) {
             return Some(Some(exact));
+        }
+    }
+    if let Some((num_diags, cert_floor)) = pending_local_cert {
+        if let Some(certified) = try_certified_local_gapped_dp(
+            hap_upper,
+            &diags,
+            num_diags,
+            cert_floor,
+            active_read,
+            active_count,
+            config,
+            dp_cells,
+        ) {
+            return Some(Some(certified));
         }
     }
     Some(None)
@@ -2115,9 +2745,14 @@ fn score_active_read_against_hap(
         return Some(0);
     }
     if use_fast_path {
-        if let Some(fast) =
-            try_fast_gapless_score(hap_upper, hap_index, active_read, active_count, config)?
-        {
+        if let Some(fast) = try_fast_gapless_score(
+            hap_upper,
+            hap_index,
+            active_read,
+            active_count,
+            config,
+            dp_cells,
+        )? {
             return Some(fast);
         }
     }
@@ -2181,6 +2816,7 @@ fn score_active_read_against_hap_pair(
             active_read,
             active_count,
             config,
+            dp_cells,
         )?;
     }
     if alt_opt.is_none() {
@@ -2190,6 +2826,7 @@ fn score_active_read_against_hap_pair(
             active_read,
             active_count,
             config,
+            dp_cells,
         )?;
     }
 
@@ -5329,6 +5966,251 @@ mod tests {
                 assert_eq!(
                     got_sup, exp_sup,
                     "cfg#{cfg_idx} {label}: batch HaplotypeSupport must match unpruned textbook oracle"
+                );
+            }
+        }
+    }
+
+    /// Real-data provenance:
+    /// Verbatim Ultima Genomics single-end alignments from `C11-D2_HG008_Ultima_T_157x.stripped.cram`
+    /// and reference slice `chr1:23272000-23273200` (`1,201 bp`, `GRCh38.d1.vd1.fa`, `HG008 SV_1`
+    /// `chr1:23272628 <-> chr5:52747359` locus):
+    /// - `408726_2-Z0023-0726448846` (`169M1I46M`, `216 bp` 1-indel homopolymer read);
+    /// - `408726_1-Z0023-0828967646` (`214M1D10M1I6M1D6M`, `237 bp` 3-indel homopolymer read);
+    /// - `408726_2-Z0023-0428839391` (`221M1D24M13S`, `258 bp` 1-indel + 3' clip read);
+    /// - `408726_2-Z0023-0744904384` (`3M1I22M1D10M1D24M1I45M1I8M1I26M1D77M1D22M`, `241 bp` 8-indel read);
+    /// - `404937_2-Z0023-2463018334` (`166M103S`, `269 bp` chimeric `chr1<->chr5` `SV_1` split read).
+    ///
+    /// Proves 100% bit-for-bit score equivalence of spaced 15-mer pigeonhole + absent-probe global
+    /// upper bounds (`probe_spaced_disjoint_15mers`, `compute_spaced_unvisited_loss`), certified
+    /// local-window gapped DP (`try_certified_local_gapped_dp`), and plateau-SIMD lazy-`F`
+    /// horizontal sweeps (`sweep_horiz_e2_zero_i16` / `sweep_horiz_e2_zero_i32`, including `e1 == 0`)
+    /// against an unpruned textbook 5-state Gotoh local SW oracle.
+    #[test]
+    fn ultima_c11_d2_spaced_seed_absent_bound_local_gapped_cert_and_plateau_simd_equal_textbook_oracle(
+    ) {
+        fn textbook_oracle(
+            hap_upper: &[u8],
+            active_read: &[u8],
+            scoring: &ConvexAffineScoring,
+        ) -> i32 {
+            let m = active_read.len();
+            if hap_upper.is_empty() || m == 0 {
+                return 0;
+            }
+            let neg_mm = -scoring.mismatch_penalty;
+            let mut h_row = vec![0i32; m];
+            let mut d1_row = vec![0i32; m];
+            let mut d2_row = vec![0i32; m];
+            let mut best = 0i32;
+            for &hb in hap_upper {
+                let mut diag_prev = 0i32;
+                let mut left_h = 0i32;
+                let mut run_i1 = 0i32;
+                let mut run_i2 = 0i32;
+                for j in 0..m {
+                    let rb = active_read[j];
+                    let sub = if rb != 0 && hb != 0 {
+                        if rb == hb {
+                            scoring.match_score
+                        } else {
+                            neg_mm
+                        }
+                    } else {
+                        0
+                    };
+                    let up_h = h_row[j];
+                    let diag = diag_prev + sub;
+                    diag_prev = up_h;
+                    let d1 = (d1_row[j].max(up_h - scoring.gap_open1) - scoring.gap_extend1).max(0);
+                    let d2 = (d2_row[j].max(up_h - scoring.gap_open2) - scoring.gap_extend2).max(0);
+                    run_i1 = (run_i1.max(left_h - scoring.gap_open1) - scoring.gap_extend1).max(0);
+                    run_i2 = (run_i2.max(left_h - scoring.gap_open2) - scoring.gap_extend2).max(0);
+                    let h = 0.max(diag).max(d1).max(d2).max(run_i1).max(run_i2);
+                    h_row[j] = h;
+                    d1_row[j] = d1;
+                    d2_row[j] = d2;
+                    left_h = h;
+                    if h > best {
+                        best = h;
+                    }
+                }
+            }
+            best
+        }
+
+        const CHR1_ULTIMA_REF_1201: &[u8] = b"TCGATCTCAGCTCACTGCAACCTCCGCCTCCCAGGTTCAACTGATTCTCCTGCCTCAGCCTCCCAAGTAGCTGGGACTACAGGCGTATGCCACCACGCCTGGCTAATTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTTAGCCAGGATGGTCTCGCTCTCCGGACCTCGTGATCCGCCCCTCTCAGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCCACTGCGCCCAGTCTTGATTTCCTTTCTTTTGGGCATATACCTAGCAGTGAGACTGCTGGATCATATGGTAGCTGTATTTTTAGTTTTTTGAAGAACCTCCAAACTGTTCTTCATAGTGGTCGTACTAATTTATATTTCCACCAAGAGTGCGTGAGGTTTCCCTTTCTCCACATCCTCACCAGCACAAGTTATTCCCTGTCTTTTGGATAAAAGCCATTTTAACTGGGGTGAGATGATATCTCCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGATAATTTATGACAGCAGCAATAGGAAATTAATACACCCCTTGTGATAAAAAAAATCTTGAAAAATGATGTTTCTGATCACAAAATAAGGCTGGTCTTATTAGGTCTGACCTGATTATATACATAGGTGCAACAAGAACATTAATTTATCACACAGACCTTAAAAATTTGCTGGAAATGGGCCAGGCACGGTGGCTCACGCCTGTAATCCCAGCATTTTCGGAGGCTGAGGCAGGTGAATCACCTGACGTCAGAAGACCAACCTGGCCAACGTGGCAAAACCCTGTCTCTATATAAATACAAAAATTAGCCAGGCGTGGTGGCAGGTGCCTGTAATCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATTTCTTGGACCTGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCACCACCACACTCCAGCATGGGCGACACAGTCAGACCCCATCTCAAAAAAAAAAAAAAAAAAAGA";
+
+        const ULT_1INDEL_SEQ: &[u8] = b"TACTAATTTATATTTCCACCAAGAGTGCGTGAGGTTTCCCTTTCTCCACATCCTCACCAGCACAAGTTATTCCCTGTCTTTTGGATAAAAGCCATTTTAACTGGGGTGAGATGATATCTCCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATG";
+        const ULT_1INDEL_Q: &[u8] = b"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD:D:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD*:D:*DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+
+        const ULT_3INDEL_SEQ: &[u8] = b"GTCGTACTAATTTATATTTCCACCAAGAGTGCGTGAGGTTTCCCTTTCTCCACATCCTCACCAGCACAAGTTATTCCCTGTCTTTTGGATAAAAGCCATTTTAACTGGGGTGAGATGATATCTCCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAATGTCTACTCCAGATCTTTGTC";
+        const ULT_3INDEL_Q: &[u8] = b"-DDDDDDDDDDDDDDD:D:DDDDDDDDDDDDDDDDD::2D2:D::D::DDDDDDDDDDDDDDDDDDDDDD::DDD$D$DDDD*::*DDDD::::DDDD*22*DDDD:DD:DDDDDDDDDDDDD::DDDDDD-44-DDDDDDDD:D:DDDDDDDDDDDDDDDDDDDDDDDDDDD'::'DDDDDD::DDDDDDDDD:::DD:D22D**D-::-DDD**:0DD:DD:**DD2*0'-':'D";
+
+        const ULT_CLIP13_SEQ: &[u8] = b"TCCCTTTCTCCACATCCTCACCAGCACAAGTTATTCCCTGTCTTTTGGATAAAAGCCATTTTAACTGGGGTGAGATGATATCTCCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTAT";
+        const ULT_CLIP13_Q: &[u8] = b"DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD:DD:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD:DD:DDDDD:DDD:DDDDDDDDDDDDDDDD':DD:'DDDDDDDDDDDDDDDDDDD::DDDDDDDDDD";
+
+        const ULT_8INDEL_SEQ: &[u8] = b"AACATGTTCTTCATAGTGGTCGTACTATTTATATTTCACCAAGAGTGCGTGAGGTTTCCCATTTCTCCACATCCTCACCAGCACAAGTTATTCCCTGTCTTTTGGATTAAAAGCCAATTTTAACTGGGGTGAGATGATATCTCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACACTTCTTTTCAGAAATGTGTAC";
+        const ULT_8INDEL_Q: &[u8] = b"00:*2444*::D::DDD--:DDDDDD$:::$:D:::$:44::$-::$DDD:D:::::04044:4DDDDDDDD::DD:DDDD:::::D44'DD:::2DDD::::::*-------::--:DD:''4D::::2:-:4:::DDDDD\":DD*DDDDDDDDDDDDDDDDDDDDDDD\"::D:DDD::DD::DDD-D:::DD:':4DDD-DDDDD::::0DDD:DDD$DDD:DDDD:D:::::DD:DD-";
+
+        const ULT_SV1_SPLIT_SEQ: &[u8] = b"TCTCCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAAATTGGTATAGTGAAAATGTATTGAAATATTAACGCAT";
+        const ULT_SV1_SPLIT_Q: &[u8] = b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII4II4IIIIIIIIIIIIIIIIIGIGIIIIIIIIII@II@IIIIIIIIIIIIIIIIIIIIBIIBIIIIIADIDABIBIIII0IIIEEIII2>?I?>2EEIIIIIIIFFIIIIIIIIEEIIIIIIFFIGGCIICIIIIICICII?IGGFIFBIIIIIIBBIIFIFIFFCCIIIIII==44EIEIIIIII?IIIIFIIFIIIIIIIIIIIIDDDDIIIIB";
+
+        // Build a `2,402 bp` (`> 2 * mini_window`) reference haplotype and a `3,102 bp` tandem-dup
+        // alt haplotype from real `CHR1_ULTIMA_REF_1201` so `total_rows * 2 < hap_len` actively
+        // engages `try_certified_local_gapped_dp` and `global_absent_ub`:
+        let mut long_ref = Vec::with_capacity(2_402);
+        long_ref.extend_from_slice(CHR1_ULTIMA_REF_1201);
+        long_ref.extend_from_slice(&CHR1_ULTIMA_REF_1201[100..]);
+        let mut long_alt = Vec::with_capacity(3_102);
+        long_alt.extend_from_slice(&CHR1_ULTIMA_REF_1201[..900]);
+        long_alt.extend_from_slice(&CHR1_ULTIMA_REF_1201[200..900]);
+        long_alt.extend_from_slice(&CHR1_ULTIMA_REF_1201[900..]);
+        long_alt.extend_from_slice(&CHR1_ULTIMA_REF_1201[100..]);
+
+        let mut long_ref_with_n = long_ref.clone();
+        long_ref_with_n[520] = b'N';
+
+        // Direct check: 1-indel Ultima read (`169M1I46M`) is certified by `try_fast_gapless_score`
+        // via `try_certified_local_gapped_dp`, whereas `166M103S` chimeric `SV_1` split read skips
+        // doomed mini-DP (`global_absent_ub < cert_floor` -> `Some(None)`):
+        let long_ref_up: Vec<u8> = long_ref.iter().copied().map(acgt_upper_or_zero).collect();
+        let long_ref_idx = HapSeedIndex::build(&long_ref_up);
+        let mut scratch = SwScratch::with_capacity(320);
+
+        let cnt_1indel = scratch.prepare_active_read(
+            ULT_1INDEL_SEQ,
+            QualSlice::Phred33(ULT_1INDEL_Q),
+            DEFAULT_MIN_BASE_Q,
+        );
+        let expected_1indel = textbook_oracle(
+            &long_ref_up,
+            &scratch.active_read,
+            &DEFAULT_CONVEX_AFFINE_SCORING,
+        );
+        assert_eq!(
+            try_fast_gapless_score(
+                &long_ref_up,
+                Some(&long_ref_idx),
+                &scratch.active_read,
+                cnt_1indel,
+                &DEFAULT_SV_SCORE_CONFIG,
+                &mut scratch.dp_cells,
+            ),
+            Some(Some(expected_1indel)),
+            "1-indel Ultima read must be certified exact via local-window gapped DP"
+        );
+
+        let cnt_split = scratch.prepare_active_read(
+            ULT_SV1_SPLIT_SEQ,
+            QualSlice::Phred33(ULT_SV1_SPLIT_Q),
+            DEFAULT_MIN_BASE_Q,
+        );
+        assert_eq!(
+            try_fast_gapless_score(
+                &long_ref_up,
+                Some(&long_ref_idx),
+                &scratch.active_read,
+                cnt_split,
+                &DEFAULT_SV_SCORE_CONFIG,
+                &mut scratch.dp_cells,
+            ),
+            Some(None),
+            "chimeric chr1<->chr5 split read must decline local cert cleanly without false ceiling"
+        );
+
+        let ultima_reads = [
+            ScoreRead::tumor(ULT_1INDEL_SEQ, QualSlice::Phred33(ULT_1INDEL_Q), false, 60),
+            ScoreRead::tumor(ULT_3INDEL_SEQ, QualSlice::Phred33(ULT_3INDEL_Q), false, 60),
+            ScoreRead::tumor(ULT_CLIP13_SEQ, QualSlice::Phred33(ULT_CLIP13_Q), false, 60),
+            ScoreRead::tumor(ULT_8INDEL_SEQ, QualSlice::Phred33(ULT_8INDEL_Q), true, 60),
+            ScoreRead::tumor(
+                ULT_SV1_SPLIT_SEQ,
+                QualSlice::Phred33(ULT_SV1_SPLIT_Q),
+                false,
+                60,
+            ),
+        ];
+
+        // Exercise default `e2 == 0`, pure-plateau `e1 == 0 && e2 == 0` (`i16` and `i32`),
+        // `thresh1 > o2` with `e2 == 0`, and `i32` (`MAX_SCORE_PARAM`) `e1 > 0 && e2 == 0`:
+        let configs = [
+            DEFAULT_SV_SCORE_CONFIG,
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    gap_open1: 10,
+                    gap_extend1: 0,
+                    gap_open2: 24,
+                    gap_extend2: 0,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    gap_open1: 18,
+                    gap_extend1: 2,
+                    gap_open2: 12,
+                    gap_extend2: 0,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    match_score: MAX_SCORE_PARAM,
+                    mismatch_penalty: 2_000,
+                    gap_open1: 3_000,
+                    gap_extend1: 0,
+                    gap_open2: MAX_SCORE_PARAM,
+                    gap_extend2: 0,
+                },
+                min_score_margin: MAX_SCORE_PARAM,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    match_score: MAX_SCORE_PARAM,
+                    mismatch_penalty: 2_000,
+                    gap_open1: 2_500,
+                    gap_extend1: 400,
+                    gap_open2: MAX_SCORE_PARAM,
+                    gap_extend2: 0,
+                },
+                min_score_margin: MAX_SCORE_PARAM,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+        ];
+
+        for (ci, cfg) in configs.iter().enumerate() {
+            for (label, r_hap, a_hap) in [
+                ("ultima_long", long_ref.as_slice(), long_alt.as_slice()),
+                (
+                    "ultima_long_with_n",
+                    long_ref_with_n.as_slice(),
+                    long_alt.as_slice(),
+                ),
+            ] {
+                let r_up: Vec<u8> = r_hap.iter().copied().map(acgt_upper_or_zero).collect();
+                let a_up: Vec<u8> = a_hap.iter().copied().map(acgt_upper_or_zero).collect();
+                let (got_sup, got_det) =
+                    score_reads_with_optional_window(r_hap, a_hap, &ultima_reads, cfg, None, None)
+                        .expect(label);
+
+                for (ri, rd) in ultima_reads.iter().enumerate() {
+                    let _ = scratch.prepare_active_read(rd.seq, rd.qual, cfg.min_base_q);
+                    let exp_r = textbook_oracle(&r_up, &scratch.active_read, &cfg.scoring);
+                    let exp_a = textbook_oracle(&a_up, &scratch.active_read, &cfg.scoring);
+                    let (got_sc, _) = got_det[ri].expect("scored ultima read");
+                    assert_eq!(
+                        (got_sc.ref_score, got_sc.alt_score),
+                        (exp_r, exp_a),
+                        "cfg#{ci} {label} ultima_read#{ri} must match unpruned textbook oracle bit-for-bit"
+                    );
+                }
+                assert_eq!(
+                    got_sup,
+                    aggregate_haplotype_support(&ultima_reads, &got_det, cfg)
                 );
             }
         }
