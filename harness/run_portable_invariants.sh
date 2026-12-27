@@ -118,7 +118,7 @@ for req in (fa_b37, fa_hg1k, fa_hg19, fa_hg38, fa_hs38dh, perl_valid, perl_paire
     if not os.path.isfile(req):
         raise SystemExit(f"ERROR: missing portable asset {req}")
 
-_bnd_locus_pat = r"(?![*=])[^\x00-\x20\x7f,;:<>\[\]]+:[1-9][0-9]*"
+_bnd_locus_pat = r"(?![*=])[^\x00-\x20\x7f-\U0010ffff,;<>\[\]]+:[1-9][0-9]*"
 _bnd_alt_pat = (
     rf"(?:[ACGTN]+\[{_bnd_locus_pat}\["
     rf"|\[{_bnd_locus_pat}\[[ACGTN]+"
