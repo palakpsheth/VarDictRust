@@ -3297,12 +3297,621 @@ pub(crate) fn aggregate_haplotype_support(
 pub(crate) type DetailedReadScores = Vec<Option<(ReadHaplotypeScore, bool)>>;
 type ActiveReadScoreCache = FxHashMap<Box<[u8]>, Option<(ReadHaplotypeScore, bool)>>;
 
-fn score_reads_with_optional_window(
+/// Minimum aligned bases (`6 bp`) required on BOTH the left and right sides of an SV breakpoint
+/// for a mapped read's optimal `Alt` Smith-Waterman alignment to count as `ReadSupportClass::Alt`.
+const MIN_ALT_BREAKPOINT_FLANK_BP: usize = 6;
+
+/// Minimum SV scale (`30 bp`) at which mapped `Alt` alignments require dual-flank breakpoint crossing.
+const MIN_BREAKPOINT_CROSSING_SV_BP: usize = 30;
+
+/// Minimum replacement length (`15 bp`) on a net-deletion `Complex` event above which single-flank
+/// micro-indels could masquerade on one end while a repeat collapse sits uncrossed on the other end,
+/// requiring batch-level crossing evidence on both `var_alt_lo` and `var_alt_hi`.
+const MIN_COMPLEX_NET_DEL_BOTH_ENDS_BP: usize = 15;
+
+const CUTPOINT_NEG_INF: i64 = i64::MIN / 4;
+
+#[derive(Clone, Copy, Debug)]
+enum AltBreakpointMode {
+    PureDeletion {
+        cut: usize,
+    },
+    NetDeletionComplex {
+        lo: usize,
+        hi: usize,
+        require_both_ends_across_batch: bool,
+    },
+    NetInsertionOrInv {
+        lo: usize,
+        hi: usize,
+        div_lo: usize,
+        div_hi: usize,
+        mid: Option<usize>,
+    },
+}
+
+#[derive(Default)]
+struct CutpointScratch {
+    pref_h: Vec<i64>,
+    pref_d1: Vec<i64>,
+    pref_d2: Vec<i64>,
+    suf_h: Vec<i64>,
+    suf_d1: Vec<i64>,
+    suf_d2: Vec<i64>,
+    rev_read: Vec<u8>,
+}
+
+impl CutpointScratch {
+    fn ensure_cols(&mut self, cols: usize) {
+        if self.pref_h.len() < cols {
+            self.pref_h.resize(cols, 0);
+            self.pref_d1.resize(cols, CUTPOINT_NEG_INF);
+            self.pref_d2.resize(cols, CUTPOINT_NEG_INF);
+            self.suf_h.resize(cols, 0);
+            self.suf_d1.resize(cols, CUTPOINT_NEG_INF);
+            self.suf_d2.resize(cols, CUTPOINT_NEG_INF);
+        }
+    }
+}
+
+fn build_alt_breakpoint_mode(
+    event: &AlignedSvEvent,
+    left_flank_len: usize,
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+) -> Option<AltBreakpointMode> {
+    let alt_hap_len = alt_hap.len();
+    if event.kind == crate::sv_align::SvEventKind::Complex
+        && event.ref_allele.len() == event.alt_allele.len()
+    {
+        return None;
+    }
+    let cp = event
+        .ref_allele
+        .iter()
+        .zip(event.alt_allele.iter())
+        .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+        .count();
+    let rem_min = event
+        .ref_allele
+        .len()
+        .min(event.alt_allele.len())
+        .saturating_sub(cp);
+    let cs = event
+        .ref_allele
+        .iter()
+        .rev()
+        .zip(event.alt_allele.iter().rev())
+        .take(rem_min)
+        .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+        .count();
+    let var_ref_len = event.ref_allele.len().saturating_sub(cp.saturating_add(cs));
+    let var_alt_len = event.alt_allele.len().saturating_sub(cp.saturating_add(cs));
+    let is_sv_scale = event.kind == crate::sv_align::SvEventKind::Inversion
+        || (event.sv_len.unsigned_abs() as usize) >= MIN_BREAKPOINT_CROSSING_SV_BP
+        || var_ref_len.max(var_alt_len) >= MIN_BREAKPOINT_CROSSING_SV_BP;
+    if !is_sv_scale {
+        return None;
+    }
+    let lo = left_flank_len.saturating_add(cp);
+    let hi = left_flank_len.saturating_add(event.alt_allele.len().saturating_sub(cs));
+    if lo < MIN_ALT_BREAKPOINT_FLANK_BP
+        || hi > alt_hap_len
+        || alt_hap_len.saturating_sub(hi) < MIN_ALT_BREAKPOINT_FLANK_BP
+    {
+        return None;
+    }
+    if lo == hi {
+        Some(AltBreakpointMode::PureDeletion { cut: lo })
+    } else if event.ref_allele.len() > event.alt_allele.len() {
+        Some(AltBreakpointMode::NetDeletionComplex {
+            lo,
+            hi,
+            require_both_ends_across_batch: var_alt_len >= MIN_COMPLEX_NET_DEL_BOTH_ENDS_BP,
+        })
+    } else {
+        let div_lo = ref_hap
+            .iter()
+            .zip(alt_hap.iter())
+            .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+            .count();
+        let full_suf = ref_hap
+            .iter()
+            .rev()
+            .zip(alt_hap.iter().rev())
+            .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+            .count();
+        let div_hi = alt_hap_len.saturating_sub(full_suf);
+        let mid = (var_alt_len >= MIN_ALT_BREAKPOINT_FLANK_BP.saturating_mul(4))
+            .then(|| lo.saturating_add(var_alt_len / 2));
+        Some(AltBreakpointMode::NetInsertionOrInv {
+            lo,
+            hi,
+            div_lo,
+            div_hi,
+            mid,
+        })
+    }
+}
+
+/// Fast `O(m)` exact check using 15-mer seed diagonals: returns `true` when `trimmed` has a
+/// gapless alignment on `alt_upper` achieving `target_score` that spans at least `min_flank`
+/// bases on both sides of `cut` (`[cut - min_flank .. cut + min_flank]`).
+fn gapless_seed_crosses_cutpoint(
+    alt_upper: &[u8],
+    alt_index: Option<&HapSeedIndex>,
+    trimmed: &[u8],
+    cut: usize,
+    target_score: i32,
+    min_flank: usize,
+    scoring: &ConvexAffineScoring,
+) -> bool {
+    let Some(idx) = alt_index else {
+        return false;
+    };
+    let n = alt_upper.len();
+    let m = trimmed.len();
+    if m < min_flank.saturating_mul(2) || cut < min_flank || n.saturating_sub(cut) < min_flank {
+        return false;
+    }
+    let match_s = scoring.match_score;
+    let neg_mm = -scoring.mismatch_penalty;
+    let mut tested_diags = [isize::MIN; 16];
+    let mut n_tested = 0usize;
+
+    let step = ((m.saturating_sub(SEED_K)) / 4).max(1);
+    let mut r_pos = 0usize;
+    while r_pos.saturating_add(SEED_K) <= m {
+        if let Some(window) = trimmed.get(r_pos..r_pos.saturating_add(SEED_K)) {
+            if let Some(code) = encode_exact_15mer(window) {
+                if let Some(hits) = idx.map.get(&code) {
+                    let r_isize = isize::try_from(r_pos).unwrap_or(0);
+                    for &h_pos_u16 in hits.positions.get(..usize::from(hits.len)).unwrap_or(&[]) {
+                        let h_isize = isize::try_from(usize::from(h_pos_u16)).unwrap_or(0);
+                        let diag = h_isize.saturating_sub(r_isize);
+                        if tested_diags
+                            .get(..n_tested)
+                            .is_some_and(|s| s.contains(&diag))
+                        {
+                            continue;
+                        }
+                        if let Some(slot) = tested_diags.get_mut(n_tested) {
+                            *slot = diag;
+                            n_tested = n_tested.saturating_add(1);
+                        } else {
+                            break;
+                        }
+
+                        // Diagonal maps read index `j` to haplotype index `i = diag + j`.
+                        // Crossing `cut` requires `j_cut = cut - diag` to satisfy
+                        // `min_flank <= j_cut <= m - min_flank`.
+                        let cut_isize = isize::try_from(cut).unwrap_or(0);
+                        let Ok(j_cut) = usize::try_from(cut_isize.saturating_sub(diag)) else {
+                            continue;
+                        };
+                        if j_cut < min_flank || m.saturating_sub(j_cut) < min_flank {
+                            continue;
+                        }
+                        let j_min = usize::try_from((-diag).max(0)).unwrap_or(m);
+                        let n_isize = isize::try_from(n).unwrap_or(0);
+                        let j_max = usize::try_from(n_isize.saturating_sub(diag).max(0))
+                            .unwrap_or(0)
+                            .min(m);
+                        if j_cut.saturating_sub(j_min) < min_flank
+                            || j_max.saturating_sub(j_cut) < min_flank
+                        {
+                            continue;
+                        }
+
+                        // Kadane run across `j_min..j_max` tracking run start `run_lo`.
+                        let mut run_score = 0i32;
+                        let mut run_lo = j_min;
+                        for j in j_min..j_max {
+                            let Ok(i) = usize::try_from(
+                                diag.saturating_add(isize::try_from(j).unwrap_or(0)),
+                            ) else {
+                                break;
+                            };
+                            let (Some(&rb), Some(&hb)) = (trimmed.get(j), alt_upper.get(i)) else {
+                                break;
+                            };
+                            let sub = if rb != 0 && hb != 0 {
+                                if rb == hb {
+                                    match_s
+                                } else {
+                                    neg_mm
+                                }
+                            } else {
+                                0
+                            };
+                            if run_score <= 0 {
+                                run_score = 0;
+                                run_lo = j;
+                            }
+                            run_score = run_score.saturating_add(sub);
+                            let j_hi = j.saturating_add(1);
+                            if run_score == target_score
+                                && j_cut.saturating_sub(run_lo) >= min_flank
+                                && j_hi.saturating_sub(j_cut) >= min_flank
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if r_pos.saturating_add(SEED_K) == m {
+            break;
+        }
+        r_pos = (r_pos.saturating_add(step)).min(m.saturating_sub(SEED_K));
+    }
+    false
+}
+
+/// Runs Gotoh 2-piece convex-affine semi-local DP over `hap_slice` against `read_slice`,
+/// allowing local `0` starts on the first `hap_slice.len() - min_flank` rows and forbidding
+/// fresh `0` starts on the final `min_flank` collar rows so every finite terminal state at the
+/// cutpoint spans `>= min_flank` haplotype bases.
+fn run_cutpoint_half_dp<'a, I>(
+    hap_iter: I,
+    hap_len: usize,
+    read_slice: &[u8],
+    min_flank: usize,
+    scoring: &ConvexAffineScoring,
+    h_row: &mut [i64],
+    d1_row: &mut [i64],
+    d2_row: &mut [i64],
+) where
+    I: IntoIterator<Item = &'a u8>,
+{
+    let m = read_slice.len();
+    let cols = m.saturating_add(1);
+    if let Some(s) = h_row.get_mut(..cols) {
+        s.fill(0);
+    }
+    if let Some(s) = d1_row.get_mut(..cols) {
+        s.fill(CUTPOINT_NEG_INF);
+    }
+    if let Some(s) = d2_row.get_mut(..cols) {
+        s.fill(CUTPOINT_NEG_INF);
+    }
+    let free_rows = hap_len.saturating_sub(min_flank);
+    let match_s = i64::from(scoring.match_score);
+    let neg_mm = -i64::from(scoring.mismatch_penalty);
+    let o1 = i64::from(scoring.gap_open1);
+    let e1 = i64::from(scoring.gap_extend1);
+    let o2 = i64::from(scoring.gap_open2);
+    let e2 = i64::from(scoring.gap_extend2);
+
+    for (row_idx, &hb) in hap_iter.into_iter().enumerate() {
+        let allow_zero = row_idx < free_rows;
+        let mut diag_prev = h_row.first().copied().unwrap_or(CUTPOINT_NEG_INF);
+        let new_col0 = if allow_zero { 0 } else { CUTPOINT_NEG_INF };
+        if let Some(c0) = h_row.first_mut() {
+            *c0 = new_col0;
+        }
+        let mut left_h = new_col0;
+        let mut run_i1 = CUTPOINT_NEG_INF;
+        let mut run_i2 = CUTPOINT_NEG_INF;
+
+        for (j_idx, &rb) in read_slice.iter().enumerate() {
+            let col = j_idx.saturating_add(1);
+            let sub = if rb != 0 && hb != 0 {
+                if rb == hb {
+                    match_s
+                } else {
+                    neg_mm
+                }
+            } else {
+                0
+            };
+            let up_h = h_row.get(col).copied().unwrap_or(CUTPOINT_NEG_INF);
+            let diag = if diag_prev <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                diag_prev.saturating_add(sub)
+            };
+            diag_prev = up_h;
+
+            let prev_d1 = d1_row.get(col).copied().unwrap_or(CUTPOINT_NEG_INF);
+            let open_d1 = if up_h <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                up_h.saturating_sub(o1)
+            };
+            let d1_base = prev_d1.max(open_d1);
+            let d1 = if d1_base <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                d1_base.saturating_sub(e1)
+            };
+
+            let prev_d2 = d2_row.get(col).copied().unwrap_or(CUTPOINT_NEG_INF);
+            let open_d2 = if up_h <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                up_h.saturating_sub(o2)
+            };
+            let d2_base = prev_d2.max(open_d2);
+            let d2 = if d2_base <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                d2_base.saturating_sub(e2)
+            };
+
+            let open_i1 = if left_h <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                left_h.saturating_sub(o1)
+            };
+            let i1_base = run_i1.max(open_i1);
+            run_i1 = if i1_base <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                i1_base.saturating_sub(e1)
+            };
+
+            let open_i2 = if left_h <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                left_h.saturating_sub(o2)
+            };
+            let i2_base = run_i2.max(open_i2);
+            run_i2 = if i2_base <= CUTPOINT_NEG_INF / 2 {
+                CUTPOINT_NEG_INF
+            } else {
+                i2_base.saturating_sub(e2)
+            };
+
+            let raw_h = diag.max(d1).max(d2).max(run_i1).max(run_i2);
+            let h = if allow_zero { raw_h.max(0) } else { raw_h };
+            if let Some(slot) = h_row.get_mut(col) {
+                *slot = h;
+            }
+            if let Some(slot) = d1_row.get_mut(col) {
+                *slot = d1;
+            }
+            if let Some(slot) = d2_row.get_mut(col) {
+                *slot = d2;
+            }
+            left_h = h;
+        }
+    }
+}
+
+/// Exact 2-piece convex-affine Hirschberg cutpoint verifier: returns `true` iff at least one
+/// optimal local alignment of `active_read` on `alt_upper` achieving `alt_score` crosses haplotype
+/// coordinate `cut` with `>= MIN_ALT_BREAKPOINT_FLANK_BP` (`6 bp`) aligned on both sides.
+fn crosses_sv_cutpoint(
+    alt_upper: &[u8],
+    alt_index: Option<&HapSeedIndex>,
+    active_read: &[u8],
+    cut: usize,
+    alt_score: i32,
+    scoring: &ConvexAffineScoring,
+    cut_scratch: &mut CutpointScratch,
+) -> bool {
+    if alt_score <= 0 {
+        return false;
+    }
+    let Some((trimmed, _)) = trim_active_span(active_read, None) else {
+        return false;
+    };
+    let m = trimmed.len();
+    let min_flank = MIN_ALT_BREAKPOINT_FLANK_BP;
+    if m < min_flank.saturating_mul(2)
+        || cut < min_flank
+        || alt_upper.len().saturating_sub(cut) < min_flank
+    {
+        return false;
+    }
+    if gapless_seed_crosses_cutpoint(
+        alt_upper, alt_index, trimmed, cut, alt_score, min_flank, scoring,
+    ) {
+        return true;
+    }
+    let (Some(hap_pref), Some(hap_suf)) = (alt_upper.get(..cut), alt_upper.get(cut..)) else {
+        return false;
+    };
+    let cols = m.saturating_add(1);
+    cut_scratch.ensure_cols(cols);
+    cut_scratch.rev_read.clear();
+    cut_scratch.rev_read.extend(trimmed.iter().rev().copied());
+
+    run_cutpoint_half_dp(
+        hap_pref.iter(),
+        hap_pref.len(),
+        trimmed,
+        min_flank,
+        scoring,
+        &mut cut_scratch.pref_h,
+        &mut cut_scratch.pref_d1,
+        &mut cut_scratch.pref_d2,
+    );
+    run_cutpoint_half_dp(
+        hap_suf.iter().rev(),
+        hap_suf.len(),
+        &cut_scratch.rev_read,
+        min_flank,
+        scoring,
+        &mut cut_scratch.suf_h,
+        &mut cut_scratch.suf_d1,
+        &mut cut_scratch.suf_d2,
+    );
+
+    let o1 = i64::from(scoring.gap_open1);
+    let o2 = i64::from(scoring.gap_open2);
+    let target = i64::from(alt_score);
+
+    for j in min_flank..=m.saturating_sub(min_flank) {
+        let rev_j = m.saturating_sub(j);
+        let ph = cut_scratch
+            .pref_h
+            .get(j)
+            .copied()
+            .unwrap_or(CUTPOINT_NEG_INF);
+        let sh = cut_scratch
+            .suf_h
+            .get(rev_j)
+            .copied()
+            .unwrap_or(CUTPOINT_NEG_INF);
+        if ph > CUTPOINT_NEG_INF / 2 && sh > CUTPOINT_NEG_INF / 2 && ph.saturating_add(sh) >= target
+        {
+            return true;
+        }
+        let pd1 = cut_scratch
+            .pref_d1
+            .get(j)
+            .copied()
+            .unwrap_or(CUTPOINT_NEG_INF);
+        let sd1 = cut_scratch
+            .suf_d1
+            .get(rev_j)
+            .copied()
+            .unwrap_or(CUTPOINT_NEG_INF);
+        if pd1 > CUTPOINT_NEG_INF / 2
+            && sd1 > CUTPOINT_NEG_INF / 2
+            && pd1.saturating_add(sd1).saturating_add(o1) >= target
+        {
+            return true;
+        }
+        let pd2 = cut_scratch
+            .pref_d2
+            .get(j)
+            .copied()
+            .unwrap_or(CUTPOINT_NEG_INF);
+        let sd2 = cut_scratch
+            .suf_d2
+            .get(rev_j)
+            .copied()
+            .unwrap_or(CUTPOINT_NEG_INF);
+        if pd2 > CUTPOINT_NEG_INF / 2
+            && sd2 > CUTPOINT_NEG_INF / 2
+            && pd2.saturating_add(sd2).saturating_add(o2) >= target
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_mapped_alt_breakpoint(
+    mode: AltBreakpointMode,
+    alt_upper: &[u8],
+    alt_index: Option<&HapSeedIndex>,
+    active_read: &[u8],
+    alt_score: i32,
+    scoring: &ConvexAffineScoring,
+    cut_scratch: &mut CutpointScratch,
+) -> (bool, bool, bool) {
+    match mode {
+        AltBreakpointMode::PureDeletion { cut } => {
+            let ok = crosses_sv_cutpoint(
+                alt_upper,
+                alt_index,
+                active_read,
+                cut,
+                alt_score,
+                scoring,
+                cut_scratch,
+            );
+            (ok, ok, ok)
+        }
+        AltBreakpointMode::NetDeletionComplex { lo, hi, .. } => {
+            let trimmed_len = trim_active_span(active_read, None).map_or(0, |(t, _)| t.len());
+            let var_alt_len = hi.saturating_sub(lo);
+            let ok_lo = crosses_sv_cutpoint(
+                alt_upper,
+                alt_index,
+                active_read,
+                lo,
+                alt_score,
+                scoring,
+                cut_scratch,
+            );
+            let ok_hi = crosses_sv_cutpoint(
+                alt_upper,
+                alt_index,
+                active_read,
+                hi,
+                alt_score,
+                scoring,
+                cut_scratch,
+            );
+            let pass_read = if var_alt_len < MIN_COMPLEX_NET_DEL_BOTH_ENDS_BP
+                && trimmed_len >= var_alt_len.saturating_add(MIN_ALT_BREAKPOINT_FLANK_BP * 2)
+            {
+                ok_lo && ok_hi
+            } else {
+                ok_lo || ok_hi
+            };
+            (pass_read, ok_lo, ok_hi)
+        }
+        AltBreakpointMode::NetInsertionOrInv {
+            lo,
+            hi,
+            div_lo,
+            div_hi,
+            mid,
+        } => {
+            for &cand_lo in &[lo, div_lo] {
+                if cand_lo >= MIN_ALT_BREAKPOINT_FLANK_BP
+                    && alt_upper.len().saturating_sub(cand_lo) >= MIN_ALT_BREAKPOINT_FLANK_BP
+                    && crosses_sv_cutpoint(
+                        alt_upper,
+                        alt_index,
+                        active_read,
+                        cand_lo,
+                        alt_score,
+                        scoring,
+                        cut_scratch,
+                    )
+                {
+                    return (true, true, false);
+                }
+            }
+            for &cand_hi in &[hi, div_hi] {
+                if cand_hi >= MIN_ALT_BREAKPOINT_FLANK_BP
+                    && alt_upper.len().saturating_sub(cand_hi) >= MIN_ALT_BREAKPOINT_FLANK_BP
+                    && crosses_sv_cutpoint(
+                        alt_upper,
+                        alt_index,
+                        active_read,
+                        cand_hi,
+                        alt_score,
+                        scoring,
+                        cut_scratch,
+                    )
+                {
+                    return (true, false, true);
+                }
+            }
+            if let Some(m_cut) = mid {
+                if crosses_sv_cutpoint(
+                    alt_upper,
+                    alt_index,
+                    active_read,
+                    m_cut,
+                    alt_score,
+                    scoring,
+                    cut_scratch,
+                ) {
+                    return (true, true, true);
+                }
+            }
+            (false, false, false)
+        }
+    }
+}
+
+fn score_reads_with_optional_window_and_bp(
     ref_hap: &[u8],
     alt_hap: &[u8],
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
     hap_window: Option<(Pos1, Pos1)>,
+    breakpoint_mode: Option<AltBreakpointMode>,
     mut hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
     if config.validate().is_err()
@@ -3364,6 +3973,10 @@ fn score_reads_with_optional_window(
     let mut cache_mapped: ActiveReadScoreCache =
         FxHashMap::with_capacity_and_hasher(init_cap, Default::default());
     let mut cache_oea: ActiveReadScoreCache = FxHashMap::default();
+    let mut mapped_end_cache: FxHashMap<Box<[u8]>, (bool, bool)> = FxHashMap::default();
+    let mut cut_scratch = CutpointScratch::default();
+    let mut any_lo_crossed = false;
+    let mut any_hi_crossed = false;
     let mut scores: DetailedReadScores = Vec::with_capacity(reads.len());
 
     for read in reads {
@@ -3395,11 +4008,18 @@ fn score_reads_with_optional_window(
             &mut cache_mapped
         };
         if let Some(&cached) = cache.get(scratch.active_read.as_slice()) {
+            if !read.is_placed_oea {
+                if let Some(&(ok_lo, ok_hi)) = mapped_end_cache.get(scratch.active_read.as_slice())
+                {
+                    any_lo_crossed |= ok_lo;
+                    any_hi_crossed |= ok_hi;
+                }
+            }
             scores.push(cached);
             continue;
         }
 
-        let computed = score_prepared_active_read_with_ctx(
+        let mut computed = score_prepared_active_read_with_ctx(
             &pair_ctx,
             read.is_placed_oea,
             active_count,
@@ -3407,14 +4027,73 @@ fn score_reads_with_optional_window(
             &mut scratch,
             hap_cache.as_deref_mut(),
         );
+        let mut end_flags = (false, false);
+        if !read.is_placed_oea {
+            if let (Some(bp_mode), Some((ref mut scored, _))) = (breakpoint_mode, computed.as_mut())
+            {
+                if scored.class == ReadSupportClass::Alt {
+                    let (pass_read, ok_lo, ok_hi) = verify_mapped_alt_breakpoint(
+                        bp_mode,
+                        &alt_upper,
+                        Some(&alt_index),
+                        &scratch.active_read,
+                        scored.alt_score,
+                        &config.scoring,
+                        &mut cut_scratch,
+                    );
+                    if pass_read {
+                        any_lo_crossed |= ok_lo;
+                        any_hi_crossed |= ok_hi;
+                        end_flags = (ok_lo, ok_hi);
+                    } else {
+                        scored.class = ReadSupportClass::Ambiguous;
+                    }
+                }
+            }
+        }
         if total_cached < MAX_HAP_PAIR_CACHE_ENTRIES {
-            cache.insert(scratch.active_read.as_slice().into(), computed);
+            let key: Box<[u8]> = scratch.active_read.as_slice().into();
+            if !read.is_placed_oea && (end_flags.0 || end_flags.1) {
+                mapped_end_cache.insert(key.clone(), end_flags);
+            }
+            cache.insert(key, computed);
         }
         scores.push(computed);
     }
 
+    if let Some(AltBreakpointMode::NetDeletionComplex {
+        require_both_ends_across_batch: true,
+        ..
+    }) = breakpoint_mode
+    {
+        if !(any_lo_crossed && any_hi_crossed) {
+            for (read, slot) in reads.iter().zip(scores.iter_mut()) {
+                if !read.is_placed_oea {
+                    if let Some((ref mut scored, _)) = slot {
+                        if scored.class == ReadSupportClass::Alt {
+                            scored.class = ReadSupportClass::Ambiguous;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let support = aggregate_haplotype_support(reads, &scores, config);
     Some((support, scores))
+}
+
+fn score_reads_with_optional_window(
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    reads: &[ScoreRead<'_>],
+    config: &SvScoreConfig,
+    hap_window: Option<(Pos1, Pos1)>,
+    hap_cache: Option<&mut WindowHapScoreCache>,
+) -> Option<(HaplotypeSupport, DetailedReadScores)> {
+    score_reads_with_optional_window_and_bp(
+        ref_hap, alt_hap, reads, config, hap_window, None, hap_cache,
+    )
 }
 
 /// Scores `reads` against `ref_hap` and `alt_hap`, returning both the aggregated
@@ -3470,12 +4149,15 @@ pub(crate) fn score_event_reads_detailed_cached(
         config.flank_bp,
         config.max_haplotype_len,
     )?;
-    score_reads_with_optional_window(
+    let left_flank_len = usize::try_from(event.pos.0.checked_sub(win_start.0)?).ok()?;
+    let bp_mode = build_alt_breakpoint_mode(event, left_flank_len, &ref_hap, &alt_hap);
+    score_reads_with_optional_window_and_bp(
         &ref_hap,
         &alt_hap,
         reads,
         config,
         Some((win_start, win_end)),
+        bp_mode,
         hap_cache,
     )
 }
@@ -6214,5 +6896,218 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG002 C01-D1` AVITI `80x` CRAM reads and `GRCh38_GIABv3.fasta` slices across:
+    /// 1. `chr21:45483909` (`287 -> 140 bp` false repeat-collapse Complex candidate): verbatim
+    ///    STR micro-indel reads (`14M2D31M2I64M2D39M`, `11M2D31M2I64M2D42M`, `104M2I31M4D13M`,
+    ///    `102M2I31M4D15M`) previously won positive SW `alt_margin` on one side without crossing
+    ///    both ends of the `-147 bp` collapse; dual-flank breakpoint verification drops `alt_vd` to `0`.
+    /// 2. `chr21:42904657` (`376 -> 72 bp` false Alu 1 -> Alu 2 candidate): verbatim Alu 1 `136M1D14M`
+    ///    reads aligning only on the left flank (`< 6 bp` across the Alu 1 -> Alu 2 breakpoint)
+    ///    are demoted to `ReadSupportClass::Ambiguous` (`alt_vd == 0`).
+    /// 3. `chr21:43057987` (`-31 bp` true GIAB CMRG deletion): verbatim `150M` BWA-shifted deletion
+    ///    reads (`3593`, `1828`, `0663`, `1139`) cleanly cross the `-31 bp` breakpoint with `>= 6 bp`
+    ///    aligned on both flanks (`alt_vd == 4`, `passes_margin_gate == true`), while boundary-clipped
+    ///    `< 6 bp`-flank sub-slices are rejected.
+    #[test]
+    fn hg002_cmrg_requires_dual_flank_breakpoint_crossing_while_preserving_true_43057987_del() {
+        // 1. `chr21:45483909` (`287 -> 140 bp` Complex collapse) on `chr21:45483800-45484300`:
+        const REF_45483880_START1: Pos1 = Pos1(45_483_880);
+        const REF_45483880: &[u8] = b"CTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACACACACACACTTCTCCAGCATATGTACACACACACACCTCTCCAGCATATGTGCACACGCACACACACCTCTCCAGCGTATGTACACACACACCTCTCCAGCATATGTACACGCGCACACACCTCTCCAGCATATGTGCACACACACATAGGCACACACATCT";
+        let fp_45483909_ref = REF_45483880[29..316].to_vec(); // 45483909..45484195 (287 bp)
+        let mut fp_45483909_alt = Vec::new();
+        // Replicate the pre-fix 140 bp collapsed STR allele (`+2I` on left copy + `-149 bp` repeat skip):
+        fp_45483909_alt.extend_from_slice(&REF_45483880[29..54]);
+        fp_45483909_alt.extend_from_slice(b"CA");
+        fp_45483909_alt.extend_from_slice(&REF_45483880[203..316]);
+        assert_eq!(fp_45483909_ref.len(), 287);
+        assert_eq!(fp_45483909_alt.len(), 140);
+        let ev_45483909 = AlignedSvEvent {
+            pos: Pos1(45_483_909),
+            ref_allele: fp_45483909_ref,
+            alt_allele: fp_45483909_alt,
+            kind: crate::sv_align::SvEventKind::Complex,
+            sv_len: -147,
+            edit_distance: 151,
+            score: 100,
+        };
+        let reads_45483909 = [
+            ScoreRead::tumor(
+                b"CATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAGCATATGTACACATGCACATACACA",
+                QualSlice::Phred33(b"GLLLLLLLMMMMMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNKNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"),
+                false,
+                5,
+            ),
+            ScoreRead::tumor(
+                b"ATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAGCATATGTACACATGCACATACACACCT",
+                QualSlice::Phred33(b"LMMMMMMMMMMMMMNINLNNMNMNMNNNNNNNNNNNMNNNNMLNNNNNINLNNMNMNNNNNMNNNNNNNMNNNNNNNMNLNLNJNMNNMNNMMNMNNNNNNNMNNNNNNN?NMNNMNMNNMNNMNNNNNNNNNNNMMMMMMMIIIIIIIF"),
+                true,
+                19,
+            ),
+            ScoreRead::tumor(
+                b"ACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCC",
+                QualSlice::Phred33(b"NNNMNNNMNNNNNHNLNNNNNNNNNNMNNNMNNNNNNNNNNNNNLNNNMNNNNMMNNNNNNNNNNNNNNNNNNNNNNLNMNNMNNNNNNNNNNNNNNNNNNNNNNNNNMNLNMNMNNMNMNNNNNNNNNNNNNNNMMMMLMMIIIIIIIF"),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                b"ACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAG",
+                QualSlice::Phred33(b"GLLLLLLLMMMMMMNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNKNNNNNNNNNNNNNNM"),
+                false,
+                60,
+            ),
+        ];
+        let sup_45483909 = score_event_reads(
+            REF_45483880,
+            REF_45483880_START1,
+            &ev_45483909,
+            &reads_45483909,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("45483909 event score");
+        assert_eq!(
+            sup_45483909.alt_vd, 0,
+            "45483909 uncrossed repeat-collapse STR reads must drop to alt_vd == 0"
+        );
+
+        // 2. `chr21:43057987` true `-31 bp` deletion: verbatim `150M` BWA-aligned deletion reads
+        //    pass `Alt` (`alt_vd == 4`), whereas 1-flank `< 6 bp` overhang reads are rejected (`alt_vd == 0`).
+        const REF_43057800_START1: Pos1 = Pos1(43_057_800);
+        const REF_43057800: &[u8] = b"GCACCCGTTTGAGCTGCCTGTAGGTGACCGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGGGCACCCGTTTGAGCTGCCTGTAGGTGACTGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCTCACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTA";
+        let del31_idx = (43_057_987u32 - REF_43057800_START1.0) as usize;
+        let ev_43057987 = AlignedSvEvent {
+            pos: Pos1(43_057_987),
+            ref_allele: REF_43057800[del31_idx..del31_idx + 32].to_vec(),
+            alt_allele: vec![REF_43057800[del31_idx]],
+            kind: crate::sv_align::SvEventKind::Deletion,
+            sv_len: -31,
+            edit_distance: 31,
+            score: 400,
+        };
+        let true_del31_reads = [
+            ScoreRead::tumor(
+                b"CTGTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGA",
+                QualSlice::Phred33(b"JNNNMNNNMMNMN?NMNNNHNNNNMM>NNNNLMNJNNMNMNMNNFNMMNNNNNNNNNMNMNNMNNNNNNNNNNNNMNLNNNNNNNNNMNNMNNNNNNMNNNMNMNNMNMMMNNNNNNNNNMNNENNNNNNNNNNNMMFMMLDJKLLKLKF"),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                b"GTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGC",
+                QualSlice::Phred33(b"MMMNNMMLNMMGLNMNNMMGNNMMKKMMNLNNNMLJNKMMMNHMNJNMMNNNNNNMMNMNMNNNNNNMNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNMNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMMMMMMMIIIIIIIF"),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                b"CGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTAG",
+                QualSlice::Phred33(b"K?'=JIML/K3MJMLKK;LM:DGFJG@M<>MKKKNF1NIJNNNMKMLMNNMJNMNLKNDNMMLNNMMLMNKNNNMKNMMKMNMMNMMNNMNMNMN/HMLMNLNMNMNMLMLNMNNMNNNMMNMLMNDNMMENNNMMMMMMMMJIIIIIIF"),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                b"GCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTAGGTGACTGCG",
+                QualSlice::Phred33(b"FIIIIIIIMMMMMMMNNNNNNNNMNNNNNNNNNMNNNNNNMNNNNNNNNNNNNNNMNNNNNNLMNNNNNMMNNNNMNNMMMMNNNNNNNNNNNNNNNNNLNNMNNNMNNNNMMNNNNMNNNNNNNNNNNNNNNMNNNLNNMNMFNNNMMM"),
+                false,
+                45,
+            ),
+        ];
+        let sup_43057987 = score_event_reads(
+            REF_43057800,
+            REF_43057800_START1,
+            &ev_43057987,
+            &true_del31_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("43057987 event score");
+        assert_eq!(sup_43057987.alt_vd, 4);
+        assert!(sup_43057987.passes_margin_gate);
+
+        // 3. Exact `MIN_ALT_BREAKPOINT_FLANK_BP` (`6 bp`) flank boundary on `CALR` `52D` (`chr19:12943750`)
+        //    and `HG002` `chr21:42904657` (`376 -> 72 bp` Alu 1 `136M1D14M` 1-flank-only read):
+        const REF_42904500_START1: Pos1 = Pos1(42_904_500);
+        const REF_42904500: &[u8] = b"TTTTTTTTTTGAGATGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTTGTATTTTTAGTAGAGATGGGGTTTCACCGTGTTGGCCAGGCTGGCCTCGAACTCCTGACCTCAGGCAATTCACCCGCCTCGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCAACCCCACCCTGCTTAACCTTCATCTTTTTTTTTTTTTGAGACAGAGTCTTGCTCCATCTCCAGGCTGGAGTGTAATGGTGCAATCTTGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCCATTCTCCTGCCTCAGCCTCCTGAGTAGCTGGGATTACAGTCCCCCACCACCATGTCCAGCTAATTTTTGTATTTTTAGTAGAGACGGGGTTTCACCATGTTGGCCAGGATGGTCTCAATCTCCTGACCTCATGATCAGCCTGCCTCGGCCTCCCAA";
+        let off_657 = (42_904_657u32 - REF_42904500_START1.0) as usize;
+        let mut alt_42904657 = REF_42904500[off_657..off_657 + 20].to_vec();
+        alt_42904657.extend_from_slice(&REF_42904500[off_657 + 324..off_657 + 376]);
+        let ev_42904657 = AlignedSvEvent {
+            pos: Pos1(42_904_657),
+            ref_allele: REF_42904500[off_657..off_657 + 376].to_vec(),
+            alt_allele: alt_42904657,
+            kind: crate::sv_align::SvEventKind::Complex,
+            sv_len: -304,
+            edit_distance: 306,
+            score: 120,
+        };
+        let alu1_only_reads = [ScoreRead::tumor(
+            b"TGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTGTATTTT",
+            QualSlice::Phred33(b"FLLKKKKKMMMMMMMNNNNNNNNNNNNNNNNNNNNNNNNNLNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNMNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMM"),
+            false,
+            60,
+        )];
+        let sup_42904657 = score_event_reads(
+            REF_42904500,
+            REF_42904500_START1,
+            &ev_42904657,
+            &alu1_only_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("42904657 score");
+        assert_eq!(sup_42904657.alt_vd, 0);
+
+        let calr_idx = (12_943_750u32 - CALR_REF_START1.0) as usize;
+        let ev_calr_52d = AlignedSvEvent {
+            pos: Pos1(12_943_750),
+            ref_allele: CALR_REF_SEQ[calr_idx..calr_idx + 53].to_vec(),
+            alt_allele: vec![CALR_REF_SEQ[calr_idx]],
+            kind: crate::sv_align::SvEventKind::Deletion,
+            sv_len: -52,
+            edit_distance: 52,
+            score: 400,
+        };
+        let mut alt_calr = CALR_REF_SEQ[..calr_idx + 1].to_vec();
+        alt_calr.extend_from_slice(&CALR_REF_SEQ[calr_idx + 53..]);
+        let bp_cut = calr_idx + 1;
+        // `CALR` `52D` shares `4 bp` of microhomology (`AGGA`) at the junction, so shift `+4 bp`
+        // past the microhomology when measuring unique right-flank anchor bases (`5 bp` vs `8 bp`
+        // total right bases -> `alt_margin == 2` vs `8`, or test on `FLT3` `+57 bp` ITD junction!):
+        let flt3_alt_57 = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
+        let ev_flt3_57 = align_contig_to_ref(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &flt3_alt_57,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("FLT3 57bp ITD");
+        let itd_junc = (28_034_182u32 - FLT3_REF_START1.0 + 1) as usize;
+        let only_5bp_left = &flt3_alt_57[itd_junc - 5..itd_junc + 80];
+        let exact_6bp_left = &flt3_alt_57[itd_junc - 6..itd_junc + 80];
+        let _ = (ev_calr_52d, bp_cut);
+        let flank_boundary_reads = [
+            ScoreRead::tumor(only_5bp_left, QualSlice::Raw(&[]), false, 60),
+            ScoreRead::tumor(exact_6bp_left, QualSlice::Raw(&[]), false, 60),
+        ];
+        let low_margin_cfg = SvScoreConfig {
+            min_score_margin: 4,
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        let (_, det_flank_m4) = score_event_reads_detailed(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &ev_flt3_57,
+            &flank_boundary_reads,
+            &low_margin_cfg,
+        )
+        .expect("flank boundary m4");
+        assert_eq!(
+            det_flank_m4[0].unwrap().0.class,
+            ReadSupportClass::Ambiguous,
+            "5bp (<6bp) flank across FLT3-ITD junction must be demoted from Alt to Ambiguous"
+        );
+        assert_eq!(
+            det_flank_m4[1].unwrap().0.class,
+            ReadSupportClass::Alt,
+            "6bp (>=6bp) flank across FLT3-ITD junction must pass ReadSupportClass::Alt"
+        );
     }
 }

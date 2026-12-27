@@ -57,6 +57,19 @@ pub const MAX_EDGE_VISITS: usize = 2;
 /// Hard upper bound on `SvAssemblerConfig::max_edge_visits` (`4`).
 pub const HARD_MAX_EDGE_VISITS: usize = 4;
 
+/// Maximum homopolymer run length (`128 bp`) reconstructed across a `1-bp` self-loop (`u == v`).
+pub const MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP: usize = 128;
+
+/// Minimum flanking homopolymer length (`5 bp`) required to bridge a single-base glitch inside a `>= k` run.
+const MIN_HOMOPOLYMER_GLITCH_FLANK_BP: usize = 5;
+
+/// Minimum forward reference bases skipped (`15 bp`) to classify a non-ref jump as an SV forward jump.
+const MIN_FWD_JUMP_SV_DEL_BP: usize = 15;
+
+/// Downstream reference collar (`32 bp`) after a `>= 15 bp` forward non-ref jump within which
+/// branch/repeat exits require single-read co-threading with the jump unitig.
+const FWD_JUMP_REPEAT_COLLAR_BP: usize = 32;
+
 /// Default minimum distinct-read support required to retain a non-reference `k`-mer edge (`2`).
 pub const DEFAULT_MIN_EDGE_SUPPORT: u32 = 2;
 
@@ -514,15 +527,25 @@ struct Unitig {
     min_total_nonref: u32,
     min_tumor_nonref: u32,
     min_normal_nonref: u32,
+    ref_start_offsets: Vec<usize>,
+    homopolymer_self_loop_base: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PathStep {
     parent: Option<usize>,
     unitig_id: usize,
+    repeat_count: usize,
 }
 
-type VisitedStateKey = (usize, Option<u32>, Option<u32>, Vec<(u32, u8)>);
+type VisitedStateKey = (
+    usize,
+    Option<usize>,
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    Vec<(u32, u8)>,
+);
 
 #[derive(Clone, Debug)]
 struct SearchState {
@@ -539,6 +562,12 @@ struct SearchState {
     visited_nonref_nodes: Vec<usize>,
     ref_departure_first_pos: Option<usize>,
     nonref_since_ref_dep: bool,
+    exact_ref_pos: Option<usize>,
+    ambig_span_since_nr: usize,
+    nonref_entry_ref_seq: Option<(usize, usize)>,
+    fwdjump_driver: Option<u32>,
+    fwdjump_count: u8,
+    recent_fwdjump_collar: Option<(u32, usize)>,
     last_unitig: Option<u32>,
     active_nonref_unitig: Option<u32>,
     backjump_driver: Option<u32>,
@@ -566,6 +595,12 @@ impl SearchState {
             visited_nonref_nodes: Vec::new(),
             ref_departure_first_pos: source_first_ref_pos,
             nonref_since_ref_dep: false,
+            exact_ref_pos: source_first_ref_pos,
+            ambig_span_since_nr: 0,
+            nonref_entry_ref_seq: None,
+            fwdjump_driver: None,
+            fwdjump_count: 0,
+            recent_fwdjump_collar: None,
             last_unitig: None,
             active_nonref_unitig: None,
             backjump_driver: None,
@@ -804,14 +839,14 @@ fn extract_oriented_read_runs_dedup(
     ref_rev_edges: &FxHashSet<Kmer192>,
     steps_buf: &mut Vec<ReadEdgeStep>,
     run_bounds_buf: &mut Vec<(usize, usize)>,
-) {
+) -> bool {
     steps_buf.clear();
     run_bounds_buf.clear();
     let Some(node_k) = k
         .checked_sub(1)
         .filter(|&nk| nk >= 1 && read.q_masked_seq.len() >= k)
     else {
-        return;
+        return false;
     };
 
     let mut prev: Option<(usize, Kmer192)> = None;
@@ -840,7 +875,7 @@ fn extract_oriented_read_runs_dedup(
         run_bounds_buf.push((cur_run_start, steps_buf.len()));
     }
     if steps_buf.is_empty() || !read.is_placed_oea {
-        return;
+        return false;
     }
 
     let mut fwd_only = 0usize;
@@ -870,7 +905,7 @@ fn extract_oriented_read_runs_dedup(
             } else {
                 steps_buf.clear();
                 run_bounds_buf.clear();
-                return;
+                return false;
             }
         }
         for (start, end) in run_bounds_buf.iter_mut() {
@@ -880,7 +915,9 @@ fn extract_oriented_read_runs_dedup(
             *end = new_end;
         }
         run_bounds_buf.reverse();
+        return true;
     }
+    false
 }
 
 #[inline]
@@ -936,20 +973,22 @@ fn reconstruct_contig_bytes(
     tail_idx: Option<usize>,
     expected_len: usize,
 ) -> Option<Vec<u8>> {
-    let mut unitig_chain: Vec<usize> = Vec::new();
+    let mut unitig_chain: Vec<(usize, usize)> = Vec::new();
     let mut cur = tail_idx;
     while let Some(step_idx) = cur {
         let step = path_arena.get(step_idx)?;
-        unitig_chain.push(step.unitig_id);
+        unitig_chain.push((step.unitig_id, step.repeat_count));
         cur = step.parent;
     }
     unitig_chain.reverse();
 
     let mut out = Vec::with_capacity(expected_len);
     out.extend_from_slice(source_bytes);
-    for uid in unitig_chain {
+    for (uid, rep) in unitig_chain {
         let u = unitigs.get(uid)?;
-        out.extend_from_slice(&u.suffix);
+        for _ in 0..rep {
+            out.extend_from_slice(&u.suffix);
+        }
     }
     Some(out)
 }
@@ -962,20 +1001,24 @@ struct ReferenceSpine {
     sink_kmer: Kmer192,
     source_bytes: Vec<u8>,
     ref_node_bounds: BTreeMap<Kmer192, (usize, usize)>,
+    ref_edge_offsets: BTreeMap<Kmer192, Vec<usize>>,
     ref_fwd_edges: FxHashSet<Kmer192>,
     ref_rev_edges: FxHashSet<Kmer192>,
+    outer_trimmed_ref_edges: FxHashSet<Kmer192>,
     edge_tallies: FxHashMap<Kmer192, EdgeTally>,
     edge_keys: Vec<Kmer192>,
 }
 
 /// Trims `ref_seq` to its longest contiguous `ACGT` run and outermost unique `(k - 1)`-mer
-/// anchors so `ref_anchor_left` and `ref_anchor_right` never collapse periodic repeats.
+/// anchors so `ref_anchor_left` and `ref_anchor_right` never collapse periodic repeats, while
+/// returning the full `ACGT` segment so outer trimmed wildtype `k`-mers are never miscounted
+/// as non-reference variant edges wrapping around `source_node` or `sink_node`.
 fn trim_unique_ref_anchors(
     ref_seq: &[u8],
     ref_start: Pos1,
     k: usize,
     node_k: usize,
-) -> Option<(Vec<u8>, Pos1, Pos1)> {
+) -> Option<(Vec<u8>, Vec<u8>, Pos1, Pos1)> {
     let (seg_start, seg_end) = find_longest_acgt_segment(ref_seq, k)?;
     let raw_active_ref = ref_seq.get(seg_start..seg_end)?;
     let full_active_upper: Vec<u8> = raw_active_ref
@@ -1013,7 +1056,12 @@ fn trim_unique_ref_anchors(
         .and_then(|last| u32::try_from(last).ok())?;
     let ref_anchor_left = Pos1(ref_start.0.checked_add(seg_start_u32)?);
     let ref_anchor_right = Pos1(ref_start.0.checked_add(seg_last_u32)?);
-    Some((active_ref_upper, ref_anchor_left, ref_anchor_right))
+    Some((
+        active_ref_upper,
+        full_active_upper,
+        ref_anchor_left,
+        ref_anchor_right,
+    ))
 }
 
 /// Step 1: Seed the reference `(k - 1)`-mer nodes and `k`-mer spine edges.
@@ -1032,10 +1080,11 @@ fn seed_reference_spine(
         return None;
     }
     let node_k = k.checked_sub(1)?;
-    let (active_ref_upper, ref_anchor_left, ref_anchor_right) =
+    let (active_ref_upper, full_active_upper, ref_anchor_left, ref_anchor_right) =
         trim_unique_ref_anchors(ref_seq, ref_start, k, node_k)?;
 
     let mut ref_node_bounds: BTreeMap<Kmer192, (usize, usize)> = BTreeMap::new();
+    let mut ref_edge_offsets: BTreeMap<Kmer192, Vec<usize>> = BTreeMap::new();
     let mut ref_fwd_edges: FxHashSet<Kmer192> = FxHashSet::default();
     let mut ref_rev_edges: FxHashSet<Kmer192> = FxHashSet::default();
     let mut edge_tallies: FxHashMap<Kmer192, EdgeTally> = FxHashMap::default();
@@ -1043,7 +1092,7 @@ fn seed_reference_spine(
 
     let mut source_kmer_opt: Option<Kmer192> = None;
     let mut sink_kmer_opt: Option<Kmer192> = None;
-    let mut prev_ref_node: Option<Kmer192> = None;
+    let mut prev_ref_node: Option<(usize, Kmer192)> = None;
 
     for (off, node_kmer) in KmerIter::without_qual(&active_ref_upper, node_k) {
         if source_kmer_opt.is_none() {
@@ -1055,8 +1104,12 @@ fn seed_reference_spine(
             .and_modify(|(_, last)| *last = off)
             .or_insert((off, off));
 
-        if let Some(u) = prev_ref_node {
+        if let Some((prev_off, u)) = prev_ref_node {
             let edge_kmer = u.push_base(node_kmer.last_base(), k)?;
+            ref_edge_offsets
+                .entry(edge_kmer)
+                .or_default()
+                .push(prev_off);
             if !edge_tallies.contains_key(&edge_kmer) {
                 if edge_tallies.len() >= config.max_graph_kmers {
                     return None;
@@ -1080,13 +1133,22 @@ fn seed_reference_spine(
                 }
             }
         }
-        prev_ref_node = Some(node_kmer);
+        prev_ref_node = Some((off, node_kmer));
     }
 
     let (source_kmer, sink_kmer) = (source_kmer_opt?, sink_kmer_opt?);
     let source_bytes = source_kmer.to_bytes(node_k)?;
     if source_bytes.len() > config.max_contig_len {
         return None;
+    }
+
+    let mut outer_trimmed_ref_edges: FxHashSet<Kmer192> = FxHashSet::default();
+    if full_active_upper.len() > active_ref_upper.len() {
+        for (_, full_edge) in KmerIter::without_qual(&full_active_upper, k) {
+            if !ref_fwd_edges.contains(&full_edge) {
+                outer_trimmed_ref_edges.insert(full_edge);
+            }
+        }
     }
 
     Some(ReferenceSpine {
@@ -1097,8 +1159,10 @@ fn seed_reference_spine(
         sink_kmer,
         source_bytes,
         ref_node_bounds,
+        ref_edge_offsets,
         ref_fwd_edges,
         ref_rev_edges,
+        outer_trimmed_ref_edges,
         edge_tallies,
         edge_keys,
     })
@@ -1114,7 +1178,7 @@ fn collect_per_read_distinct_edges_dedup(
     per_read_distinct: &mut Vec<(Kmer192, Kmer192, Kmer192)>,
 ) {
     per_read_distinct.clear();
-    extract_oriented_read_runs_dedup(
+    let _ = extract_oriented_read_runs_dedup(
         read,
         k,
         ref_fwd_edges,
@@ -1174,7 +1238,9 @@ fn tally_read_edges_dedup(
                 &mut per_read_distinct,
             );
             for &(edge_kmer, _, _) in &per_read_distinct {
-                if !spine.ref_fwd_edges.contains(&edge_kmer) {
+                if !spine.ref_fwd_edges.contains(&edge_kmer)
+                    && !spine.outer_trimmed_ref_edges.contains(&edge_kmer)
+                {
                     sk.increment(edge_kmer);
                     if read.weight >= 2 {
                         sk.increment(edge_kmer);
@@ -1199,6 +1265,9 @@ fn tally_read_edges_dedup(
         );
         let w = read.weight;
         for &(edge_kmer, u, v) in &per_read_distinct {
+            if spine.outer_trimmed_ref_edges.contains(&edge_kmer) {
+                continue;
+            }
             if let Some(tally) = spine.edge_tallies.get_mut(&edge_kmer) {
                 if read.is_tumor {
                     tally.tumor_count = tally.tumor_count.saturating_add(w);
@@ -1250,8 +1319,11 @@ fn tally_read_edges(
 
 struct PrunedGraph {
     num_nodes: usize,
+    node_k: usize,
     source_node: usize,
     sink_node: usize,
+    active_ref_upper: Vec<u8>,
+    ref_edge_offsets: BTreeMap<Kmer192, Vec<usize>>,
     node_ref_bounds: Vec<Option<(usize, usize)>>,
     g_out: Vec<Vec<NodeEdge>>,
     in_deg: Vec<usize>,
@@ -1409,8 +1481,11 @@ fn build_pruned_graph(spine: &ReferenceSpine, config: &SvAssemblerConfig) -> Opt
 
     Some(PrunedGraph {
         num_nodes,
+        node_k: spine.source_bytes.len(),
         source_node,
         sink_node,
+        active_ref_upper: spine.active_ref_upper.clone(),
+        ref_edge_offsets: spine.ref_edge_offsets.clone(),
         node_ref_bounds,
         g_out,
         in_deg,
@@ -1481,6 +1556,28 @@ fn compact_unitigs(graph: &PrunedGraph) -> Option<CompactedUnitigs> {
                 cur = next_edge.target;
             }
 
+            let ref_start_offsets = if has_nonref {
+                Vec::new()
+            } else {
+                graph
+                    .ref_edge_offsets
+                    .get(&e0.edge_kmer)
+                    .map(|offs| {
+                        offs.iter()
+                            .copied()
+                            .filter(|&r| {
+                                let s_lo = r.saturating_add(graph.node_k);
+                                let s_hi = s_lo.saturating_add(suffix.len());
+                                graph.active_ref_upper.get(s_lo..s_hi) == Some(suffix.as_slice())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let b_code = base_2bit(e0.base);
+            let homopolymer_self_loop_base =
+                (has_nonref && cur == u_id && suffix.len() == 1 && b_code < 4).then_some(b_code);
+
             let uid_idx = unitigs.len();
             unitigs.push(Unitig {
                 id: uid_u32,
@@ -1490,6 +1587,8 @@ fn compact_unitigs(graph: &PrunedGraph) -> Option<CompactedUnitigs> {
                 min_total_nonref: min_total,
                 min_tumor_nonref: min_tumor,
                 min_normal_nonref: min_normal,
+                ref_start_offsets,
+                homopolymer_self_loop_base,
             });
             if let Some(bu) = branch_unitigs.get_mut(u_id) {
                 bu.push(uid_idx);
@@ -1511,10 +1610,73 @@ fn compact_unitigs(graph: &PrunedGraph) -> Option<CompactedUnitigs> {
 struct ReadThreadLinks {
     direct_unitig_links: BTreeSet<(u32, u32)>,
     co_threaded_nonref: BTreeSet<(u32, u32)>,
+    co_threaded_unitigs: FxHashSet<(u32, u32)>,
+    has_downstream_cothread: FxHashSet<u32>,
+    spanned_self_loop_steps: BTreeMap<(u32, u32), usize>,
+    max_homopolymer_runs: [usize; 4],
+    max_obs_read_len: usize,
+}
+
+fn update_max_homopolymer_runs(
+    q_masked_seq: &[u8],
+    was_rc_flipped: bool,
+    k: usize,
+    out_runs: &mut [usize; 4],
+) {
+    for (b_idx, &target_base) in [b'A', b'C', b'G', b'T'].iter().enumerate() {
+        let dest_idx = if was_rc_flipped {
+            3usize.saturating_sub(b_idx)
+        } else {
+            b_idx
+        };
+        let mut best = 0usize;
+        let mut cur_run = 0usize;
+        let mut prev_run_across_1bp: Option<usize> = None;
+        let mut non_match_gap = 0usize;
+
+        for &b in q_masked_seq {
+            if b == target_base {
+                cur_run = cur_run.saturating_add(1);
+            } else {
+                if cur_run > 0 {
+                    best = best.max(cur_run);
+                    if let Some(prev_r) = prev_run_across_1bp {
+                        if prev_r.max(cur_run) >= k
+                            && prev_r.min(cur_run) >= MIN_HOMOPOLYMER_GLITCH_FLANK_BP
+                        {
+                            best = best.max(prev_r.saturating_add(1).saturating_add(cur_run));
+                        }
+                    }
+                    prev_run_across_1bp = Some(cur_run);
+                    cur_run = 0;
+                    non_match_gap = 1;
+                } else {
+                    non_match_gap = non_match_gap.saturating_add(1);
+                    if non_match_gap > 1 {
+                        prev_run_across_1bp = None;
+                    }
+                }
+            }
+        }
+        if cur_run > 0 {
+            best = best.max(cur_run);
+            if let Some(prev_r) = prev_run_across_1bp {
+                if prev_r.max(cur_run) >= k
+                    && prev_r.min(cur_run) >= MIN_HOMOPOLYMER_GLITCH_FLANK_BP
+                {
+                    best = best.max(prev_r.saturating_add(1).saturating_add(cur_run));
+                }
+            }
+        }
+        if let Some(slot) = out_runs.get_mut(dest_idx) {
+            *slot = (*slot).max(best.min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP));
+        }
+    }
 }
 
 /// Step 5: Thread deduplicated unique reads onto compacted unitigs, flushing `uwalk_buf` across
-/// pruned (`None`) edges while keeping full-run `nr_walk_buf` pairs for `co_threaded_nonref`.
+/// pruned (`None`) edges while keeping full-run `nr_walk_buf` pairs for `co_threaded_nonref`
+/// and full-read ordered unitig pairs for `co_threaded_unitigs` (lookup-only).
 fn thread_reads_onto_unitigs_dedup(
     dedup_reads: &[DedupAsmRead],
     k: usize,
@@ -1523,13 +1685,48 @@ fn thread_reads_onto_unitigs_dedup(
 ) -> ReadThreadLinks {
     let mut direct_unitig_links: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut co_threaded_nonref: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut co_threaded_unitigs: FxHashSet<(u32, u32)> = FxHashSet::default();
+    let mut has_downstream_cothread: FxHashSet<u32> = FxHashSet::default();
+    let mut spanned_self_loop_steps: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    let mut max_homopolymer_runs = [0usize; 4];
+    let mut max_obs_read_len = 0usize;
+    let max_self_loop_extra = MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP
+        .saturating_sub(k.saturating_sub(1))
+        .max(1);
+
     let mut steps_buf: Vec<ReadEdgeStep> = Vec::new();
     let mut run_bounds_buf: Vec<(usize, usize)> = Vec::new();
     let mut uwalk_buf: Vec<u32> = Vec::new();
+    let mut ucount_buf: Vec<(u32, usize)> = Vec::new();
     let mut nr_walk_buf: Vec<u32> = Vec::new();
+    let mut read_uwalk_buf: Vec<u32> = Vec::new();
+
+    let record_spanned_self_loops =
+        |ucounts: &[(u32, usize)],
+         unitigs: &[Unitig],
+         out_map: &mut BTreeMap<(u32, u32), usize>| {
+            for tri in ucounts.windows(3) {
+                if let [(prev_u, _), (mid_u, mid_cnt), (next_u, _)] = *tri {
+                    if prev_u != mid_u && next_u != mid_u {
+                        let is_self_loop = usize::try_from(mid_u)
+                            .ok()
+                            .and_then(|idx| unitigs.get(idx))
+                            .is_some_and(|u| u.homopolymer_self_loop_base.is_some());
+                        if is_self_loop {
+                            let capped = mid_cnt.min(max_self_loop_extra).max(1);
+                            out_map
+                                .entry((prev_u, mid_u))
+                                .and_modify(|cur| *cur = (*cur).max(capped))
+                                .or_insert(capped);
+                        }
+                    }
+                }
+            }
+        };
 
     for read in dedup_reads {
-        extract_oriented_read_runs_dedup(
+        max_obs_read_len = max_obs_read_len.max(read.q_masked_seq.len());
+        let was_rc_flipped = extract_oriented_read_runs_dedup(
             read,
             k,
             &spine.ref_fwd_edges,
@@ -1537,16 +1734,32 @@ fn thread_reads_onto_unitigs_dedup(
             &mut steps_buf,
             &mut run_bounds_buf,
         );
+        update_max_homopolymer_runs(
+            &read.q_masked_seq,
+            was_rc_flipped,
+            k,
+            &mut max_homopolymer_runs,
+        );
+        read_uwalk_buf.clear();
         for &(r_start, r_end) in &run_bounds_buf {
             let Some(run_slice) = steps_buf.get(r_start..r_end) else {
                 continue;
             };
             uwalk_buf.clear();
+            ucount_buf.clear();
             nr_walk_buf.clear();
             for step in run_slice {
                 if let Some(&uid) = compacted.edge_to_unitig.get(&step.edge) {
                     if uwalk_buf.last().copied() != Some(uid) {
                         uwalk_buf.push(uid);
+                    }
+                    if let Some(last_pair) = ucount_buf.last_mut().filter(|p| p.0 == uid) {
+                        last_pair.1 = last_pair.1.saturating_add(1);
+                    } else {
+                        ucount_buf.push((uid, 1));
+                    }
+                    if read_uwalk_buf.last().copied() != Some(uid) {
+                        read_uwalk_buf.push(uid);
                     }
                     let is_nr = usize::try_from(uid)
                         .ok()
@@ -1556,12 +1769,43 @@ fn thread_reads_onto_unitigs_dedup(
                         nr_walk_buf.push(uid);
                     }
                 } else {
+                    // If the read contradicted the currently entered unitig within `<= 32 bp`
+                    // (`FWD_JUMP_REPEAT_COLLAR_BP`) before reaching its target node, pop that
+                    // incomplete homology-stub entry while recording that `prev_uid` continued
+                    // into downstream high-Q sequence that disagreed with `aborted_uid`.
+                    if let Some(&(aborted_uid, steps_taken)) = ucount_buf.last() {
+                        let full_len = usize::try_from(aborted_uid)
+                            .ok()
+                            .and_then(|idx| compacted.unitigs.get(idx))
+                            .map_or(0, |u| u.suffix.len());
+                        if steps_taken < full_len && steps_taken <= FWD_JUMP_REPEAT_COLLAR_BP {
+                            let _ = ucount_buf.pop();
+                            if uwalk_buf.last().copied() == Some(aborted_uid) {
+                                let _ = uwalk_buf.pop();
+                                if let Some(&prev_uid) = uwalk_buf.last() {
+                                    has_downstream_cothread.insert(prev_uid);
+                                }
+                            }
+                            if read_uwalk_buf.last().copied() == Some(aborted_uid) {
+                                let _ = read_uwalk_buf.pop();
+                                if let Some(&prev_uid) = read_uwalk_buf.last() {
+                                    has_downstream_cothread.insert(prev_uid);
+                                }
+                            }
+                        }
+                    }
                     for pair in uwalk_buf.windows(2) {
                         if let [a, b] = *pair {
                             direct_unitig_links.insert((a, b));
                         }
                     }
+                    record_spanned_self_loops(
+                        &ucount_buf,
+                        &compacted.unitigs,
+                        &mut spanned_self_loop_steps,
+                    );
                     uwalk_buf.clear();
+                    ucount_buf.clear();
                 }
             }
             for pair in uwalk_buf.windows(2) {
@@ -1569,6 +1813,11 @@ fn thread_reads_onto_unitigs_dedup(
                     direct_unitig_links.insert((a, b));
                 }
             }
+            record_spanned_self_loops(
+                &ucount_buf,
+                &compacted.unitigs,
+                &mut spanned_self_loop_steps,
+            );
             for (idx_a, &a) in nr_walk_buf.iter().enumerate() {
                 if let Some(tail) = nr_walk_buf.get(idx_a.saturating_add(1)..) {
                     for &b in tail {
@@ -1577,11 +1826,26 @@ fn thread_reads_onto_unitigs_dedup(
                 }
             }
         }
+        for (idx_a, &a) in read_uwalk_buf.iter().enumerate() {
+            if let Some(tail) = read_uwalk_buf.get(idx_a.saturating_add(1)..) {
+                if !tail.is_empty() {
+                    has_downstream_cothread.insert(a);
+                }
+                for &b in tail {
+                    co_threaded_unitigs.insert((a, b));
+                }
+            }
+        }
     }
 
     ReadThreadLinks {
         direct_unitig_links,
         co_threaded_nonref,
+        co_threaded_unitigs,
+        has_downstream_cothread,
+        spanned_self_loop_steps,
+        max_homopolymer_runs,
+        max_obs_read_len,
     }
 }
 
@@ -1709,12 +1973,142 @@ fn try_expand_unitig(
     let Some(unitig) = ctx.compacted.unitigs.get(uid_idx) else {
         return;
     };
-    if lookup_unitig_visit(&state.unitig_visits, unitig.id) >= ctx.max_visits_u8 {
-        return;
-    }
-    let new_len = state.seq_len.saturating_add(unitig.suffix.len());
+    let cur_bounds = ctx.graph.node_ref_bounds.get(state.node).copied().flatten();
+    let cur_node_is_repeated_ref = cur_bounds.is_some_and(|(f, l)| f < l);
+    let target_ref_bounds = ctx
+        .graph
+        .node_ref_bounds
+        .get(unitig.target)
+        .copied()
+        .flatten();
+
+    let cur_visits = lookup_unitig_visit(&state.unitig_visits, unitig.id);
+    let (repeat_count, next_unitig_visits, is_homopolymer_self_loop) = if let Some(b_code) =
+        unitig.homopolymer_self_loop_base
+    {
+        if state.last_unitig == Some(unitig.id) || cur_visits >= ctx.max_visits_u8 {
+            return;
+        }
+        let rep = if ctx.max_visits_u8 <= 1 {
+            1usize
+        } else if cur_visits >= 1 {
+            state
+                .last_unitig
+                .and_then(|prev_u| ctx.links.spanned_self_loop_steps.get(&(prev_u, unitig.id)))
+                .copied()
+                .unwrap_or(1)
+        } else {
+            let max_run = ctx
+                .links
+                .max_homopolymer_runs
+                .get(usize::from(b_code))
+                .copied()
+                .unwrap_or(0)
+                .min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP);
+            max_run.saturating_sub(ctx.node_k).max(1)
+        };
+        (
+            rep,
+            increment_unitig_visit(&state.unitig_visits, unitig.id),
+            true,
+        )
+    } else {
+        let eff_max_visits = if unitig.has_nonref {
+            ctx.max_visits_u8
+        } else {
+            let ref_copies = u8::try_from(unitig.ref_start_offsets.len().max(1)).unwrap_or(u8::MAX);
+            if state.backjump_count > 0 {
+                ref_copies.saturating_add(ctx.max_visits_u8.saturating_sub(1))
+            } else {
+                ref_copies
+            }
+        };
+        if cur_visits >= eff_max_visits {
+            return;
+        }
+        (
+            1usize,
+            increment_unitig_visit(&state.unitig_visits, unitig.id),
+            false,
+        )
+    };
+
+    let added_len = unitig.suffix.len().saturating_mul(repeat_count);
+    let new_len = state.seq_len.saturating_add(added_len);
     if new_len > ctx.max_contig_len {
         return;
+    }
+
+    // Pure-reference spine continuity: block pure-reference repeat teleports/expansions.
+    let next_exact_ref_pos = if !unitig.has_nonref {
+        if let Some(r) = state.exact_ref_pos {
+            if unitig.ref_start_offsets.binary_search(&r).is_err() {
+                return;
+            }
+            Some(r.saturating_add(added_len))
+        } else if let [only_start] = unitig.ref_start_offsets.as_slice() {
+            Some(only_start.saturating_add(added_len))
+        } else {
+            match target_ref_bounds {
+                Some((tf, tl)) if tf == tl => Some(tf),
+                _ => None,
+            }
+        }
+    } else {
+        match target_ref_bounds {
+            Some((tf, tl)) if tf == tl => Some(tf),
+            _ => None,
+        }
+    };
+
+    let turn_unthreaded = is_multi_out_branch
+        && state
+            .last_unitig
+            .is_some_and(|prev_u| !ctx.links.direct_unitig_links.contains(&(prev_u, unitig.id)));
+    if turn_unthreaded
+        && (state.exact_ref_pos.is_none() || (cur_node_is_repeated_ref && unitig.has_nonref))
+    {
+        return;
+    }
+
+    // Ambiguous repeat-float guard: while `exact_ref_pos` is unresolved (`None`) after a
+    // non-reference unitig `drv_uid`, exiting a repeated/branch reference node onto `!has_nonref`
+    // within single-read span requires single-read co-threading `(drv_uid, unitig.id)`.
+    if !unitig.has_nonref
+        && state.exact_ref_pos.is_none()
+        && (cur_node_is_repeated_ref || is_multi_out_branch)
+    {
+        if let Some(drv_uid) = state.active_nonref_unitig {
+            if ctx.links.has_downstream_cothread.contains(&drv_uid)
+                && ctx
+                    .node_k
+                    .saturating_add(state.ambig_span_since_nr)
+                    .saturating_add(10)
+                    <= ctx.links.max_obs_read_len
+                && !ctx
+                    .links
+                    .co_threaded_unitigs
+                    .contains(&(drv_uid, unitig.id))
+            {
+                return;
+            }
+        }
+    }
+
+    // Post-landing forward SV jump collar: require single-read co-threading across downstream
+    // landing / repeat-branch exits within `FWD_JUMP_REPEAT_COLLAR_BP` (`32 bp`).
+    if let Some((jmp_uid, post_offset)) = state.recent_fwdjump_collar {
+        if (post_offset == 0 || cur_node_is_repeated_ref || is_multi_out_branch)
+            && ctx.links.has_downstream_cothread.contains(&jmp_uid)
+            && ctx.node_k.saturating_add(post_offset).saturating_add(10)
+                <= ctx.links.max_obs_read_len
+            && !ctx
+                .links
+                .co_threaded_unitigs
+                .contains(&(jmp_uid, unitig.id))
+        {
+            return;
+        }
     }
 
     let (next_tot, next_tum, next_nrm, next_n_nr) = if unitig.has_nonref {
@@ -1753,24 +2147,107 @@ fn try_expand_unitig(
         state.active_nonref_unitig
     };
     let entered_nonref_since_dep = base_nonref_since_dep || unitig.has_nonref;
-    let target_ref_bounds = ctx
-        .graph
-        .node_ref_bounds
-        .get(unitig.target)
-        .copied()
-        .flatten();
-    let Some((next_backjump_count, next_backjump_driver)) = validate_backjump_step(
-        state,
-        unitig.target,
-        departure_first,
-        entered_nonref_since_dep,
-        ctx.node_k,
-        target_ref_bounds,
-        next_active_nr,
-        &ctx.links.co_threaded_nonref,
-    ) else {
-        return;
+    let (next_backjump_count, next_backjump_driver) = if is_homopolymer_self_loop {
+        (state.backjump_count, state.backjump_driver)
+    } else {
+        let Some(bj) = validate_backjump_step(
+            state,
+            unitig.target,
+            departure_first,
+            entered_nonref_since_dep,
+            ctx.node_k,
+            target_ref_bounds,
+            next_active_nr,
+            &ctx.links.co_threaded_nonref,
+        ) else {
+            return;
+        };
+        bj
     };
+
+    let (next_nonref_entry, next_fwdjump_count, next_fwdjump_driver, next_fwdjump_collar) =
+        if unitig.has_nonref {
+            let entry = state.nonref_entry_ref_seq.or_else(|| {
+                state
+                    .exact_ref_pos
+                    .or(departure_first)
+                    .map(|dep_r| (dep_r, state.seq_len))
+            });
+            if let (Some((dep_r, dep_len)), Some(arr_r)) = (entry, next_exact_ref_pos) {
+                let seq_delta = new_len.saturating_sub(dep_len);
+                if arr_r > dep_r.saturating_add(seq_delta) {
+                    let del_bp = arr_r.saturating_sub(dep_r.saturating_add(seq_delta));
+                    if state.fwdjump_count >= 1
+                        && !state.fwdjump_driver.is_some_and(|prev_drv| {
+                            ctx.links
+                                .co_threaded_nonref
+                                .contains(&(prev_drv, unitig.id))
+                        })
+                    {
+                        return;
+                    }
+                    let collar = (del_bp >= MIN_FWD_JUMP_SV_DEL_BP).then_some((unitig.id, 0usize));
+                    (
+                        None,
+                        state.fwdjump_count.saturating_add(1),
+                        Some(unitig.id),
+                        collar,
+                    )
+                } else {
+                    (None, state.fwdjump_count, state.fwdjump_driver, None)
+                }
+            } else {
+                (entry, state.fwdjump_count, state.fwdjump_driver, None)
+            }
+        } else if let (Some((dep_r, dep_len)), Some(arr_r), Some(drv_uid)) = (
+            state.nonref_entry_ref_seq,
+            next_exact_ref_pos,
+            state.active_nonref_unitig,
+        ) {
+            let seq_delta = new_len.saturating_sub(dep_len);
+            if arr_r > dep_r.saturating_add(seq_delta) {
+                let del_bp = arr_r.saturating_sub(dep_r.saturating_add(seq_delta));
+                if state.fwdjump_count >= 1
+                    && !state.fwdjump_driver.is_some_and(|prev_drv| {
+                        ctx.links.co_threaded_nonref.contains(&(prev_drv, drv_uid))
+                    })
+                {
+                    return;
+                }
+                if del_bp >= MIN_FWD_JUMP_SV_DEL_BP
+                    && ctx.links.has_downstream_cothread.contains(&drv_uid)
+                    && ctx.node_k.saturating_add(10) <= ctx.links.max_obs_read_len
+                    && !ctx
+                        .links
+                        .co_threaded_unitigs
+                        .contains(&(drv_uid, unitig.id))
+                {
+                    return;
+                }
+                let collar = (del_bp >= MIN_FWD_JUMP_SV_DEL_BP
+                    && added_len <= FWD_JUMP_REPEAT_COLLAR_BP)
+                    .then_some((drv_uid, added_len));
+                (
+                    None,
+                    state.fwdjump_count.saturating_add(1),
+                    Some(drv_uid),
+                    collar,
+                )
+            } else {
+                (None, state.fwdjump_count, state.fwdjump_driver, None)
+            }
+        } else {
+            let collar = state.recent_fwdjump_collar.and_then(|(uid, off)| {
+                let next_off = off.saturating_add(added_len);
+                (next_off <= FWD_JUMP_REPEAT_COLLAR_BP).then_some((uid, next_off))
+            });
+            let entry = if next_exact_ref_pos.is_some() {
+                None
+            } else {
+                state.nonref_entry_ref_seq
+            };
+            (entry, state.fwdjump_count, state.fwdjump_driver, collar)
+        };
 
     let (next_ref_dep, next_nonref_since_dep) = match target_ref_bounds {
         Some((tgt_first, _)) => (Some(tgt_first), false),
@@ -1781,21 +2258,24 @@ fn try_expand_unitig(
     } else {
         state.visited_nonref_nodes.clone()
     };
-    let turn_unthreaded = is_multi_out_branch
-        && state
-            .last_unitig
-            .is_some_and(|prev_u| !ctx.links.direct_unitig_links.contains(&(prev_u, unitig.id)));
 
     let step_idx = path_arena.len();
     path_arena.push(PathStep {
         parent: state.path_tail,
         unitig_id: uid_idx,
+        repeat_count,
     });
     if next_n_nr > 0 && unitig.target != ctx.graph.sink_node {
         let push_slot = node_len_pushes.entry((unitig.target, new_len)).or_insert(0);
         *push_slot = push_slot.saturating_add(1);
     }
     *next_push_seq = next_push_seq.saturating_add(1);
+
+    let next_ambig_span = if unitig.has_nonref || next_exact_ref_pos.is_some() {
+        0usize
+    } else {
+        state.ambig_span_since_nr.saturating_add(added_len)
+    };
 
     heap.push(SearchState {
         push_seq: *next_push_seq,
@@ -1809,10 +2289,16 @@ fn try_expand_unitig(
         unthreaded_turns: state
             .unthreaded_turns
             .saturating_add(u32::from(turn_unthreaded)),
-        unitig_visits: increment_unitig_visit(&state.unitig_visits, unitig.id),
+        unitig_visits: next_unitig_visits,
         visited_nonref_nodes: next_visited_nonref,
         ref_departure_first_pos: next_ref_dep,
         nonref_since_ref_dep: next_nonref_since_dep,
+        exact_ref_pos: next_exact_ref_pos,
+        ambig_span_since_nr: next_ambig_span,
+        nonref_entry_ref_seq: next_nonref_entry,
+        fwdjump_driver: next_fwdjump_driver,
+        fwdjump_count: next_fwdjump_count,
+        recent_fwdjump_collar: next_fwdjump_collar,
         last_unitig: Some(unitig.id),
         active_nonref_unitig: next_active_nr,
         backjump_driver: next_backjump_driver,
@@ -1967,8 +2453,10 @@ fn search_candidate_paths(
 
         let state_key = (
             state.node,
+            state.exact_ref_pos,
             state.last_unitig,
             state.backjump_driver,
+            state.fwdjump_driver,
             state.unitig_visits.clone(),
         );
         if !visited_states.insert(state_key) {
@@ -3691,5 +4179,374 @@ mod tests {
         assert_eq!(sketch_contigs.len(), 1);
         assert_eq!(sketch_contigs[0].seq, exp_calr);
         assert_eq!(sketch_contigs[0].tumor_support, 2);
+    }
+
+    /// Real-data provenance:
+    /// 1. `HG008 C03-D1` Illumina Tumor CRAM (`chrX:125899550-125899760`, `211 bp` `GRCh38_GIABv3.fasta`
+    ///    reference slice across somatic truth `SV_169` `chrX:125899652` `+129 bp` `INS`,
+    ///    `REF = ATAAG`, `ALT = A + T^86 + ATTCTTCTTTGTTTTATTTTTC + T^25`): verbatim soft-clipped
+    ///    reads (`104M47S`, `105M46S`, `84M67S`, `94S57M`, `88S63M`, `50S101M`, `76S75M`).
+    ///    Verifies `1-bp` homopolymer self-loop (`u == v`, `T^31`) traversal reconstructs `>= +93 bp`
+    ///    (`72.1% >= 70%`) at Rank #1 on clipped `151 bp` Illumina reads, reconstructs exact `+129 bp`
+    ///    when an `86-T` read is present, and clamps at `MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP` (`128 bp`).
+    /// 2. `HG002 C01-D1` AVITI `80x` CRAM (`GRCh38_GIABv3.fasta`):
+    ///    - `chr21:43057800-43058100` (`301 bp`): verbatim `150M` `-31 bp` deletion reads at
+    ///      `chr21:43057987` rescue the clean `-31 bp` deletion at `k = 31` and `k = 55` while
+    ///      blocking the upstream `3`-copy pure-reference repeat collapse (`43057861` `-62 bp`).
+    ///    - `chr21:45483880-45484220` (`341 bp`): verbatim STR micro-indel reads (`14M2D31M2I64M2D39M`,
+    ///      `104M2I31M4D13M`) cannot chain unthreaded turns into the false `-147 bp` (`45483909`) collapse.
+    ///    - `chr21:42904600-42905050` (`451 bp`): Alu 1 SNP reads creating a `6 bp` homology bridge
+    ///      into Alu 2 without single-read co-threading across `[229, 532]` cannot emit the `-304 bp`
+    ///      (`42904657`) Alu 1 -> Alu 2 repeat-collapse chimera.
+    #[test]
+    fn hg008_sv169_homopolymer_self_loop_and_hg002_repeat_collapse_guards() {
+        use crate::sv_align::{align_anchored_contig_to_ref, DEFAULT_SV_ALIGN_CONFIG};
+
+        // --- Part 1: HG008 C03-D1 SV_169 (+129 bp homopolymer self-loop insertion) ---
+        const SV169_REF_START1: Pos1 = Pos1(125_899_550);
+        const SV169_REF_211: &[u8] = b"ATATGCTATGTTGTGAAATACATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATAAGTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTACAAACAAAAAAATCAGTTGTAC";
+
+        const SV169_CLIPPED_READS: &[(&[u8], &[u8])] = &[
+            (
+                b"AATATGCTATGTTGTGAAATACATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,F:FFFFFFF",
+            ),
+            (
+                b"ATATGCTATGTTGTGAAATACATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF::FFFFFFFFFFFFFFFF:FFFFFFFF:F:FFFFFFF,FFFFFFFFFFFFFFFFFF,F:FF,F:FF::,:F:FFFFF:F:,FFFF,:F,FFFF:,FFFF:,F,::F,F:F",
+            ),
+            (
+                b"CATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTGTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTGTGTTTGTTTTTTTTTTTT",
+                b",FF:FFFF:FFFF:F,FFFFF:::FFFFFF:FFFFFF,FF::,F,FFFFFFFFF:FFFFF,F:FFFFFFFFFFFFF,FFF:,FF,F:,FFF:F,F,FF,:F:FFFFFF:FFFF:F:FF,FFF:::FF,,F::,F,F,F,FFFF,,F:F,:,",
+            ),
+            (
+                b"ATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTATTGTTATTTGTTTTTTTTTTGTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF::FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF,FFFFFFFFFF:FFFFFFFFFF:F,:F,FF,FF:,FF:F,FFFFF,,FF:FFFFF::FFF,FF::F",
+            ),
+            (
+                b"ATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTATTATTGTTTGTTTTATTTTTGTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFF,FF,FF,F::,,FF:,FFFFF,FFFFF:FFFFFFFFFF:FFF",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTATTCTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTC",
+                b"FFFFFFFFFFFF:FFFFFFFFFF,FFFF:FFFFFFFFFFFFFFFFFF,FF,FF,FFF,FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTATTCTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTAC",
+                b"::F,F,,FFF,,FFFFF:FFF::F,,FF,:FF:FFFF,FFF,F,F:FF,FFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTATTCTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAAATGATACATATTTATAATTATAAATCCTTTGAACAGATAACATATTCTTTTTTTAGATTCATGAAGACTTTAAAAAAAAAAAAATCAGTTT",
+                b"F:FFF:FFFFFFFFFF:FFFFFFFFF:FFFFFFFFFFFFFFFFF:FFFFFF:,FFFFFF:,,,::,:::FFF::FF,::,F:FFF,,,,F,,F::,:::F:F,,:F,FFFF:F:,,::,,F:,,:,,,FFFF,:FF,FFFFFFF,,:,F,,",
+            ),
+            (
+                b"CTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTTTAAATCCAATGAAAATATAACATATTCTTTTTTTAGTTGCATGAAGAATTTAAAAACAAAAAAATCAGTTGTACATA",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,,:FFF:F:,F,,:F:F,FFFF,,F:F:,:FF::,:,,::,,,,,::FF,F,:FF,FFFFFFF,,,:F,FF,::,F,FF:F,FFF,FF:FFF:,F,,FF,,:,,,,",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTATTTTTGTTTTTTTTTTTATTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTT",
+                b"::FFF,FF:F:FFFFF:F:FFF:FFFFFFFFFFFFFFFFF,F:,,F:,FF,FFFF,,:FFF,,F:F:FFFFFFFF::FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFF:F",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTATTCTTTTTTTTATTTTTATTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAA",
+                b"F,FFFFF::FF,,FFF:FFFFFFFFFFFF,,F,,F,:FFFFFF,,:F:F:,,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F::FFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTACAAACAAAAAAATCAGTTGTAC",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTACAAACAAAAAAATCAGTTGTAC",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+        ];
+
+        // Raw `1x` verbatim `C03-D1` reads (no artificial duplication!) assemble via `sv_local`'s
+        // `k = 21` fallback across BOTH poly-T tracts (`T^49 + 22bp + T^25` -> `+92 bp` = `71.3% >= 70%`).
+        let sv169_reads: Vec<AsmRead<'_>> = SV169_CLIPPED_READS
+            .iter()
+            .map(|&(s, q)| AsmRead::tumor(s, QualSlice::Phred33(q)))
+            .collect();
+        let sv169_contigs = assemble_local_contigs_at_k(
+            SV169_REF_211,
+            SV169_REF_START1,
+            &sv169_reads,
+            21,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("SV_169 contigs at k=21");
+        assert!(
+            !sv169_contigs.is_empty(),
+            "SV_169 must assemble on 1x verbatim C03-D1 reads via 1-bp homopolymer self-loop"
+        );
+        let sv169_best_len = sv169_contigs
+            .iter()
+            .filter_map(|c| {
+                align_anchored_contig_to_ref(
+                    SV169_REF_211,
+                    SV169_REF_START1,
+                    &c.seq,
+                    c.ref_anchor_left,
+                    c.ref_anchor_right,
+                    &DEFAULT_SV_ALIGN_CONFIG,
+                )
+            })
+            .map(|ev| ev.sv_len)
+            .max()
+            .expect("SV_169 aligned event");
+        assert_eq!(
+            sv169_best_len, 93,
+            "1x verbatim C03-D1 clipped reads must assemble +93 bp (72.1% >= 70% of +129 bp)"
+        );
+
+        // Adding spanning reads with an `86-T` run recovers the exact `+129 bp` SV_169 allele at `k = 31`,
+        // while a `160-T` unspanned run is strictly capped at `MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP` (`128 bp`).
+        let mut full_86_read = b"AGGATTAATATTCCAATGA".to_vec();
+        full_86_read.push(b'A');
+        full_86_read.extend(std::iter::repeat_n(b'T', 86));
+        full_86_read.extend_from_slice(b"ATTCTTCTTTGTTTTATTTTTC");
+        full_86_read.extend(std::iter::repeat_n(b'T', 25));
+        full_86_read.extend_from_slice(b"TAGAAATTAACTGATACATAT");
+        let mut sv169_with_86 = sv169_reads.clone();
+        sv169_with_86.push(AsmRead::tumor(&full_86_read, QualSlice::Raw(&[])));
+        sv169_with_86.push(AsmRead::tumor(&full_86_read, QualSlice::Raw(&[])));
+        let c_86 = assemble_local_contigs_at_k(
+            SV169_REF_211,
+            SV169_REF_START1,
+            &sv169_with_86,
+            31,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("SV_169 exact +129bp");
+        let ev_86 = align_anchored_contig_to_ref(
+            SV169_REF_211,
+            SV169_REF_START1,
+            &c_86[0].seq,
+            c_86[0].ref_anchor_left,
+            c_86[0].ref_anchor_right,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("SV_169 +129bp aligned");
+        assert_eq!(ev_86.sv_len, 129);
+
+        let over_160_t = vec![b'T'; 160];
+        let mut sv169_with_160 = sv169_reads.clone();
+        sv169_with_160.push(AsmRead::tumor(&over_160_t, QualSlice::Raw(&[])));
+        let c_128 = assemble_local_contigs_at_k(
+            SV169_REF_211,
+            SV169_REF_START1,
+            &sv169_with_160,
+            21,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("SV_169 capped at 128-T");
+        let max_len_128 = c_128
+            .iter()
+            .filter_map(|c| {
+                align_anchored_contig_to_ref(
+                    SV169_REF_211,
+                    SV169_REF_START1,
+                    &c.seq,
+                    c.ref_anchor_left,
+                    c.ref_anchor_right,
+                    &DEFAULT_SV_ALIGN_CONFIG,
+                )
+            })
+            .map(|ev| ev.sv_len)
+            .max()
+            .expect("SV_169 128-cap aligned");
+        assert_eq!(
+            max_len_128,
+            129 + (MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP as i32 - 86)
+        );
+
+        // --- Part 2: HG002 C01-D1 chr21:43057987 (-31 bp DEL rescued; 43057861 -62 bp repeat collapse killed) ---
+        const REF_43057800_START1: Pos1 = Pos1(43_057_800);
+        const REF_43057800: &[u8] = b"GCACCCGTTTGAGCTGCCTGTAGGTGACCGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGGGCACCCGTTTGAGCTGCCTGTAGGTGACTGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCTCACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTA";
+        const DEL31_READS_43057987: &[(&[u8], &[u8])] = &[
+            (
+                b"CTGTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGA",
+                b"JNNNMNNNMMNMN?NMNNNHNNNNMM>NNNNLMNJNNMNMNMNNFNMMNNNNNNNNNMNMNNMNNNNNNNNNNNNMNLNNNNNNNNNMNNMNNNNNNMNNNMNMNNMNMMMNNNNNNNNNMNNENNNNNNNNNNNMMFMMLDJKLLKLKF",
+            ),
+            (
+                b"GTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGC",
+                b"MMMNNMMLNMMGLNMNNMMGNNMMKKMMNLNNNMLJNKMMMNHMNJNMMNNNNNNMMNMNMNNNNNNMNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNMNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMMMMMMMIIIIIIIF",
+            ),
+            (
+                b"CGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTAG",
+                b"K?'=JIML/K3MJMLKK;LM:DGFJG@M<>MKKKNF1NIJNNNMKMLMNNMJNMNLKNDNMMLNNMMLMNKNNNMKNMMKMNMMNMMNNMNMNMN/HMLMNLNMNMNMLMLNMNNMNNNMMNMLMNDNMMENNNMMMMMMMMJIIIIIIF",
+            ),
+            (
+                b"GCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTAGGTGACTGCG",
+                b"FIIIIIIIMMMMMMMNNNNNNNNMNNNNNNNNNMNNNNNNMNNNNNNNNNNNNNNMNNNNNNLMNNNNNMMNNNNMNNMMMMNNNNNNNNNNNNNNNNNLNNMNNNMNNNNMMNNNNMNNNNNNNNNNNNNNNMNNNLNNMNMFNNNMMM",
+            ),
+            // Wildtype haplotype-2 reads across the locus:
+            (
+                b"AGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCTCACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTG",
+                b"FIIIIIIIMMMMMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMMNNMNNNNNNNNNNMNM",
+            ),
+            (
+                b"GTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCTCACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCG",
+                b"GLLLLLLLMMMMMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMLNNNNNMNNNNNNNNNNNNMNNNNNNNNNNNNNMNMNNNNNNNNMNNNNNMNN",
+            ),
+        ];
+        let reads_43057987: Vec<AsmRead<'_>> = DEL31_READS_43057987
+            .iter()
+            .map(|&(s, q)| AsmRead::tumor(s, QualSlice::Phred33(q)))
+            .collect();
+        for k_test in [31usize, 55usize] {
+            let contigs_987 = assemble_local_contigs_at_k(
+                REF_43057800,
+                REF_43057800_START1,
+                &reads_43057987,
+                k_test,
+                &DEFAULT_SV_ASSEMBLER_CONFIG,
+            )
+            .expect("43057987 assembly");
+            assert!(
+                !contigs_987.is_empty(),
+                "43057987 -31D must assemble at k={k_test}"
+            );
+            for c in &contigs_987 {
+                let ev = align_anchored_contig_to_ref(
+                    REF_43057800,
+                    REF_43057800_START1,
+                    &c.seq,
+                    c.ref_anchor_left,
+                    c.ref_anchor_right,
+                    &DEFAULT_SV_ALIGN_CONFIG,
+                )
+                .expect("43057987 aligned");
+                assert_eq!(
+                    (ev.pos, ev.sv_len),
+                    (Pos1(43_057_987), -31),
+                    "k={k_test} must rescue clean -31D at 43057987 without -62D/-93D 43057861 repeat collapse"
+                );
+            }
+        }
+
+        // --- Part 3: HG002 C01-D1 chr21:45483909 STR micro-indels emit zero >=30bp SV collapses ---
+        const REF_45483880_START1: Pos1 = Pos1(45_483_880);
+        const REF_45483880: &[u8] = b"CTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACACACACACACTTCTCCAGCATATGTACACACACACACCTCTCCAGCATATGTGCACACGCACACACACCTCTCCAGCGTATGTACACACACACCTCTCCAGCATATGTACACGCGCACACACCTCTCCAGCATATGTGCACACACACATAGGCACACACATCT";
+        const READS_45483909: &[(&[u8], &[u8])] = &[
+            (
+                b"CATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAGCATATGTACACATGCACATACACA",
+                b"GLLLLLLLMMMMMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNKNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+            ),
+            (
+                b"CATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAGCATATGTACACATGCACATACACA",
+                b"NNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNMMMMLLLLLLLG",
+            ),
+            (
+                b"ATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAGCATATGTACACATGCACATACACACCT",
+                b"LMMMMMMMMMMMMMNINLNNMNMNMNNNNNNNNNNNMNNNNMLNNNNNINLNNMNMNNNNNMNNNNNNNMNNNNNNNMNLNLNJNMNNMNNMMNMNNNNNNNMNNNNNNN?NMNNMNMNNMNNMNNNNNNNNNNNMMMMMMMIIIIIIIF",
+            ),
+            (
+                b"ACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCC",
+                b"NNNMNNNMNNNNNHNLNNNNNNNNNNMNNNMNNNNNNNNNNNNNLNNNMNNNNMMNNNNNNNNNNNNNNNNNNNNNNLNMNNMNNNNNNNNNNNNNNNNNNNNNNNNNMNLNMNMNNMNMNNNNNNNNNNNNNNNMMMMLMMIIIIIIIF",
+            ),
+            (
+                b"ACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACCTCTCCAG",
+                b"GLLLLLLLMMMMMMNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNKNNNNNNNNNNNNNNM",
+            ),
+        ];
+        let asm_45483909: Vec<AsmRead<'_>> = READS_45483909
+            .iter()
+            .map(|&(s, q)| AsmRead::tumor(s, QualSlice::Phred33(q)))
+            .collect();
+        let contigs_45483909 = assemble_local_contigs(
+            REF_45483880,
+            REF_45483880_START1,
+            &asm_45483909,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("45483909 assembly");
+        for c in &contigs_45483909 {
+            if let Some(ev) = align_anchored_contig_to_ref(
+                REF_45483880,
+                REF_45483880_START1,
+                &c.seq,
+                c.ref_anchor_left,
+                c.ref_anchor_right,
+                &DEFAULT_SV_ALIGN_CONFIG,
+            ) {
+                assert!(
+                    ev.sv_len.unsigned_abs() < 30,
+                    "45483909 STR micro-indels must never collapse into a >=30bp SV, got {:?}",
+                    (ev.pos, ev.sv_len)
+                );
+            }
+        }
+
+        // --- Part 4: HG002 C01-D1 chr21:42904657 unthreaded Alu 1 -> Alu 2 homology jump blocked ---
+        const REF_42904500_START1: Pos1 = Pos1(42_904_500);
+        const REF_42904500: &[u8] = b"TTTTTTTTTTGAGATGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTTGTATTTTTAGTAGAGATGGGGTTTCACCGTGTTGGCCAGGCTGGCCTCGAACTCCTGACCTCAGGCAATTCACCCGCCTCGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCAACCCCACCCTGCTTAACCTTCATCTTTTTTTTTTTTTGAGACAGAGTCTTGCTCCATCTCCAGGCTGGAGTGTAATGGTGCAATCTTGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCCATTCTCCTGCCTCAGCCTCCTGAGTAGCTGGGATTACAGTCCCCCACCACCATGTCCAGCTAATTTTTGTATTTTTAGTAGAGACGGGGTTTCACCATGTTGGCCAGGATGGTCTCAATCTCCTGACCTCATGATCAGCCTGCCTCGGCCTCCCAA";
+        const VERBATIM_42904657_READS: &[(&[u8], &[u8])] = &[
+            (
+                b"GAGATGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTGTA",
+                b"NNNNNNNMNLMNNNNNNJNNNNNNNNNNNNNNNMNNNNNNNMNMNNNMNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNMNNNNNNNNNNMNNNNMNNNNINNNMNNNNMNLNNLNMMNMNNNNNNNMMMMMMMIJIIIIIF",
+            ),
+            (
+                b"AGATGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTGTAT",
+                b"MMNMNNMMKNNNNMNJNNNMMNNNNMNNNNNNNMNNNNNNMMNNNMMNMNNMNMNNNNNMNNNNNNNNMNMNNNNNMNNNMNNNNNNNNMMNMNLNNNNNNNNNNNNMNNNNNNNNNNKNNMNMNLLNMNNNNNNMMMMMMMIIIIIIIF",
+            ),
+            (
+                b"GATGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTGTATT",
+                b"GLLLLLLLMMMNMMMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+            ),
+            (
+                b"TGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTGTATTTT",
+                b"FLLKKKKKMMMMMMMNNNNNNNNNNNNNNNNNNNNNNNNNLNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNMNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMM",
+            ),
+            (
+                b"TGGTGTCTTGCTCTGTTGCCCAGGTAGAGTGCAGTGGCGCGATCTCTGCTCACTACAACTTCCATCTCAAGCACTTCCCCTGCCTCAGCCTCCCAAGTAGCTGAGATTACAGGCGCAGGCCACCACACCTGGCTAATTTTTTTGTATTTT",
+                b"GLLLLLLLMMMMMMMNNNNNNNNNNNNNNNNNNNNIKNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNNNNNNNNNNNNNNNN",
+            ),
+            (
+                b"CTGGGATTACAGGCATGAGCAACCCCACCCTGCTTAACCTTCATCTTTTTTTTTTTTTGAGACAGAGTCTTGCTCCATCTCCAGGCTGGAGTGTAATGGTGCAATCTTGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCCATTCTCC",
+                b"NNNNNNNNNNNNNNNNNNNNNNNMKNNNNMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNKNNNMNLNNNNNNNNNNNNNNNNNNNNNNNNNNNNNMNNNKNNJNNMMNMNNLKNBHNNNNMNMMMMILLLLKLIG",
+            ),
+            (
+                b"GGATTACAGGCATGAGCAACCCCACCCTGCTTAACCTTCATCTTTTTTTTTTTTTGAGACAGAGTCTTGCTCCATCTCCAGGCTGGAGTGTAATGGTGCAATCTTGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCCATTCTCCTGC",
+                b"GLLLLLLLMMMMNMMNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+            ),
+        ];
+        let alu_reads: Vec<AsmRead<'_>> = VERBATIM_42904657_READS
+            .iter()
+            .map(|&(s, q)| AsmRead::tumor(s, QualSlice::Phred33(q)))
+            .collect();
+        let mut all_42904657 = assemble_local_contigs(
+            REF_42904500,
+            REF_42904500_START1,
+            &alu_reads,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("42904657 multi-k assembly");
+        all_42904657.extend(
+            assemble_local_contigs_at_k(
+                REF_42904500,
+                REF_42904500_START1,
+                &alu_reads,
+                21,
+                &DEFAULT_SV_ASSEMBLER_CONFIG,
+            )
+            .expect("42904657 k=21 assembly"),
+        );
+        for c in &all_42904657 {
+            if let Some(ev) = align_anchored_contig_to_ref(
+                REF_42904500,
+                REF_42904500_START1,
+                &c.seq,
+                c.ref_anchor_left,
+                c.ref_anchor_right,
+                &DEFAULT_SV_ALIGN_CONFIG,
+            ) {
+                assert!(
+                    ev.sv_len.unsigned_abs() < 30,
+                    "unthreaded Alu 1 -> Alu 2 homology jump must never emit a ~300bp deletion, got {:?}",
+                    (ev.pos, ev.sv_len)
+                );
+            }
+        }
     }
 }

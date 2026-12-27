@@ -132,6 +132,9 @@ const POA_NEG_INF: i32 = i32::MIN / 2;
 const MISSING_QUAL_DEFAULT_PHRED_U8: u8 = 30;
 const MISSING_QUAL_DEFAULT_X1000: u32 = 30_000;
 const MIN_COALESCE_COMPONENT_BP: u32 = 4;
+const LARGE_DEL_COALESCE_MIN_BP: u32 = 200;
+const LARGE_DEL_COALESCE_GAP_DIV: u32 = 8;
+const MAX_LARGE_DEL_COALESCE_GAP_BP: u32 = 64;
 const MAX_COALESCED_DEL_INTERNAL_QSPAN_BP: usize = 100;
 const REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200 | 0x0400;
 
@@ -2321,9 +2324,26 @@ pub fn extract_long_read_sv_obs(
                 q_cur = q_cur.saturating_add(len_usize);
                 ref_cur = ref_cur.saturating_add(op_len);
                 if let Some(cur) = active.as_ref() {
-                    let ref_gap = ref_cur.saturating_sub(cur.ref_end_excl);
                     let q_gap = u32::try_from(q_cur.saturating_sub(cur.q_end)).unwrap_or(u32::MAX);
-                    if ref_gap > max_coalesce_gap_bp || q_gap > max_coalesce_gap_bp {
+                    let (eff_ref_gap, hold_gap) = if cur.kind == LongReadSvKind::Deletion
+                        && cur.net_len() >= LARGE_DEL_COALESCE_MIN_BP
+                    {
+                        (
+                            ref_cur
+                                .saturating_sub(cur.ref_end_excl)
+                                .saturating_sub(pending_del_micro),
+                            max_coalesce_gap_bp.max(
+                                (cur.net_len() / LARGE_DEL_COALESCE_GAP_DIV)
+                                    .min(MAX_LARGE_DEL_COALESCE_GAP_BP),
+                            ),
+                        )
+                    } else {
+                        (
+                            ref_cur.saturating_sub(cur.ref_end_excl),
+                            max_coalesce_gap_bp,
+                        )
+                    };
+                    if eff_ref_gap > hold_gap || q_gap > hold_gap {
                         flush_active(&mut active, &mut coalesced);
                         pending_ins_micro = 0;
                         pending_del_micro = 0;
@@ -2411,9 +2431,20 @@ pub fn extract_long_read_sv_obs(
                         .saturating_sub(pending_del_micro);
                     let q_gap = u32::try_from(q_cur.saturating_sub(cur.q_end)).unwrap_or(u32::MAX);
                     let new_q_span = q_cur.saturating_sub(cur.q_start);
+                    let eff_gap = if cur.kind == LongReadSvKind::Deletion
+                        && cur.net_len() >= LARGE_DEL_COALESCE_MIN_BP
+                        && op_len >= LARGE_DEL_COALESCE_MIN_BP
+                    {
+                        max_coalesce_gap_bp.max(
+                            (cur.net_len() / LARGE_DEL_COALESCE_GAP_DIV)
+                                .min(MAX_LARGE_DEL_COALESCE_GAP_BP),
+                        )
+                    } else {
+                        max_coalesce_gap_bp
+                    };
                     if cur.kind == LongReadSvKind::Deletion
-                        && non_del_ref_gap <= max_coalesce_gap_bp
-                        && q_gap <= max_coalesce_gap_bp
+                        && non_del_ref_gap <= eff_gap
+                        && q_gap <= eff_gap
                         && new_q_span <= MAX_COALESCED_DEL_INTERNAL_QSPAN_BP
                     {
                         cur.ref_end_excl = op_ref_end;
@@ -4704,7 +4735,8 @@ mod tests {
 
         // Verify exact contig-to-reference SV event reconstruction on all clusters with `ref_window_seq`.
         // `ONT_INS200` carries a cis-phased germline `2I` `77 bp` upstream (`174M2I77M200I250M` -> `703 bp`
-        // consensus on `501 bp` reference: `+202` cis-compound full window, `+200` pure SV insertion core).
+        // consensus on `501 bp` reference); `<= 15 bp` same-sign cluster separation isolates the `+200 bp`
+        // pure SV insertion without merging the `77 bp`-distant `2I` micro-indel.
         let ont_ins_cons =
             run_poa_consensus(&cluster_to_poa_reads(&ONT_INS200), &DEFAULT_POA_CONFIG)
                 .unwrap()
@@ -4718,7 +4750,7 @@ mod tests {
             &DEFAULT_SV_ALIGN_CONFIG,
         )
         .expect("ONT_INS200 full-window aligned event");
-        assert_eq!(ev_ins200_full.sv_len, 202);
+        assert_eq!(ev_ins200_full.sv_len, 200);
         let ev_ins200_core = align_contig_to_ref(
             &ont_ref[198..],
             Pos1(ONT_INS200.pos1 - 250 + 198),
@@ -5709,5 +5741,135 @@ mod tests {
         )
         .is_err());
         assert!(cluster_long_read_sv_obs(&[], 150, 1.5, 20).is_err());
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 C15-D3` PacBio HiFi CCS Tumor read `m84101_240226_212100_s2/54267952/ccs`
+    /// (`flag = 0`, `mapq = 60`, `chr19:53167530` sub-window across `SV_150` `chr19:53167789-53169190`
+    /// `-1,401 bp` somatic `DEL`), where minimap2 splits the deletion into `594D@53167795` +
+    /// `4M 2I 2M 1D 10M 3D 27M` (`43 bp` non-del ref / `45 bp` query scar) + `749D@53168436` + `6M` + `5D`.
+    ///
+    /// Verifies that proportional scar bridging (`<= (cur.net_len() / 8).min(64)`) coalesces
+    /// two `>= 200 bp` `Deletion` ops into a single `-1,350 bp` (`0.964 >= 0.70`) observation while
+    /// keeping `< 200 bp` deletions, `>= 200 bp` insertions, and `> 64 bp` gaps unmerged.
+    #[test]
+    fn hg008_c15_d3_sv150_coalesces_scar_split_large_deletions_without_widening_short_indels() {
+        const SV150_QNAME: &[u8] = b"m84101_240226_212100_s2/54267952/ccs";
+        const SV150_POS1: Pos1 = Pos1(53_167_530);
+        const SV150_CIGAR: &str = "255M1I5M594D4M2I2M1D10M3D27M749D6M5D34M1I157M1I65M";
+        const SV150_SEQ: &[u8] = b"TCCCGGGTTCCCGCCATTCTCCTGCCTCAGCCTCCCGAGTAGCTGGGACCACAGGCGCCCGCCACCGCGCCCGGCTAATTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTTAGCCAGGATGGTCTCGATCTCCTGACCTCGTGATCCACCCACCTCGGCCTCCTAAAGTGCTGGGATTACAGGCGTAAGCCAGGGTGCTTGGCCAACAATTTCTCTTGAGAAAAGAGGAGTCTGCCGGGCGCCGGTGGACTCTCAAAGTTCAATATTAAGAAAAATATTAAAAATTAAAAAATATTAAAAATATAAACTCTCAAAGTTCAATATTAAGAAAACAAAAAGCCCCAATTTTAAACATTGGAAAATGATTTGAACATACACTGCACAAAAGAAAATATTAATATATATAGATAATAAGCACATTAAAAGATATTCAACATCATAGTCATTAGGAAAATACAAATTAAACTACTAAATGTTGATTAGAAAGGCTGGAATTTAAAAACTAGCAATACCAAGTGTTAACAAGGATGTGAAAAAACTAAAATTCTCACACACTGGTAGTGG";
+        const SV150_QUAL: &[u8] = b"I7II7ID+I+IIIDIDIIII2III<IIIII+ID7III7IIIIID2IID7IIDIDI772III2II$IDDD7II<I<IIIIIIIIIIIIDIIIIIIIIIII<22III<DIIIDI2<D<III<II2I22+IIIIDIIIDI+IIII<IIIIIIIIDII7III2IIIDI<IIDIIDIIIIIIIDIIIII<<I<II+<DII$I2<III<7IIDIDIIID<I<IIIIIIIIIIDIIIIIDIIIIIIIDI2II7I2I<IDDIIDIII7DIII<IIDIDIIIII27IIIIIIII<IIIIII$IIIIIIIII2IIIDDII7IIIIIIIDIII<ID+I7<II7II+III77IIIII+IID<I+III+II222IDI2IIIII<DII<II<III27DII7DD7IIII2IIIIIII7IIDIIIIIIIIIDIDIIIIIIII2DIIIIIIIIIIII<DIIIIIIDIIIIDDIDIIIII22DIIIIIIDIIII<II$DIIII<III<IIDIDDDIID+II+III77III<IIIDDIIIIII<I7IIII7IIIII7+IIIIIID7IIIII7IIIDD7<DI<IIIID<I";
+
+        let cig_sv150 = parse_cigar_str(SV150_CIGAR);
+        let obs = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: SV150_QNAME,
+                flags: 0,
+                pos: SV150_POS1,
+                mapq: 60,
+                cigar: &cig_sv150,
+                seq: SV150_SEQ,
+                qual: QualSlice::Phred33(SV150_QUAL),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(
+            obs.len(),
+            1,
+            "SV_150 scar-split deletion must coalesce into 1 SV"
+        );
+        assert_eq!(obs[0].kind, LongReadSvKind::Deletion);
+        assert_eq!(obs[0].sv_len, 1_350);
+        assert_eq!(obs[0].pos, Pos1(53_167_789));
+        match &obs[0].payload {
+            LongReadPoaPayload::Explicit { seq, qual_raw } => {
+                assert!(seq.len() <= MAX_DEL_POA_WINDOW_BP);
+                assert_eq!(seq.len(), qual_raw.len());
+            }
+            other => panic!("expected Explicit DEL payload for SV_150, got {other:?}"),
+        }
+
+        // Negative boundary 1: first component `< 200 bp` (`199D + 25M + 300D`) must NOT coalesce across `25 bp`.
+        let cig_199_300 = parse_cigar_str("250M199D25M300D295M"); // 250 + 25 + 295 = 570
+        let obs_199_300 = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: SV150_QNAME,
+                flags: 0,
+                pos: SV150_POS1,
+                mapq: 60,
+                cigar: &cig_199_300,
+                seq: SV150_SEQ,
+                qual: QualSlice::Phred33(SV150_QUAL),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(obs_199_300.len(), 2);
+        assert_eq!((obs_199_300[0].sv_len, obs_199_300[1].sv_len), (199, 300));
+
+        // Negative boundary 2: second component `< 200 bp` (`300D + 25M + 199D`) must NOT coalesce across `25 bp`.
+        let cig_300_199 = parse_cigar_str("250M300D25M199D295M");
+        let obs_300_199 = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: SV150_QNAME,
+                flags: 0,
+                pos: SV150_POS1,
+                mapq: 60,
+                cigar: &cig_300_199,
+                seq: SV150_SEQ,
+                qual: QualSlice::Phred33(SV150_QUAL),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(obs_300_199.len(), 2);
+        assert_eq!((obs_300_199[0].sv_len, obs_300_199[1].sv_len), (300, 199));
+
+        // Negative boundary 3: `>= 200 bp` Insertions (`200I + 25M + 200I`) stay capped at `15 bp`.
+        let cig_ins_200 = parse_cigar_str("70M200I25M200I75M"); // 70 + 200 + 25 + 200 + 75 = 570
+        let obs_ins_200 = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: SV150_QNAME,
+                flags: 0,
+                pos: SV150_POS1,
+                mapq: 60,
+                cigar: &cig_ins_200,
+                seq: SV150_SEQ,
+                qual: QualSlice::Phred33(SV150_QUAL),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(obs_ins_200.len(), 2);
+        assert_eq!((obs_ins_200[0].sv_len, obs_ins_200[1].sv_len), (200, 200));
+
+        // Negative boundary 4: `> 64 bp` gap (`594D + 65M + 749D`) exceeds `min(594 / 8, 64) == 64`.
+        let cig_gap_65 = parse_cigar_str("250M594D65M749D255M"); // 250 + 65 + 255 = 570
+        let obs_gap_65 = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: SV150_QNAME,
+                flags: 0,
+                pos: SV150_POS1,
+                mapq: 60,
+                cigar: &cig_gap_65,
+                seq: SV150_SEQ,
+                qual: QualSlice::Phred33(SV150_QUAL),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(obs_gap_65.len(), 2);
+        assert_eq!((obs_gap_65[0].sv_len, obs_gap_65[1].sv_len), (594, 749));
     }
 }
