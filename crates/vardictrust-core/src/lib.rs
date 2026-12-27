@@ -85,6 +85,7 @@ pub mod sv_graph;
 pub mod sv_kmer;
 pub mod sv_local;
 pub mod sv_pass2;
+pub mod sv_poa;
 pub mod sv_score;
 pub mod sv_sink;
 pub mod tovars;
