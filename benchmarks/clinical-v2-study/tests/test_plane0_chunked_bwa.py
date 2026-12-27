@@ -1324,6 +1324,301 @@ class TestPlane0ChunkedBwa(unittest.TestCase):
 
         self.assertEqual(_extract_umi_tuples(view_lines), _extract_umi_tuples(legacy_lines))
 
+    def _build_err_pair_fastq_bytes(self, *, inject_mismatch: bool = False) -> bytes:
+        out: list[bytes] = []
+        for idx in range(self.total_real_pairs):
+            base = idx * 8
+            r1_seq, r1_plus, r1_qual = self.interleaved_lines[base + 1 : base + 4]
+            r2_seq, r2_plus, r2_qual = self.interleaved_lines[base + 5 : base + 8]
+            if inject_mismatch and idx == 1:
+                h1 = f"@ERR4093259.{idx + 1}/1\n".encode("ascii")
+                h2 = f"@ERR4093259.{idx + 2}/1\n".encode("ascii")
+            else:
+                h1 = f"@ERR4093259.{idx + 1}/1\n".encode("ascii")
+                h2 = f"@ERR4093259.{idx + 1}/2\n".encode("ascii")
+            out.extend((h1, r1_seq, r1_plus, r1_qual, h2, r2_seq, r2_plus, r2_qual))
+        return b"".join(out)
+
+    def test_09_fasterq_dump_fast_path_replaces_samdump_and_validates_args(self):
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "fq_fast_cache")
+        shim_bin = self.td_path / "fq_fast_shims"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        fq_log = self.td_path / "fq_calls.log"
+        fq_data = self.td_path / "err_paired.fq"
+        fq_data.write_bytes(self._build_err_pair_fastq_bytes())
+
+        fq_shim = shim_bin / "fasterq-dump"
+        fq_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"with open({str(fq_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps(args) + '\\n')\n"
+            "if 'only' in args and '--size-check' in args:\n"
+            "    print('SEQ.avg_bio_reads_per_spot = 2')\n"
+            "    print('SEQ.avg_tech_reads_per_spot = 0')\n"
+            "    print('disk-limit(s) not exeeded!')\n"
+            "    sys.exit(0)\n"
+            f"sys.stdout.buffer.write(pathlib.Path({str(fq_data)!r}).read_bytes())\n",
+            encoding="utf-8",
+        )
+        fq_shim.chmod(0o755)
+
+        samdump_forbid = shim_bin / "sam-dump"
+        samdump_forbid.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('FORBIDDEN: sam-dump must not be called on fasterq fast path\\n')\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        samdump_forbid.chmod(0o755)
+
+        sandbox.env["PATH"] = f"{shim_bin}{os.pathsep}{sandbox.env['PATH']}"
+        sandbox.env["VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK"] = "55"
+        resume_dir = sandbox.tmp_dir / "resume_fq_fast"
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        sra_p = resume_dir / "ERR4093259.sra"
+        sra_p.write_bytes(self.na12878_bam.read_bytes())
+        out_cram = sandbox.prestage_dir / "pods" / "P6" / "fq_fast.cram"
+        out_cram.parent.mkdir(parents=True, exist_ok=True)
+
+        plan = self.mod.solve_recipe_thread_plan(32, 128)
+        ok, msg, sz = self.mod.run_chunked_sra_bwa_cram(
+            sra_path=sra_p,
+            resume_dir=resume_dir,
+            ref_fasta=self.local_ref,
+            align_index=self.local_ref,
+            out_cram=out_cram,
+            sample_name="COLO829",
+            library_id="ERR4093259",
+            preserve_rx_tags=False,
+            env=sandbox.env,
+            supervisor=self.mod.ProcessGroupSupervisor(),
+            thread_plan=plan,
+            ignore_blackout=True,
+        )
+        self.assertTrue(ok, msg)
+        self.assertGreater(sz, 0)
+        self.assertFalse((resume_dir / "fasterq_tmp").exists())
+        self.assertTrue(out_cram.is_file())
+        self.assertTrue(pathlib.Path(f"{out_cram}.crai").is_file())
+
+        calls = [json.loads(ln) for ln in fq_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 2, calls)
+        probe_args, stream_args = calls
+        for expected_tok in ("--split-spot", "--stdout", "-x", "-e", "16", "-m", "8G", "-b", "4M", "-c", "100M"):
+            self.assertIn(expected_tok, probe_args)
+        for expected_tok in ("--split-spot", "--stdout", "off", "-e", "16", "-m", "8G", "-b", "4M", "-c", "100M"):
+            self.assertIn(expected_tok, stream_args)
+        self.assertIn("--size-check", stream_args)
+        self.assertEqual(stream_args[stream_args.index("--size-check") + 1], "off")
+
+        mapped = int(
+            subprocess.check_output(
+                [SAMTOOLS_BIN, "view", "-c", "-F", "0x904", str(out_cram)],
+                text=True,
+                env=sandbox.env,
+            ).strip()
+        )
+        self.assertGreater(mapped, 0)
+
+    def test_10_fasterq_dump_fallback_to_samdump_on_size_check_and_pair_id_mismatch(self):
+        refs = self._references_dict()
+        _ = refs
+        bad_fq = self.td_path / "err_mismatch.fq"
+        bad_fq.write_bytes(self._build_err_pair_fastq_bytes(inject_mismatch=True))
+
+        for mode in ("size_check_fail", "pair_id_mismatch"):
+            with self.subTest(mode=mode):
+                sandbox = self.mod.StudySandboxEnv(self.td_path / f"fb_{mode}_cache")
+                shim_bin = self.td_path / f"fb_{mode}_shims"
+                shim_bin.mkdir(parents=True, exist_ok=True)
+                samdump_log = self.td_path / f"fb_{mode}_samdump.log"
+
+                fq_shim = shim_bin / "fasterq-dump"
+                if mode == "size_check_fail":
+                    fq_shim.write_text(
+                        f"#!{sys.executable}\n"
+                        "import sys\n"
+                        "sys.stderr.write('disk-limit exeeded!\\n')\n"
+                        "sys.exit(3)\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    fq_shim.write_text(
+                        f"#!{sys.executable}\n"
+                        "import pathlib, sys\n"
+                        "args = sys.argv[1:]\n"
+                        "if 'only' in args and '--size-check' in args:\n"
+                        "    print('SEQ.avg_bio_reads_per_spot = 2')\n"
+                        "    print('SEQ.avg_tech_reads_per_spot = 0')\n"
+                        "    sys.exit(0)\n"
+                        f"sys.stdout.buffer.write(pathlib.Path({str(bad_fq)!r}).read_bytes())\n",
+                        encoding="utf-8",
+                    )
+                fq_shim.chmod(0o755)
+
+                samdump_shim = shim_bin / "sam-dump"
+                samdump_shim.write_text(
+                    f"#!{sys.executable}\n"
+                    "import pathlib, sys\n"
+                    f"with open({str(samdump_log)!r}, 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write('sam-dump\\n')\n"
+                    f"sys.stdout.buffer.write(pathlib.Path({str(self.na12878_sam_with_0x900)!r}).read_bytes())\n",
+                    encoding="utf-8",
+                )
+                samdump_shim.chmod(0o755)
+
+                sandbox.env["PATH"] = f"{shim_bin}{os.pathsep}{sandbox.env['PATH']}"
+                sandbox.env["VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK"] = "55"
+                resume_dir = sandbox.tmp_dir / f"resume_fb_{mode}"
+                resume_dir.mkdir(parents=True, exist_ok=True)
+                sra_p = resume_dir / "ERR4093259.sra"
+                sra_p.write_bytes(self.na12878_bam.read_bytes())
+                out_cram = sandbox.prestage_dir / "pods" / "P6" / f"fb_{mode}.cram"
+                out_cram.parent.mkdir(parents=True, exist_ok=True)
+
+                ok, msg, sz = self.mod.run_chunked_sra_bwa_cram(
+                    sra_path=sra_p,
+                    resume_dir=resume_dir,
+                    ref_fasta=self.local_ref,
+                    align_index=self.local_ref,
+                    out_cram=out_cram,
+                    sample_name="COLO829",
+                    library_id="ERR4093259",
+                    preserve_rx_tags=False,
+                    env=sandbox.env,
+                    supervisor=self.mod.ProcessGroupSupervisor(),
+                    thread_plan=self.mod.solve_recipe_thread_plan(32, 128),
+                    ignore_blackout=True,
+                )
+                self.assertTrue(ok, msg)
+                self.assertGreater(sz, 0)
+                self.assertFalse((resume_dir / "fasterq_tmp").exists())
+                self.assertTrue(samdump_log.is_file())
+                self.assertEqual(len(samdump_log.read_text(encoding="utf-8").splitlines()), 1)
+                self.assertTrue(out_cram.is_file())
+                self.assertTrue(pathlib.Path(f"{out_cram}.crai").is_file())
+
+    def test_11_preserve_rx_tags_bypasses_fasterq_dump(self):
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "rx_bypass_cache")
+        shim_bin = self.td_path / "rx_bypass_shims"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        samdump_log = self.td_path / "rx_bypass_samdump.log"
+
+        fq_forbid = shim_bin / "fasterq-dump"
+        fq_forbid.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('FORBIDDEN: fasterq-dump must not run when preserve_rx_tags=True\\n')\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        fq_forbid.chmod(0o755)
+
+        samdump_shim = shim_bin / "sam-dump"
+        samdump_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"with open({str(samdump_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write('sam-dump\\n')\n"
+            f"sys.stdout.buffer.write(pathlib.Path({str(self.na12878_sam_with_0x900)!r}).read_bytes())\n",
+            encoding="utf-8",
+        )
+        samdump_shim.chmod(0o755)
+
+        sandbox.env["PATH"] = f"{shim_bin}{os.pathsep}{sandbox.env['PATH']}"
+        sandbox.env["VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK"] = "55"
+        resume_dir = sandbox.tmp_dir / "resume_rx_bypass"
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        sra_p = resume_dir / "RXTEST.sra"
+        sra_p.write_bytes(self.na12878_bam.read_bytes())
+        out_cram = sandbox.prestage_dir / "pods" / "P1" / "rx_bypass.cram"
+        out_cram.parent.mkdir(parents=True, exist_ok=True)
+
+        ok, msg, sz = self.mod.run_chunked_sra_bwa_cram(
+            sra_path=sra_p,
+            resume_dir=resume_dir,
+            ref_fasta=self.local_ref,
+            align_index=self.local_ref,
+            out_cram=out_cram,
+            sample_name="RX",
+            library_id="RXTEST",
+            preserve_rx_tags=True,
+            env=sandbox.env,
+            supervisor=self.mod.ProcessGroupSupervisor(),
+            thread_plan=self.mod.solve_recipe_thread_plan(32, 128),
+            ignore_blackout=True,
+        )
+        self.assertTrue(ok, msg)
+        self.assertGreater(sz, 0)
+        self.assertEqual(len(samdump_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_12_fasterq_dump_sigterm_fails_closed_without_samdump_fallback(self):
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "sigterm_cache")
+        shim_bin = self.td_path / "sigterm_shims"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        samdump_log = self.td_path / "sigterm_samdump.log"
+
+        fq_shim = shim_bin / "fasterq-dump"
+        fq_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "if 'only' in args and '--size-check' in args:\n"
+            "    print('SEQ.avg_bio_reads_per_spot = 2')\n"
+            "    print('SEQ.avg_tech_reads_per_spot = 0')\n"
+            "    sys.exit(0)\n"
+            "tmp_dir = pathlib.Path(args[args.index('-t') + 1])\n"
+            "tmp_dir.mkdir(parents=True, exist_ok=True)\n"
+            "(tmp_dir / 'partial.tmp').write_bytes(b'x' * 16)\n"
+            "sys.stderr.write('simulated Spot SIGTERM\\n')\n"
+            "sys.exit(143)\n",
+            encoding="utf-8",
+        )
+        fq_shim.chmod(0o755)
+
+        samdump_forbid = shim_bin / "sam-dump"
+        samdump_forbid.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"with open({str(samdump_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write('sam-dump\\n')\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        samdump_forbid.chmod(0o755)
+
+        sandbox.env["PATH"] = f"{shim_bin}{os.pathsep}{sandbox.env['PATH']}"
+        resume_dir = sandbox.tmp_dir / "resume_sigterm"
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        sra_p = resume_dir / "ERR4093259.sra"
+        sra_p.write_bytes(self.na12878_bam.read_bytes())
+        out_cram = sandbox.prestage_dir / "pods" / "P6" / "sigterm.cram"
+        out_cram.parent.mkdir(parents=True, exist_ok=True)
+
+        ok, msg, sz = self.mod.run_chunked_sra_bwa_cram(
+            sra_path=sra_p,
+            resume_dir=resume_dir,
+            ref_fasta=self.local_ref,
+            align_index=self.local_ref,
+            out_cram=out_cram,
+            sample_name="COLO829",
+            library_id="ERR4093259",
+            preserve_rx_tags=False,
+            env=sandbox.env,
+            supervisor=self.mod.ProcessGroupSupervisor(),
+            thread_plan=self.mod.solve_recipe_thread_plan(32, 128),
+            ignore_blackout=True,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(sz, 0)
+        self.assertIn("sra_chunked_split_fq_gz", msg)
+        self.assertFalse(samdump_log.exists(), "sam-dump must NOT run after SIGTERM preemption")
+        self.assertFalse((resume_dir / "fasterq_tmp").exists())
+        self.assertFalse((resume_dir / "chunks" / ".split_done").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

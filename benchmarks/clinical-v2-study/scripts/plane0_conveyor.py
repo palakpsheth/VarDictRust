@@ -2735,6 +2735,7 @@ def _split_interleaved_fq_to_gzip(
     done_sentinel: pathlib.Path,
     in_stream: io.BufferedIOBase | Any | None = None,
     pigz_threads: int = 0,
+    verify_pair_ids: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """
@@ -2875,6 +2876,14 @@ def _split_interleaved_fq_to_gzip(
             l7 = src.readline()
             l8 = src.readline()
             r2_lines = _validate_fastq_4lines(l5, l6, l7, l8, total_pairs, "R2")
+
+            if verify_pair_ids:
+                id1 = r1_lines[0].split(None, 1)[0]
+                id2 = r2_lines[0].split(None, 1)[0]
+                if not (id1.endswith(b"/1") and id2.endswith(b"/2") and id1[:-2] == id2[:-2]):
+                    raise RuntimeError(
+                        f"Mismatched interleaved pair IDs at pair {total_pairs}: {id1!r} vs {id2!r}"
+                    )
 
             if cur_writer is None:
                 _open_chunk(cur_chunk_idx)
@@ -3090,6 +3099,65 @@ def _is_reusable_sra_archive(
     return True
 
 
+def _probe_fasterq_chunk_split_eligible(
+    *,
+    sra_path: pathlib.Path,
+    fasterq_tmp: pathlib.Path,
+    fq_threads: int,
+    fq_mem_arg: str,
+    fq_buf_arg: str,
+    fq_cache_arg: str,
+    env: Mapping[str, str] | None,
+    supervisor: ProcessGroupSupervisor,
+) -> str | None:
+    """
+    Probe whether `fasterq-dump` can safely stream 2x paired biological reads from `sra_path`
+    via `--size-check only -x`. Returns resolved `fasterq-dump` binary path when eligible,
+    else `None` (caller falls back to `sam-dump`).
+    """
+    search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH")
+    fasterq_bin = shutil.which("fasterq-dump", path=search_path)
+    if fasterq_bin is None:
+        return None
+    fasterq_tmp.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(fasterq_tmp, ignore_errors=True)
+    try:
+        res = supervisor.run(
+            [
+                fasterq_bin,
+                str(sra_path),
+                "--split-spot",
+                "--stdout",
+                "--size-check",
+                "only",
+                "-x",
+                "-e",
+                str(fq_threads),
+                "-m",
+                fq_mem_arg,
+                "-b",
+                fq_buf_arg,
+                "-c",
+                fq_cache_arg,
+                "-t",
+                str(fasterq_tmp),
+            ],
+            env=env,
+        )
+    finally:
+        shutil.rmtree(fasterq_tmp, ignore_errors=True)
+    if res.returncode != 0:
+        return None
+    combined = f"{res.stdout}\n{res.stderr}"
+    m_bio = re.search(r"SEQ\.avg_bio_reads_per_spot\s*=\s*([0-9.]+)", combined)
+    if m_bio is not None and abs(float(m_bio.group(1)) - 2.0) >= 1e-9:
+        return None
+    m_tech = re.search(r"SEQ\.avg_tech_reads_per_spot\s*=\s*([0-9.]+)", combined)
+    if m_tech is not None and abs(float(m_tech.group(1))) >= 1e-9:
+        return None
+    return fasterq_bin
+
+
 def run_chunked_sra_bwa_cram(
     *,
     sra_path: pathlib.Path | None,
@@ -3126,7 +3194,6 @@ def run_chunked_sra_bwa_cram(
     sup = supervisor or ProcessGroupSupervisor()
     samtools = _resolve_tool("samtools", env)
     bwa = _resolve_tool("bwa", env)
-    samdump = _resolve_tool("sam-dump", env)
     search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH")
     pigz_found = shutil.which("pigz", path=search_path)
     decomp_cmd = (
@@ -3141,6 +3208,7 @@ def run_chunked_sra_bwa_cram(
     split_done_path = chunks_dir / ".split_done"
     split_pending_path = chunks_dir / ".split_done.pending"
     col_prefix = resume_dir / "collate_sra"
+    fasterq_tmp = resume_dir / "fasterq_tmp"
 
     # Phase A: Split SRA into bounded compressed interleaved FASTQ chunks if .split_done is absent/invalid
     split_meta = _load_valid_split_done(split_done_path, chunks_dir, samtools, env, sup)
@@ -3152,6 +3220,7 @@ def run_chunked_sra_bwa_cram(
         chunks_dir.mkdir(parents=True, exist_ok=True)
         for stale_col in resume_dir.glob("collate_sra*"):
             _remove_path_and_aria2(stale_col)
+        shutil.rmtree(fasterq_tmp, ignore_errors=True)
 
         pairs_per_chunk = _resolve_large_sra_pairs_per_chunk(env)
         pz_t = max(1, int(plan.pigz_threads))
@@ -3167,24 +3236,101 @@ def run_chunked_sra_bwa_cram(
             ),
             ignore_blackout=ignore_blackout,
         )
-        fastq_tag_flag = "-T RX,QX,MI " if preserve_rx_tags else ""
-        phase_a_shell = (
-            f"set -euo pipefail; "
-            f"{shlex.quote(samdump)} -u {shlex.quote(str(sra_path))} | "
-            f"{shlex.quote(samtools)} view -@ {v_t} -u -F 0x900 - | "
-            f"{shlex.quote(samtools)} collate -@ {v_t} -u -O - {shlex.quote(str(col_prefix))} | "
-            f"{shlex.quote(samtools)} fastq -@ {v_t} {fastq_tag_flag}-N -0 /dev/null -s /dev/null - | "
-            f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} _split-interleaved-fq-gz "
-            f"--pairs-per-chunk {pairs_per_chunk} --pigz-threads {pz_t} "
-            f"--out-dir {shlex.quote(str(chunks_dir))} "
-            f"--done-sentinel {shlex.quote(str(split_pending_path))}"
-        )
+
+        fq_threads = min(16, max(int(plan.dump_threads), int(plan.threads) // 2))
+        fq_mem_arg = "8G" if int(plan.mem_gib) >= 64 else ("4G" if int(plan.mem_gib) >= 32 else f"{int(plan.fasterq_mem_mb)}M")
+        fq_buf_arg = "4M" if int(plan.mem_gib) >= 32 else "1M"
+        fq_cache_arg = "100M" if int(plan.mem_gib) >= 32 else "10M"
+
+        fasterq_bin: str | None = None
+        if not preserve_rx_tags:
+            fasterq_bin = _probe_fasterq_chunk_split_eligible(
+                sra_path=sra_path,
+                fasterq_tmp=fasterq_tmp,
+                fq_threads=fq_threads,
+                fq_mem_arg=fq_mem_arg,
+                fq_buf_arg=fq_buf_arg,
+                fq_cache_arg=fq_cache_arg,
+                env=env,
+                supervisor=sup,
+            )
+
+        used_fasterq = False
+        res_a: subprocess.CompletedProcess[str] | None = None
         t_a0 = time.monotonic()
-        sup.register_temp_path(split_pending_path)
-        try:
-            res_a = sup.run(_wrap_low_priority_cmd(["bash", "-c", phase_a_shell], env=env), env=env)
-        finally:
-            sup.unregister_temp_path(split_pending_path)
+
+        if fasterq_bin is not None:
+            cleanup_trap = f"rm -rf -- {shlex.quote(str(fasterq_tmp))}"
+            fasterq_phase_a_shell = (
+                f"set -uo pipefail; "
+                f"trap {shlex.quote(cleanup_trap)} EXIT; "
+                f"{shlex.quote(fasterq_bin)} {shlex.quote(str(sra_path))} "
+                f"--split-spot --stdout -m {fq_mem_arg} -b {fq_buf_arg} -c {fq_cache_arg} "
+                f"--size-check off --seq-defline '@$ac.$si/$ri' --qual-defline '+' "
+                f"-t {shlex.quote(str(fasterq_tmp))} -e {fq_threads} | "
+                f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} _split-interleaved-fq-gz "
+                f"--verify-pair-ids --pairs-per-chunk {pairs_per_chunk} --pigz-threads {pz_t} "
+                f"--out-dir {shlex.quote(str(chunks_dir))} "
+                f"--done-sentinel {shlex.quote(str(split_pending_path))}; "
+                f"ps=(\"${{PIPESTATUS[@]}}\"); "
+                f"if [ \"${{ps[0]}}\" -eq 130 ] || [ \"${{ps[0]}}\" -eq 143 ]; then exit \"${{ps[0]}}\"; fi; "
+                f"if [ \"${{ps[1]}}\" -eq 130 ] || [ \"${{ps[1]}}\" -eq 143 ]; then exit \"${{ps[1]}}\"; fi; "
+                f"if [ \"${{ps[0]}}\" -ne 0 ] && [ \"${{ps[0]}}\" -ne 141 ]; then exit \"${{ps[0]}}\"; fi; "
+                f"exit \"${{ps[1]}}\""
+            )
+            sup.register_temp_path(split_pending_path)
+            try:
+                res_a = sup.run(_wrap_low_priority_cmd(["bash", "-c", fasterq_phase_a_shell], env=env), env=env)
+            finally:
+                sup.unregister_temp_path(split_pending_path)
+                shutil.rmtree(fasterq_tmp, ignore_errors=True)
+
+            if res_a.returncode == 0:
+                used_fasterq = True
+            elif res_a.returncode in (130, 143, -2, -15):
+                _remove_path_and_aria2(split_pending_path)
+                _remove_path_and_aria2(split_done_path)
+                shutil.rmtree(chunks_dir, ignore_errors=True)
+                shutil.rmtree(fasterq_tmp, ignore_errors=True)
+                for stale_col in resume_dir.glob("collate_sra*"):
+                    _remove_path_and_aria2(stale_col)
+                return (
+                    False,
+                    f"step sra_chunked_split_fq_gz failed (rc={res_a.returncode}): {res_a.stderr.strip()[-400:]}",
+                    0,
+                )
+            else:
+                print(
+                    f"WARNING: fasterq-dump chunk split failed (rc={res_a.returncode}) for {sra_path.name}; "
+                    f"falling back to sam-dump: {res_a.stderr.strip()[-300:]}",
+                    file=sys.stderr,
+                )
+                _remove_path_and_aria2(split_pending_path)
+                shutil.rmtree(chunks_dir, ignore_errors=True)
+                shutil.rmtree(fasterq_tmp, ignore_errors=True)
+                chunks_dir.mkdir(parents=True, exist_ok=True)
+                res_a = None
+
+        if res_a is None:
+            samdump = _resolve_tool("sam-dump", env)
+            fastq_tag_flag = "-T RX,QX,MI " if preserve_rx_tags else ""
+            phase_a_shell = (
+                f"set -euo pipefail; "
+                f"{shlex.quote(samdump)} -u {shlex.quote(str(sra_path))} | "
+                f"{shlex.quote(samtools)} view -@ {v_t} -u -F 0x900 - | "
+                f"{shlex.quote(samtools)} collate -@ {v_t} -u -O - {shlex.quote(str(col_prefix))} | "
+                f"{shlex.quote(samtools)} fastq -@ {v_t} {fastq_tag_flag}-N -0 /dev/null -s /dev/null - | "
+                f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} _split-interleaved-fq-gz "
+                f"--pairs-per-chunk {pairs_per_chunk} --pigz-threads {pz_t} "
+                f"--out-dir {shlex.quote(str(chunks_dir))} "
+                f"--done-sentinel {shlex.quote(str(split_pending_path))}"
+            )
+            sup.register_temp_path(split_pending_path)
+            try:
+                res_a = sup.run(_wrap_low_priority_cmd(["bash", "-c", phase_a_shell], env=env), env=env)
+            finally:
+                sup.unregister_temp_path(split_pending_path)
+
         t_a1 = time.monotonic()
         if event_log is not None:
             event_log.append(("sra_chunked_split_fq_gz", t_a0, t_a1))
@@ -3193,6 +3339,7 @@ def run_chunked_sra_bwa_cram(
             _remove_path_and_aria2(split_pending_path)
             _remove_path_and_aria2(split_done_path)
             shutil.rmtree(chunks_dir, ignore_errors=True)
+            shutil.rmtree(fasterq_tmp, ignore_errors=True)
             for stale_col in resume_dir.glob("collate_sra*"):
                 _remove_path_and_aria2(stale_col)
             return (
@@ -3202,6 +3349,7 @@ def run_chunked_sra_bwa_cram(
             )
 
         if not split_pending_path.is_file():
+            shutil.rmtree(fasterq_tmp, ignore_errors=True)
             for stale_col in resume_dir.glob("collate_sra*"):
                 _remove_path_and_aria2(stale_col)
             return False, "step sra_chunked_split_fq_gz did not produce pending sentinel", 0
@@ -3210,16 +3358,20 @@ def run_chunked_sra_bwa_cram(
         split_meta = _load_valid_split_done(split_done_path, chunks_dir, samtools, env, sup)
         if split_meta is None:
             _remove_path_and_aria2(split_done_path)
+            shutil.rmtree(fasterq_tmp, ignore_errors=True)
             for stale_col in resume_dir.glob("collate_sra*"):
                 _remove_path_and_aria2(stale_col)
             return False, "step sra_chunked_split_fq_gz produced invalid .split_done metadata", 0
 
         _remove_path_and_aria2(sra_path)
+        shutil.rmtree(fasterq_tmp, ignore_errors=True)
         for stale_col in resume_dir.glob("collate_sra*"):
             _remove_path_and_aria2(stale_col)
+        _ = used_fasterq
     else:
         if sra_path is not None and sra_path.exists():
             _remove_path_and_aria2(sra_path)
+        shutil.rmtree(fasterq_tmp, ignore_errors=True)
         for stale_col in resume_dir.glob("collate_sra*"):
             _remove_path_and_aria2(stale_col)
 
@@ -7322,6 +7474,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_split.add_argument("--pigz-threads", type=int, default=0)
     sp_split.add_argument("--out-dir", required=True)
     sp_split.add_argument("--done-sentinel", required=True)
+    sp_split.add_argument("--verify-pair-ids", action="store_true", default=False)
 
     rp = sub.add_parser("_remap-sam-to-fai")
     rp.add_argument("--fai", required=True)
@@ -7369,6 +7522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=pathlib.Path(args.out_dir),
                 done_sentinel=pathlib.Path(args.done_sentinel),
                 pigz_threads=int(getattr(args, "pigz_threads", 0) or 0),
+                verify_pair_ids=bool(getattr(args, "verify_pair_ids", False)),
             )
         except (RuntimeError, ValueError, OSError) as exc:
             print(f"ERROR [_split-interleaved-fq-gz]: {exc}", file=sys.stderr)
