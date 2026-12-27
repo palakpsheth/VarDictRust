@@ -470,12 +470,10 @@ fn banded_convex_affine_dp(
         prev_j_h = h;
     }
 
+    let alt_acgt: Vec<u8> = alt_mid.iter().copied().map(acgt_upper_or_zero).collect();
+
     // Rows i = 1..=n
     for i in 1..=n {
-        curr_h.fill(NEG_INF);
-        curr_d1.fill(NEG_INF);
-        curr_d2.fill(NEG_INF);
-
         let i_isize = isize::try_from(i).ok()?;
         let j_lo = usize::try_from(i_isize.checked_add(d_min)?.max(0)).ok()?;
         let j_hi = usize::try_from(i_isize.checked_add(d_max)?.max(0))
@@ -485,7 +483,23 @@ fn banded_convex_affine_dp(
             return None;
         }
 
-        let r_base = *ref_mid.get(i.saturating_sub(1))?;
+        let j_lo_isize = isize::try_from(j_lo).ok()?;
+        let col_lo = usize::try_from(j_lo_isize.checked_sub(i_isize)?.checked_sub(d_min)?).ok()?;
+        let span_len = j_hi.checked_sub(j_lo)?.checked_add(1)?;
+        let col_hi = col_lo.checked_add(span_len.saturating_sub(1))?;
+        if let Some(left_pad) = col_lo.checked_sub(1) {
+            *curr_h.get_mut(left_pad)? = NEG_INF;
+            *curr_d1.get_mut(left_pad)? = NEG_INF;
+            *curr_d2.get_mut(left_pad)? = NEG_INF;
+        }
+        let right_pad = col_hi.saturating_add(1);
+        if right_pad < band_span {
+            *curr_h.get_mut(right_pad)? = NEG_INF;
+            *curr_d1.get_mut(right_pad)? = NEG_INF;
+            *curr_d2.get_mut(right_pad)? = NEG_INF;
+        }
+
+        let r_acgt = acgt_upper_or_zero(*ref_mid.get(i.saturating_sub(1))?);
         run_i1 = NEG_INF;
         run_i2 = NEG_INF;
         prev_j_h = NEG_INF;
@@ -546,13 +560,11 @@ fn banded_convex_affine_dp(
 
             // Diagonal match/mismatch transition from `(i - 1, j - 1)` at `col` (neutral `0` on `'N'`).
             let diag = if j >= 1 {
-                let q_base = *alt_mid.get(j.saturating_sub(1))?;
+                let q_acgt = *alt_acgt.get(j.saturating_sub(1))?;
                 let diag_prev = *prev_h.get(col)?;
                 if diag_prev <= NEG_INF / 2 {
                     NEG_INF
                 } else {
-                    let r_acgt = acgt_upper_or_zero(r_base);
-                    let q_acgt = acgt_upper_or_zero(q_base);
                     let sub = if r_acgt != 0 && q_acgt != 0 {
                         if r_acgt == q_acgt {
                             config.scoring.match_score

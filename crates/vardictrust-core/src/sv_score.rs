@@ -311,20 +311,269 @@ impl SvScoreConfig {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DpCell {
-    rb: u8,
-    h: i32,
-    d1: i32,
-    d2: i32,
+/// Maximum `active_count * match_score` (`26,000`) eligible for `i16` two-pass SIMD-friendly DP.
+///
+/// With `match_score <= MAX_SCORE_PARAM` (`4,000`) and all penalties in `0..=4,000`
+/// (`o + e <= 8,000`), every intermediate `i16` value lies strictly inside `[-8_000, +30_000]`,
+/// well within `[-32_768, +32_767]`, making `i16` arithmetic 100% exact.
+const I16_MAX_POSSIBLE_CAP: i32 = 26_000;
+
+#[derive(Default)]
+struct QueryProfile<T> {
+    a: Vec<T>,
+    c: Vec<T>,
+    g: Vec<T>,
+    t: Vec<T>,
+    n: Vec<T>,
 }
 
-const ZERO_DP_CELL: DpCell = DpCell {
-    rb: 0,
-    h: 0,
-    d1: 0,
-    d2: 0,
-};
+impl QueryProfile<i16> {
+    fn prepare(&mut self, trimmed: &[u8], m_padded: usize, match_score: i16, neg_mismatch: i16) {
+        let tm = trimmed.len();
+        if self.a.len() < m_padded {
+            self.a.resize(m_padded, 0);
+        }
+        if self.c.len() < m_padded {
+            self.c.resize(m_padded, 0);
+        }
+        if self.g.len() < m_padded {
+            self.g.resize(m_padded, 0);
+        }
+        if self.t.len() < m_padded {
+            self.t.resize(m_padded, 0);
+        }
+        if self.n.len() < m_padded {
+            self.n.resize(m_padded, 0);
+        }
+        if let (Some(sa), Some(sc), Some(sg), Some(st)) = (
+            self.a.get_mut(..m_padded),
+            self.c.get_mut(..m_padded),
+            self.g.get_mut(..m_padded),
+            self.t.get_mut(..m_padded),
+        ) {
+            if let (Some(ta), Some(tc), Some(tg), Some(tt)) = (
+                sa.get_mut(..tm),
+                sc.get_mut(..tm),
+                sg.get_mut(..tm),
+                st.get_mut(..tm),
+            ) {
+                for ((((&rb, oa), oc), og), ot) in trimmed
+                    .iter()
+                    .zip(ta.iter_mut())
+                    .zip(tc.iter_mut())
+                    .zip(tg.iter_mut())
+                    .zip(tt.iter_mut())
+                {
+                    let def = if rb == 0 { 0 } else { neg_mismatch };
+                    *oa = if rb == b'A' { match_score } else { def };
+                    *oc = if rb == b'C' { match_score } else { def };
+                    *og = if rb == b'G' { match_score } else { def };
+                    *ot = if rb == b'T' { match_score } else { def };
+                }
+            }
+            if let Some(pa) = sa.get_mut(tm..) {
+                pa.fill(0);
+            }
+            if let Some(pc) = sc.get_mut(tm..) {
+                pc.fill(0);
+            }
+            if let Some(pg) = sg.get_mut(tm..) {
+                pg.fill(0);
+            }
+            if let Some(pt) = st.get_mut(tm..) {
+                pt.fill(0);
+            }
+        }
+    }
+
+    #[inline]
+    fn row(&self, hb: u8, m_padded: usize) -> Option<&[i16]> {
+        let v = match hb {
+            b'A' => &self.a,
+            b'C' => &self.c,
+            b'G' => &self.g,
+            b'T' => &self.t,
+            _ => &self.n,
+        };
+        v.get(..m_padded)
+    }
+}
+
+impl QueryProfile<i32> {
+    fn prepare(&mut self, trimmed: &[u8], m_padded: usize, match_score: i32, neg_mismatch: i32) {
+        let tm = trimmed.len();
+        if self.a.len() < m_padded {
+            self.a.resize(m_padded, 0);
+        }
+        if self.c.len() < m_padded {
+            self.c.resize(m_padded, 0);
+        }
+        if self.g.len() < m_padded {
+            self.g.resize(m_padded, 0);
+        }
+        if self.t.len() < m_padded {
+            self.t.resize(m_padded, 0);
+        }
+        if self.n.len() < m_padded {
+            self.n.resize(m_padded, 0);
+        }
+        if let (Some(sa), Some(sc), Some(sg), Some(st)) = (
+            self.a.get_mut(..m_padded),
+            self.c.get_mut(..m_padded),
+            self.g.get_mut(..m_padded),
+            self.t.get_mut(..m_padded),
+        ) {
+            if let (Some(ta), Some(tc), Some(tg), Some(tt)) = (
+                sa.get_mut(..tm),
+                sc.get_mut(..tm),
+                sg.get_mut(..tm),
+                st.get_mut(..tm),
+            ) {
+                for ((((&rb, oa), oc), og), ot) in trimmed
+                    .iter()
+                    .zip(ta.iter_mut())
+                    .zip(tc.iter_mut())
+                    .zip(tg.iter_mut())
+                    .zip(tt.iter_mut())
+                {
+                    let def = if rb == 0 { 0 } else { neg_mismatch };
+                    *oa = if rb == b'A' { match_score } else { def };
+                    *oc = if rb == b'C' { match_score } else { def };
+                    *og = if rb == b'G' { match_score } else { def };
+                    *ot = if rb == b'T' { match_score } else { def };
+                }
+            }
+            if let Some(pa) = sa.get_mut(tm..) {
+                pa.fill(0);
+            }
+            if let Some(pc) = sc.get_mut(tm..) {
+                pc.fill(0);
+            }
+            if let Some(pg) = sg.get_mut(tm..) {
+                pg.fill(0);
+            }
+            if let Some(pt) = st.get_mut(tm..) {
+                pt.fill(0);
+            }
+        }
+    }
+
+    #[inline]
+    fn row(&self, hb: u8, m_padded: usize) -> Option<&[i32]> {
+        let v = match hb {
+            b'A' => &self.a,
+            b'C' => &self.c,
+            b'G' => &self.g,
+            b'T' => &self.t,
+            _ => &self.n,
+        };
+        v.get(..m_padded)
+    }
+}
+
+/// Reusable SoA query-profile and rolling DP row buffers (`i16` fast path + `i32` large-score path).
+#[derive(Default)]
+struct DpScratch {
+    prof_i16: QueryProfile<i16>,
+    h_a_i16: Vec<i16>,
+    h_b_i16: Vec<i16>,
+    d1_i16: Vec<i16>,
+    d2_i16: Vec<i16>,
+    alt_h_i16: Vec<i16>,
+    alt_d1_i16: Vec<i16>,
+    alt_d2_i16: Vec<i16>,
+
+    prof_i32: QueryProfile<i32>,
+    h_a_i32: Vec<i32>,
+    h_b_i32: Vec<i32>,
+    d1_i32: Vec<i32>,
+    d2_i32: Vec<i32>,
+    alt_h_i32: Vec<i32>,
+    alt_d1_i32: Vec<i32>,
+    alt_d2_i32: Vec<i32>,
+}
+
+impl DpScratch {
+    fn with_capacity(max_read_len: usize) -> Self {
+        let padded = max_read_len.div_ceil(8).saturating_mul(8);
+        let h_len = padded.saturating_add(1);
+        Self {
+            prof_i16: QueryProfile {
+                a: vec![0; padded],
+                c: vec![0; padded],
+                g: vec![0; padded],
+                t: vec![0; padded],
+                n: vec![0; padded],
+            },
+            h_a_i16: vec![0; h_len],
+            h_b_i16: vec![0; h_len],
+            d1_i16: vec![0; padded],
+            d2_i16: vec![0; padded],
+            alt_h_i16: vec![0; h_len],
+            alt_d1_i16: vec![0; padded],
+            alt_d2_i16: vec![0; padded],
+            ..Self::default()
+        }
+    }
+
+    fn ensure_i16(&mut self, m: usize) {
+        let h_len = m.saturating_add(1);
+        if self.h_a_i16.len() < h_len {
+            self.h_a_i16.resize(h_len, 0);
+        }
+        if self.h_b_i16.len() < h_len {
+            self.h_b_i16.resize(h_len, 0);
+        }
+        if self.d1_i16.len() < m {
+            self.d1_i16.resize(m, 0);
+        }
+        if self.d2_i16.len() < m {
+            self.d2_i16.resize(m, 0);
+        }
+    }
+
+    fn ensure_alt_i16(&mut self, m: usize) {
+        let h_len = m.saturating_add(1);
+        if self.alt_h_i16.len() < h_len {
+            self.alt_h_i16.resize(h_len, 0);
+        }
+        if self.alt_d1_i16.len() < m {
+            self.alt_d1_i16.resize(m, 0);
+        }
+        if self.alt_d2_i16.len() < m {
+            self.alt_d2_i16.resize(m, 0);
+        }
+    }
+
+    fn ensure_i32(&mut self, m: usize) {
+        let h_len = m.saturating_add(1);
+        if self.h_a_i32.len() < h_len {
+            self.h_a_i32.resize(h_len, 0);
+        }
+        if self.h_b_i32.len() < h_len {
+            self.h_b_i32.resize(h_len, 0);
+        }
+        if self.d1_i32.len() < m {
+            self.d1_i32.resize(m, 0);
+        }
+        if self.d2_i32.len() < m {
+            self.d2_i32.resize(m, 0);
+        }
+    }
+
+    fn ensure_alt_i32(&mut self, m: usize) {
+        let h_len = m.saturating_add(1);
+        if self.alt_h_i32.len() < h_len {
+            self.alt_h_i32.resize(h_len, 0);
+        }
+        if self.alt_d1_i32.len() < m {
+            self.alt_d1_i32.resize(m, 0);
+        }
+        if self.alt_d2_i32.len() < m {
+            self.alt_d2_i32.resize(m, 0);
+        }
+    }
+}
 
 type HapReadScoreMap = FxHashMap<Arc<[u8]>, Option<i32>>;
 
@@ -333,7 +582,8 @@ type HapReadScoreMap = FxHashMap<Arc<[u8]>, Option<i32>>;
 #[derive(Default)]
 pub(crate) struct WindowHapScoreCache {
     scoring: Option<ConvexAffineScoring>,
-    by_hap: FxHashMap<Box<[u8]>, HapReadScoreMap>,
+    hap_ids: FxHashMap<Box<[u8]>, usize>,
+    by_hap_id: Vec<HapReadScoreMap>,
     read_intern: FxHashSet<Arc<[u8]>>,
     total_entries: usize,
 }
@@ -342,11 +592,33 @@ impl WindowHapScoreCache {
     #[inline]
     fn ensure_scoring(&mut self, scoring: ConvexAffineScoring) {
         if self.scoring != Some(scoring) {
-            self.by_hap.clear();
+            self.hap_ids.clear();
+            self.by_hap_id.clear();
             self.read_intern.clear();
             self.total_entries = 0;
             self.scoring = Some(scoring);
         }
+    }
+
+    #[inline]
+    fn resolve_or_alloc_hap_id(&mut self, hap_upper: &[u8]) -> Option<usize> {
+        if let Some(&id) = self.hap_ids.get(hap_upper) {
+            return Some(id);
+        }
+        if self.total_entries < MAX_WINDOW_HAP_CACHE_ENTRIES {
+            let id = self.by_hap_id.len();
+            self.by_hap_id.push(HapReadScoreMap::default());
+            self.hap_ids.insert(hap_upper.into(), id);
+            return Some(id);
+        }
+        None
+    }
+
+    #[inline]
+    fn get_by_id(&self, hap_id: usize, active_read: &[u8]) -> Option<Option<i32>> {
+        self.by_hap_id
+            .get(hap_id)
+            .and_then(|m| m.get(active_read).copied())
     }
 
     #[inline]
@@ -359,6 +631,17 @@ impl WindowHapScoreCache {
             arc
         }
     }
+
+    #[inline]
+    fn insert_by_id_with_key(&mut self, hap_id: usize, read_key: Arc<[u8]>, res: Option<i32>) {
+        if self.total_entries < MAX_WINDOW_HAP_CACHE_ENTRIES {
+            if let Some(inner) = self.by_hap_id.get_mut(hap_id) {
+                if inner.insert(read_key, res).is_none() {
+                    self.total_entries = self.total_entries.saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 /// Reusable scratch buffers avoiding per-read heap allocations during batch haplotype scoring.
@@ -366,7 +649,7 @@ struct SwScratch {
     /// Active uppercase ACGT byte per read position (`0` when `Q < min_base_q` or non-ACGT).
     active_read: Vec<u8>,
     rc_active: Vec<u8>,
-    dp_cells: Vec<DpCell>,
+    dp_cells: DpScratch,
 }
 
 impl SwScratch {
@@ -374,7 +657,7 @@ impl SwScratch {
         Self {
             active_read: Vec::with_capacity(max_read_len),
             rc_active: Vec::with_capacity(max_read_len),
-            dp_cells: vec![ZERO_DP_CELL; max_read_len],
+            dp_cells: DpScratch::with_capacity(max_read_len),
         }
     }
 
@@ -703,19 +986,27 @@ fn kadane_diagonal_score(
 ///      alignment containing `>= 1` gap), and
 ///   2. `unvisited_ceiling = active_count * match_score - unvisited_loss` (pigeonhole upper bound
 ///      on any gapless diagonal that failed all non-overflowed disjoint 15-mer probes).
-fn seeded_kadane_exact_score(
+#[derive(Clone, Copy, Debug)]
+enum SeededOutcome {
+    Exact(i32),
+    NeedDp { can_hit_gapless_max: bool },
+}
+
+fn seeded_kadane_probe(
     hap_upper: &[u8],
     hap_index: &HapSeedIndex,
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
-) -> Option<i32> {
+) -> Option<SeededOutcome> {
     if active_count == 0 {
-        return Some(0);
+        return Some(SeededOutcome::Exact(0));
     }
     let (probes, probe_count, has_three_disjoint) = probe_read_15mers(active_read);
     if probe_count == 0 {
-        return None;
+        return Some(SeededOutcome::NeedDp {
+            can_hit_gapless_max: true,
+        });
     }
 
     let mut diags = [0isize; MAX_PROBED_DIAGONALS];
@@ -759,7 +1050,9 @@ fn seeded_kadane_exact_score(
     }
 
     if num_diags == 0 {
-        return None;
+        return Some(SeededOutcome::NeedDp {
+            can_hit_gapless_max: any_overflowed,
+        });
     }
 
     let match_score = config.scoring.match_score;
@@ -806,13 +1099,31 @@ fn seeded_kadane_exact_score(
     }
 
     if best_gapless == max_possible {
-        return Some(max_possible);
+        return Some(SeededOutcome::Exact(max_possible));
     }
-    (!any_overflowed && best_gapless >= gap_ceiling && best_gapless >= unvisited_ceiling)
-        .then_some(best_gapless)
+    if !any_overflowed && best_gapless >= gap_ceiling && best_gapless >= unvisited_ceiling {
+        return Some(SeededOutcome::Exact(best_gapless));
+    }
+    Some(SeededOutcome::NeedDp {
+        can_hit_gapless_max: any_overflowed,
+    })
 }
 
-/// `O(N * M)` worst-case (`O(N)` anchor-filtered) exact gapless upper-bound check.
+#[cfg(test)]
+fn seeded_kadane_exact_score(
+    hap_upper: &[u8],
+    hap_index: &HapSeedIndex,
+    active_read: &[u8],
+    active_count: usize,
+    config: &SvScoreConfig,
+) -> Option<i32> {
+    match seeded_kadane_probe(hap_upper, hap_index, active_read, active_count, config)? {
+        SeededOutcome::Exact(score) => Some(score),
+        SeededOutcome::NeedDp { .. } => None,
+    }
+}
+
+/// `O(N * M)` worst-case (`O(N)` dual-anchor-filtered) exact gapless upper-bound check.
 ///
 /// If `active_read` aligns gaplessly inside `hap_upper` such that every active (`!= 0`) read
 /// base matches an ACGT haplotype base, the score equals `active_count * match_score`.
@@ -823,27 +1134,29 @@ fn exact_gapless_upper_bound_hit(
     active_count: usize,
     match_score: i32,
 ) -> Option<i32> {
-    let m = active_read.len();
-    if m == 0 || active_count == 0 {
+    if active_read.is_empty() || active_count == 0 {
         return Some(0);
     }
-    if hap_upper.len() < m {
+    let first_off = active_read.iter().position(|&b| b != 0)?;
+    let last_off = active_read.iter().rposition(|&b| b != 0)?;
+    let trimmed = active_read.get(first_off..=last_off)?;
+    let tm = trimmed.len();
+    if hap_upper.len() < tm {
         return None;
     }
-    // Find first active anchor byte for fast skipping.
-    let (anchor_off, anchor_byte) = active_read
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|&(_, b)| b != 0)?;
-    let max_start = hap_upper.len().saturating_sub(m);
+    let first_byte = *trimmed.first()?;
+    let last_byte = *trimmed.last()?;
+    let last_rel = tm.saturating_sub(1);
+    let max_start = hap_upper.len().saturating_sub(tm);
 
     for start in 0..=max_start {
-        if hap_upper.get(start.saturating_add(anchor_off)).copied() != Some(anchor_byte) {
+        if hap_upper.get(start).copied() != Some(first_byte)
+            || hap_upper.get(start.saturating_add(last_rel)).copied() != Some(last_byte)
+        {
             continue;
         }
-        let window = hap_upper.get(start..start.saturating_add(m))?;
-        let all_match = active_read
+        let window = hap_upper.get(start..start.saturating_add(tm))?;
+        let all_match = trimmed
             .iter()
             .zip(window.iter())
             .all(|(&rb, &hb)| rb == 0 || rb == hb);
@@ -855,385 +1168,1086 @@ fn exact_gapless_upper_bound_hit(
     None
 }
 
-/// Full local two-piece convex-affine Smith-Waterman DP against uppercase `hap_upper`
-/// (`0` for non-ACGT `'N'`) using a single in-place rolling row of [`DpCell`]s.
-fn sw_local_2piece_dp(
+#[inline]
+fn scoring_params_valid(scoring: &ConvexAffineScoring) -> bool {
+    scoring.match_score > 0
+        && scoring.match_score <= MAX_SCORE_PARAM
+        && (0..=MAX_SCORE_PARAM).contains(&scoring.mismatch_penalty)
+        && (0..=MAX_SCORE_PARAM).contains(&scoring.gap_open1)
+        && (0..=MAX_SCORE_PARAM).contains(&scoring.gap_extend1)
+        && (0..=MAX_SCORE_PARAM).contains(&scoring.gap_open2)
+        && (0..=MAX_SCORE_PARAM).contains(&scoring.gap_extend2)
+}
+
+/// Strips leading and trailing masked (`0`) read positions.
+///
+/// By induction on `(i, j)` for any `o1, e1, o2, e2 >= 0`, leading `rb == 0` columns stay `(0, 0, 0)`
+/// on every row, and trailing `rb == 0` columns neither feed leftward nor exceed the maximum `H`
+/// already achieved in `[first_active..=last_active]`.
+#[inline]
+fn trim_active_span(
+    active_read: &[u8],
+    known_active_count: Option<usize>,
+) -> Option<(&[u8], usize)> {
+    if known_active_count == Some(0) {
+        return None;
+    }
+    let first = active_read.iter().position(|&b| b != 0)?;
+    let last = active_read.iter().rposition(|&b| b != 0)?;
+    let trimmed = active_read.get(first..=last)?;
+    let cnt = match known_active_count {
+        Some(c) => c,
+        None => trimmed.iter().filter(|&&b| b != 0).count(),
+    };
+    (cnt > 0).then_some((trimmed, cnt))
+}
+
+#[inline]
+fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .position(|(&x, &y)| x != y)
+        .unwrap_or_else(|| a.len().min(b.len()))
+}
+
+#[derive(Clone, Copy)]
+struct DpStepParamsI16<'a> {
+    prof: &'a QueryProfile<i16>,
+    m: usize,
+    match_score: i16,
+    o1: i16,
+    e1: i16,
+    o2: i16,
+    e2: i16,
+    thresh1: i16,
+    thresh2: i16,
+    min_open_thresh: i16,
+    max_possible: i16,
+    init_best: i16,
+    init_zero: bool,
+    need_final_h: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DpStepParamsI32<'a> {
+    prof: &'a QueryProfile<i32>,
+    m: usize,
+    match_score: i32,
+    o1: i32,
+    e1: i32,
+    o2: i32,
+    e2: i32,
+    thresh1: i32,
+    thresh2: i32,
+    min_open_thresh: i32,
+    max_possible: i32,
+    init_best: i32,
+    init_zero: bool,
+    need_final_h: bool,
+}
+
+/// Two-pass (`Farrar 2007` exact lazy-`F`) 8-aligned SIMD-friendly `i16` row stepper with
+/// provably exact `best == max_possible` and remaining-rows upper-bound early exits.
+fn run_dp_rows_i16<'a>(
+    hap_rows: &[u8],
+    p: &DpStepParamsI16<'_>,
+    mut prev_h: &'a mut [i16],
+    mut curr_h: &'a mut [i16],
+    d1: &mut [i16],
+    d2: &mut [i16],
+) -> Option<(i16, bool, &'a mut [i16], &'a mut [i16])> {
+    let mut best = p.init_best;
+    let mut state_is_zero = p.init_zero;
+    if hap_rows.is_empty() || best >= p.max_possible {
+        return Some((best.min(p.max_possible), state_is_zero, prev_h, curr_h));
+    }
+
+    let m = p.m;
+    let h_len = m.checked_add(1)?;
+    let match_i64 = i64::from(p.match_score);
+    let o1 = p.o1;
+    let e1 = p.e1;
+    let o2 = p.o2;
+    let e2 = p.e2;
+    let thresh1 = p.thresh1;
+    let thresh2 = p.thresh2;
+    let min_open_thresh = p.min_open_thresh;
+
+    if e2 == 0 {
+        for (row_idx, &hb) in hap_rows.iter().enumerate() {
+            if state_is_zero && hb == 0 {
+                if !p.need_final_h {
+                    let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                    let rem_i64 = i64::try_from(rem_rows).ok()?;
+                    if rem_i64.saturating_mul(match_i64) <= i64::from(best) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let sub = p.prof.row(hb, m)?;
+            let mut row_max_v = 0i16;
+            {
+                let ph_diag_slice = prev_h.get(..m)?;
+                let ph_up_slice = prev_h.get(1..h_len)?;
+                let ch_slice = curr_h.get_mut(1..h_len)?;
+                let d1_slice = d1.get_mut(..m)?;
+                let d2_slice = d2.get_mut(..m)?;
+                for (((((&ph_diag, &ph_up), &s), d1_slot), d2_slot), ch_slot) in ph_diag_slice
+                    .iter()
+                    .zip(ph_up_slice.iter())
+                    .zip(sub.iter())
+                    .zip(d1_slice.iter_mut())
+                    .zip(d2_slice.iter_mut())
+                    .zip(ch_slice.iter_mut())
+                {
+                    let diag = ph_diag + s;
+                    let d2_val = (*d2_slot).max(ph_up - o2);
+                    *d2_slot = d2_val;
+                    let d1_val = ((*d1_slot).max(ph_up - o1) - e1).max(0);
+                    *d1_slot = d1_val;
+                    let v = diag.max(d2_val).max(d1_val);
+                    *ch_slot = v;
+                    row_max_v = row_max_v.max(v);
+                }
+            }
+            if row_max_v > best {
+                best = row_max_v;
+                if best >= p.max_possible {
+                    return Some((p.max_possible, false, prev_h, curr_h));
+                }
+            }
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                let max_future =
+                    i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+                if max_future <= i64::from(best) {
+                    break;
+                }
+            }
+            if row_max_v > min_open_thresh {
+                let ch_slice = curr_h.get_mut(1..h_len)?;
+                if row_max_v <= o2 {
+                    if let Some(first_open) = ch_slice.iter().position(|&v| v > thresh1) {
+                        let first_h = *ch_slice.get(first_open)?;
+                        let mut run_i1 = first_h - thresh1;
+                        for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                            let h = (*h_slot).max(run_i1);
+                            *h_slot = h;
+                            run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                        }
+                    }
+                } else if let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh)
+                {
+                    let first_h = *ch_slice.get(first_open)?;
+                    let init_i1 = (first_h - thresh1).max(0);
+                    let mut run_i2 = (first_h - o2).max(0);
+                    let mut run_best = init_i1.max(run_i2);
+                    let mut dec1 = (init_i1 - e1).max(0);
+                    for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                        let h = (*h_slot).max(run_best);
+                        *h_slot = h;
+                        let next_i1 = dec1.max(h - thresh1);
+                        run_i2 = run_i2.max(h - o2);
+                        run_best = next_i1.max(run_i2);
+                        dec1 = (next_i1 - e1).max(0);
+                    }
+                }
+            }
+            state_is_zero = row_max_v == 0;
+            std::mem::swap(&mut prev_h, &mut curr_h);
+        }
+        return Some((best, state_is_zero, prev_h, curr_h));
+    }
+
+    for (row_idx, &hb) in hap_rows.iter().enumerate() {
+        if state_is_zero && hb == 0 {
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                if rem_i64.saturating_mul(match_i64) <= i64::from(best) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let sub = p.prof.row(hb, m)?;
+        let mut row_max_v = 0i16;
+        {
+            let ph_diag_slice = prev_h.get(..m)?;
+            let ph_up_slice = prev_h.get(1..h_len)?;
+            let ch_slice = curr_h.get_mut(1..h_len)?;
+            let d1_slice = d1.get_mut(..m)?;
+            let d2_slice = d2.get_mut(..m)?;
+            for (((((&ph_diag, &ph_up), &s), d1_slot), d2_slot), ch_slot) in ph_diag_slice
+                .iter()
+                .zip(ph_up_slice.iter())
+                .zip(sub.iter())
+                .zip(d1_slice.iter_mut())
+                .zip(d2_slice.iter_mut())
+                .zip(ch_slice.iter_mut())
+            {
+                let diag = ph_diag + s;
+                let d2_val = ((*d2_slot).max(ph_up - o2) - e2).max(0);
+                *d2_slot = d2_val;
+                let d1_val = ((*d1_slot).max(ph_up - o1) - e1).max(0);
+                *d1_slot = d1_val;
+                let v = diag.max(d2_val).max(d1_val);
+                *ch_slot = v;
+                row_max_v = row_max_v.max(v);
+            }
+        }
+        if row_max_v > best {
+            best = row_max_v;
+            if best >= p.max_possible {
+                return Some((p.max_possible, false, prev_h, curr_h));
+            }
+        }
+        if !p.need_final_h {
+            let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+            let rem_i64 = i64::try_from(rem_rows).ok()?;
+            let max_future = i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+            if max_future <= i64::from(best) {
+                break;
+            }
+        }
+        if row_max_v > min_open_thresh {
+            let ch_slice = curr_h.get_mut(1..h_len)?;
+            if row_max_v <= thresh2 {
+                if let Some(first_open) = ch_slice.iter().position(|&v| v > thresh1) {
+                    let first_h = *ch_slice.get(first_open)?;
+                    let mut run_i1 = first_h - thresh1;
+                    for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                        let h = (*h_slot).max(run_i1);
+                        *h_slot = h;
+                        run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                    }
+                }
+            } else if let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) {
+                let first_h = *ch_slice.get(first_open)?;
+                let init_i1 = (first_h - thresh1).max(0);
+                let init_i2 = (first_h - thresh2).max(0);
+                let mut run_best = init_i1.max(init_i2);
+                let mut dec1 = (init_i1 - e1).max(0);
+                let mut dec2 = (init_i2 - e2).max(0);
+                for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                    let h = (*h_slot).max(run_best);
+                    *h_slot = h;
+                    let next_i1 = dec1.max(h - thresh1);
+                    let next_i2 = dec2.max(h - thresh2);
+                    run_best = next_i1.max(next_i2);
+                    dec1 = (next_i1 - e1).max(0);
+                    dec2 = (next_i2 - e2).max(0);
+                }
+            }
+        }
+        state_is_zero = row_max_v == 0;
+        std::mem::swap(&mut prev_h, &mut curr_h);
+    }
+    Some((best, state_is_zero, prev_h, curr_h))
+}
+
+/// Two-pass (`Farrar 2007` exact lazy-`F`) 4-aligned SIMD-friendly `i32` row stepper (`max_possible > 26,000`).
+fn run_dp_rows_i32<'a>(
+    hap_rows: &[u8],
+    p: &DpStepParamsI32<'_>,
+    mut prev_h: &'a mut [i32],
+    mut curr_h: &'a mut [i32],
+    d1: &mut [i32],
+    d2: &mut [i32],
+) -> Option<(i32, bool, &'a mut [i32], &'a mut [i32])> {
+    let mut best = p.init_best;
+    let mut state_is_zero = p.init_zero;
+    if hap_rows.is_empty() || best >= p.max_possible {
+        return Some((best.min(p.max_possible), state_is_zero, prev_h, curr_h));
+    }
+
+    let m = p.m;
+    let h_len = m.checked_add(1)?;
+    let match_i64 = i64::from(p.match_score);
+    let o1 = p.o1;
+    let e1 = p.e1;
+    let o2 = p.o2;
+    let e2 = p.e2;
+    let thresh1 = p.thresh1;
+    let thresh2 = p.thresh2;
+    let min_open_thresh = p.min_open_thresh;
+
+    if e2 == 0 {
+        for (row_idx, &hb) in hap_rows.iter().enumerate() {
+            if state_is_zero && hb == 0 {
+                if !p.need_final_h {
+                    let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                    let rem_i64 = i64::try_from(rem_rows).ok()?;
+                    if rem_i64.saturating_mul(match_i64) <= i64::from(best) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let sub = p.prof.row(hb, m)?;
+            let mut row_max_v = 0i32;
+            {
+                let ph_diag_slice = prev_h.get(..m)?;
+                let ph_up_slice = prev_h.get(1..h_len)?;
+                let ch_slice = curr_h.get_mut(1..h_len)?;
+                let d1_slice = d1.get_mut(..m)?;
+                let d2_slice = d2.get_mut(..m)?;
+                for (((((&ph_diag, &ph_up), &s), d1_slot), d2_slot), ch_slot) in ph_diag_slice
+                    .iter()
+                    .zip(ph_up_slice.iter())
+                    .zip(sub.iter())
+                    .zip(d1_slice.iter_mut())
+                    .zip(d2_slice.iter_mut())
+                    .zip(ch_slice.iter_mut())
+                {
+                    let diag = ph_diag + s;
+                    let d2_val = (*d2_slot).max(ph_up - o2);
+                    *d2_slot = d2_val;
+                    let d1_val = ((*d1_slot).max(ph_up - o1) - e1).max(0);
+                    *d1_slot = d1_val;
+                    let v = diag.max(d2_val).max(d1_val);
+                    *ch_slot = v;
+                    row_max_v = row_max_v.max(v);
+                }
+            }
+            if row_max_v > best {
+                best = row_max_v;
+                if best >= p.max_possible {
+                    return Some((p.max_possible, false, prev_h, curr_h));
+                }
+            }
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                let max_future =
+                    i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+                if max_future <= i64::from(best) {
+                    break;
+                }
+            }
+            if row_max_v > min_open_thresh {
+                let ch_slice = curr_h.get_mut(1..h_len)?;
+                if row_max_v <= o2 {
+                    if let Some(first_open) = ch_slice.iter().position(|&v| v > thresh1) {
+                        let first_h = *ch_slice.get(first_open)?;
+                        let mut run_i1 = first_h - thresh1;
+                        for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                            let h = (*h_slot).max(run_i1);
+                            *h_slot = h;
+                            run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                        }
+                    }
+                } else if let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh)
+                {
+                    let first_h = *ch_slice.get(first_open)?;
+                    let init_i1 = (first_h - thresh1).max(0);
+                    let mut run_i2 = (first_h - o2).max(0);
+                    let mut run_best = init_i1.max(run_i2);
+                    let mut dec1 = (init_i1 - e1).max(0);
+                    for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                        let h = (*h_slot).max(run_best);
+                        *h_slot = h;
+                        let next_i1 = dec1.max(h - thresh1);
+                        run_i2 = run_i2.max(h - o2);
+                        run_best = next_i1.max(run_i2);
+                        dec1 = (next_i1 - e1).max(0);
+                    }
+                }
+            }
+            state_is_zero = row_max_v == 0;
+            std::mem::swap(&mut prev_h, &mut curr_h);
+        }
+        return Some((best, state_is_zero, prev_h, curr_h));
+    }
+
+    for (row_idx, &hb) in hap_rows.iter().enumerate() {
+        if state_is_zero && hb == 0 {
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                if rem_i64.saturating_mul(match_i64) <= i64::from(best) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let sub = p.prof.row(hb, m)?;
+        let mut row_max_v = 0i32;
+        {
+            let ph_diag_slice = prev_h.get(..m)?;
+            let ph_up_slice = prev_h.get(1..h_len)?;
+            let ch_slice = curr_h.get_mut(1..h_len)?;
+            let d1_slice = d1.get_mut(..m)?;
+            let d2_slice = d2.get_mut(..m)?;
+            for (((((&ph_diag, &ph_up), &s), d1_slot), d2_slot), ch_slot) in ph_diag_slice
+                .iter()
+                .zip(ph_up_slice.iter())
+                .zip(sub.iter())
+                .zip(d1_slice.iter_mut())
+                .zip(d2_slice.iter_mut())
+                .zip(ch_slice.iter_mut())
+            {
+                let diag = ph_diag + s;
+                let d2_val = ((*d2_slot).max(ph_up - o2) - e2).max(0);
+                *d2_slot = d2_val;
+                let d1_val = ((*d1_slot).max(ph_up - o1) - e1).max(0);
+                *d1_slot = d1_val;
+                let v = diag.max(d2_val).max(d1_val);
+                *ch_slot = v;
+                row_max_v = row_max_v.max(v);
+            }
+        }
+        if row_max_v > best {
+            best = row_max_v;
+            if best >= p.max_possible {
+                return Some((p.max_possible, false, prev_h, curr_h));
+            }
+        }
+        if !p.need_final_h {
+            let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+            let rem_i64 = i64::try_from(rem_rows).ok()?;
+            let max_future = i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+            if max_future <= i64::from(best) {
+                break;
+            }
+        }
+        if row_max_v > min_open_thresh {
+            let ch_slice = curr_h.get_mut(1..h_len)?;
+            if row_max_v <= thresh2 {
+                if let Some(first_open) = ch_slice.iter().position(|&v| v > thresh1) {
+                    let first_h = *ch_slice.get(first_open)?;
+                    let mut run_i1 = first_h - thresh1;
+                    for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                        let h = (*h_slot).max(run_i1);
+                        *h_slot = h;
+                        run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                    }
+                }
+            } else if let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) {
+                let first_h = *ch_slice.get(first_open)?;
+                let init_i1 = (first_h - thresh1).max(0);
+                let init_i2 = (first_h - thresh2).max(0);
+                let mut run_best = init_i1.max(init_i2);
+                let mut dec1 = (init_i1 - e1).max(0);
+                let mut dec2 = (init_i2 - e2).max(0);
+                for h_slot in ch_slice.get_mut(first_open.saturating_add(1)..)? {
+                    let h = (*h_slot).max(run_best);
+                    *h_slot = h;
+                    let next_i1 = dec1.max(h - thresh1);
+                    let next_i2 = dec2.max(h - thresh2);
+                    run_best = next_i1.max(next_i2);
+                    dec1 = (next_i1 - e1).max(0);
+                    dec2 = (next_i2 - e2).max(0);
+                }
+            }
+        }
+        state_is_zero = row_max_v == 0;
+        std::mem::swap(&mut prev_h, &mut curr_h);
+    }
+    Some((best, state_is_zero, prev_h, curr_h))
+}
+
+fn sw_local_2piece_dp_with_count(
     hap_upper: &[u8],
     active_read: &[u8],
+    known_active_count: Option<usize>,
     config: &SvScoreConfig,
-    dp_cells: &mut Vec<DpCell>,
+    dp_cells: &mut DpScratch,
 ) -> Option<i32> {
     let n = hap_upper.len();
     let m = active_read.len();
     if n == 0 || m == 0 {
         return Some(0);
     }
+    if n > HARD_MAX_HAPLOTYPE_LEN
+        || m > HARD_MAX_SCORE_READ_LEN
+        || !scoring_params_valid(&config.scoring)
+    {
+        return None;
+    }
+    let Some((trimmed, active_count)) = trim_active_span(active_read, known_active_count) else {
+        return Some(0);
+    };
+    let tm = trimmed.len();
+    let count_i32 = i32::try_from(active_count).ok()?;
+    let max_possible = count_i32.checked_mul(config.scoring.match_score)?;
+
+    if max_possible <= I16_MAX_POSSIBLE_CAP {
+        let mp = tm.div_ceil(8).checked_mul(8)?;
+        let h_len = mp.checked_add(1)?;
+        let match_score = i16::try_from(config.scoring.match_score).ok()?;
+        let neg_mismatch = i16::try_from(-config.scoring.mismatch_penalty).ok()?;
+        let o1 = i16::try_from(config.scoring.gap_open1).ok()?;
+        let e1 = i16::try_from(config.scoring.gap_extend1).ok()?;
+        let o2 = i16::try_from(config.scoring.gap_open2).ok()?;
+        let e2 = i16::try_from(config.scoring.gap_extend2).ok()?;
+        let thresh1 = o1.checked_add(e1)?;
+        let thresh2 = o2.checked_add(e2)?;
+        let max_poss_i16 = i16::try_from(max_possible).ok()?;
+
+        dp_cells
+            .prof_i16
+            .prepare(trimmed, mp, match_score, neg_mismatch);
+        dp_cells.ensure_i16(mp);
+        dp_cells.h_a_i16.get_mut(..h_len)?.fill(0);
+        dp_cells.h_b_i16.get_mut(..h_len)?.fill(0);
+        dp_cells.d1_i16.get_mut(..mp)?.fill(0);
+        dp_cells.d2_i16.get_mut(..mp)?.fill(0);
+
+        let params = DpStepParamsI16 {
+            prof: &dp_cells.prof_i16,
+            m: mp,
+            match_score,
+            o1,
+            e1,
+            o2,
+            e2,
+            thresh1,
+            thresh2,
+            min_open_thresh: thresh1.min(thresh2),
+            max_possible: max_poss_i16,
+            init_best: 0,
+            init_zero: true,
+            need_final_h: false,
+        };
+        let (best, _, _, _) = run_dp_rows_i16(
+            hap_upper,
+            &params,
+            dp_cells.h_a_i16.get_mut(..h_len)?,
+            dp_cells.h_b_i16.get_mut(..h_len)?,
+            dp_cells.d1_i16.get_mut(..mp)?,
+            dp_cells.d2_i16.get_mut(..mp)?,
+        )?;
+        return Some(i32::from(best));
+    }
+
+    let mp = tm.div_ceil(4).checked_mul(4)?;
+    let h_len = mp.checked_add(1)?;
     let match_score = config.scoring.match_score;
-    let mismatch_penalty = config.scoring.mismatch_penalty;
+    let neg_mismatch = -config.scoring.mismatch_penalty;
     let o1 = config.scoring.gap_open1;
     let e1 = config.scoring.gap_extend1;
     let o2 = config.scoring.gap_open2;
     let e2 = config.scoring.gap_extend2;
+    let thresh1 = o1.checked_add(e1)?;
+    let thresh2 = o2.checked_add(e2)?;
 
-    // Enforce score/dimension bounds upfront so every cell's `i32` arithmetic stays strictly
-    // inside `[-1_073_745_824, +262_144_000]` (`>> i32::MIN`, `<< i32::MAX`).
-    if n > HARD_MAX_HAPLOTYPE_LEN
-        || m > HARD_MAX_SCORE_READ_LEN
-        || match_score <= 0
-        || match_score > MAX_SCORE_PARAM
-        || !(0..=MAX_SCORE_PARAM).contains(&mismatch_penalty)
-        || !(0..=MAX_SCORE_PARAM).contains(&o1)
-        || !(0..=MAX_SCORE_PARAM).contains(&e1)
-        || !(0..=MAX_SCORE_PARAM).contains(&o2)
-        || !(0..=MAX_SCORE_PARAM).contains(&e2)
-    {
-        return None;
-    }
-    let neg_mismatch = -mismatch_penalty;
+    dp_cells
+        .prof_i32
+        .prepare(trimmed, mp, match_score, neg_mismatch);
+    dp_cells.ensure_i32(mp);
+    dp_cells.h_a_i32.get_mut(..h_len)?.fill(0);
+    dp_cells.h_b_i32.get_mut(..h_len)?.fill(0);
+    dp_cells.d1_i32.get_mut(..mp)?.fill(0);
+    dp_cells.d2_i32.get_mut(..mp)?.fill(0);
 
-    if dp_cells.len() < m {
-        dp_cells.resize(m, ZERO_DP_CELL);
-    }
-    let cells = dp_cells.get_mut(..m)?;
-    for (cell, &rb) in cells.iter_mut().zip(active_read.iter()) {
-        *cell = DpCell {
-            rb,
-            h: 0,
-            d1: 0,
-            d2: 0,
-        };
-    }
-
-    let mut best = 0i32;
-    let thresh1 = o1 + e1;
-
-    if e2 == 0 {
-        // Exact specialization for `e2 == 0` (`DEFAULT_CONVEX_AFFINE_SCORING`): piece-2 gap states
-        // (`d2`, `run_i2`) never decay once opened and only update when `h > o2`, while piece-1
-        // gap states (`d1`, `run_i1`) stay `0` whenever the prior state is `0` and `h <= o1 + e1`.
-        for &hb in hap_upper {
-            let mut diag_prev = 0i32;
-            let mut run_i1 = 0i32;
-            let mut run_i2 = 0i32;
-
-            macro_rules! step_e2_zero {
-                ($c:expr, $sub:expr) => {{
-                    let up_h = $c.h;
-                    let diag = diag_prev + $sub;
-                    diag_prev = up_h;
-
-                    if up_h > o2 {
-                        let cand_d2 = up_h - o2;
-                        if cand_d2 > $c.d2 {
-                            $c.d2 = cand_d2;
-                        }
-                    }
-
-                    let mut h = if diag > run_i2 { diag } else { run_i2 };
-                    let d2 = $c.d2;
-                    if d2 > h {
-                        h = d2;
-                    }
-
-                    if $c.d1 > 0 || up_h > thresh1 {
-                        let a = $c.d1 - e1;
-                        let b = up_h - thresh1;
-                        let raw_d1 = if a > b { a } else { b };
-                        let d1 = if raw_d1 > 0 { raw_d1 } else { 0 };
-                        $c.d1 = d1;
-                        if d1 > h {
-                            h = d1;
-                        }
-                    }
-
-                    if run_i1 > h {
-                        h = run_i1;
-                    }
-
-                    $c.h = h;
-                    if run_i1 > 0 || h > thresh1 {
-                        let a = run_i1 - e1;
-                        let b = h - thresh1;
-                        let raw_i1 = if a > b { a } else { b };
-                        run_i1 = if raw_i1 > 0 { raw_i1 } else { 0 };
-                    }
-                    if h > o2 {
-                        let cand_i2 = h - o2;
-                        if cand_i2 > run_i2 {
-                            run_i2 = cand_i2;
-                        }
-                    }
-                    if h > best {
-                        best = h;
-                    }
-                }};
-            }
-
-            if hb != 0 {
-                macro_rules! step_valid_e2_zero {
-                    ($c:expr) => {{
-                        let rb = $c.rb;
-                        let sub = if rb == hb {
-                            match_score
-                        } else if rb != 0 {
-                            neg_mismatch
-                        } else {
-                            0
-                        };
-                        step_e2_zero!($c, sub);
-                    }};
-                }
-                let mut rem: &mut [DpCell] = cells;
-                while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
-                    rem = rest;
-                    step_valid_e2_zero!(c0);
-                    step_valid_e2_zero!(c1);
-                    step_valid_e2_zero!(c2);
-                    step_valid_e2_zero!(c3);
-                    step_valid_e2_zero!(c4);
-                    step_valid_e2_zero!(c5);
-                    step_valid_e2_zero!(c6);
-                    step_valid_e2_zero!(c7);
-                }
-                for cell in rem {
-                    step_valid_e2_zero!(cell);
-                }
-            } else {
-                let mut rem: &mut [DpCell] = cells;
-                while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
-                    rem = rest;
-                    step_e2_zero!(c0, 0);
-                    step_e2_zero!(c1, 0);
-                    step_e2_zero!(c2, 0);
-                    step_e2_zero!(c3, 0);
-                    step_e2_zero!(c4, 0);
-                    step_e2_zero!(c5, 0);
-                    step_e2_zero!(c6, 0);
-                    step_e2_zero!(c7, 0);
-                }
-                for cell in rem {
-                    step_e2_zero!(cell, 0);
-                }
-            }
-        }
-        return Some(best);
-    }
-
-    for &hb in hap_upper {
-        let mut diag_prev = 0i32;
-        let mut run_i1 = 0i32;
-        let mut run_i2 = 0i32;
-        let mut left_h = 0i32;
-
-        // By induction, clamping affine gap states at `0` (`D_clamped = max(0, D_true)`) is
-        // algebraically identical to `NEG_INF` for all `o >= 0, e >= 0` (`max(0, max(0, X) - e)
-        // == max(0, X - e)` and `H = max(0, diag, D1, D2, I1, I2)`), enabling a 1-check bitwise-OR
-        // fast path across zero-score regions outside active alignment bands.
-        macro_rules! step_dp_cell {
-            ($cell:expr, $sub:expr) => {{
-                let up_h = $cell.h;
-                let diag = diag_prev + $sub;
-                diag_prev = up_h;
-
-                if (up_h | $cell.d1 | $cell.d2 | left_h | run_i1 | run_i2) == 0 {
-                    let h = if diag > 0 { diag } else { 0 };
-                    $cell.h = h;
-                    left_h = h;
-                    if h > best {
-                        best = h;
-                    }
-                } else {
-                    let open_up1 = up_h - o1;
-                    let raw_d1 = (if $cell.d1 > open_up1 {
-                        $cell.d1
-                    } else {
-                        open_up1
-                    }) - e1;
-                    let d1 = if raw_d1 > 0 { raw_d1 } else { 0 };
-
-                    let open_up2 = up_h - o2;
-                    let raw_d2 = (if $cell.d2 > open_up2 {
-                        $cell.d2
-                    } else {
-                        open_up2
-                    }) - e2;
-                    let d2 = if raw_d2 > 0 { raw_d2 } else { 0 };
-
-                    let open_left1 = left_h - o1;
-                    let raw_i1 = (if run_i1 > open_left1 {
-                        run_i1
-                    } else {
-                        open_left1
-                    }) - e1;
-                    run_i1 = if raw_i1 > 0 { raw_i1 } else { 0 };
-
-                    let open_left2 = left_h - o2;
-                    let raw_i2 = (if run_i2 > open_left2 {
-                        run_i2
-                    } else {
-                        open_left2
-                    }) - e2;
-                    run_i2 = if raw_i2 > 0 { raw_i2 } else { 0 };
-
-                    let mut h = if diag > 0 { diag } else { 0 };
-                    if d1 > h {
-                        h = d1;
-                    }
-                    if d2 > h {
-                        h = d2;
-                    }
-                    if run_i1 > h {
-                        h = run_i1;
-                    }
-                    if run_i2 > h {
-                        h = run_i2;
-                    }
-
-                    $cell.h = h;
-                    $cell.d1 = d1;
-                    $cell.d2 = d2;
-                    left_h = h;
-                    if h > best {
-                        best = h;
-                    }
-                }
-            }};
-        }
-
-        if hb != 0 {
-            macro_rules! step_valid {
-                ($c:expr) => {{
-                    let rb = $c.rb;
-                    let sub = if rb == hb {
-                        match_score
-                    } else if rb != 0 {
-                        neg_mismatch
-                    } else {
-                        0
-                    };
-                    step_dp_cell!($c, sub);
-                }};
-            }
-            let mut rem: &mut [DpCell] = cells;
-            while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
-                rem = rest;
-                step_valid!(c0);
-                step_valid!(c1);
-                step_valid!(c2);
-                step_valid!(c3);
-                step_valid!(c4);
-                step_valid!(c5);
-                step_valid!(c6);
-                step_valid!(c7);
-            }
-            for cell in rem {
-                step_valid!(cell);
-            }
-        } else {
-            let mut rem: &mut [DpCell] = cells;
-            while let [c0, c1, c2, c3, c4, c5, c6, c7, rest @ ..] = rem {
-                rem = rest;
-                step_dp_cell!(c0, 0);
-                step_dp_cell!(c1, 0);
-                step_dp_cell!(c2, 0);
-                step_dp_cell!(c3, 0);
-                step_dp_cell!(c4, 0);
-                step_dp_cell!(c5, 0);
-                step_dp_cell!(c6, 0);
-                step_dp_cell!(c7, 0);
-            }
-            for cell in rem {
-                step_dp_cell!(cell, 0);
-            }
-        }
-    }
-
+    let params = DpStepParamsI32 {
+        prof: &dp_cells.prof_i32,
+        m: mp,
+        match_score,
+        o1,
+        e1,
+        o2,
+        e2,
+        thresh1,
+        thresh2,
+        min_open_thresh: thresh1.min(thresh2),
+        max_possible,
+        init_best: 0,
+        init_zero: true,
+        need_final_h: false,
+    };
+    let (best, _, _, _) = run_dp_rows_i32(
+        hap_upper,
+        &params,
+        dp_cells.h_a_i32.get_mut(..h_len)?,
+        dp_cells.h_b_i32.get_mut(..h_len)?,
+        dp_cells.d1_i32.get_mut(..mp)?,
+        dp_cells.d2_i32.get_mut(..mp)?,
+    )?;
     Some(best)
 }
 
+/// Full local two-piece convex-affine Smith-Waterman DP against uppercase `hap_upper`
+/// (`0` for non-ACGT `'N'`) with two-pass SIMD-friendly row evaluation and exact early exits.
+fn sw_local_2piece_dp(
+    hap_upper: &[u8],
+    active_read: &[u8],
+    config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
+) -> Option<i32> {
+    sw_local_2piece_dp_with_count(hap_upper, active_read, None, config, dp_cells)
+}
+
+/// Paired local two-piece convex-affine Smith-Waterman DP against `(ref_upper, alt_upper)` sharing
+/// identical `0..common_prefix_len` DP rows before branching onto `ref_tail` and `alt_tail` with
+/// zero score drift (`100%` bit-for-bit identical to independent `sw_local_2piece_dp` calls).
+fn sw_local_2piece_dp_pair(
+    ref_upper: &[u8],
+    alt_upper: &[u8],
+    common_prefix_len: usize,
+    active_read: &[u8],
+    known_active_count: Option<usize>,
+    config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
+) -> Option<(i32, i32)> {
+    let m = active_read.len();
+    if m == 0 {
+        return Some((0, 0));
+    }
+    if ref_upper.is_empty() {
+        let alt_s = sw_local_2piece_dp_with_count(
+            alt_upper,
+            active_read,
+            known_active_count,
+            config,
+            dp_cells,
+        )?;
+        return Some((0, alt_s));
+    }
+    if alt_upper.is_empty() {
+        let ref_s = sw_local_2piece_dp_with_count(
+            ref_upper,
+            active_read,
+            known_active_count,
+            config,
+            dp_cells,
+        )?;
+        return Some((ref_s, 0));
+    }
+    if ref_upper.len() > HARD_MAX_HAPLOTYPE_LEN
+        || alt_upper.len() > HARD_MAX_HAPLOTYPE_LEN
+        || m > HARD_MAX_SCORE_READ_LEN
+        || !scoring_params_valid(&config.scoring)
+    {
+        return None;
+    }
+    let Some((trimmed, active_count)) = trim_active_span(active_read, known_active_count) else {
+        return Some((0, 0));
+    };
+    let tm = trimmed.len();
+    let count_i32 = i32::try_from(active_count).ok()?;
+    let max_possible = count_i32.checked_mul(config.scoring.match_score)?;
+
+    let cp = common_prefix_len.min(ref_upper.len()).min(alt_upper.len());
+    let prefix_rows = ref_upper.get(..cp)?;
+    let ref_tail = ref_upper.get(cp..)?;
+    let alt_tail = alt_upper.get(cp..)?;
+
+    if max_possible <= I16_MAX_POSSIBLE_CAP {
+        let mp = tm.div_ceil(8).checked_mul(8)?;
+        let h_len = mp.checked_add(1)?;
+        let match_score = i16::try_from(config.scoring.match_score).ok()?;
+        let neg_mismatch = i16::try_from(-config.scoring.mismatch_penalty).ok()?;
+        let o1 = i16::try_from(config.scoring.gap_open1).ok()?;
+        let e1 = i16::try_from(config.scoring.gap_extend1).ok()?;
+        let o2 = i16::try_from(config.scoring.gap_open2).ok()?;
+        let e2 = i16::try_from(config.scoring.gap_extend2).ok()?;
+        let thresh1 = o1.checked_add(e1)?;
+        let thresh2 = o2.checked_add(e2)?;
+        let max_poss_i16 = i16::try_from(max_possible).ok()?;
+
+        dp_cells
+            .prof_i16
+            .prepare(trimmed, mp, match_score, neg_mismatch);
+        dp_cells.ensure_i16(mp);
+        dp_cells.ensure_alt_i16(mp);
+        dp_cells.h_a_i16.get_mut(..h_len)?.fill(0);
+        dp_cells.h_b_i16.get_mut(..h_len)?.fill(0);
+        dp_cells.d1_i16.get_mut(..mp)?.fill(0);
+        dp_cells.d2_i16.get_mut(..mp)?.fill(0);
+
+        let prefix_params = DpStepParamsI16 {
+            prof: &dp_cells.prof_i16,
+            m: mp,
+            match_score,
+            o1,
+            e1,
+            o2,
+            e2,
+            thresh1,
+            thresh2,
+            min_open_thresh: thresh1.min(thresh2),
+            max_possible: max_poss_i16,
+            init_best: 0,
+            init_zero: true,
+            need_final_h: true,
+        };
+        let (prefix_best, prefix_zero, prev_h, curr_h) = run_dp_rows_i16(
+            prefix_rows,
+            &prefix_params,
+            dp_cells.h_a_i16.get_mut(..h_len)?,
+            dp_cells.h_b_i16.get_mut(..h_len)?,
+            dp_cells.d1_i16.get_mut(..mp)?,
+            dp_cells.d2_i16.get_mut(..mp)?,
+        )?;
+        if prefix_best >= max_poss_i16 {
+            return Some((max_possible, max_possible));
+        }
+
+        let tail_params = DpStepParamsI16 {
+            init_best: prefix_best,
+            init_zero: prefix_zero,
+            need_final_h: false,
+            ..prefix_params
+        };
+        if ref_tail.is_empty() {
+            let (alt_best, _, _, _) = run_dp_rows_i16(
+                alt_tail,
+                &tail_params,
+                prev_h,
+                curr_h,
+                dp_cells.d1_i16.get_mut(..mp)?,
+                dp_cells.d2_i16.get_mut(..mp)?,
+            )?;
+            return Some((i32::from(prefix_best), i32::from(alt_best)));
+        }
+        if alt_tail.is_empty() {
+            let (ref_best, _, _, _) = run_dp_rows_i16(
+                ref_tail,
+                &tail_params,
+                prev_h,
+                curr_h,
+                dp_cells.d1_i16.get_mut(..mp)?,
+                dp_cells.d2_i16.get_mut(..mp)?,
+            )?;
+            return Some((i32::from(ref_best), i32::from(prefix_best)));
+        }
+
+        if prefix_zero {
+            dp_cells.alt_h_i16.get_mut(..h_len)?.fill(0);
+            dp_cells.alt_d1_i16.get_mut(..mp)?.fill(0);
+            dp_cells.alt_d2_i16.get_mut(..mp)?.fill(0);
+        } else {
+            dp_cells.alt_h_i16.get_mut(..h_len)?.copy_from_slice(prev_h);
+            dp_cells
+                .alt_d1_i16
+                .get_mut(..mp)?
+                .copy_from_slice(dp_cells.d1_i16.get(..mp)?);
+            dp_cells
+                .alt_d2_i16
+                .get_mut(..mp)?
+                .copy_from_slice(dp_cells.d2_i16.get(..mp)?);
+        }
+
+        let (ref_best, _, _, curr_h_after_ref) = run_dp_rows_i16(
+            ref_tail,
+            &tail_params,
+            prev_h,
+            curr_h,
+            dp_cells.d1_i16.get_mut(..mp)?,
+            dp_cells.d2_i16.get_mut(..mp)?,
+        )?;
+        let (alt_best, _, _, _) = run_dp_rows_i16(
+            alt_tail,
+            &tail_params,
+            dp_cells.alt_h_i16.get_mut(..h_len)?,
+            curr_h_after_ref,
+            dp_cells.alt_d1_i16.get_mut(..mp)?,
+            dp_cells.alt_d2_i16.get_mut(..mp)?,
+        )?;
+        return Some((i32::from(ref_best), i32::from(alt_best)));
+    }
+
+    let mp = tm.div_ceil(4).checked_mul(4)?;
+    let h_len = mp.checked_add(1)?;
+    let match_score = config.scoring.match_score;
+    let neg_mismatch = -config.scoring.mismatch_penalty;
+    let o1 = config.scoring.gap_open1;
+    let e1 = config.scoring.gap_extend1;
+    let o2 = config.scoring.gap_open2;
+    let e2 = config.scoring.gap_extend2;
+    let thresh1 = o1.checked_add(e1)?;
+    let thresh2 = o2.checked_add(e2)?;
+
+    dp_cells
+        .prof_i32
+        .prepare(trimmed, mp, match_score, neg_mismatch);
+    dp_cells.ensure_i32(mp);
+    dp_cells.ensure_alt_i32(mp);
+    dp_cells.h_a_i32.get_mut(..h_len)?.fill(0);
+    dp_cells.h_b_i32.get_mut(..h_len)?.fill(0);
+    dp_cells.d1_i32.get_mut(..mp)?.fill(0);
+    dp_cells.d2_i32.get_mut(..mp)?.fill(0);
+
+    let prefix_params = DpStepParamsI32 {
+        prof: &dp_cells.prof_i32,
+        m: mp,
+        match_score,
+        o1,
+        e1,
+        o2,
+        e2,
+        thresh1,
+        thresh2,
+        min_open_thresh: thresh1.min(thresh2),
+        max_possible,
+        init_best: 0,
+        init_zero: true,
+        need_final_h: true,
+    };
+    let (prefix_best, prefix_zero, prev_h, curr_h) = run_dp_rows_i32(
+        prefix_rows,
+        &prefix_params,
+        dp_cells.h_a_i32.get_mut(..h_len)?,
+        dp_cells.h_b_i32.get_mut(..h_len)?,
+        dp_cells.d1_i32.get_mut(..mp)?,
+        dp_cells.d2_i32.get_mut(..mp)?,
+    )?;
+    if prefix_best >= max_possible {
+        return Some((max_possible, max_possible));
+    }
+
+    let tail_params = DpStepParamsI32 {
+        init_best: prefix_best,
+        init_zero: prefix_zero,
+        need_final_h: false,
+        ..prefix_params
+    };
+    if ref_tail.is_empty() {
+        let (alt_best, _, _, _) = run_dp_rows_i32(
+            alt_tail,
+            &tail_params,
+            prev_h,
+            curr_h,
+            dp_cells.d1_i32.get_mut(..mp)?,
+            dp_cells.d2_i32.get_mut(..mp)?,
+        )?;
+        return Some((prefix_best, alt_best));
+    }
+    if alt_tail.is_empty() {
+        let (ref_best, _, _, _) = run_dp_rows_i32(
+            ref_tail,
+            &tail_params,
+            prev_h,
+            curr_h,
+            dp_cells.d1_i32.get_mut(..mp)?,
+            dp_cells.d2_i32.get_mut(..mp)?,
+        )?;
+        return Some((ref_best, prefix_best));
+    }
+
+    if prefix_zero {
+        dp_cells.alt_h_i32.get_mut(..h_len)?.fill(0);
+        dp_cells.alt_d1_i32.get_mut(..mp)?.fill(0);
+        dp_cells.alt_d2_i32.get_mut(..mp)?.fill(0);
+    } else {
+        dp_cells.alt_h_i32.get_mut(..h_len)?.copy_from_slice(prev_h);
+        dp_cells
+            .alt_d1_i32
+            .get_mut(..mp)?
+            .copy_from_slice(dp_cells.d1_i32.get(..mp)?);
+        dp_cells
+            .alt_d2_i32
+            .get_mut(..mp)?
+            .copy_from_slice(dp_cells.d2_i32.get(..mp)?);
+    }
+
+    let (ref_best, _, _, curr_h_after_ref) = run_dp_rows_i32(
+        ref_tail,
+        &tail_params,
+        prev_h,
+        curr_h,
+        dp_cells.d1_i32.get_mut(..mp)?,
+        dp_cells.d2_i32.get_mut(..mp)?,
+    )?;
+    let (alt_best, _, _, _) = run_dp_rows_i32(
+        alt_tail,
+        &tail_params,
+        dp_cells.alt_h_i32.get_mut(..h_len)?,
+        curr_h_after_ref,
+        dp_cells.alt_d1_i32.get_mut(..mp)?,
+        dp_cells.alt_d2_i32.get_mut(..mp)?,
+    )?;
+    Some((ref_best, alt_best))
+}
+
 #[inline]
-fn score_active_read_against_hap(
+fn try_fast_gapless_score(
     hap_upper: &[u8],
     hap_index: Option<&HapSeedIndex>,
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
-    dp_cells: &mut Vec<DpCell>,
-    use_fast_path: bool,
-) -> Option<i32> {
+) -> Option<Option<i32>> {
     if active_count == 0 {
-        return Some(0);
+        return Some(Some(0));
     }
-    if use_fast_path {
-        if let Some(idx) = hap_index {
-            if let Some(seeded) =
-                seeded_kadane_exact_score(hap_upper, idx, active_read, active_count, config)
-            {
-                return Some(seeded);
+    let mut check_exact_ub = true;
+    if let Some(idx) = hap_index {
+        match seeded_kadane_probe(hap_upper, idx, active_read, active_count, config)? {
+            SeededOutcome::Exact(seeded) => return Some(Some(seeded)),
+            SeededOutcome::NeedDp {
+                can_hit_gapless_max,
+            } => {
+                check_exact_ub = can_hit_gapless_max;
             }
         }
+    }
+    if check_exact_ub {
+        let count_i32 = i32::try_from(active_count).ok()?;
+        let _ = count_i32.checked_mul(config.scoring.match_score)?;
         if let Some(exact) = exact_gapless_upper_bound_hit(
             hap_upper,
             active_read,
             active_count,
             config.scoring.match_score,
         ) {
-            return Some(exact);
+            return Some(Some(exact));
         }
     }
-    sw_local_2piece_dp(hap_upper, active_read, config, dp_cells)
+    Some(None)
 }
 
-#[inline]
-fn score_active_read_with_hap_cache(
-    hap: (&[u8], Option<&HapSeedIndex>),
+#[cfg(test)]
+fn score_active_read_against_hap(
+    hap_upper: &[u8],
+    hap_index: Option<&HapSeedIndex>,
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
-    dp_cells: &mut Vec<DpCell>,
+    dp_cells: &mut DpScratch,
     use_fast_path: bool,
-    mut hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<i32> {
     if active_count == 0 {
         return Some(0);
     }
-    let (hap_upper, hap_index) = hap;
     if use_fast_path {
-        if let Some(cache) = hap_cache.as_deref_mut() {
-            cache.ensure_scoring(config.scoring);
-            if let Some(&cached) = cache.by_hap.get(hap_upper).and_then(|m| m.get(active_read)) {
-                return cached;
+        if let Some(fast) =
+            try_fast_gapless_score(hap_upper, hap_index, active_read, active_count, config)?
+        {
+            return Some(fast);
+        }
+    }
+    sw_local_2piece_dp_with_count(hap_upper, active_read, Some(active_count), config, dp_cells)
+}
+
+#[derive(Clone, Copy)]
+struct HapPairEvalCtx<'a> {
+    ref_upper: &'a [u8],
+    ref_index: Option<&'a HapSeedIndex>,
+    ref_cache_id: Option<usize>,
+    alt_upper: &'a [u8],
+    alt_index: Option<&'a HapSeedIndex>,
+    alt_cache_id: Option<usize>,
+    common_prefix_len: usize,
+    use_fast_path: bool,
+}
+
+#[inline]
+fn score_active_read_against_hap_pair(
+    ctx: &HapPairEvalCtx<'_>,
+    active_read: &[u8],
+    active_count: usize,
+    config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
+    hap_cache: Option<&mut WindowHapScoreCache>,
+) -> Option<(i32, i32)> {
+    if active_count == 0 {
+        return Some((0, 0));
+    }
+    if !ctx.use_fast_path {
+        let ref_s = sw_local_2piece_dp(ctx.ref_upper, active_read, config, dp_cells)?;
+        let alt_s = sw_local_2piece_dp(ctx.alt_upper, active_read, config, dp_cells)?;
+        return Some((ref_s, alt_s));
+    }
+
+    let mut ref_from_cache = false;
+    let mut alt_from_cache = false;
+    let mut ref_opt: Option<i32> = None;
+    let mut alt_opt: Option<i32> = None;
+
+    if let Some(cache) = hap_cache.as_deref() {
+        if let Some(rid) = ctx.ref_cache_id {
+            if let Some(cached) = cache.get_by_id(rid, active_read) {
+                ref_from_cache = true;
+                ref_opt = Some(cached?);
+            }
+        }
+        if let Some(aid) = ctx.alt_cache_id {
+            if let Some(cached) = cache.get_by_id(aid, active_read) {
+                alt_from_cache = true;
+                alt_opt = Some(cached?);
             }
         }
     }
-    let res = score_active_read_against_hap(
-        hap_upper,
-        hap_index,
-        active_read,
-        active_count,
-        config,
-        dp_cells,
-        use_fast_path,
-    );
-    if use_fast_path {
-        if let Some(cache) = hap_cache {
-            cache.ensure_scoring(config.scoring);
-            if cache.total_entries < MAX_WINDOW_HAP_CACHE_ENTRIES {
-                let read_key = cache.intern_read(active_read);
-                if let Some(inner) = cache.by_hap.get_mut(hap_upper) {
-                    if inner.insert(read_key, res).is_none() {
-                        cache.total_entries = cache.total_entries.saturating_add(1);
-                    }
-                } else {
-                    let mut inner = HapReadScoreMap::default();
-                    let _ = inner.insert(read_key, res);
-                    cache.by_hap.insert(hap_upper.into(), inner);
-                    cache.total_entries = cache.total_entries.saturating_add(1);
+
+    if ref_opt.is_none() {
+        ref_opt = try_fast_gapless_score(
+            ctx.ref_upper,
+            ctx.ref_index,
+            active_read,
+            active_count,
+            config,
+        )?;
+    }
+    if alt_opt.is_none() {
+        alt_opt = try_fast_gapless_score(
+            ctx.alt_upper,
+            ctx.alt_index,
+            active_read,
+            active_count,
+            config,
+        )?;
+    }
+
+    let (ref_res, alt_res) = match (ref_opt, alt_opt) {
+        (Some(r), Some(a)) => (Some(r), Some(a)),
+        (None, Some(a)) => (
+            sw_local_2piece_dp_with_count(
+                ctx.ref_upper,
+                active_read,
+                Some(active_count),
+                config,
+                dp_cells,
+            ),
+            Some(a),
+        ),
+        (Some(r), None) => (
+            Some(r),
+            sw_local_2piece_dp_with_count(
+                ctx.alt_upper,
+                active_read,
+                Some(active_count),
+                config,
+                dp_cells,
+            ),
+        ),
+        (None, None) => match sw_local_2piece_dp_pair(
+            ctx.ref_upper,
+            ctx.alt_upper,
+            ctx.common_prefix_len,
+            active_read,
+            Some(active_count),
+            config,
+            dp_cells,
+        ) {
+            Some((r, a)) => (Some(r), Some(a)),
+            None => (None, None),
+        },
+    };
+
+    if let Some(cache) = hap_cache {
+        let want_ref = !ref_from_cache && ctx.ref_cache_id.is_some();
+        let want_alt = !alt_from_cache && ctx.alt_cache_id.is_some();
+        if (want_ref || want_alt) && cache.total_entries < MAX_WINDOW_HAP_CACHE_ENTRIES {
+            let read_key = cache.intern_read(active_read);
+            if want_ref {
+                if let Some(rid) = ctx.ref_cache_id {
+                    cache.insert_by_id_with_key(rid, Arc::clone(&read_key), ref_res);
+                }
+            }
+            if want_alt {
+                if let Some(aid) = ctx.alt_cache_id {
+                    cache.insert_by_id_with_key(aid, read_key, alt_res);
                 }
             }
         }
     }
-    res
+
+    Some((ref_res?, alt_res?))
 }
 
 #[inline]
@@ -1263,15 +2277,12 @@ fn mapped_read_contained_in_window(read: &ScoreRead<'_>, hap_window: Option<(Pos
     true
 }
 
-/// Scores a prepared `scratch.active_read` (`active_count > 0`) against `(ref_upper, alt_upper)`.
-fn score_prepared_active_read(
-    ref_hap: (&[u8], Option<&HapSeedIndex>),
-    alt_hap: (&[u8], Option<&HapSeedIndex>),
+fn score_prepared_active_read_with_ctx(
+    ctx: &HapPairEvalCtx<'_>,
     is_placed_oea: bool,
     active_count: usize,
     config: &SvScoreConfig,
     scratch: &mut SwScratch,
-    use_fast_path: bool,
     mut hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(ReadHaplotypeScore, bool)> {
     if active_count == 0 {
@@ -1286,22 +2297,12 @@ fn score_prepared_active_read(
         ));
     }
 
-    let mut ref_score = score_active_read_with_hap_cache(
-        ref_hap,
+    let (mut ref_score, mut alt_score) = score_active_read_against_hap_pair(
+        ctx,
         &scratch.active_read,
         active_count,
         config,
         &mut scratch.dp_cells,
-        use_fast_path,
-        hap_cache.as_deref_mut(),
-    )?;
-    let mut alt_score = score_active_read_with_hap_cache(
-        alt_hap,
-        &scratch.active_read,
-        active_count,
-        config,
-        &mut scratch.dp_cells,
-        use_fast_path,
         hap_cache.as_deref_mut(),
     )?;
 
@@ -1316,22 +2317,12 @@ fn score_prepared_active_read(
         let best_fwd_2x = i64::from(ref_score.max(alt_score)).checked_mul(2)?;
         if best_fwd_2x < max_possible {
             let rc_count = scratch.prepare_reverse_complement();
-            let rc_ref = score_active_read_with_hap_cache(
-                ref_hap,
+            let (rc_ref, rc_alt) = score_active_read_against_hap_pair(
+                ctx,
                 &scratch.rc_active,
                 rc_count,
                 config,
                 &mut scratch.dp_cells,
-                use_fast_path,
-                hap_cache.as_deref_mut(),
-            )?;
-            let rc_alt = score_active_read_with_hap_cache(
-                alt_hap,
-                &scratch.rc_active,
-                rc_count,
-                config,
-                &mut scratch.dp_cells,
-                use_fast_path,
                 hap_cache,
             )?;
             if rc_ref.max(rc_alt) > ref_score.max(alt_score) {
@@ -1360,6 +2351,50 @@ fn score_prepared_active_read(
         },
         used_rc,
     ))
+}
+
+/// Scores a prepared `scratch.active_read` (`active_count > 0`) against `(ref_upper, alt_upper)`.
+fn score_prepared_active_read(
+    ref_hap: (&[u8], Option<&HapSeedIndex>),
+    alt_hap: (&[u8], Option<&HapSeedIndex>),
+    is_placed_oea: bool,
+    active_count: usize,
+    config: &SvScoreConfig,
+    scratch: &mut SwScratch,
+    use_fast_path: bool,
+    mut hap_cache: Option<&mut WindowHapScoreCache>,
+) -> Option<(ReadHaplotypeScore, bool)> {
+    let (ref_cache_id, alt_cache_id) = if use_fast_path {
+        if let Some(cache) = hap_cache.as_deref_mut() {
+            cache.ensure_scoring(config.scoring);
+            (
+                cache.resolve_or_alloc_hap_id(ref_hap.0),
+                cache.resolve_or_alloc_hap_id(alt_hap.0),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let ctx = HapPairEvalCtx {
+        ref_upper: ref_hap.0,
+        ref_index: ref_hap.1,
+        ref_cache_id,
+        alt_upper: alt_hap.0,
+        alt_index: alt_hap.1,
+        alt_cache_id,
+        common_prefix_len: shared_prefix_len(ref_hap.0, alt_hap.0),
+        use_fast_path,
+    };
+    score_prepared_active_read_with_ctx(
+        &ctx,
+        is_placed_oea,
+        active_count,
+        config,
+        scratch,
+        hap_cache,
+    )
 }
 
 fn build_haplotype_pair_with_cap(
@@ -1664,6 +2699,26 @@ fn score_reads_with_optional_window(
 
     let ref_index = HapSeedIndex::build(&ref_upper);
     let alt_index = HapSeedIndex::build(&alt_upper);
+    let common_prefix_len = shared_prefix_len(&ref_upper, &alt_upper);
+    let (ref_cache_id, alt_cache_id) = if let Some(cache) = hap_cache.as_deref_mut() {
+        cache.ensure_scoring(config.scoring);
+        (
+            cache.resolve_or_alloc_hap_id(&ref_upper),
+            cache.resolve_or_alloc_hap_id(&alt_upper),
+        )
+    } else {
+        (None, None)
+    };
+    let pair_ctx = HapPairEvalCtx {
+        ref_upper: &ref_upper,
+        ref_index: Some(&ref_index),
+        ref_cache_id,
+        alt_upper: &alt_upper,
+        alt_index: Some(&alt_index),
+        alt_cache_id,
+        common_prefix_len,
+        use_fast_path: true,
+    };
     let mut scratch = SwScratch::with_capacity(max_seen_read_len);
 
     // Bounded (`<= 4,096` total entries), lookup-only per-haplotype-pair duplicate-read caches
@@ -1707,14 +2762,12 @@ fn score_reads_with_optional_window(
             continue;
         }
 
-        let computed = score_prepared_active_read(
-            (&ref_upper, Some(&ref_index)),
-            (&alt_upper, Some(&alt_index)),
+        let computed = score_prepared_active_read_with_ctx(
+            &pair_ctx,
             read.is_placed_oea,
             active_count,
             config,
             &mut scratch,
-            true,
             hap_cache.as_deref_mut(),
         );
         if total_cached < MAX_HAP_PAIR_CACHE_ENTRIES {
@@ -3803,5 +4856,481 @@ mod tests {
         assert_eq!(direct_detailed.len(), contained_junc_reads.len());
         assert_eq!(direct_detailed[0].unwrap().0.class, ReadSupportClass::Alt);
         assert_eq!(direct_detailed[1].unwrap().0.class, ReadSupportClass::Alt);
+    }
+
+    /// Real-data provenance:
+    /// - `C08-D3` AML *FLT3*-ITD clinical CRAM reads (`SRR15006484` `57 bp` ITD, `SRR15006504`
+    ///   `69 bp` ITD, `SRR15006376` `75 bp` / `126 bp` / `213 bp` ITDs, `SRR15006418` `-3 bp`
+    ///   deletion) + `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`m0_itd_calr.json`);
+    /// - `C06-D4` MPN *CALR* `52D` clinical CRAM reads (`SRR30868984` mutant + wildtype) +
+    ///   `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`m0_itd_calr.json`);
+    /// - `GIAB HG002` `chr21:45108716` `-64 bp` `v5.0q` TRF truth deletion (`2x250 bp` reads),
+    ///   `chr21:13097010` `+420 bp` pericentromeric repeat insertion, and `chr21:16828384`
+    ///   `TCTTTTA -> CTTTTAC` `Complex` reads (`m0_sink_dup.json`).
+    ///
+    /// Proves 100% bit-for-bit score equivalence between `sw_local_2piece_dp_pair` (`0..common_prefix_len`
+    /// DP row sharing), `sw_local_2piece_dp` (`best == max_possible` + remaining-rows early exits,
+    /// active-span trimming, 8-aligned two-pass `i16`/`i32` query-profile DP), and an unpruned,
+    /// uncached textbook single-pass 5-state Gotoh local SW oracle across `FLT3-ITD`, `CALR 52D`,
+    /// and `HG002` reads under `e2 == 0`, `e2 > 0`, `thresh2 < thresh1`, and `MAX_SCORE_PARAM` (`i32`)
+    /// scoring configurations.
+    #[test]
+    fn sw_local_2piece_dp_pair_and_early_exits_bit_for_bit_equal_unpruned_oracle_across_flt3_calr_hg002(
+    ) {
+        /// Unpruned, un-trimmed, uncached textbook single-pass 2-piece convex-affine local SW oracle.
+        fn unpruned_textbook_sw_oracle(
+            hap_upper: &[u8],
+            active_read: &[u8],
+            scoring: &ConvexAffineScoring,
+        ) -> i32 {
+            let m = active_read.len();
+            if hap_upper.is_empty() || m == 0 {
+                return 0;
+            }
+            let neg_mm = -scoring.mismatch_penalty;
+            let mut h_row = vec![0i32; m];
+            let mut d1_row = vec![0i32; m];
+            let mut d2_row = vec![0i32; m];
+            let mut best = 0i32;
+
+            for &hb in hap_upper {
+                let mut diag_prev = 0i32;
+                let mut left_h = 0i32;
+                let mut run_i1 = 0i32;
+                let mut run_i2 = 0i32;
+                for j in 0..m {
+                    let rb = active_read[j];
+                    let sub = if rb != 0 && hb != 0 {
+                        if rb == hb {
+                            scoring.match_score
+                        } else {
+                            neg_mm
+                        }
+                    } else {
+                        0
+                    };
+                    let up_h = h_row[j];
+                    let diag = diag_prev + sub;
+                    diag_prev = up_h;
+
+                    let d1 = (d1_row[j].max(up_h - scoring.gap_open1) - scoring.gap_extend1).max(0);
+                    let d2 = (d2_row[j].max(up_h - scoring.gap_open2) - scoring.gap_extend2).max(0);
+                    run_i1 = (run_i1.max(left_h - scoring.gap_open1) - scoring.gap_extend1).max(0);
+                    run_i2 = (run_i2.max(left_h - scoring.gap_open2) - scoring.gap_extend2).max(0);
+
+                    let h = 0.max(diag).max(d1).max(d2).max(run_i1).max(run_i2);
+                    h_row[j] = h;
+                    d1_row[j] = d1;
+                    d2_row[j] = d2;
+                    left_h = h;
+                    if h > best {
+                        best = h;
+                    }
+                }
+            }
+            best
+        }
+
+        // 1. Verbatim real-data haplotype pairs across FLT3-ITD, CALR 52D, and HG002:
+        let flt3_alt_57 = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
+        let flt3_alt_69 = build_flt3_itd_alt_hap(28_034_116, 28_034_182, b"GG");
+        let flt3_alt_126 = build_flt3_itd_alt_hap(28_034_055, 28_034_179, b"G");
+        let flt3_alt_213 = build_flt3_itd_alt_hap(28_033_947, 28_034_152, b"CGGGGGT");
+
+        let calr_off = (12_943_750 - CALR_REF_START1.0) as usize;
+        let (calr_ref_hap, calr_alt_hap) = build_haplotype_pair(
+            CALR_REF_SEQ,
+            CALR_REF_START1,
+            Pos1(12_943_750),
+            &CALR_REF_SEQ[calr_off..calr_off + 53],
+            b"A",
+            300,
+        )
+        .expect("CALR 52D haplotypes");
+
+        const HG002_TRF_REF: &[u8] = b"CTTCCAACCACCACACCCACATCCCTAAACCTAGGGGTTTAAATTTAGGTAACACACCTAGGGCTTGTTAAATTTAGGTAGTTTCCACACTTCGACCTTTTTTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATATTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATACAGATTAAACACAGAATTTAGTTAGGATAGCATTCTGTCTTTGAAGGCTGTGTGATTGCAGCCCAGGCCAAG";
+        let (hg002_trf_ref_hap, hg002_trf_alt_hap) = build_haplotype_pair(
+            HG002_TRF_REF,
+            Pos1(45_108_616),
+            Pos1(45_108_716),
+            b"TTTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATA",
+            b"T",
+            300,
+        )
+        .expect("HG002 TRF 64D haplotypes");
+
+        const HG002_COMPLEX_REF: &[u8] = b"ATATCCATGCTTTTCCTTCCTGCTGGCCCTCAGTCTGGTCTTCTGTGTTTTCTTTTACTCCAAACAACATCACCACGTATATGCCGATGAAAAACCCATAT";
+        let (hg002_comp_ref_hap, hg002_comp_alt_hap) = build_haplotype_pair(
+            HG002_COMPLEX_REF,
+            Pos1(16_828_334),
+            Pos1(16_828_384),
+            b"TCTTTTA",
+            b"CTTTTAC",
+            300,
+        )
+        .expect("HG002 Complex haplotypes");
+
+        // 2. Verbatim real-data reads from FLT3-ITD (`C08-D3`), CALR 52D (`C06-D4`), and `HG002`
+        //    (covering exact prefix-hit `best == max_possible`, junction-spanning gapped/ungapped,
+        //    internal/terminal mismatches, leading/trailing low-Q `Q=2` masked tails, scattered `N`,
+        //    and reverse-complemented placed-OEA reads):
+        const FLT3_WT_UPSTREAM: &[u8] = b"GGCAAACAGTAACCATTAAAAGGATGGAAAAGAGAAGAAGGCATGGGTGGGAAACTGTGCCTCCCATTTTTGGGCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTT";
+        const FLT3_WT_UPSTREAM_Q: &[u8] = b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
+        // Upstream WT read fully contained in `FLT3_REF_SEQ[0..120]` (`0..common_prefix_len` -> hits `best == max_possible` inside shared prefix!):
+        const FLT3_WT_IN_PREFIX: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCA";
+        const FLT3_ITD57_MUT: &[u8] = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
+        const FLT3_ITD57_MUT_Q: &[u8] = b"EEEEEAEEEEEEEEEEEEEAAEAEEAEEEAAAEEEEEAAE<EEEEEEE<EEEEEEEEEEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+        const FLT3_ITD69_MUT: &[u8] = b"CGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTGGGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATG";
+        const FLT3_ITD69_MUT_Q: &[u8] = b"</AA//E/EEAEAE/<<///A<EEEAE//EAEAE/AA/A<EEAE/EEEEEEEEEEEEEEEEEEEAEE/EEEEEEEEAEEEEE/EEEEEEEEEEEEEE/E/EEEEEEEEEEEEEEEEE6EEEEE6EEAEEEEEEEEEEAEEEEEEEAAAAA";
+        const FLT3_ITD126_MM: &[u8] = b"CCATTTGAGAGCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCGGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG";
+        const FLT3_ITD126_MM_Q: &[u8] = b"E/AEE/EEEE/E<AAE/EAEAA/EEEEEE<<E/<<AAE<EEAEEAAEAEEEA<E/EEE//EAEAE//EAE/EE6EEEEEEEEEEAEE/EE/E/EEEE//EEEEAEEEEEEEE/AEEA/EEEEEEEEEEEEAAAAA";
+        const FLT3_ITD213_MUT: &[u8] = b"CCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGCGGGGGTTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGA";
+        const FLT3_ITD213_MUT_Q: &[u8] = b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE/EEEEEEEEEEEEEEEEAEEEEEEEEEAEEEEEEEEEEEEEEEEEEAEEEEEEAEEEEEEEEEEEEEEEEEEE<EEEAEEEEE/EAEEEAEEEEAEEEEEEEEEE";
+        const FLT3_DEL3_GAPPED: &[u8] = b"ATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGTCAACGTAGA";
+        const FLT3_DEL3_GAPPED_Q: &[u8] = b"AAAAAEEEEEEEEEEEEEAEEEEEEEEEEEEEEEAEEEEEEEEEEEEE<EEEEEEEAEAEEE<AAEEEEEEEEEEEEEEAEEEEEEEEEEEEEEAAEEEEE";
+
+        const CALR_52D_MUT_TERM_MM: &[u8] = b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGG";
+        const CALR_52D_MUT_TERM_MM_Q: &[u8] = b"AFFFFFFFFFFFFFFFFFFFFFFFFFF=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const CALR_WT_CROSSING: &[u8] = b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA";
+        const CALR_WT_CROSSING_Q: &[u8] = b"FAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        const HG002_TRF_MUT_250: &[u8] = b"GCACCTGCATGCACAGGCTGCCAGGATGCCCCCGCTCTACTGTGGATTATTCTAGGCTGTTTCTCCTTCCTTCCAACCACCACACCCACATCCCTAAACCTAGGGGTTTAAATTTAGGTAACACACCTAGGGCTTGTTAAATTTAGGTAGTTTCCACACTTCGACCTTTTTTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATACAGATTAAACACAGA";
+        const HG002_TRF_MUT_250_Q: &[u8] = b"DBDDDIHIIIIIIIIIIIIIIIIIIIIGHIIIIIIIIIIIHHIIIHIIIIIIIHIIIIHIIIIIIIIIIHIIIIHIIHIHIIIIIIIIIIIIIIIIFHFHHHIIIIIIHHHIIGIHIIIIIHIIHIIGGHHIIHCHIHEHHHHHIGIHIHHIIIIIIIGEHHHHIIIIHHHIIIIGHCDHEEHIGGHHHFII?@GHGH.A.@BF@HII@FHGFHEHH-B-@.GH=GE6-8EEF-6-AGHHH?---8-4?";
+        const HG002_TRF_CLIP_250: &[u8] = b"TGAAATAGACTTTATAACAAAAGCAGCACTAACTCTCCCTAGATTTCCTAGGAAGCAGGTATCAAATTCTTATGCACCTGCATGCACAGGCTGCCAGGATGCCCCCGCTCTACTGTGGGTTATTCTAGGCTGTTTCTCCTTCCTTCCAACCACCACACCCACATCCCTAAACCTAGGGGTTTAAATTTAGGTAACACACCTAGGGCTTGTTAAATTAGGGAGGTTCCCAACTTCGGACTTTTTTCTTTGG";
+        const HG002_TRF_CLIP_250_Q: &[u8] = b"DDBDDGHIIIGE1<FHH1DHHIIIHHHHG?GHHIGIIHEHGHIIHIHHHH@FHHFHHH@1F1CGHE?1@F?GHFHHHCHF?H<CGCHIHHIIHHHIIFHFHG?EEHDCCHHEHIIIHHIHHIEHHHIH11FHFHF1D?GEH?11<<DHFCCEGCGH10<GECEHH0FH/DFHHFFHI/<D<GFHIII/F/<DC@HHHF=E.DFHC.66<.B688.8.8.8.-,8B.A@8.-.86-44+5FCHED6-----";
+        const HG002_COMP_MUT_250: &[u8] = b"ACTTCTGGTCAATTTTATCTCCTAAAAATATCTCTTTGTCCATTCTTTTCTTATGCCCTTTAATCCATACTCAAAGTTTTCATTACCGCCTGTACATAGAAGACTCTCAACTTTTATTCCTAGCTCAAGATCCACATATACGATGGTGTCTTCAACATCTCCACTTAGGTAGCTCAATGTAGCAAGATTTTATATCCATGCTTTTCCTTCCTGCTGGCCCTCAGTCTGGTCTTCTGTGTTTCTTTTACCT";
+        const HG002_COMP_MUT_250_Q: &[u8] = b"DDDDDHIIIIIIIIIIHIHHIIIGIHIIIIIIIIIIIIIIIIIIIIIIIIIIGIIIFHIIIGIIIIIIIHIHIIIIHIIIIIIIHIHHDHHIIIIIIGHHHFHFHHHHIHHIHIIHIIIGHIIGHIGIEFIIIHIIIIIIHIIIIFHHIIIIIHIIGIIIIIGHIIIH?HHHHHHFHEEGHHFHHIIHIHHHIIIHHIHHHIIGIIGHE@CGCHEH?EH?HHEEHHII?HFHCEHHIEGH-8F8EG-.--";
+
+        let mut lowq_ends_calr = CALR_52D_MUT_TERM_MM_Q.to_vec();
+        lowq_ends_calr[..11].fill(b'#');
+        let lq_len = lowq_ends_calr.len();
+        lowq_ends_calr[lq_len - 13..].fill(b'#');
+
+        let mut rc_calr_mut = CALR_52D_MUT_TERM_MM.to_vec();
+        reverse_complement(&mut rc_calr_mut);
+        let mut rc_calr_mut_q = CALR_52D_MUT_TERM_MM_Q.to_vec();
+        rc_calr_mut_q.reverse();
+
+        let mut rc_hg002_trf = HG002_TRF_MUT_250.to_vec();
+        reverse_complement(&mut rc_hg002_trf);
+        let mut rc_hg002_trf_q = HG002_TRF_MUT_250_Q.to_vec();
+        rc_hg002_trf_q.reverse();
+
+        let reads = vec![
+            ScoreRead::tumor(
+                FLT3_WT_UPSTREAM,
+                QualSlice::Phred33(FLT3_WT_UPSTREAM_Q),
+                false,
+                60,
+            ),
+            ScoreRead::tumor(FLT3_WT_IN_PREFIX, QualSlice::Raw(&[]), false, 60),
+            ScoreRead::tumor(
+                FLT3_ITD57_MUT,
+                QualSlice::Phred33(FLT3_ITD57_MUT_Q),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                FLT3_ITD69_MUT,
+                QualSlice::Phred33(FLT3_ITD69_MUT_Q),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                FLT3_ITD126_MM,
+                QualSlice::Phred33(FLT3_ITD126_MM_Q),
+                false,
+                60,
+            ),
+            ScoreRead::tumor(
+                FLT3_ITD213_MUT,
+                QualSlice::Phred33(FLT3_ITD213_MUT_Q),
+                false,
+                60,
+            ),
+            ScoreRead::tumor(
+                FLT3_DEL3_GAPPED,
+                QualSlice::Phred33(FLT3_DEL3_GAPPED_Q),
+                true,
+                60,
+            ),
+            ScoreRead::tumor(
+                CALR_52D_MUT_TERM_MM,
+                QualSlice::Phred33(CALR_52D_MUT_TERM_MM_Q),
+                false,
+                60,
+            ),
+            ScoreRead::tumor(
+                CALR_52D_MUT_TERM_MM,
+                QualSlice::Phred33(&lowq_ends_calr),
+                true,
+                60,
+            ),
+            ScoreRead::normal(
+                CALR_WT_CROSSING,
+                QualSlice::Phred33(CALR_WT_CROSSING_Q),
+                false,
+                60,
+            ),
+            ScoreRead::tumor(&rc_calr_mut, QualSlice::Phred33(&rc_calr_mut_q), true, 0)
+                .with_placed_oea(true, Some(60)),
+            ScoreRead::tumor(
+                HG002_TRF_MUT_250,
+                QualSlice::Phred33(HG002_TRF_MUT_250_Q),
+                false,
+                70,
+            ),
+            ScoreRead::tumor(
+                HG002_TRF_CLIP_250,
+                QualSlice::Phred33(HG002_TRF_CLIP_250_Q),
+                true,
+                70,
+            ),
+            ScoreRead::tumor(&rc_hg002_trf, QualSlice::Phred33(&rc_hg002_trf_q), false, 0)
+                .with_placed_oea(true, Some(70)),
+            ScoreRead::tumor(
+                HG002_COMP_MUT_250,
+                QualSlice::Phred33(HG002_COMP_MUT_250_Q),
+                false,
+                70,
+            ),
+            // Exercise every mod-8 active-span length (`1..=8` trailing trims) on real HG002 sequence:
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..145], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..146], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..147], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..148], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..149], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..150], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..151], QualSlice::Raw(&[]), false, 70),
+            ScoreRead::tumor(&HG002_TRF_MUT_250[..152], QualSlice::Raw(&[]), false, 70),
+        ];
+
+        // Also test prefix-boundary cases on real haplotypes:
+        // - `cp == 0` (`FLT3_REF_SEQ` vs `CALR_REF_SEQ`, `G != T` at byte 0),
+        // - `cp == ref_len` (`FLT3_REF_SEQ[..240]` prefix of `FLT3_REF_SEQ`),
+        // - `cp == alt_len` (`FLT3_REF_SEQ` vs `FLT3_REF_SEQ[..240]`),
+        // - leading `'N'` haplotype (`state_is_zero && hb == 0` fast-skip).
+        let mut leading_n_flt3 = vec![b'N'; 12];
+        leading_n_flt3.extend_from_slice(FLT3_REF_SEQ);
+
+        let hap_pairs: [(&str, &[u8], &[u8]); 10] = [
+            ("flt3_57", FLT3_REF_SEQ, flt3_alt_57.as_slice()),
+            ("flt3_69", FLT3_REF_SEQ, flt3_alt_69.as_slice()),
+            ("flt3_126", FLT3_REF_SEQ, flt3_alt_126.as_slice()),
+            ("flt3_213", FLT3_REF_SEQ, flt3_alt_213.as_slice()),
+            ("calr_52d", calr_ref_hap.as_slice(), calr_alt_hap.as_slice()),
+            (
+                "hg002_trf_64d",
+                hg002_trf_ref_hap.as_slice(),
+                hg002_trf_alt_hap.as_slice(),
+            ),
+            (
+                "hg002_complex",
+                hg002_comp_ref_hap.as_slice(),
+                hg002_comp_alt_hap.as_slice(),
+            ),
+            ("cp_zero_flt3_vs_calr", FLT3_REF_SEQ, CALR_REF_SEQ),
+            ("cp_full_ref_prefix", &FLT3_REF_SEQ[..240], FLT3_REF_SEQ),
+            (
+                "leading_n_flt3",
+                leading_n_flt3.as_slice(),
+                flt3_alt_57.as_slice(),
+            ),
+        ];
+
+        let configs = [
+            // 1. Default `i16`, `e2 == 0` (`thresh1 = 7 < o2 = 24`)
+            DEFAULT_SV_SCORE_CONFIG,
+            // 2. `i16`, `e2 > 0` (`e2 = 1`, `thresh1 = 7 < thresh2 = 25`)
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    gap_extend2: 1,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            // 3. `i16`, `thresh2 < thresh1` (`o1 = 20, e1 = 2 => 22 > o2 = 8, e2 = 1 => 9`)
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    gap_open1: 20,
+                    gap_extend1: 2,
+                    gap_open2: 8,
+                    gap_extend2: 1,
+                    ..DEFAULT_CONVEX_AFFINE_SCORING
+                },
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            // 4. `i32` (`max_possible > I16_MAX_POSSIBLE_CAP = 26,000`), `e2 == 0`
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    match_score: MAX_SCORE_PARAM,
+                    mismatch_penalty: MAX_SCORE_PARAM,
+                    gap_open1: MAX_SCORE_PARAM,
+                    gap_extend1: 500,
+                    gap_open2: MAX_SCORE_PARAM,
+                    gap_extend2: 0,
+                },
+                min_score_margin: MAX_SCORE_PARAM,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+            // 5. `i32` (`max_possible > 26,000`), `e2 > 0`
+            SvScoreConfig {
+                scoring: ConvexAffineScoring {
+                    match_score: MAX_SCORE_PARAM,
+                    mismatch_penalty: 2_000,
+                    gap_open1: 3_000,
+                    gap_extend1: 500,
+                    gap_open2: MAX_SCORE_PARAM,
+                    gap_extend2: 250,
+                },
+                min_score_margin: MAX_SCORE_PARAM,
+                ..DEFAULT_SV_SCORE_CONFIG
+            },
+        ];
+
+        let mut scratch = SwScratch::with_capacity(300);
+        for (cfg_idx, cfg) in configs.iter().enumerate() {
+            let mut win_cache = WindowHapScoreCache::default();
+            let active_reads = if cfg_idx == 0 {
+                reads.as_slice()
+            } else {
+                &reads[..19]
+            };
+            for (hap_idx, &(label, ref_hap, alt_hap)) in hap_pairs.iter().enumerate() {
+                // `cfg_idx == 0` checks the full 10x23 matrix; non-default gap/`i32` regimes
+                // check representative `FLT3-ITD`, `CALR 52D`, `HG002`, `cp == 0`, and `leading_n` pairs.
+                if cfg_idx > 0 && !matches!(hap_idx, 0 | 4 | 5 | 7 | 9) {
+                    continue;
+                }
+                let ref_upper: Vec<u8> = ref_hap.iter().copied().map(acgt_upper_or_zero).collect();
+                let alt_upper: Vec<u8> = alt_hap.iter().copied().map(acgt_upper_or_zero).collect();
+                let cp = shared_prefix_len(&ref_upper, &alt_upper);
+
+                // (A) Direct `sw_local_2piece_dp` & `sw_local_2piece_dp_pair` vs unpruned textbook oracle:
+                let mut expected_detailed = Vec::with_capacity(active_reads.len());
+                for (r_idx, rd) in active_reads.iter().enumerate() {
+                    let cnt = scratch.prepare_active_read(rd.seq, rd.qual, cfg.min_base_q);
+                    let ora_ref =
+                        unpruned_textbook_sw_oracle(&ref_upper, &scratch.active_read, &cfg.scoring);
+                    let ora_alt =
+                        unpruned_textbook_sw_oracle(&alt_upper, &scratch.active_read, &cfg.scoring);
+
+                    let single_ref = sw_local_2piece_dp(
+                        &ref_upper,
+                        &scratch.active_read,
+                        cfg,
+                        &mut scratch.dp_cells,
+                    )
+                    .expect("single ref dp");
+                    let single_alt = sw_local_2piece_dp(
+                        &alt_upper,
+                        &scratch.active_read,
+                        cfg,
+                        &mut scratch.dp_cells,
+                    )
+                    .expect("single alt dp");
+                    let (pair_ref, pair_alt) = sw_local_2piece_dp_pair(
+                        &ref_upper,
+                        &alt_upper,
+                        cp,
+                        &scratch.active_read,
+                        Some(cnt),
+                        cfg,
+                        &mut scratch.dp_cells,
+                    )
+                    .expect("pair dp");
+
+                    assert_eq!(
+                        (single_ref, single_alt),
+                        (ora_ref, ora_alt),
+                        "cfg#{cfg_idx} {label} read#{r_idx}: single DP must match unpruned textbook oracle"
+                    );
+                    assert_eq!(
+                        (pair_ref, pair_alt),
+                        (ora_ref, ora_alt),
+                        "cfg#{cfg_idx} {label} read#{r_idx} (cp={cp}): sw_local_2piece_dp_pair must match unpruned textbook oracle"
+                    );
+
+                    // Compute exact oracle ReadHaplotypeScore (including OEA RC rescue):
+                    let (mut final_ref, mut final_alt, mut used_rc) = (ora_ref, ora_alt, false);
+                    if cfg.rescue_reverse_complement_oea && rd.is_placed_oea && cnt > 0 {
+                        let max_poss = (cnt as i64) * i64::from(cfg.scoring.match_score);
+                        if i64::from(ora_ref.max(ora_alt)) * 2 < max_poss {
+                            let _ = scratch.prepare_reverse_complement();
+                            let rc_ora_ref = unpruned_textbook_sw_oracle(
+                                &ref_upper,
+                                &scratch.rc_active,
+                                &cfg.scoring,
+                            );
+                            let rc_ora_alt = unpruned_textbook_sw_oracle(
+                                &alt_upper,
+                                &scratch.rc_active,
+                                &cfg.scoring,
+                            );
+                            let (rc_pair_ref, rc_pair_alt) = sw_local_2piece_dp_pair(
+                                &ref_upper,
+                                &alt_upper,
+                                cp,
+                                &scratch.rc_active,
+                                None,
+                                cfg,
+                                &mut scratch.dp_cells,
+                            )
+                            .expect("rc pair dp");
+                            assert_eq!((rc_pair_ref, rc_pair_alt), (rc_ora_ref, rc_ora_alt));
+                            if rc_ora_ref.max(rc_ora_alt) > final_ref.max(final_alt) {
+                                final_ref = rc_ora_ref;
+                                final_alt = rc_ora_alt;
+                                used_rc = true;
+                            }
+                        }
+                    }
+                    let alt_margin = final_alt.saturating_sub(final_ref);
+                    let class = if alt_margin >= cfg.min_score_margin {
+                        ReadSupportClass::Alt
+                    } else if final_ref.saturating_sub(final_alt) >= cfg.min_score_margin {
+                        ReadSupportClass::Ref
+                    } else {
+                        ReadSupportClass::Ambiguous
+                    };
+                    let exp_score = ReadHaplotypeScore {
+                        ref_score: final_ref,
+                        alt_score: final_alt,
+                        alt_margin,
+                        class,
+                    };
+                    if hap_idx == 0 {
+                        assert_eq!(
+                            score_single_read(ref_hap, alt_hap, rd, cfg),
+                            Some(exp_score),
+                            "cfg#{cfg_idx} {label} read#{r_idx}: score_single_read mismatch"
+                        );
+                    }
+                    expected_detailed.push(Some((exp_score, used_rc)));
+                }
+
+                // (B) Full batch `score_reads_with_optional_window` (with `HapSeedIndex`,
+                //     `WindowHapScoreCache`, `cache_mapped`/`cache_oea`, and `sw_local_2piece_dp_pair`)
+                //     must match the unpruned textbook oracle bit-for-bit!
+                let exp_sup = aggregate_haplotype_support(active_reads, &expected_detailed, cfg);
+                let (got_sup, got_detailed) = score_reads_with_optional_window(
+                    ref_hap,
+                    alt_hap,
+                    active_reads,
+                    cfg,
+                    None,
+                    Some(&mut win_cache),
+                )
+                .expect("batch scoring");
+                assert_eq!(
+                    got_detailed, expected_detailed,
+                    "cfg#{cfg_idx} {label}: batch detailed scores must match unpruned textbook oracle bit-for-bit"
+                );
+                assert_eq!(
+                    got_sup, exp_sup,
+                    "cfg#{cfg_idx} {label}: batch HaplotypeSupport must match unpruned textbook oracle"
+                );
+            }
+        }
     }
 }
