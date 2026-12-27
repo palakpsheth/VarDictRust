@@ -76,8 +76,15 @@ pub const MAX_PASS2_SCAN_READS: usize = 16_384;
 /// Minimum strict `Alt - Ref` haplotype alignment score margin (`12`) required for precise Pass 2 verification.
 pub const PASS2_MIN_SCORE_MARGIN: i32 = 12;
 
-/// Minimum deduplicated Tumor discordant-pair count (`4`) required for DP-only `IMPRECISE` `BND` emission (`SV_140/SV_187`).
+/// Minimum deduplicated Tumor discordant-pair count (`4`) required for bidirectional DP-only
+/// `IMPRECISE` `BND` emission and bilateral unbridged OEA `<INS>` rescue.
 pub const MIN_IMPRECISE_DP_SUPPORT: u32 = 4;
+
+/// Minimum deduplicated Tumor discordant-pair count (`5`) required for DP-only (`!precise_verified`)
+/// `IMPRECISE` `BND` emission when either breakend has single-strand variant support
+/// (`alt_fwd == 0 || alt_rev == 0`), rejecting `VD <= 4` (`tumor_sp <= 4`) unmarked PCR and
+/// optical duplicate chimeras (`C08-D3 SRR15006427`, `HG008 4D` / `4A` / `all36 VRBND_6/14/25`).
+pub const MIN_SINGLE_STRAND_IMPRECISE_DP_SUPPORT: u32 = 5;
 
 /// Minimum per-side mean mapping quality (`20.0`) required for DP-only `IMPRECISE` `BND` emission.
 pub const MIN_IMPRECISE_MEAN_MAPQ: f64 = 20.0;
@@ -3433,15 +3440,24 @@ fn evaluate_and_build_bnd_event(
         false
     } else {
         // DP-only `IMPRECISE` gate (`SV_140/SV_187`):
-        // `tumor_dp >= 4 && mean_mapq1 >= 20.0 && mean_mapq2 >= 20.0` (and `normal_dp == 0` in somatic),
-        // plus `>= 500 bp` breakpoint span for intra-chromosomal same-strand (`++`/`--`) clusters.
+        // Requires `tumor_sp >= 5` when single-strand (`alt_fwd == 0 || alt_rev == 0` on either
+        // breakend, rejecting `VD <= 4` unmarked PCR / optical duplicate chimeras) or `>= 4` when
+        // bidirectional, `mean_mapq1 >= 20.0 && mean_mapq2 >= 20.0`, `normal_dp == 0` in somatic
+        // mode, and `>= 500 bp` span for intra-chromosomal same-strand (`++`/`--`) clusters.
+        let single_strand =
+            t_alt_fwd1 == 0 || t_alt_rev1 == 0 || t_alt_fwd2 == 0 || t_alt_rev2 == 0;
+        let min_dp_support = if single_strand {
+            MIN_SINGLE_STRAND_IMPRECISE_DP_SUPPORT
+        } else {
+            MIN_IMPRECISE_DP_SUPPORT
+        };
         let same_strand_span_ok = cand.tid1 != cand.tid2
             || !matches!(
                 cand.orient,
                 BndOrientation::PlusPlus | BndOrientation::MinusMinus
             )
             || bp2.0.abs_diff(bp1.0) >= MIN_IMPRECISE_INTRA_SAME_STRAND_SPAN_BP;
-        let dp_ok = tumor_sp >= MIN_IMPRECISE_DP_SUPPORT
+        let dp_ok = tumor_sp >= min_dp_support
             && mean_mapq1 >= MIN_IMPRECISE_MEAN_MAPQ
             && mean_mapq2 >= MIN_IMPRECISE_MEAN_MAPQ
             && same_strand_span_ok
@@ -6289,9 +6305,9 @@ mod tests {
     /// Real-data provenance (`scratch/m0/m0_bnd_ont.json` & `C03-D1_HG008_T_195x.cram`):
     /// Verifies the discordant-pair-only `IMPRECISE` gate on verbatim `HG008` `SV_140 / SV_187`
     /// (`chr19:11196190 ]chr19:11219009]C` <-> `chr19:11219009 G[chr19:11196190[`, `11 bp` Alu-Alu
-    /// tandem duplication with `0` `SA:Z:` split reads):
-    /// 1. `4` high-MAPQ (`51..60`) DP pairs + `0` Normal DP -> emitted with `imprecise == true`, `STATUS = LikelySomatic`;
-    /// 2. Only `3` DP pairs (`< 4`) -> rejected;
+    /// tandem duplication excerpted with `0` `SA:Z:` split reads):
+    /// 1. `5` high-MAPQ (`51..60`) single-strand DP pairs + `0` Normal DP -> emitted with `imprecise == true`, `STATUS = LikelySomatic`;
+    /// 2. `4` single-strand DP pairs (`<= 4`) and `3` DP pairs -> rejected;
     /// 3. Low Side 2 MAPQ (`< 20.0`, as in `SV_205` `MAPQ = 3`) -> rejected;
     /// 4. `>= 1` Normal DP in somatic mode (`normal_dp > 0`) -> DP-only `IMPRECISE` rejected.
     #[test]
@@ -6317,8 +6333,8 @@ mod tests {
         let contig_table =
             contig_table_from_slice(&[("chr19".to_string(), chr19_seq.len() as u32)]);
 
-        // 4 verbatim `151M` discordant `-+` (`MinusPlus`) read pairs from `C03-D1_HG008_T_195x.cram`:
-        let four_dp_pairs: Vec<(TestReadSpec, TestReadSpec)> = vec![
+        // 5 verbatim `151M`/`124M` discordant `-+` (`MinusPlus`) read pairs from `C03-D1_HG008_T_195x.cram`:
+        let five_dp_pairs: Vec<(TestReadSpec, TestReadSpec)> = vec![
             (
                 TestReadSpec {
                     qname: "A00529:715:HM2CNDSX7:2:1169:8793:17722",
@@ -6455,6 +6471,40 @@ mod tests {
                     mq: None,
                 },
             ),
+            (
+                TestReadSpec {
+                    qname: "A00433:815:HM22JDSX7:2:1172:10348:16626",
+                    flags: 81,
+                    rname: Some("chr19"),
+                    pos1: Some(map_bp1(11_196_219)),
+                    mapq: Some(60),
+                    cigar: "151M",
+                    rnext: Some("="),
+                    pnext1: Some(map_bp2(11_218_862)),
+                    tlen: 2436,
+                    seq: b"TAGCTAATTCTGTATTTTTAGTAGAGATGGTGTTTCTCCATGTTGGTCAGGCTGGTCTCGAACTCCTGACCTCAGGTGATCCGCCCGCCTTGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCCACTGCACCCAGCCTAACATCAACTC",
+                    qual: b"FFF:FFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                    sa: None,
+                    mc: Some("151M"),
+                    mq: None,
+                },
+                TestReadSpec {
+                    qname: "A00433:815:HM22JDSX7:2:1172:10348:16626",
+                    flags: 161,
+                    rname: Some("chr19"),
+                    pos1: Some(map_bp2(11_218_862)),
+                    mapq: Some(60),
+                    cigar: "151M",
+                    rnext: Some("="),
+                    pnext1: Some(map_bp1(11_196_219)),
+                    tlen: -2436,
+                    seq: b"AAAAAAAAATCACTTTTTTTTTTTTTTTTTTTTTTGAGGCGGAGTCTCACTCTGTTGCCCAGGCTGGAGTGCAGTAGAATGATCCTGGCTCACCACAACATCCGCCTCCCAGGTTCGAGTGATTCACCTGCCTAAGCCACCCAAGTAGCTG",
+                    qual: b"FFFFFFFF,FFF,FFFFFFFFFFFFFFFFFFFFFF,FF:FFF:,F,,:F,,,F,FFF:FF:,F,,,:,FFFF,FF,:FFFFF:F,,F,F:F,F,FFFFF,FFFFFF:,:,,FFF::,:FFF:FF:,F,FFF,F,:,FF,:FF:,:,F,F:F",
+                    sa: None,
+                    mc: Some("151M"),
+                    mq: None,
+                },
+            ),
         ];
 
         let cfg = Config {
@@ -6465,23 +6515,58 @@ mod tests {
         };
         let mut ref_cache = Reference::new();
 
-        // 1. 4 DP pairs + clean Normal -> emitted as `imprecise == true`:
-        let all_four: Vec<TestReadSpec> = four_dp_pairs
+        // 1. 5 DP pairs + clean Normal -> emitted as `imprecise == true`:
+        let all_five: Vec<TestReadSpec> = five_dp_pairs
+            .iter()
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect();
+        let t5_bam = dir.path().join("t5.bam");
+        let n_empty_bam = dir.path().join("n_empty.bam");
+        write_indexed_bam(&t5_bam, contigs_raw, all_five.clone());
+        write_indexed_bam(&n_empty_bam, contigs_raw, Vec::new());
+
+        let mut g5 = GlobalSvGraph::new();
+        let mut sk5 = TileSvSketch::new(0, Pos1(1), Pos1(chr19_seq.len() as u32));
+        for r in &all_five {
+            sk5.observe_record(&r.to_sam_record(), true, false, false, |_| Some(0));
+        }
+        g5.merge_tile_sketch(sk5);
+
+        let out5 = run_pass2_somatic(
+            &g5,
+            t5_bam.to_str().unwrap(),
+            n_empty_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_cache,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out5.bnd_pairs.len(), 1);
+        let p = &out5.bnd_pairs[0];
+        assert!(p.bp1.imprecise && p.bp2.imprecise);
+        assert_eq!(p.bp1.orient, BndOrientation::MinusPlus);
+        assert_eq!(p.bp2.orient, BndOrientation::PlusMinus);
+        assert_eq!(p.bp1.sr, 0);
+        assert_eq!(p.bp1.sp, 5);
+        assert_eq!(p.bp1.vd, 5);
+        assert_eq!(p.bp1.status, "LikelySomatic");
+
+        // 2a. Only 4 single-strand DP pairs (`<= 4`, admitted by Pass 1) -> rejected by single-strand `IMPRECISE` gate!
+        let only_four: Vec<TestReadSpec> = five_dp_pairs[..4]
             .iter()
             .flat_map(|(a, b)| [a.clone(), b.clone()])
             .collect();
         let t4_bam = dir.path().join("t4.bam");
-        let n_empty_bam = dir.path().join("n_empty.bam");
-        write_indexed_bam(&t4_bam, contigs_raw, all_four.clone());
-        write_indexed_bam(&n_empty_bam, contigs_raw, Vec::new());
-
+        write_indexed_bam(&t4_bam, contigs_raw, only_four.clone());
         let mut g4 = GlobalSvGraph::new();
         let mut sk4 = TileSvSketch::new(0, Pos1(1), Pos1(chr19_seq.len() as u32));
-        for r in &all_four {
+        for r in &only_four {
             sk4.observe_record(&r.to_sam_record(), true, false, false, |_| Some(0));
         }
         g4.merge_tile_sketch(sk4);
-
+        assert_eq!(g4.finalize_clusters(&BTreeMap::new()).len(), 1);
         let out4 = run_pass2_somatic(
             &g4,
             t4_bam.to_str().unwrap(),
@@ -6493,18 +6578,13 @@ mod tests {
             &cfg,
         )
         .unwrap();
-        assert_eq!(out4.bnd_pairs.len(), 1);
-        let p = &out4.bnd_pairs[0];
-        assert!(p.bp1.imprecise && p.bp2.imprecise);
-        assert_eq!(p.bp1.orient, BndOrientation::MinusPlus);
-        assert_eq!(p.bp2.orient, BndOrientation::PlusMinus);
-        assert_eq!(p.bp1.sr, 0);
-        assert_eq!(p.bp1.sp, 4);
-        assert_eq!(p.bp1.vd, 4);
-        assert_eq!(p.bp1.status, "LikelySomatic");
+        assert!(
+            out4.bnd_pairs.is_empty(),
+            "single-strand DP=4 must fail MIN_SINGLE_STRAND_IMPRECISE_DP_SUPPORT=5 gate"
+        );
 
-        // 2. Only 3 DP pairs (`< 4`, admitted by Pass 1 `tumor_dp >= 3`!) -> rejected in Pass 2!
-        let only_three: Vec<TestReadSpec> = four_dp_pairs[..3]
+        // 2b. Only 3 DP pairs (`< 4`, admitted by Pass 1 `tumor_dp >= 3`!) -> rejected in Pass 2!
+        let only_three: Vec<TestReadSpec> = five_dp_pairs[..3]
             .iter()
             .flat_map(|(a, b)| [a.clone(), b.clone()])
             .collect();
@@ -6534,7 +6614,7 @@ mod tests {
         );
 
         // 3. Off-BED Side 2 with `MAPQ = 3` (`< 20.0`, as in `SV_205`) -> Pass 1 admits via Side 1 MAPQ, Pass 2 rejects!
-        let mut low_mq2_specs = all_four.clone();
+        let mut low_mq2_specs = all_five.clone();
         for s in &mut low_mq2_specs {
             if s.pos1.unwrap() > 1_000 {
                 s.mapq = Some(3);
@@ -6568,12 +6648,12 @@ mod tests {
         );
 
         // 4. `normal_dp == 1` in somatic mode rejects DP-only `IMPRECISE`:
-        let one_normal_dp = vec![four_dp_pairs[0].0.clone(), four_dp_pairs[0].1.clone()];
+        let one_normal_dp = vec![five_dp_pairs[0].0.clone(), five_dp_pairs[0].1.clone()];
         let n_one_bam = dir.path().join("n_one.bam");
         write_indexed_bam(&n_one_bam, contigs_raw, one_normal_dp);
         let out_n1 = run_pass2_somatic(
-            &g4,
-            t4_bam.to_str().unwrap(),
+            &g5,
+            t5_bam.to_str().unwrap(),
             n_one_bam.to_str().unwrap(),
             &contig_table,
             &BTreeMap::new(),
@@ -10104,10 +10184,10 @@ mod tests {
         let n_empty_bam = dir.path().join("n_empty.bam");
         write_indexed_bam(&n_empty_bam, contigs_raw, Vec::new());
 
-        // 2. `65 bp` (`101 <-> 166`, `< 500 bp`) intra-chr `MinusMinus` & `PlusPlus` DP-only (`4` DP pairs, `0` SR):
-        //    Pass 1 admits (`65 >= 50`), Pass 2 `!precise_verified` `dp_ok` REJECTS (`65 < 500`)!
+        // 2. `65 bp` (`101 <-> 166`, `< 500 bp`) intra-chr `MinusMinus` & `PlusPlus` DP-only (`5` DP pairs, `0` SR):
+        //    Pass 1 admits (`65 >= 50`), Pass 2 `!precise_verified` `dp_ok` REJECTS (`65 < 500`, even at `sp = 5`)!
         let mut dp65_specs = Vec::new();
-        for i in 0..4u32 {
+        for i in 0..5u32 {
             let p1 = 101 + i;
             let p2 = 166 + i;
             let qn_mm = format!("HG008:CHR2:MM65:{i}");
@@ -10388,9 +10468,41 @@ mod tests {
                 mc: Some("151M"),
                 mq: None,
             },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1172:10348:16626",
+                flags: 81,
+                rname: Some("chr19"),
+                pos1: Some(map_bp1(11_196_219)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp2(11_218_862)),
+                tlen: 2436,
+                seq: b"TAGCTAATTCTGTATTTTTAGTAGAGATGGTGTTTCTCCATGTTGGTCAGGCTGGTCTCGAACTCCTGACCTCAGGTGATCCGCCCGCCTTGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCCACTGCACCCAGCCTAACATCAACTC",
+                qual: b"FFF:FFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1172:10348:16626",
+                flags: 161,
+                rname: Some("chr19"),
+                pos1: Some(map_bp2(11_218_862)),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("="),
+                pnext1: Some(map_bp1(11_196_219)),
+                tlen: -2436,
+                seq: b"AAAAAAAAATCACTTTTTTTTTTTTTTTTTTTTTTGAGGCGGAGTCTCACTCTGTTGCCCAGGCTGGAGTGCAGTAGAATGATCCTGGCTCACCACAACATCCGCCTCCCAGGTTCGAGTGATTCACCTGCCTAAGCCACCCAAGTAGCTG",
+                qual: b"FFFFFFFF,FFF,FFFFFFFFFFFFFFFFFFFFFF,FF:FFF:,F,,:F,,,F,FFF:FF:,F,,,:,FFFF,FF,:FFFFF:F,,F,F:F,F,FFFFF,FFFFFF:,:,,FFF::,:FFF:FF:,F,FFF,F,:,FF,:FF:,:,F,F:F",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
         ];
-        // Add `550 bp` (`150 <-> 700 >= 500 bp`) intra-chr `PlusPlus` DP-only (`4` pairs) on `chr2`:
-        for i in 0..4u32 {
+        // Add `550 bp` (`150 <-> 700 >= 500 bp`) intra-chr `PlusPlus` DP-only (`5` pairs) on `chr2`:
+        for i in 0..5u32 {
             let p1 = 60 + i; // `aln_end = p1 + 89 = 149..152`
             let p2 = 610 + i; // `mate_end = p2 + 89 = 699..702` (`span = 550 >= 500`!)
             let qn: &'static str = Box::leak(format!("HG008:CHR2:PP550:{i}").into_boxed_str());
@@ -11098,5 +11210,596 @@ mod tests {
         assert_eq!(out_clean.windows_refined, 2);
         assert_eq!(out_clean.bnd_pairs.len(), 1);
         assert_eq!(stats_clean.wave_b_flushes, 1);
+    }
+
+    /// Real-data provenance (`AGENTS.md §0c`):
+    /// - `C08-D3_AML_WT_bwa_SRR15006427.cram` + `GRCh38.d1.vd1.fa` (`chr13:28022780-28023030` &
+    ///   `chr13:28024750-28025050`): `4` verbatim unmarked PCR-duplicate discordant pairs
+    ///   (`SRR15006427.{466879,895335,2488445,3281060}`, `40M <-> 100M19S/100M20S`) that previously
+    ///   emitted `2/2` WT `PASS` `IMPRECISE` `VD=4` single-strand (`ALD=0,4` / `4,0`) false-positive
+    ///   `BND`s at `-f 0.005`;
+    /// - `C03-D1_HG008_T_195x.cram` + `GRCh38_GIABv3.fasta` (`chr1:214258380-214258580` &
+    ///   `chr21:25990340-25990540`): `4` verbatim NovaSeq pad-hopping optical-duplicate `151M`
+    ///   `MinusMinus` discordant pairs (`A00593:751:HVWWFDSX7:2:1435:*`) from `HG008 4D` negative
+    ///   control `VRBND_7` (`chr1:214258409 [chr21:25990368[C`, `PASS` `LikelySomatic` `IMPRECISE`
+    ///   `VD=4` `ALD=0,4`).
+    ///
+    /// Verifies:
+    /// 1. Single-sample `SRR15006427` WT `VD=4` single-strand `IMPRECISE` cluster (admitted by Pass 1)
+    ///    is rejected in Pass 2 (`0` `BND`s emitted at `-f 0.005`);
+    /// 2. Somatic `HG008 4D` `VRBND_7` `VD=4` single-strand `IMPRECISE` cluster (admitted by Pass 1)
+    ///    is rejected in Pass 2 (`0` `BND`s emitted);
+    /// 3. Direct [`evaluate_and_build_bnd_event`] boundary check on the real `HG008 4D` `chr1`/`chr21`
+    ///    reference slices rejects single-strand `VD=4`, accepts bidirectional (`ALD=2,2` on both
+    ///    breakends) `VD=4`, and accepts single-strand `VD=5`.
+    #[test]
+    fn single_strand_vd4_imprecise_bnd_fps_srr15006427_wt_and_hg008_4d_neg_ctrl_rejected() {
+        const SRR6427_CHR13_28022780_251: &[u8] = b"GGAAAGGCAGTTCAAAAAGAGTGCAAAATTGGGGTAGAGACATGGTTCACGGCAGGCTCCAGGGCCTTACCAACGAATGGATCTGGGGTTAGCAACAGAGGAGGCAGTGAGCCTGCAGGACTGCTGCCAGCCCACAGCACGCAGGGTGAGAATTAGACAAAGACACTCAGGGTGGCTGGCTCGGTTTCAGCCTCCTCTCATCCCCTGGGTTGAATGCCCACATGCAGGGCACAACCTGAACAGCCGTTCTG";
+        const SRR6427_CHR13_28024750_301: &[u8] = b"TTAGCAAATTTTAAAATGCTTTTGTGTTTACACACTTTTAAAAAATAGCTAACATAAAACTTTTGCATTCATTTCCATTTTAAAGTGCTACTACTTAGAATAAAATATTACCTTCAGAGTGAAATGAATTCCCATGAAGCCCTGAGATTTGATCCGAGTCCGGGTGTATCTGAACTTCTCTTGAACCAGGCATGCTATTAAAAAATTTTGTTTTTTCATTATTTACATTATTCTTCTCAGCAGACATTTTATTTTAAAAATGTAATTCATCAAATAAATGGATTCCAGTTATAAATTGACT";
+        const HG008_4D_CHR1_214258380_201: &[u8] = b"GTGGTGGGAAAATATGTTCTGGAGCTTGCCTACATTTAGTTAACCAGTTATTCAGTTAACCAGCTATAACAGTTACCCAGTTATAAGAGTGTTAAAACGGGTCTGAGACTAAAATTCAAAACTTACTAATACATTCACCACAGGGACTTATTTGCAGTTGAGTAAACTCCTCATTTTCAACAGTTATTTTTATTTTATGAA";
+        const HG008_4D_CHR21_25990340_201: &[u8] = b"TGCTGGCATTATTTTTTTATTAACATCTATTCTCTATTCAGCACATCACACTAAAACTTAAAAGCAACCTCAAGTTTGAATCTAAAAAATATATGTGAAGCAATAGCAATAACTGGCGTCCAGAATGGGTTAACCTTAGGTTATTGTTTTTTGTCAATTTGTCAGAAGCTATTCTTGACTTCGTTAATGGAGGCACATAAA";
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // --- 1. Single-sample `C08-D3 wt_bwa SRR15006427` WT `VD=4` single-strand `IMPRECISE` FP ---
+        let mut chr13_seq = Vec::new();
+        chr13_seq.extend_from_slice(SRR6427_CHR13_28022780_251);
+        for _ in 0..8 {
+            chr13_seq.extend_from_slice(SRR6427_CHR13_28022780_251); // 2,008 bp real GRCh38.d1.vd1 spacer
+        }
+        let seg2_off = chr13_seq.len() as u32; // 2,259
+        chr13_seq.extend_from_slice(SRR6427_CHR13_28024750_301);
+
+        let map_s1 = |gpos: u32| -> u32 { gpos - 28_022_780 + 1 };
+        let map_s2 = |gpos: u32| -> u32 { seg2_off + (gpos - 28_024_750) + 1 };
+
+        let c13_contigs_raw: &[(&'static str, &[u8])] = &[("chr13", &chr13_seq)];
+        let c13_fa = dir.path().join("srr15006427_chr13.fa");
+        write_fasta_and_fai(&c13_fa, c13_contigs_raw);
+        let c13_table = contig_table_from_slice(&[("chr13".to_string(), chr13_seq.len() as u32)]);
+
+        let p1_6427 = map_s1(28_022_882);
+        let p2_6427 = map_s2(28_024_839);
+        let mut srr6427_reads = vec![
+            TestReadSpec {
+                qname: "SRR15006427.466879",
+                flags: 145,
+                rname: Some("chr13"),
+                pos1: Some(p1_6427),
+                mapq: Some(49),
+                cigar: "40M",
+                rnext: Some("="),
+                pnext1: Some(p2_6427),
+                tlen: 2346,
+                seq: b"GGCAGTGAGCCTTCAGGACTTCTGCCAGCCCACAGCACGC",
+                qual: b"//////</A6/E/A/////A6AEE66EE/////AA/A/AA",
+                sa: None,
+                mc: Some("100M19S"),
+                mq: Some(60),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.895335",
+                flags: 145,
+                rname: Some("chr13"),
+                pos1: Some(p1_6427),
+                mapq: Some(60),
+                cigar: "40M",
+                rnext: Some("="),
+                pnext1: Some(p2_6427),
+                tlen: 2346,
+                seq: b"GGCAGTGAGCCTGCAGGACTGCTGCCAGCCCACAGCACGC",
+                qual: b"<EEEEEEEEEEEEEEAEEEAEEEEEEEEEEE/EE6AAAAA",
+                sa: None,
+                mc: Some("100M20S"),
+                mq: Some(60),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.2488445",
+                flags: 145,
+                rname: Some("chr13"),
+                pos1: Some(p1_6427),
+                mapq: Some(60),
+                cigar: "40M",
+                rnext: Some("="),
+                pnext1: Some(p2_6427),
+                tlen: 2346,
+                seq: b"GGCAGTGAGCCTGCAGGACTGCTGCCAGCCCACAGCACGC",
+                qual: b"EEEEE/EEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA",
+                sa: None,
+                mc: Some("100M20S"),
+                mq: Some(60),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.3281060",
+                flags: 145,
+                rname: Some("chr13"),
+                pos1: Some(p1_6427),
+                mapq: Some(60),
+                cigar: "40M",
+                rnext: Some("="),
+                pnext1: Some(p2_6427),
+                tlen: 2346,
+                seq: b"GGCAGTGAGCCTGCAGGACTGCTGCCAGCCCACAGCACGC",
+                qual: b"EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA",
+                sa: None,
+                mc: Some("100M20S"),
+                mq: Some(60),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.466879",
+                flags: 97,
+                rname: Some("chr13"),
+                pos1: Some(p2_6427),
+                mapq: Some(60),
+                cigar: "100M19S",
+                rnext: Some("="),
+                pnext1: Some(p1_6427),
+                tlen: -2346,
+                seq: b"ACTACTTAGAATAAAATATTACCTTCAGAGTGAAATGAATTCCCATGAAGCCCTGAGATTTGATCCGAGTCCGGGTGTATCTGAACTTCTCTTGAACCAGAGACTTGTGATAAATATAC",
+                qual: b"AAAAAEEE6AE6AAEEEEEEEEA/EEE/A6E/AE/EAEE/EAE/EEE/E/EE//<A/EE/E6EEE//6/6//EE/<<EEA/AE</</E///EEEEAA/E<A/AA//<A///<EA/////",
+                sa: None,
+                mc: Some("40M"),
+                mq: Some(49),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.895335",
+                flags: 97,
+                rname: Some("chr13"),
+                pos1: Some(p2_6427),
+                mapq: Some(60),
+                cigar: "100M20S",
+                rnext: Some("="),
+                pnext1: Some(p1_6427),
+                tlen: -2346,
+                seq: b"ACTACTTAGAATAAAATATTACCTTCAGAGTGAAATGAATTCCCATGAAGCCCTGAGATTTGATCCGAGTCCGGGTGTATCTGAACTTCTCTTGAACCAGAGACTTGTGATCAAGAGACA",
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEAEEEEEEEEEE6EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE<EEEEE/EEEEEEEEEEEEAEEEAEEEEEE/AEEEEEEEE<AE6/<<EEAEA/EE",
+                sa: None,
+                mc: Some("40M"),
+                mq: Some(60),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.2488445",
+                flags: 97,
+                rname: Some("chr13"),
+                pos1: Some(p2_6427),
+                mapq: Some(60),
+                cigar: "100M20S",
+                rnext: Some("="),
+                pnext1: Some(p1_6427),
+                tlen: -2346,
+                seq: b"ACTACTTAGAATAAAATATTACCTTCAGAGTGAAATGAATTCCCATGAAGCCCTGAGATTTGATCCGAGTCCGGGTGTATCTGAACTTCTCTTGAACCAGAGACTTGTGATCAAGAGACA",
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE//EEEEEEEEEAEE//E6EE/E/E/E",
+                sa: None,
+                mc: Some("40M"),
+                mq: Some(60),
+            },
+            TestReadSpec {
+                qname: "SRR15006427.3281060",
+                flags: 97,
+                rname: Some("chr13"),
+                pos1: Some(p2_6427),
+                mapq: Some(60),
+                cigar: "100M20S",
+                rnext: Some("="),
+                pnext1: Some(p1_6427),
+                tlen: -2346,
+                seq: b"ACTACTTAGAATAAAATATTACCTTCAGAGTGAAATGAATTCCCATGAAGCCCTGAGATTTGATCCGAGTCCGGGTGTATCTGAACTTCTCTTGAACCAGAGACTTGTGATCAAGAGACA",
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEAEEEEAEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEA<EE//E/EE/A/E6<",
+                sa: None,
+                mc: Some("40M"),
+                mq: Some(60),
+            },
+        ];
+        // Add real spanning wildtype `120M` reads across `p2_6427 + 99` (`28,024,938`):
+        let wt_p2 = map_s2(28_024_870);
+        let wt_seq = &SRR6427_CHR13_28024750_301[120..240];
+        for idx in 0..8u32 {
+            srr6427_reads.push(TestReadSpec {
+                qname: Box::leak(format!("SRR15006427.WT.{idx}").into_boxed_str()),
+                flags: if idx % 2 == 0 { 99 } else { 147 },
+                rname: Some("chr13"),
+                pos1: Some(wt_p2),
+                mapq: Some(60),
+                cigar: "120M",
+                rnext: Some("="),
+                pnext1: Some(wt_p2),
+                tlen: 120,
+                seq: wt_seq,
+                qual: &[b'E'; 120],
+                sa: None,
+                mc: Some("120M"),
+                mq: Some(60),
+            });
+        }
+
+        let srr6427_bam = dir.path().join("srr15006427_wt.bam");
+        write_indexed_bam(&srr6427_bam, c13_contigs_raw, srr6427_reads.clone());
+        let mut g_6427 = GlobalSvGraph::new();
+        let mut sk_6427 = TileSvSketch::new(0, Pos1(1), Pos1(chr13_seq.len() as u32));
+        for r in &srr6427_reads {
+            sk_6427.observe_record(&r.to_sam_record(), true, false, false, |_| Some(0));
+        }
+        g_6427.merge_tile_sketch(sk_6427);
+        assert_eq!(
+            g_6427.finalize_clusters(&BTreeMap::new()).len(),
+            1,
+            "Pass 1 admits the 4-pair SRR15006427 MinusPlus DP cluster"
+        );
+
+        let cfg_6427 = Config {
+            reference: c13_fa.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            freq: 0.005,
+            af_threshold: 0.005,
+            ..Config::default()
+        };
+        let mut ref_6427 = Reference::new();
+        let out_6427 = run_pass2_single(
+            &g_6427,
+            srr6427_bam.to_str().unwrap(),
+            &c13_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_6427,
+            &cfg_6427,
+        )
+        .unwrap();
+        assert!(
+            out_6427.bnd_pairs.is_empty(),
+            "SRR15006427 WT f=0.005 VD=4 single-strand IMPRECISE BND FP must be rejected"
+        );
+
+        // --- 2. Somatic `HG008 4D C03-D1` neg-ctrl `VRBND_7` (`chr1 <-> chr21`) `VD=4` single-strand FP ---
+        let hg008_4d_contigs: &[(&'static str, &[u8])] = &[
+            ("chr1", HG008_4D_CHR1_214258380_201),
+            ("chr21", HG008_4D_CHR21_25990340_201),
+        ];
+        let hg008_4d_fa = dir.path().join("hg008_4d_vrbnd7.fa");
+        write_fasta_and_fai(&hg008_4d_fa, hg008_4d_contigs);
+        let hg008_4d_table = contig_table_from_slice(&[
+            ("chr1".to_string(), HG008_4D_CHR1_214258380_201.len() as u32),
+            (
+                "chr21".to_string(),
+                HG008_4D_CHR21_25990340_201.len() as u32,
+            ),
+        ]);
+        let pos_c1 = 214_258_409u32 - 214_258_380 + 1; // 30
+        let pos_c21 = 25_990_368u32 - 25_990_340 + 1; // 29
+
+        let vrbnd7_reads = vec![
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4408:35368",
+                flags: 177,
+                rname: Some("chr1"),
+                pos1: Some(pos_c1),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr21"),
+                pnext1: Some(pos_c21),
+                tlen: 0,
+                seq: b"CTACATTTAGTGACCCAGTTATTCAGTGAACCAGCTATAACAGTTACCCAGTTATAAGAGTGTTACAACGGGTCTGAGACTAAAATTCAAAACTGACTAATACATTCACCCCAGGGACGTATTTGCAGTTGAGTAAACTCCTCATTTTCAA",
+                qual: b"FFFFFF::FF:FF,F:FF:FFFFFF:F,FFFFFFFFFFFFFFF,F,:FFF:F:F:FFF:FFFFFF,F,FFF:FF:FFFFFFFFF,,,:FFF::F,F,FF,FF:FFFF:FF,FF::FFF,,FFFFFFFF:FF:FFFF,FFFF,FFFFFF:::",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4381:35477",
+                flags: 177,
+                rname: Some("chr1"),
+                pos1: Some(pos_c1),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr21"),
+                pnext1: Some(pos_c21),
+                tlen: 0,
+                seq: b"CTACATTTAGTTAACCAGTTATTCAGTTAACCAGCTATAACAGTTACCCAGTTATAAGAGTGTTAAAACGGGTCTGAGACTAAAATTCAAAACTTACTAATACATTCACCACAGGGACTTATTTGCAGTTGAGTAAACTCCTCATTTTCAA",
+                qual: b"FFFF::FFFF:FFFFFFFFFFFFFF:FFF:FFFFFFFF:FFFFFFFF:,,FFFFFFF:FFF::FFFFFFFF,FFFFFFF:F::FFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFF,FFFFFFFFFFFFFFFF:FFF:FFF,FFF,FF,FFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4399:35477",
+                flags: 177,
+                rname: Some("chr1"),
+                pos1: Some(pos_c1),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr21"),
+                pnext1: Some(pos_c21),
+                tlen: 0,
+                seq: b"CTACATTTAGTTAACCAGTTATTCAGTTAACCAGCTATAACAGTTACCCATTTATAAGAGTGTTAAAACGGGTCTGAGACTAAAATTCAAAACTTACTAATACATTCACCACAGGGACTTATTTGCAGTTGAGTAAACTCCTCATTTTCAA",
+                qual: b",FFFFFFFFF,FFFFFFFFFFFFFFFFFFFF,FF:,FF:FFF,:FFFFFF,FF,FF,,FFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FF:F:FFFFFFFF,FFFFF:FFFFFFFFFFFFFFFFF:FFFFFFFFFFFFF:,:FFFFFFF:F",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4734:35775",
+                flags: 177,
+                rname: Some("chr1"),
+                pos1: Some(pos_c1),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr21"),
+                pnext1: Some(pos_c21),
+                tlen: 0,
+                seq: b"CTACATTTAGTTAACCAGTTATTCAGTTAACCAGCTATAACAGTGACCCAGTTATAAGAGTGTTAAAACGGGTCTGAGACTAAAATTCAAAACTTACTAATACATTCACCACAGGGACTTATTTGCAGTTGAGTAAACTCCTCATTTTCAA",
+                qual: b":FFFF,:FFFF,FFF:FFF:FFFFFF,FFFFFF,FFFF,FFFFF,:FFF:F:F,:FFFFFFF:F:F:FFFFF:FFFFFFFFFF:FF,FFF:FFF,FF:FF,,:FFFFFF:FFF,FF:FFFF:F:FFFFFFFF:FFFF:FFFFF,FFF:,FF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4408:35368",
+                flags: 113,
+                rname: Some("chr21"),
+                pos1: Some(pos_c21),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr1"),
+                pnext1: Some(pos_c1),
+                tlen: 0,
+                seq: b"ATTCTCTATTCAGCACATCACACTAAAACTTAAAAGCAACCTCAAGTTTGAATCTAAAAAATATATGTGAAGCAATAGCAATAACTGGCGTCCAGAATGGGTTAACCTTAGGTTATTGTTTTTTGTCAATTTGTCAGAAGCTATTCTTGAC",
+                qual: b":FFFFFF::FF,FF:F:FFFF,FF:F,FFFFFFFFFFFFFFFFF,F,FFFFFFFF:F:FFFFFFFFFFFF,FFFFFFFF,FFFFF:FFFFFFFFFF::FFFFFFFFF,FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4381:35477",
+                flags: 113,
+                rname: Some("chr21"),
+                pos1: Some(pos_c21),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr1"),
+                pnext1: Some(pos_c1),
+                tlen: 0,
+                seq: b"ATTCTCTATTCAGCACATCACACTAAAACTTAAAAGCAACCTCAAGTTTGAATCTAAAAAATATATGTGAAGCAATAGCAATAACTGGCGTCCAGAATGGGTTAACCTTAGGTTATTGTTTTTTGTCAATTTGTCAGAAGCTATTCTTGAC",
+                qual: b"F:FFFFFF,FFF:FF:FF:FFFFFFF:FFF:FF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFF:FFFFFF:FFF:FFFFFFFFFFFFFFFFFFFF:,FFFFFFFFF,FFFFFFFFFFFF:F",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4399:35477",
+                flags: 113,
+                rname: Some("chr21"),
+                pos1: Some(pos_c21),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr1"),
+                pnext1: Some(pos_c1),
+                tlen: 0,
+                seq: b"ATTCTCTATTCAGCACATCACACTAAAACTTAAAAGCAACCTCAAGTTTGAATCTAAAAAATATATGTGAAGCAATAGCAATAACTGGCGTCCAGAATGGGTTAACCTTAGGTTATTGTTTTTTGTCAATTTGTCAGAAGCTATTCTTGAC",
+                qual: b"F,FFFFFFFFFF:FFFFFFFFFFFF,FFFFFFF,F:F:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFFFFFFF:FFFF:FFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+            TestReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:1435:4734:35775",
+                flags: 113,
+                rname: Some("chr21"),
+                pos1: Some(pos_c21),
+                mapq: Some(60),
+                cigar: "151M",
+                rnext: Some("chr1"),
+                pnext1: Some(pos_c1),
+                tlen: 0,
+                seq: b"ATTCTCTATTCAGCACATCACACTAAAACTTAAAAGCAACCTCAAGTTTGAATCTAAAAAATATATGTGAAGCAATAGCAATAACTGGCGTCCAGAATGGGTTAACCTTAGGTTATTGTTTTTTGTCAATTTGTCAGAAGCTATTCTTGAC",
+                qual: b":F:FFFFF:,FF,FFFF,F:FFF:FF::F,FFFF,FFF:FFFFFFF,FFFFFFFFF:FFFFFFFFFF,FFFFFF:FFFFF:FFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFF:FFFFF,FFFFFFFFFF:FFFFF",
+                sa: None,
+                mc: Some("151M"),
+                mq: None,
+            },
+        ];
+
+        let t_4d_bam = dir.path().join("hg008_4d_t.bam");
+        let n_4d_bam = dir.path().join("hg008_4d_n.bam");
+        write_indexed_bam(&t_4d_bam, hg008_4d_contigs, vrbnd7_reads.clone());
+        write_indexed_bam(&n_4d_bam, hg008_4d_contigs, Vec::new());
+
+        let tid_of_4d = |name: &str| match name {
+            "chr1" => Some(0),
+            "chr21" => Some(1),
+            _ => None,
+        };
+        let mut g_4d = GlobalSvGraph::new();
+        for (tid, cname) in [(0u32, "chr1"), (1u32, "chr21")] {
+            let mut sk = TileSvSketch::new(tid, Pos1(1), Pos1(201));
+            for r in &vrbnd7_reads {
+                if r.rname == Some(cname) {
+                    sk.observe_record(&r.to_sam_record(), true, false, false, tid_of_4d);
+                }
+            }
+            g_4d.merge_tile_sketch(sk);
+        }
+        assert_eq!(
+            g_4d.finalize_clusters(&BTreeMap::new()).len(),
+            1,
+            "Pass 1 admits the 4-pair HG008 4D VRBND_7 MinusMinus cluster"
+        );
+
+        let cfg_4d = Config {
+            reference: hg008_4d_fa.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mut ref_4d = Reference::new();
+        let out_4d = run_pass2_somatic(
+            &g_4d,
+            t_4d_bam.to_str().unwrap(),
+            n_4d_bam.to_str().unwrap(),
+            &hg008_4d_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_4d,
+            &cfg_4d,
+        )
+        .unwrap();
+        assert!(
+            out_4d.bnd_pairs.is_empty(),
+            "HG008 4D neg-ctrl VD=4 single-strand IMPRECISE BND FP must be rejected"
+        );
+
+        // --- 3. Direct `evaluate_and_build_bnd_event` boundary matrix on real `HG008 4D` slices ---
+        let make_side =
+            |pos: Pos1, ref_seq: &[u8], frags: BTreeMap<u64, SideFragObs>| SideWindowEvidence {
+                refined_pos: pos,
+                ref_seq: ref_seq.to_vec(),
+                ref_start: Pos1(1),
+                consensus_tail: Vec::new(),
+                tumor_frags: frags,
+                normal_frags: BTreeMap::new(),
+                tumor_pileup_obs: Vec::new(),
+                normal_pileup_obs: Vec::new(),
+                retained_reads: Vec::new(),
+            };
+        let cand_4d = BndClusterCandidate {
+            tid1: 0,
+            bp1_est: Pos1(pos_c1),
+            tid2: 1,
+            bp2_est: Pos1(pos_c21),
+            orient: BndOrientation::MinusMinus,
+            tumor_sr: 0,
+            tumor_dp: 4,
+            normal_sr: 0,
+            normal_dp: 0,
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+
+        // 3a. 4 single-strand DP molecules (`ALD = 0,4`) -> rejected (`None`):
+        let mut ss4_frags1 = BTreeMap::new();
+        let mut ss4_frags2 = BTreeMap::new();
+        for qh in 1..=4u64 {
+            ss4_frags1.insert(
+                qh,
+                SideFragObs {
+                    has_sr: false,
+                    has_dp: true,
+                    is_rev: true,
+                    mapq: 60,
+                    mate_is_rev: Some(true),
+                    mate_mapq: Some(60),
+                    mean_qual: 36.0,
+                },
+            );
+            ss4_frags2.insert(
+                qh,
+                SideFragObs {
+                    has_sr: false,
+                    has_dp: true,
+                    is_rev: true,
+                    mapq: 60,
+                    mate_is_rev: Some(true),
+                    mate_mapq: Some(60),
+                    mean_qual: 36.0,
+                },
+            );
+        }
+        assert!(evaluate_and_build_bnd_event(
+            &cand_4d,
+            "chr1",
+            "chr21",
+            &make_side(
+                Pos1(pos_c1),
+                HG008_4D_CHR1_214258380_201,
+                ss4_frags1.clone()
+            ),
+            &make_side(
+                Pos1(pos_c21),
+                HG008_4D_CHR21_25990340_201,
+                ss4_frags2.clone()
+            ),
+            &BTreeMap::new(),
+            true,
+            true,
+            &cfg_4d,
+        )
+        .is_none());
+
+        // 3b. 4 bidirectional DP molecules (`ALD = 2,2` on both breakends) -> accepted (`vd == 4`):
+        let mut bidir4_frags1 = ss4_frags1.clone();
+        let mut bidir4_frags2 = ss4_frags2.clone();
+        for qh in [1u64, 2u64] {
+            if let Some(f1) = bidir4_frags1.get_mut(&qh) {
+                f1.is_rev = false;
+                f1.mate_is_rev = Some(false);
+            }
+            if let Some(f2) = bidir4_frags2.get_mut(&qh) {
+                f2.is_rev = false;
+                f2.mate_is_rev = Some(false);
+            }
+        }
+        let ev_bidir4 = evaluate_and_build_bnd_event(
+            &cand_4d,
+            "chr1",
+            "chr21",
+            &make_side(Pos1(pos_c1), HG008_4D_CHR1_214258380_201, bidir4_frags1),
+            &make_side(Pos1(pos_c21), HG008_4D_CHR21_25990340_201, bidir4_frags2),
+            &BTreeMap::new(),
+            true,
+            true,
+            &cfg_4d,
+        )
+        .expect("bidirectional 4-DP IMPRECISE cluster must remain accepted");
+        assert!(ev_bidir4.imprecise);
+        assert_eq!(ev_bidir4.bp1.vd, 4);
+        assert_eq!(ev_bidir4.bp1.alt_fwd, 2);
+        assert_eq!(ev_bidir4.bp1.alt_rev, 2);
+
+        // 3c. 5 single-strand DP molecules (`ALD = 0,5`) -> accepted (`vd == 5`):
+        let mut ss5_frags1 = ss4_frags1;
+        let mut ss5_frags2 = ss4_frags2;
+        ss5_frags1.insert(
+            5,
+            SideFragObs {
+                has_sr: false,
+                has_dp: true,
+                is_rev: true,
+                mapq: 60,
+                mate_is_rev: Some(true),
+                mate_mapq: Some(60),
+                mean_qual: 36.0,
+            },
+        );
+        ss5_frags2.insert(
+            5,
+            SideFragObs {
+                has_sr: false,
+                has_dp: true,
+                is_rev: true,
+                mapq: 60,
+                mate_is_rev: Some(true),
+                mate_mapq: Some(60),
+                mean_qual: 36.0,
+            },
+        );
+        let mut cand_5dp = cand_4d;
+        cand_5dp.tumor_dp = 5;
+        let ev_ss5 = evaluate_and_build_bnd_event(
+            &cand_5dp,
+            "chr1",
+            "chr21",
+            &make_side(Pos1(pos_c1), HG008_4D_CHR1_214258380_201, ss5_frags1),
+            &make_side(Pos1(pos_c21), HG008_4D_CHR21_25990340_201, ss5_frags2),
+            &BTreeMap::new(),
+            true,
+            true,
+            &cfg_4d,
+        )
+        .expect("5-DP single-strand IMPRECISE cluster must pass MIN_SINGLE_STRAND_IMPRECISE_DP_SUPPORT=5");
+        assert!(ev_ss5.imprecise);
+        assert_eq!(ev_ss5.bp1.vd, 5);
+        assert_eq!(ev_ss5.bp1.alt_fwd, 0);
+        assert_eq!(ev_ss5.bp1.alt_rev, 5);
     }
 }
