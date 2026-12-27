@@ -25547,13 +25547,18 @@ fn sv_mode_real_bam_header_off_equivalence_and_guards() {
         "SvMode::Off must suppress <INV> calling"
     );
 
-    // 3. Graph and Full fail fast with VardictError::Unsupported ("not yet wired" / "PR 3")
-    //    and emit zero VCF output (never claiming ##VarDictRustSv=mode=...) on real BAM L861Q.bam.
+    // 3. Graph and Full are now live in PR 3 for Simple and Somatic VCF modes, emitting
+    //    ##VarDictRustSv=mode=graph|full and BND INFO headers while preserving EGFR L861Q,
+    //    and failing fast cleanly on 8-column amplicon BEDs!
     let ref_hg19 = droot
         .join("VarDictJava/testdata/fastas/hg19.fa")
         .to_string_lossy()
         .into_owned();
     let l861q_bam = bam_dir.join("L861Q.bam").to_string_lossy().into_owned();
+    let amp_bed_8col = bam_dir
+        .join("beds/correct_8columns_amplicon.bed")
+        .to_string_lossy()
+        .into_owned();
     for (mode, label) in [(SvMode::Graph, "graph"), (SvMode::Full, "full")] {
         let cfg = Config {
             reference: ref_hg19.clone(),
@@ -25569,25 +25574,46 @@ fn sv_mode_real_bam_header_off_equivalence_and_guards() {
             threads: 1,
             ..Config::default()
         };
+        let vcf_live = run_core_vcf(&cfg).expect("live L861Q --sv=graph|full run");
+        assert!(
+            vcf_live.contains(&format!("##VarDictRustSv=mode={label}\n")),
+            "expected ##VarDictRustSv=mode={label} header:\n{vcf_live}"
+        );
+        assert!(vcf_live.contains("##INFO=<ID=MATEID,"));
+        assert!(vcf_live.contains("##INFO=<ID=OFFTARGET_MATE,"));
+        assert!(
+            extract_variants(&vcf_live)
+                .iter()
+                .any(|r| r.starts_with("chr7\t55259524\t.\tT\tA\t")),
+            "live --sv={label} must call EGFR L861Q:\n{vcf_live}"
+        );
+
+        // Auto-detected 8-column amplicon BED without preset must still fail fast loudly:
+        let amp_bed_cfg = Config {
+            reference: ref_hg19.clone(),
+            bam: l861q_bam.clone(),
+            sample: "L861Q".to_string(),
+            sample_explicit: true,
+            bed: Some(amp_bed_8col.clone()),
+            compat: COMPAT_OFF,
+            sv_mode: mode,
+            threads: 1,
+            ..Config::default()
+        };
         let mut sink = Vec::new();
-        let err = vardictrust_core::run_with_writer(&cfg, &mut sink)
-            .expect_err(&format!("L861Q --sv={label} must fail fast until PR 3"));
+        let err = vardictrust_core::run_with_writer(&amp_bed_cfg, &mut sink)
+            .expect_err("8-col amplicon BED --sv=graph|full must fail fast");
         match err {
             VardictError::Unsupported(msg) => {
                 assert!(
                     msg.contains(&format!("--sv={label}"))
-                        && msg.contains("not yet wired")
-                        && msg.contains("PR 3"),
-                    "expected --sv={label} PR 3 'not yet wired' error, got: {msg}"
+                        && msg.contains("not supported in amplicon mode"),
+                    "expected amplicon Unsupported error for --sv={label}, got: {msg}"
                 );
             }
             other => panic!("expected VardictError::Unsupported for --sv={label}, got {other:?}"),
         }
-        assert!(
-            sink.is_empty(),
-            "failed --sv={label} run must not emit VCF output or ##VarDictRustSv: {}",
-            String::from_utf8_lossy(&sink)
-        );
+        assert!(sink.is_empty());
     }
 
     // 4. Specific programmatic Config guards run inside vardictrust_core::run (resolve_effective_config)
@@ -27459,4 +27485,1769 @@ fn unmapped_flag_filter_zero_preserves_preprocess_and_duprate_when_sv_off() {
         local_vd >= 5,
         "--sv=local -F 0 -t must preserve non-deduplicated mapped 52D + rescued OEA VD >= 5, got {local_vd}:\n{vcf_local_f0}"
     );
+}
+
+// ============================================================================
+// PR 3 Wave C: End-to-End Two-Pass Breakpoint Graph (`--sv=graph|full`) Suite
+// ============================================================================
+// Verbatim GIABv3 `GRCh38` reference slices & read tuples from `scratch/m0/m0_bnd_ont.json` (`HG008-T/N`)
+// and `scratch/m0/m0_itd_calr.json` (`C08-D3 SRR15006376` *FLT3* exon 14).
+mod sv_graph_e2e_fixtures {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use noodles::core::Position;
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::{op::Kind as CigarKind, Op as CigarOp};
+    use noodles::sam::alignment::record::data::field::Tag;
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::data::field::Value as AuxValue;
+    use noodles::sam::alignment::record_buf::{Cigar, Data, QualityScores, RecordBuf, Sequence};
+    use noodles::sam::header::record::value::{
+        map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+    };
+
+    pub const HG008_SV1_CHR1_201: &[u8] = b"TGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGAT";
+    pub const HG008_SV1_CHR5_201: &[u8] = b"GCGTTAATATTTCAATACATTTTCACTATACCAATTTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAATGACCTTTAAAAGATACCACAAACATGAGAACATTCCTAAGTCCATGCCAGGATTTCTGAATCCAATTCTGATACGAGAAGTTTAAGAAATTTCTTGACCA";
+    pub const HG008_SV8_CHR2_BP1_201: &[u8] = b"TCCATGATTAATGAGGATACCCTAATCCAGTAGTTTCCTGTTACTCAGTTGGCTTGAGAAGACTTAGCTCAAGAGCAGCTAAAATGAAGATATTTGACTCCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTATTTCTGATATTCTCCCATGTTTGAATT";
+    pub const HG008_SV8_CHR2_BP2_201: &[u8] = b"GGCCTTCCAACTCTTCTGCAATCTCCTTGGCCTCTATTAGACCTTTCCACTTCACAGAGTCAATACCTGTTTTCAGGGGCAGAAAATCCATGTTTGAGGCTTGTAAGAGACAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTCACCAAAACGTATGCGGTATGATTTTCCCTCA";
+    pub const HG008_SV26_CHR3_201: &[u8] = b"TGTTATTCTGTCCTCTTTACAGGTTAATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTAACCTCCAATTAGAGAATGCCGCCACTAGGTGGCGGGGTGGTGACTTGGTTCCAAGAGGCTACAGTTGGTGGGACCAAGAAAGGGAGGGTTATGGGTCCC";
+    pub const HG008_SV26_CHR11_201: &[u8] = b"AGTAGAGACAGAGTTTCTCCATGTTGGTCAGGCTAGTCTCAAACTCCTGACCTCAGGTGATCCACCTGCCTTGGCCTCCCAAAATGCTGGGATTACAGGCATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTAATATTTAATTTAATTTTATTTATTTA";
+    pub const HG008_SV54_CHR6_201: &[u8] = b"CTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTTTTCTAGTTTATGAATGTATTTAGATGAAAACTCTTATTAAGGTATAAAAACTTAATCATAATTAGTTGTACATTTAATGAATCTGCTTTAAGGAAAGTG";
+    pub const HG008_SV54_CHR11_201: &[u8] = b"CCATCTCAGCTCACTGCCACCTCTGCCTCCTGGGTGCAAGTGATTCTTGTGCCTCAGCCTCCCCAGTAGCTGGGATTATAGGCGTGTGCCATCATGTCTGGCTAATTTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAGTTATCTGCCCGCCTTGGCCTCCTAAA";
+    pub const HG008_SV136_CHR18_201: &[u8] = b"GGTTTGGCTAGCTGTGGTTGGTCAAGAGTAAAAGTGAGATTTGACTACTAATCTGAAAATAAACATCCTCATATAGGCCAGGTGCAGTGGCTCACGCCTATAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATA";
+    pub const HG008_SV136_CHR20_201: &[u8] = b"TGGCTCTGCTTTCCACTTGTGGCTACAAACGCCCTGCTCAGGCCGGCGGCAGGCACCATGGCAGGGCGGCTGAAGCAGGTGCCAGGACGTGCCTGGCCCAGAGTCTCCTGTGAAGTAGGGGCTGACTTTCCACACTGCCCACTTCCCAGCAGCTCCTGAGGAGCAATGGCATCTTGGGAGAGGCTGGGGAGCCGCCTGGAA";
+    pub const FLT3_CHR13_REF_468: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAA";
+
+    #[derive(Clone)]
+    pub struct E2eReadSpec {
+        pub qname: &'static str,
+        pub flags: u16,
+        pub rname: Option<&'static str>,
+        pub pos1: Option<u32>,
+        pub mapq: Option<u8>,
+        pub cigar: &'static str,
+        pub rnext: Option<&'static str>,
+        pub pnext1: Option<u32>,
+        pub tlen: i32,
+        pub seq: Vec<u8>,
+        pub qual: Vec<u8>,
+        pub sa: Option<String>,
+        pub mc: Option<&'static str>,
+        pub mq: Option<u8>,
+    }
+
+    fn parse_cigar_ops(cigar_str: &str) -> (Vec<CigarOp>, u32) {
+        if cigar_str.is_empty() || cigar_str == "*" {
+            return (Vec::new(), 0);
+        }
+        let mut ops = Vec::new();
+        let mut r_aln = 0u32;
+        let bytes = cigar_str.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let len: u32 = cigar_str[start..idx].parse().unwrap();
+            let kind = match bytes[idx] {
+                b'M' => {
+                    r_aln += len;
+                    CigarKind::Match
+                }
+                b'=' => {
+                    r_aln += len;
+                    CigarKind::SequenceMatch
+                }
+                b'X' => {
+                    r_aln += len;
+                    CigarKind::SequenceMismatch
+                }
+                b'I' => CigarKind::Insertion,
+                b'D' => {
+                    r_aln += len;
+                    CigarKind::Deletion
+                }
+                b'N' => {
+                    r_aln += len;
+                    CigarKind::Skip
+                }
+                b'S' => CigarKind::SoftClip,
+                b'H' => CigarKind::HardClip,
+                b'P' => CigarKind::Pad,
+                other => panic!("unexpected CIGAR op {other}"),
+            };
+            idx += 1;
+            ops.push(CigarOp::new(kind, len as usize));
+        }
+        (ops, r_aln)
+    }
+
+    impl E2eReadSpec {
+        fn to_record_buf(&self, ref_id_map: &BTreeMap<&str, usize>, cram_mode: bool) -> RecordBuf {
+            let (cigar_ops, _) = parse_cigar_ops(self.cigar);
+            let raw_q: Vec<u8> = if self.qual.is_empty() {
+                if cram_mode && !self.seq.is_empty() {
+                    vec![0xff; self.seq.len()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                self.qual.iter().map(|&b| b.saturating_sub(33)).collect()
+            };
+            let mut data_fields: Vec<(Tag, AuxValue)> = Vec::new();
+            if let Some(ref sa_s) = self.sa {
+                data_fields.push((
+                    Tag::OTHER_ALIGNMENTS,
+                    AuxValue::String(sa_s.as_str().into()),
+                ));
+            }
+            if let Some(mc_s) = self.mc {
+                data_fields.push((Tag::MATE_CIGAR, AuxValue::String(mc_s.into())));
+            }
+            if let Some(mq_v) = self.mq {
+                data_fields.push((Tag::MATE_MAPPING_QUALITY, AuxValue::UInt8(mq_v)));
+            }
+            let mut builder = RecordBuf::builder()
+                .set_name(self.qname)
+                .set_flags(Flags::from(self.flags))
+                .set_cigar(Cigar::from(cigar_ops))
+                .set_template_length(self.tlen)
+                .set_data(Data::from_iter(data_fields));
+            if let Some(rn) = self.rname {
+                builder = builder.set_reference_sequence_id(ref_id_map[rn]);
+            }
+            if let Some(p) = self.pos1 {
+                builder = builder.set_alignment_start(Position::new(p as usize).unwrap());
+            }
+            if let Some(mq) = self.mapq {
+                if let Some(m) = MappingQuality::new(mq) {
+                    builder = builder.set_mapping_quality(m);
+                }
+            }
+            if let Some(mrn) = self.rnext {
+                let mrid = if mrn == "=" {
+                    ref_id_map[self.rname.unwrap()]
+                } else {
+                    ref_id_map[mrn]
+                };
+                builder = builder.set_mate_reference_sequence_id(mrid);
+            }
+            if let Some(mp) = self.pnext1 {
+                builder = builder.set_mate_alignment_start(Position::new(mp as usize).unwrap());
+            }
+            if !self.seq.is_empty() {
+                builder = builder.set_sequence(Sequence::from(self.seq.clone()));
+            }
+            if !raw_q.is_empty() {
+                builder = builder.set_quality_scores(QualityScores::from(raw_q));
+            }
+            builder.build()
+        }
+    }
+
+    pub fn write_fasta_with_fai(fasta_path: &Path, contigs: &[(&str, &[u8])]) {
+        let mut fa_bytes: Vec<u8> = Vec::new();
+        let mut fai_text = String::new();
+        for &(name, seq) in contigs {
+            fa_bytes.push(b'>');
+            fa_bytes.extend_from_slice(name.as_bytes());
+            fa_bytes.push(b'\n');
+            let offset = fa_bytes.len();
+            fa_bytes.extend_from_slice(seq);
+            fa_bytes.push(b'\n');
+            let _ = writeln!(
+                fai_text,
+                "{name}\t{len}\t{offset}\t{len}\t{lw}",
+                len = seq.len(),
+                lw = seq.len() + 1
+            );
+        }
+        std::fs::write(fasta_path, &fa_bytes).unwrap();
+        let mut fai_os = fasta_path.as_os_str().to_os_string();
+        fai_os.push(".fai");
+        std::fs::write(Path::new(&fai_os), fai_text).unwrap();
+    }
+
+    fn build_header(contigs: &[(&str, &[u8])]) -> noodles::sam::Header {
+        let coord_hd = HeaderMap::<noodles::sam::header::record::value::map::Header>::builder()
+            .insert(
+                noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate",
+            )
+            .build()
+            .unwrap();
+        let mut hb = noodles::sam::Header::builder().set_header(coord_hd);
+        for &(name, seq) in contigs {
+            hb = hb.add_reference_sequence(
+                name,
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(seq.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            );
+        }
+        hb.build()
+    }
+
+    pub fn write_multi_contig_bam(
+        bam_path: &Path,
+        contigs: &[(&'static str, &[u8])],
+        mut specs: Vec<E2eReadSpec>,
+    ) {
+        let header = build_header(contigs);
+        let ref_id_map: BTreeMap<&'static str, usize> = contigs
+            .iter()
+            .enumerate()
+            .map(|(i, &(n, _))| (n, i))
+            .collect();
+        specs.sort_by_key(|s| {
+            (
+                s.rname.map_or(usize::MAX, |rn| ref_id_map[rn]),
+                s.pos1.unwrap_or(u32::MAX),
+            )
+        });
+        let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(bam_path).unwrap());
+        writer.write_alignment_header(&header).unwrap();
+        for spec in &specs {
+            let rec = spec.to_record_buf(&ref_id_map, false);
+            writer.write_alignment_record(&header, &rec).unwrap();
+        }
+        writer.try_finish().unwrap();
+        let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(bam_path).unwrap() else {
+            panic!("expected BAI");
+        };
+        let mut bai_os = bam_path.as_os_str().to_os_string();
+        bai_os.push(".bai");
+        noodles::bam::bai::fs::write(Path::new(&bai_os), &bai).unwrap();
+    }
+
+    pub fn write_multi_contig_cram(
+        cram_path: &Path,
+        fasta_path: &Path,
+        contigs: &[(&'static str, &[u8])],
+        mut specs: Vec<E2eReadSpec>,
+    ) {
+        let header = build_header(contigs);
+        let ref_id_map: BTreeMap<&'static str, usize> = contigs
+            .iter()
+            .enumerate()
+            .map(|(i, &(n, _))| (n, i))
+            .collect();
+        specs.sort_by_key(|s| {
+            (
+                s.rname.map_or(usize::MAX, |rn| ref_id_map[rn]),
+                s.pos1.unwrap_or(u32::MAX),
+            )
+        });
+        let mut fai_os = fasta_path.as_os_str().to_os_string();
+        fai_os.push(".fai");
+        let fasta_reader = noodles::fasta::io::IndexedReader::new(
+            std::io::BufReader::new(std::fs::File::open(fasta_path).unwrap()),
+            noodles::fasta::fai::fs::read(Path::new(&fai_os)).unwrap(),
+        );
+        let repo = noodles::fasta::Repository::new(
+            noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+        );
+        let mut cw = noodles::cram::io::writer::Builder::default()
+            .set_reference_sequence_repository(repo)
+            .build_from_path(cram_path)
+            .unwrap();
+        cw.write_alignment_header(&header).unwrap();
+        for spec in &specs {
+            let rec = spec.to_record_buf(&ref_id_map, true);
+            cw.write_alignment_record(&header, &rec).unwrap();
+        }
+        cw.try_finish(&header).unwrap();
+
+        let mut crai: noodles::cram::crai::Index = Vec::new();
+        if !specs.is_empty() {
+            let mut rdr = noodles::cram::io::Reader::new(std::fs::File::open(cram_path).unwrap());
+            let _ = rdr.read_header().unwrap();
+            let c0_pos = rdr.position().unwrap();
+            let mut cont = noodles::cram::io::reader::Container::default();
+            let c0_len = rdr.read_container(&mut cont).unwrap();
+            let c0_lm = cont.header().landmarks()[0] as u64;
+            let c0_slen = (c0_len as u64) - c0_lm;
+
+            let mut ranges: BTreeMap<Option<usize>, Option<(u32, u32)>> = BTreeMap::new();
+            for spec in &specs {
+                let rid = spec.rname.map(|rn| ref_id_map[rn]);
+                let entry = ranges.entry(rid).or_insert(None);
+                if rid.is_some() {
+                    let s = spec.pos1.unwrap_or(1);
+                    let (_, r_aln) = parse_cigar_ops(spec.cigar);
+                    let e = s.saturating_add(r_aln.max(1) - 1);
+                    *entry = Some(match *entry {
+                        Some((cur_s, cur_e)) => (cur_s.min(s), cur_e.max(e)),
+                        None => (s, e),
+                    });
+                }
+            }
+            for (rid, span_opt) in ranges {
+                let (aln_start, aln_span) = match (rid, span_opt) {
+                    (Some(_), Some((s, e))) => (
+                        Position::new(s as usize),
+                        (e.saturating_sub(s) + 1) as usize,
+                    ),
+                    _ => (None, 0),
+                };
+                crai.push(noodles::cram::crai::Record::new(
+                    rid, aln_start, aln_span, c0_pos, c0_lm, c0_slen,
+                ));
+            }
+        }
+        let mut crai_os = cram_path.as_os_str().to_os_string();
+        crai_os.push(".crai");
+        noodles::cram::crai::fs::write(Path::new(&crai_os), &crai).unwrap();
+    }
+
+    pub fn hg008_tumor_part1_specs() -> Vec<E2eReadSpec> {
+        vec![
+            // SV_1 (`PlusPlus` `t]p]`: chr1:101 G <-> chr5:101 T)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                flags: 147,
+                rname: Some("chr1"),
+                pos1: Some(17),
+                mapq: Some(60),
+                cigar: "85M66S",
+                rnext: Some("chr1"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA".to_vec(),
+                qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                flags: 2179,
+                rname: Some("chr5"),
+                pos1: Some(36),
+                mapq: Some(60),
+                cigar: "66M85H",
+                rnext: Some("chr1"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"TTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F".to_vec(),
+                sa: Some("chr1,17,-,85M66S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                flags: 129,
+                rname: Some("chr1"),
+                pos1: Some(15),
+                mapq: Some(60),
+                cigar: "87M64S",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG".to_vec(),
+                qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F".to_vec(),
+                sa: Some("chr5,38,-,64M87S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                flags: 2193,
+                rname: Some("chr5"),
+                pos1: Some(38),
+                mapq: Some(60),
+                cigar: "64M87H",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"CCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT".to_vec(),
+                qual: b"F:FFF:FF:F:FFF,F:FFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF,".to_vec(),
+                sa: Some("chr1,15,+,87M64S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:13260",
+                flags: 99,
+                rname: Some("chr1"),
+                pos1: Some(1),
+                mapq: Some(60),
+                cigar: "137M",
+                rnext: Some("="),
+                pnext1: Some(1),
+                tlen: 137,
+                seq: HG008_SV1_CHR1_201[0..137].to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFF"[0..137].to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2644:13657:35039",
+                flags: 99,
+                rname: Some("chr5"),
+                pos1: Some(1),
+                mapq: Some(60),
+                cigar: "137M",
+                rnext: Some("="),
+                pnext1: Some(1),
+                tlen: 137,
+                seq: HG008_SV1_CHR5_201[0..137].to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:F:FFFFFFF"[0..137].to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // SV_8 (`MinusMinus` `[p[t`: intra-chr2:101 C <-> chr2:302 T, 6-bp `ATGAGG` / `CCTCAT` ins)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 113,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "77S74M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 280,
+                seq: b"TGACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTGTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTA".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFF,FFF,FFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr2,302,+,80S71M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 2145,
+                rname: Some("chr2"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "80H71M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 200,
+                seq: b"TTGTAAGAGACAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTCA".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFF,FFF,FFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr2,101,-,77S74M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 163,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "76S75M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: 120,
+                seq: b"GACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTTTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTAT".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,F,F,:,FFF,FFFF,F:F:FFFFF::FFFFFF,F,FFFFFF:,FFF:F:F,FF,F:FFFFFFFFFF,::F,F,FFFF,FF,:F,:,FFFF,FF".to_vec(),
+                sa: Some("chr2,302,-,81S70M,60,1;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 2227,
+                rname: Some("chr2"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "81H70M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: -120,
+                seq: b"TTGTAAGAGAAAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTC".to_vec(),
+                qual: b"FF,FFF,:,F,F,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr2,101,+,76S75M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:23260",
+                flags: 99,
+                rname: Some("chr2"),
+                pos1: Some(50),
+                mapq: Some(60),
+                cigar: "120M",
+                rnext: Some("="),
+                pnext1: Some(50),
+                tlen: 120,
+                seq: HG008_SV8_CHR2_BP1_201[49..169].to_vec(),
+                qual: vec![b'F'; 120],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:23261",
+                flags: 99,
+                rname: Some("chr2"),
+                pos1: Some(250),
+                mapq: Some(60),
+                cigar: "120M",
+                rnext: Some("="),
+                pnext1: Some(250),
+                tlen: 120,
+                seq: HG008_SV8_CHR2_BP2_201[(250 - 201 - 1)..(250 - 201 - 1 + 120)].to_vec(),
+                qual: vec![b'F'; 120],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ]
+    }
+
+    pub fn hg008_tumor_part2_specs() -> Vec<E2eReadSpec> {
+        vec![
+            // SV_26 <-> SV_93 (`PlusMinus` `t[p[` <-> `MinusPlus` `]p]t`: chr3:101 T <-> chr11:101 A, 1-bp `T` ins)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2303:10447:36276",
+                flags: 97,
+                rname: Some("chr3"),
+                pos1: Some(27),
+                mapq: Some(60),
+                cigar: "75M76S",
+                rnext: Some("chr11"),
+                pnext1: Some(115),
+                tlen: 0,
+                seq: b"ATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTA".to_vec(),
+                qual: b"F:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFF,FFFF".to_vec(),
+                sa: Some("chr11,101,+,76S75M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1137:9046:3787",
+                flags: 145,
+                rname: Some("chr11"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "76S75M",
+                rnext: Some("chr3"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"ATGGGGATTACAGATTGAAACTACTCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTA".to_vec(),
+                qual: b",FF:FFFFFFFFFFFFFFF:F:FF,F,,FFFFFFFFFFFFFF:FFFF:FFFF:,FFFFFF,FF:FFFFF:FFFFF:FFFF,FFFFFFFF,FFFFFFFFFFFF:FFFFFFFFF:F:FFFF,FFFFFFFFFFF,FFFFFFFFFFFFF:FF:FF".to_vec(),
+                sa: Some("chr3,27,-,75M76S,60,1;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1156:15040:37027",
+                flags: 83,
+                rname: Some("chr3"),
+                pos1: Some(24),
+                mapq: Some(60),
+                cigar: "78M73S",
+                rnext: Some("chr3"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"TTAATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATT".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr11,101,-,79S72M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33260",
+                flags: 99,
+                rname: Some("chr3"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV26_CHR3_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33261",
+                flags: 99,
+                rname: Some("chr11"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV26_CHR11_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // SV_54 <-> SV_177 (`PlusMinus` `t[p[` <-> `MinusPlus` `]p]t`: chr6:101 T <-> chr11:302 G, blunt)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2656:12744:11569",
+                flags: 163,
+                rname: Some("chr11"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "67S84M",
+                rnext: Some("chr11"),
+                pnext1: Some(310),
+                tlen: 80,
+                seq: b"TGCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTGCTAATCTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAGTTATCTGCC".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFF:FF:FFFFFFFFFFFFFFFF:FFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFF,:FFFFFFFFFFFFFFFFFF::FFFF,FFF:FFFFFFF:FF,FFFFFFFF".to_vec(),
+                sa: Some("chr6,35,+,67M84S,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2520:2501:11898",
+                flags: 145,
+                rname: Some("chr11"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "66S85M",
+                rnext: Some("chr6"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"GCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTGCTAATTTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAGTTATCTGCCC".to_vec(),
+                qual: b"FFFFF:FFFFFFFF,FFFFFFF,::FF:F,::F,F,,,,FFF:FF:F:FFFF:FFF:F,F:F:FFFF:F,FFFFFFF:FFFFFFFFF,:FFFF:FFF:FFFFFFFFFFFFFF:FFFFFFFFFFF:FFFFFFFFFFFFF:FFFFFFFFFFFF".to_vec(),
+                sa: Some("chr6,36,-,66M85S,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1668:21287:34569",
+                flags: 97,
+                rname: Some("chr6"),
+                pos1: Some(26),
+                mapq: Some(60),
+                cigar: "76M75S",
+                rnext: Some("chr11"),
+                pnext1: Some(310),
+                tlen: 0,
+                seq: b"GTGAGCCACTGCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTGCTAATTTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAG".to_vec(),
+                qual: b"FF:FFFFFFFFFFFFFFFF:FFFFFFFFFF:FFFFFF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFF::FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFF::FFFFFFFFFFFFFFFFF:FFFFFF".to_vec(),
+                sa: Some("chr11,302,+,76S75M,47,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33262",
+                flags: 99,
+                rname: Some("chr6"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV54_CHR6_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33263",
+                flags: 99,
+                rname: Some("chr11"),
+                pos1: Some(240),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(240),
+                tlen: 140,
+                seq: HG008_SV54_CHR11_201[(240 - 201 - 1)..(240 - 201 - 1 + 140)].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // SV_136 (`MinusMinus` `[p[t`: chr18:101 T <-> chr20:101 G)
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2456:8449:1814",
+                flags: 177,
+                rname: Some("chr18"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "47S95M",
+                rnext: Some("chr20"),
+                pnext1: Some(115),
+                tlen: 0,
+                seq: b"GGGAAGTGGGCAGTGTGGAAAGTCAGCCCCTACTTCACAGGAGACTCTAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATACAA"[0..142].to_vec(),
+                qual: b"FFFFF:FFF:FFFFFFF:F:FFFFFFFFFFF,FFF:F:FFFFFFF:FFFFFFFFF:FFFFFFFFFFFFFFFFFFF,FF:FFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF"[0..142].to_vec(),
+                sa: Some("chr20,100,+,94S48M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2456:8449:1814",
+                flags: 2209,
+                rname: Some("chr20"),
+                pos1: Some(100),
+                mapq: Some(60),
+                cigar: "94H48M",
+                rnext: Some("chr20"),
+                pnext1: Some(115),
+                tlen: 80,
+                seq: b"AGAGTCTCCTGTGAAGTAGGGGCTGACTTTCCACACTGCCCACTTCCC".to_vec(),
+                qual: b"FF:FFFFFFF:F:FFF,FFFFFFFFFFF:F:FFFFFFF:FFF:FFFFF".to_vec(),
+                sa: Some("chr18,101,-,47S95M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2578:16170:18787",
+                flags: 99,
+                rname: Some("chr18"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "43S95M",
+                rnext: Some("chr18"),
+                pnext1: Some(110),
+                tlen: 100,
+                seq: b"AGTGGGCAGTGTGGAAAGTCAGCCCCTACTTCACAGGAGACTCTAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATACAAAAAT"[0..138].to_vec(),
+                qual: b"FF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FF:F:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF,FFFFFFFFF,FFF:"[0..138].to_vec(),
+                sa: Some("chr20,100,-,94S44M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33264",
+                flags: 99,
+                rname: Some("chr18"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV136_CHR18_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33265",
+                flags: 99,
+                rname: Some("chr20"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV136_CHR20_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ]
+    }
+
+    pub fn hg008_normal_wt_specs(chr2_seq: &[u8], chr11_seq: &[u8]) -> Vec<E2eReadSpec> {
+        let mut out = Vec::new();
+        let all: &[(&'static str, &[u8])] = &[
+            ("chr1", HG008_SV1_CHR1_201),
+            ("chr2", chr2_seq),
+            ("chr3", HG008_SV26_CHR3_201),
+            ("chr5", HG008_SV1_CHR5_201),
+            ("chr6", HG008_SV54_CHR6_201),
+            ("chr11", chr11_seq),
+            ("chr18", HG008_SV136_CHR18_201),
+            ("chr20", HG008_SV136_CHR20_201),
+        ];
+        for &(cname, cseq) in all {
+            for (idx, start1) in [1u32, 30u32, 50u32].into_iter().enumerate() {
+                let s0 = (start1 - 1) as usize;
+                out.push(E2eReadSpec {
+                    qname: Box::leak(format!("HG008N_WT_{cname}_a_{idx}").into_boxed_str()),
+                    flags: if idx % 2 == 0 { 99 } else { 147 },
+                    rname: Some(cname),
+                    pos1: Some(start1),
+                    mapq: Some(60),
+                    cigar: "140M",
+                    rnext: Some("="),
+                    pnext1: Some(start1),
+                    tlen: 140,
+                    seq: cseq[s0..s0 + 140].to_vec(),
+                    qual: vec![b'F'; 140],
+                    sa: None,
+                    mc: None,
+                    mq: None,
+                });
+            }
+            if cseq.len() > 380 {
+                for (idx, start1) in [220u32, 240u32, 260u32].into_iter().enumerate() {
+                    let s0 = (start1 - 1) as usize;
+                    out.push(E2eReadSpec {
+                        qname: Box::leak(format!("HG008N_WT_{cname}_b_{idx}").into_boxed_str()),
+                        flags: if idx % 2 == 0 { 99 } else { 147 },
+                        rname: Some(cname),
+                        pos1: Some(start1),
+                        mapq: Some(60),
+                        cigar: "140M",
+                        rnext: Some("="),
+                        pnext1: Some(start1),
+                        tlen: 140,
+                        seq: cseq[s0..s0 + 140].to_vec(),
+                        qual: vec![b'F'; 140],
+                        sa: None,
+                        mc: None,
+                        mq: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn srr15006376_flt3_75bp_unplaced_oea_specs() -> Vec<E2eReadSpec> {
+        let map_p = |gpos: u32| -> u32 { gpos - 28_033_853 + 1 };
+        vec![
+            E2eReadSpec {
+                qname: "SRR15006376.1172037",
+                flags: 73,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_033_973)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"CCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCA".to_vec(),
+                qual: b"AAAAAEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEAEEEEE/EEEEEEE6EEEAE/EEEEEEEAEEEEEEEEEEEEEEEEE<EEEEEEEEEEEAAE<EAEE/EEEAEE6E6AEEEEEE<E</".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1300912",
+                flags: 73,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_033_994)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"GCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAACCTCCCATTTGAGATCATATTCATATTCTATGAAATCA".to_vec(),
+                qual: b"AAAAAEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE/EEEEEE/<EEEEEEEEEEEAEEEEEEE<EAEEEEEEEEEEAEEEAEEEEAEEEEAEEE/AE/EAEAEEEEAAE/AAEEAE/AAA<6//E/EEEE</".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1338164",
+                flags: 89,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_158)),
+                mapq: Some(60),
+                cigar: "14S101M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"GGAGCCGGTCACCGGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTAC".to_vec(),
+                qual: b"AE<AEAAAEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.321002",
+                flags: 89,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_157)),
+                mapq: Some(60),
+                cigar: "47S102M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"CCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTA".to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA/EEEA//EEE/E6/AEAEE/E//EE///AEE<A/EEAEE/E///AEEEEEE///66A///EE/AE//AAAEE/EA///<AAA<///E<EEA/E////6A6//EA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.992695",
+                flags: 163,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_020)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: Some("="),
+                pnext1: Some(map_p(28_034_020)),
+                tlen: 150,
+                seq: FLT3_CHR13_REF_468[(map_p(28_034_020) as usize - 1)..(map_p(28_034_020) as usize - 1 + 150)].to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEEEAEAEEEEEEEEEEEEEAEE<EEEEEEEEEEEAEEEE<EEEEEEAEEEEAEEEEEE6EEAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.992696",
+                flags: 83,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_040)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: Some("="),
+                pnext1: Some(map_p(28_034_040)),
+                tlen: -150,
+                seq: FLT3_CHR13_REF_468[(map_p(28_034_040) as usize - 1)..(map_p(28_034_040) as usize - 1 + 150)].to_vec(),
+                qual: vec![b'E'; 150],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // EOF `*` unplaced unmapped (`rname: None`, `flag = 141`) ITD-junction mates:
+            E2eReadSpec {
+                qname: "SRR15006376.1172037",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"CTCAAATGGGAGTTTCCAAGAGAAAATTTAGAGTTTGATGACTTCTACGTTGAGTTCAGAGAATATGAATATGATATCAAATTGGCTTTTACAAGAGAAATTTTAGAGTTTGGTATGAAGTGAATGTGCAAAATGGTTCTGGAGGATTTG".to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE/E6E//A/<//AEEE///E/E//E///E//E//EE////E/AE////E///AA/EAE/E//E//////AEE<//EE///////A<<///////A//E//E//A//6////EE/".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1300912",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"TTTCCAAGAGAAAATTTAGAGTTTGATGACTTCTACGTTGATTTCAGATAATATGAATATGATATCAAATGGGAGTTTCCAAGAGAAAATTTAGAGTTTGGTAAGAATTGAATGTGACAAATGTTTCAGCAGCATTTCTTTTCCATTGGA".to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEE6E6EAEEAEEE/EE6A/EAAEEE/E6EEE/EEAEEEE//E//EEAEEE/AE/E/EEEEE/EEA//AAE/E/EE</AE/////<//A/<AEE///E<EEAE//EA///E/EEEEEEA<<AAE<EAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1338164",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"AAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG".to_vec(),
+                qual: b"A/E//EEEEE/EE//A/EAE<AE/////E///E/EEA<EA</AE<<E/E/EEEEEEEE<EAEEEE/AEEEEEEEAEEEEEEE//E//EEEEEEE/EEE/EEAAAEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.321002",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"TAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG".to_vec(),
+                qual: b"//EEA//A//E/<E//E//E//AE///A/</<EAA<E/6//E/E/<E//AEEEAEE<EE/A/AAAE/<AEE//E/AEEEE//EAE//AEEE/E<E/AEAEE6/AE/EEEEEE6EEEEEEEEEEEEEEEEEEEE<EEEEEEEEEEEAAAAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ]
+    }
+}
+
+/// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, `HG008-T/N` on `GRCh38`):
+/// End-to-end single-sample and paired somatic `--sv=graph` VCF verification across:
+/// - Inter-chromosomal (`SV_1` `t]p]`, `SV_26`/`SV_93` `t[p[`/`]p]t`, `SV_54`/`SV_177`, `SV_136` `[p[t`)
+///   and intra-chromosomal (`SV_8` `[p[t` on `chr2:101 <-> chr2:302`) `BND`s across `b1:b2` BAM+CRAM;
+/// - Off-BED `OFFTARGET_MATE` exemption from `strict_region_bounds` (both inter-chromosomal off-BED
+///   `chr5` and intra-chromosomal off-BED `chr2:302` emit complete reciprocal `MATEID` pairs with
+///   `;OFFTARGET_MATE` on the in-BED breakend and `##contig=<ID=...,length=...>` in the VCF header).
+#[test]
+fn sv_graph_e2e_hg008_single_and_somatic_inter_intra_and_offtarget_mate_bnds() {
+    use std::collections::BTreeMap;
+    use sv_graph_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+
+    let dir = TempDir::new().unwrap();
+    let chr2_seq = [HG008_SV8_CHR2_BP1_201, HG008_SV8_CHR2_BP2_201].concat();
+    let chr11_seq = [HG008_SV26_CHR11_201, HG008_SV54_CHR11_201].concat();
+    let contigs_raw: &[(&'static str, &[u8])] = &[
+        ("chr1", HG008_SV1_CHR1_201),
+        ("chr2", &chr2_seq),
+        ("chr3", HG008_SV26_CHR3_201),
+        ("chr5", HG008_SV1_CHR5_201),
+        ("chr6", HG008_SV54_CHR6_201),
+        ("chr11", &chr11_seq),
+        ("chr18", HG008_SV136_CHR18_201),
+        ("chr20", HG008_SV136_CHR20_201),
+    ];
+
+    let fasta_path = dir.path().join("hg008_e2e.fa");
+    write_fasta_with_fai(&fasta_path, contigs_raw);
+
+    let t_bam1 = dir.path().join("t_part1.bam");
+    let t_cram2 = dir.path().join("t_part2.cram");
+    let n_bam = dir.path().join("normal_wt.bam");
+    let n_germ_bam = dir.path().join("normal_germline.bam");
+    let t1_specs = hg008_tumor_part1_specs();
+    let t2_specs = hg008_tumor_part2_specs();
+    let n_wt_specs = hg008_normal_wt_specs(&chr2_seq, &chr11_seq);
+    let mut n_germ_specs = n_wt_specs.clone();
+    n_germ_specs.extend(t1_specs.clone());
+
+    write_multi_contig_bam(&t_bam1, contigs_raw, t1_specs);
+    write_multi_contig_cram(&t_cram2, &fasta_path, contigs_raw, t2_specs);
+    write_multi_contig_bam(&n_bam, contigs_raw, n_wt_specs);
+    write_multi_contig_bam(&n_germ_bam, contigs_raw, n_germ_specs);
+
+    let all_bed = dir.path().join("all_contigs.bed");
+    let mut all_bed_txt = String::new();
+    for &(cname, cseq) in contigs_raw {
+        all_bed_txt.push_str(&format!("{cname}\t0\t{}\t{cname}\n", cseq.len()));
+    }
+    fs::write(&all_bed, &all_bed_txt).unwrap();
+
+    let tumor_spec = format!("{}:{}", t_bam1.display(), t_cram2.display());
+    let paired_spec = format!("{tumor_spec}|{}", n_bam.display());
+
+    let parse_bnd_rows = |vcf: &str| -> Vec<Vec<String>> {
+        extract_variants(vcf)
+            .into_iter()
+            .filter(|ln| ln.contains("SVTYPE=BND"))
+            .map(|ln| ln.split('\t').map(str::to_string).collect())
+            .collect()
+    };
+
+    // 1. Single-sample & Paired Somatic full-target BED: all 5 BND pairs (10 breakend records)
+    //    across all 4 orientations with bijective ID <-> MATEID and zero END / SVLEN.
+    for (is_somatic, bam_arg, sample_arg) in [
+        (false, tumor_spec.clone(), "HG008_T"),
+        (true, paired_spec.clone(), "HG008_T|HG008_N"),
+    ] {
+        let cfg = Config {
+            reference: fasta_path.to_string_lossy().into_owned(),
+            bam: bam_arg,
+            sample: sample_arg.to_string(),
+            sample_explicit: true,
+            bed: Some(all_bed.to_string_lossy().into_owned()),
+            zero_based: true,
+            zero_based_defined: true,
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            col_gene: Some(3),
+            column_for_chromosome: Some(0),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Graph,
+            threads: 2,
+            ..Config::default()
+        };
+        let vcf = run_core_vcf(&cfg).expect("full-BED --sv=graph VCF");
+        assert!(vcf.contains("##VarDictRustSv=mode=graph\n"));
+        let bnds = parse_bnd_rows(&vcf);
+        assert_eq!(
+            bnds.len(),
+            10,
+            "expected 10 BND rows (5 reciprocal pairs), somatic={is_somatic}:\n{vcf}"
+        );
+
+        let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for cols in &bnds {
+            let info_kv: BTreeMap<&str, &str> = cols[7]
+                .split(';')
+                .filter_map(|t| t.split_once('='))
+                .collect();
+            assert_eq!(info_kv.get("SVTYPE"), Some(&"BND"));
+            assert_eq!(info_kv.get("TYPE"), Some(&"BND"));
+            assert!(!info_kv.contains_key("END"));
+            assert!(!info_kv.contains_key("SVLEN"));
+            assert!(!cols[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+            if is_somatic {
+                let st = info_kv.get("STATUS").copied().unwrap_or("");
+                assert!(
+                    st == "StrongSomatic" || st == "LikelySomatic",
+                    "expected somatic STATUS on wildtype normal, got {st:?} in {:?}",
+                    cols
+                );
+            }
+            assert!(
+                by_id.insert(cols[2].clone(), cols.clone()).is_none(),
+                "duplicate BND ID {}",
+                cols[2]
+            );
+        }
+        for (id, cols) in &by_id {
+            let mate_id = cols[7]
+                .split(';')
+                .find_map(|t| t.strip_prefix("MATEID="))
+                .expect("MATEID present");
+            let mate_cols = by_id.get(mate_id).expect("reciprocal MATEID row emitted");
+            let recip_mate = mate_cols[7]
+                .split(';')
+                .find_map(|t| t.strip_prefix("MATEID="))
+                .unwrap();
+            assert_eq!(recip_mate, id);
+            assert_eq!(cols[6], mate_cols[6], "atomic pair FILTER mismatch");
+        }
+        // Verify all 4 bracket forms appear in emitted ALTs:
+        assert!(bnds.iter().any(|c| c[4] == "G]chr5:101]"));
+        assert!(bnds.iter().any(|c| c[4] == "[chr2:302[ATGAGGC"));
+        assert!(bnds.iter().any(|c| c[4] == "TT[chr11:101["));
+        assert!(bnds.iter().any(|c| c[4] == "]chr3:101]TA"));
+        assert!(bnds.iter().any(|c| c[4] == "[chr20:101[T"));
+    }
+
+    // Somatic Normal germline veto: when Normal carries SV_1 & SV_8 split reads, those pairs
+    // flip to STATUS=Germline while SV_26, SV_54, SV_136 stay somatic!
+    let germ_vcf = run_core_vcf(&Config {
+        reference: fasta_path.to_string_lossy().into_owned(),
+        bam: format!("{tumor_spec}|{}", n_germ_bam.display()),
+        sample: "HG008_T|HG008_N".to_string(),
+        sample_explicit: true,
+        bed: Some(all_bed.to_string_lossy().into_owned()),
+        zero_based: true,
+        zero_based_defined: true,
+        col_chr: 0,
+        col_start: 1,
+        col_end: 2,
+        col_seg_start: 1,
+        col_seg_end: 2,
+        col_gene: Some(3),
+        column_for_chromosome: Some(0),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Graph,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic germline veto VCF");
+    let germ_bnds = parse_bnd_rows(&germ_vcf);
+    assert!(germ_bnds
+        .iter()
+        .any(|c| c[0] == "chr1" && c[7].contains("STATUS=Germline;")));
+    assert!(germ_bnds
+        .iter()
+        .any(|c| c[0] == "chr3" && c[7].contains("Somatic;")));
+
+    // 2. Partial target BED (`chr1:0-201` and `chr2:0-180` ONLY):
+    //    - `chr5` is completely off-BED inter-chromosomally -> `chr1:101` carries `OFFTARGET_MATE`,
+    //      off-BED partner `chr5:101` is STILL emitted (exempt from `strict_region_bounds`!), and
+    //      `##contig=<ID=chr5,length=201>` is present in the VCF header!
+    //    - `chr2:302` is off-BED intra-chromosomally (`> 180`) -> `chr2:101` carries `OFFTARGET_MATE`,
+    //      and `chr2:302` is STILL emitted (exempt from `strict_region_bounds`!).
+    //    - Completely off-BED pairs (`chr3`/`chr6`/`chr11`/`chr18`/`chr20`) are NOT emitted.
+    let sub_bed = dir.path().join("partial_targets.bed");
+    fs::write(&sub_bed, "chr1\t0\t201\tCHR1_SUB\nchr2\t0\t180\tCHR2_SUB\n").unwrap();
+
+    for (is_somatic, bam_arg, sample_arg) in [
+        (false, tumor_spec.clone(), "HG008_T"),
+        (true, paired_spec.clone(), "HG008_T|HG008_N"),
+    ] {
+        let sub_vcf = run_core_vcf(&Config {
+            reference: fasta_path.to_string_lossy().into_owned(),
+            bam: bam_arg,
+            sample: sample_arg.to_string(),
+            sample_explicit: true,
+            bed: Some(sub_bed.to_string_lossy().into_owned()),
+            zero_based: true,
+            zero_based_defined: true,
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            col_gene: Some(3),
+            column_for_chromosome: Some(0),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Graph,
+            threads: 1,
+            ..Config::default()
+        })
+        .expect("partial-BED OFFTARGET_MATE VCF");
+
+        assert!(
+            sub_vcf.contains("##contig=<ID=chr5,length=201>\n"),
+            "off-BED partner contig chr5 must appear in VCF ##contig header:\n{sub_vcf}"
+        );
+        let sub_bnds = parse_bnd_rows(&sub_vcf);
+        assert_eq!(
+            sub_bnds.len(),
+            4,
+            "expected exactly 4 BND rows (SV_1 + SV_8 reciprocal pairs, somatic={is_somatic}):\n{sub_vcf}"
+        );
+        let chr1_row = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr1" && c[1] == "101")
+            .expect("in-BED chr1:101 BND");
+        let chr5_row = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr5" && c[1] == "101")
+            .expect("off-BED partner chr5:101 BND exempt from strict_region_bounds");
+        assert!(chr1_row[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+        assert!(!chr5_row[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+
+        let chr2_in = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr2" && c[1] == "101")
+            .expect("in-BED chr2:101 BND");
+        let chr2_off = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr2" && c[1] == "302")
+            .expect("off-BED intra-chr2:302 BND exempt from strict_region_bounds");
+        assert!(chr2_in[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+        assert!(!chr2_off[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+    }
+}
+
+/// Real-data provenance (`scratch/m0/m0_itd_calr.json` & `scratch/m0/m0_bnd_ont.json`):
+/// End-to-end `SvMode::Graph` vs `SvMode::Full` bounded EOF `*` unplaced-OEA rescue on verbatim
+/// `C08-D3 SRR15006376` *FLT3* exon 14 (`GRCh38` `chr13:28033853-28034320`):
+/// - `--sv=graph` skips the EOF `*` unplaced scan (`0` rescued `+75 bp` or `<INS>` calls);
+/// - `--sv=full` rescues the exact `+75 bp` explicit *FLT3*-ITD insertion in both single-sample
+///   and paired somatic modes (`STATUS=StrongSomatic` on wildtype Normal, `STATUS=Germline` when
+///   Normal carries the unplaced OEA mates), AND rescues `IMPRECISE` symbolic `<INS>` when
+///   bilateral OEA anchors pair with `>= 4` unbridged novel EOF `*` mates (`SRR15006376.65`/`545`).
+#[test]
+fn sv_full_vs_graph_e2e_srr15006376_unplaced_oea_rescue() {
+    use sv_graph_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+
+    let dir = TempDir::new().unwrap();
+    let contigs_raw: &[(&'static str, &[u8])] = &[("chr13", FLT3_CHR13_REF_468)];
+    let fa_path = dir.path().join("flt3_chr13.fa");
+    write_fasta_with_fai(&fa_path, contigs_raw);
+
+    let tumor_cram = dir.path().join("srr15006376_tumor.cram");
+    let flt3_specs = srr15006376_flt3_75bp_unplaced_oea_specs();
+    write_multi_contig_cram(&tumor_cram, &fa_path, contigs_raw, flt3_specs.clone());
+
+    let normal_wt_specs: Vec<E2eReadSpec> = [20u32, 80, 140, 155, 170, 185, 200, 215, 225, 260]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s1)| {
+            let s0 = (s1 - 1) as usize;
+            E2eReadSpec {
+                qname: Box::leak(format!("FLT3_N_WT_{i}").into_boxed_str()),
+                flags: if i % 2 == 0 { 99 } else { 147 },
+                rname: Some("chr13"),
+                pos1: Some(s1),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: Some("="),
+                pnext1: Some(s1),
+                tlen: 150,
+                seq: FLT3_CHR13_REF_468[s0..s0 + 150].to_vec(),
+                qual: vec![b'F'; 150],
+                sa: None,
+                mc: None,
+                mq: None,
+            }
+        })
+        .collect();
+    let normal_wt_bam = dir.path().join("flt3_normal_wt.bam");
+    write_multi_contig_bam(&normal_wt_bam, contigs_raw, normal_wt_specs);
+
+    // 1. Single-sample `--sv=graph` vs `--sv=full` on CRAM with EOF `*` unplaced mates:
+    let base_single = Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: tumor_cram.to_string_lossy().into_owned(),
+        sample: "SRR15006376".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Graph,
+        threads: 1,
+        ..Config::default()
+    };
+    let vcf_graph = run_core_vcf(&base_single).expect("FLT3 --sv=graph");
+    assert!(
+        extract_variants(&vcf_graph).iter().all(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[4].len().saturating_sub(cols[3].len()) < 30 && cols[4] != "<INS>"
+        }),
+        "--sv=graph must NOT scan EOF * unplaced OEA mates:\n{vcf_graph}"
+    );
+
+    let vcf_full = run_core_vcf(&Config {
+        sv_mode: SvMode::Full,
+        ..base_single
+    })
+    .expect("FLT3 --sv=full");
+    assert!(vcf_full.contains("##VarDictRustSv=mode=full\n"));
+    let rescued_75 = extract_variants(&vcf_full)
+        .into_iter()
+        .find(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[0] == "chr13"
+                && cols[3].len() == 1
+                && cols[4].len() == 76
+                && cols[6] == "PASS"
+                && cols[7].contains("TYPE=Insertion;")
+        })
+        .unwrap_or_else(|| panic!("--sv=full must rescue +75 bp FLT3-ITD:\n{vcf_full}"));
+    assert!(!rescued_75.contains(";END="));
+
+    // 2. Paired Somatic `--sv=graph` vs `--sv=full`:
+    let paired_bam = format!("{}|{}", tumor_cram.display(), normal_wt_bam.display());
+    let som_graph = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: paired_bam.clone(),
+        sample: "T|N".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Graph,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic FLT3 --sv=graph");
+    assert!(extract_variants(&som_graph).iter().all(|ln| {
+        let cols: Vec<&str> = ln.split('\t').collect();
+        cols[4].len().saturating_sub(cols[3].len()) < 30
+    }));
+
+    let som_full = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: paired_bam,
+        sample: "T|N".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Full,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic FLT3 --sv=full");
+    assert!(
+        extract_variants(&som_full).iter().any(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[0] == "chr13"
+                && cols[3].len() == 1
+                && cols[4].len() == 76
+                && cols[6] == "PASS"
+                && cols[7].starts_with("STATUS=StrongSomatic;")
+        }),
+        "somatic --sv=full must emit PASS StrongSomatic +75 bp FLT3-ITD:\n{som_full}"
+    );
+
+    // 3. Unbridged large novel insertion (`> MAX_CONTIG_LEN`) -> symbolic `<INS>` with `;IMPRECISE`:
+    let map_p = |gpos: u32| -> u32 { gpos - 28_033_853 + 1 };
+    let novel_specs = vec![
+        E2eReadSpec {
+            qname: "SRR15006376.65",
+            flags: 73,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_033_973)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"CCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006376.545",
+            flags: 73,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_033_994)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"GCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAACCTCCCATTTGAGATCATATTCATATTCTATGAAATCA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.2391",
+            flags: 89,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_034_150)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: FLT3_CHR13_REF_468[(map_p(28_034_150) as usize - 1)..(map_p(28_034_150) as usize - 1 + 150)].to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.5274",
+            flags: 89,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_034_160)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: FLT3_CHR13_REF_468[(map_p(28_034_160) as usize - 1)..(map_p(28_034_160) as usize - 1 + 150)].to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006376.65",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"GCCAAATATTTATTTGTAAATTTACAGTTCATGGGTATTAGAATCATATTAATATATAAATCTACCAAAAAATTATGTAGTATTTTAAAATTAACAATGTGTGGTATCATCTTATATAAAGTCTTTGGCAATCTATGCTTTTATCAAATA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006376.545",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"CAAAGAAGAGGAGGCTCTGTTTTGCAGATAAAATGTTGCAAGAATGGAATTCCACCTAGGACCCTAGGAGCAGAATTAGCTCTGGCACGTAACGCACCAGCTCAAAAGTCTCAGAGGAGCATTGTGGGGATCTGTCGACAAAGCCTCCAG".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.2391",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"CATATATAGCCAACAACAAAGAAAAAGAAAAAGCACACATGCGTACGCCCATACAGCACATCTTACCTACAGAGAAAAAGGTACAAATAACACAAGTCTCGTCATGACAACTACCACCAGCACCACCCAACTCTAACTCTCGTAAACCCA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.5274",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"GCCTCAGCAGATGGCTTCACCGCGCTCATGATCGCATGCTGAAGAGGGTTCGTCATGGAGACGGGCATCAGCGAGGAAGAGAGGCTCGCGACCGCAGTCATACAGTCTCAAGAAAACTTCTAAGCAAAGCTCAACAGATCTCTAGATTTA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+    ];
+    let novel_bam = dir.path().join("novel_large_ins.bam");
+    write_multi_contig_bam(&novel_bam, contigs_raw, novel_specs);
+    let novel_vcf = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: format!("{}|{}", novel_bam.display(), normal_wt_bam.display()),
+        sample: "T|N".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Full,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic symbolic <INS> --sv=full");
+    assert!(
+        extract_variants(&novel_vcf).iter().any(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[4] == "<INS>"
+                && cols[3].len() == 1
+                && cols[7].contains(&format!(";END={};", cols[1]))
+                && cols[7].contains(";SVTYPE=INS;SVLEN=4097;IMPRECISE;SPLITREAD=0;SPANPAIR=4")
+        }),
+        "expected symbolic IMPRECISE <INS> under somatic --sv=full:\n{novel_vcf}"
+    );
+}
+
+/// Real-data provenance (`HG008-T/N` + `C08-D3 SRR15006376` on `GRCh38`):
+/// Verifies `Tiled == Untiled` (`tile_size = None` vs `tile_size = Some(150)` splitting intra-chr2
+/// `SV_8` and *FLT3* `chr13` across multiple tiles under multi-threaded execution),
+/// `Spilled == Unspilled` (`with_test_vcf_max_mem_records(1)` in both single-allele and
+/// `--vcf-all-alleles` modes with a co-located SNV + BND at `chr1:101`), and default `--sv`
+/// omitted / `--sv=off` byte-identical parity.
+#[test]
+fn sv_graph_and_full_e2e_tiled_eq_untiled_spilled_eq_unspilled_and_default_parity() {
+    use sv_graph_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+    let dir = TempDir::new().unwrap();
+    let chr2_seq = [HG008_SV8_CHR2_BP1_201, HG008_SV8_CHR2_BP2_201].concat();
+    let contigs_raw: &[(&'static str, &[u8])] = &[
+        ("chr1", HG008_SV1_CHR1_201),
+        ("chr2", &chr2_seq),
+        ("chr5", HG008_SV1_CHR5_201),
+        ("chr13", FLT3_CHR13_REF_468),
+    ];
+    let fa_path = dir.path().join("combined_hg008_flt3.fa");
+    write_fasta_with_fai(&fa_path, contigs_raw);
+
+    let mut tumor_specs = hg008_tumor_part1_specs();
+    tumor_specs.extend(srr15006376_flt3_75bp_unplaced_oea_specs());
+    // Add a real co-located SNV (`G>A` at `chr1:101`, exact breakend coordinate of `SV_1`!)
+    // across 4 reads (2 fwd + 2 rev) to exercise co-located SNV + BND bucket & disk-spill isolation!
+    for i in 0..4u32 {
+        let mut s = HG008_SV1_CHR1_201[30..170].to_vec();
+        s[101 - 31] = b'A';
+        tumor_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("HG008_COLOC_SNV_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 99 } else { 147 },
+            rname: Some("chr1"),
+            pos1: Some(31),
+            mapq: Some(60),
+            cigar: "140M",
+            rnext: Some("="),
+            pnext1: Some(31),
+            tlen: 140,
+            seq: s,
+            qual: vec![b'F'; 140],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+
+    let mut normal_specs: Vec<E2eReadSpec> = Vec::new();
+    for &(cname, cseq) in contigs_raw {
+        for (i, s1) in [1u32, 30, 55].into_iter().enumerate() {
+            let s0 = (s1 - 1) as usize;
+            normal_specs.push(E2eReadSpec {
+                qname: Box::leak(format!("COMB_N_{cname}_{i}").into_boxed_str()),
+                flags: if i % 2 == 0 { 99 } else { 147 },
+                rname: Some(cname),
+                pos1: Some(s1),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(s1),
+                tlen: 140,
+                seq: cseq[s0..s0 + 140].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+        if cseq.len() > 380 {
+            for (i, s1) in [210u32, 240, 260].into_iter().enumerate() {
+                let s0 = (s1 - 1) as usize;
+                normal_specs.push(E2eReadSpec {
+                    qname: Box::leak(format!("COMB_N2_{cname}_{i}").into_boxed_str()),
+                    flags: if i % 2 == 0 { 99 } else { 147 },
+                    rname: Some(cname),
+                    pos1: Some(s1),
+                    mapq: Some(60),
+                    cigar: "140M",
+                    rnext: Some("="),
+                    pnext1: Some(s1),
+                    tlen: 140,
+                    seq: cseq[s0..s0 + 140].to_vec(),
+                    qual: vec![b'F'; 140],
+                    sa: None,
+                    mc: None,
+                    mq: None,
+                });
+            }
+        }
+    }
+
+    let t_bam = dir.path().join("combined_tumor.bam");
+    let n_bam = dir.path().join("combined_normal.bam");
+    write_multi_contig_bam(&t_bam, contigs_raw, tumor_specs);
+    write_multi_contig_bam(&n_bam, contigs_raw, normal_specs);
+
+    let bed_path = dir.path().join("combined.bed");
+    fs::write(
+        &bed_path,
+        format!(
+            "chr1\t0\t201\tCHR1\nchr2\t0\t402\tCHR2\nchr5\t0\t201\tCHR5\nchr13\t0\t{}\tCHR13\n",
+            FLT3_CHR13_REF_468.len()
+        ),
+    )
+    .unwrap();
+
+    for (bam_arg, sample_arg) in [
+        (t_bam.to_string_lossy().into_owned(), "HG008_T"),
+        (
+            format!("{}|{}", t_bam.display(), n_bam.display()),
+            "HG008_T|HG008_N",
+        ),
+    ] {
+        for all_alleles in [false, true] {
+            let untiled_cfg = Config {
+                reference: fa_path.to_string_lossy().into_owned(),
+                bam: bam_arg.clone(),
+                sample: sample_arg.to_string(),
+                sample_explicit: true,
+                bed: Some(bed_path.to_string_lossy().into_owned()),
+                zero_based: true,
+                zero_based_defined: true,
+                col_chr: 0,
+                col_start: 1,
+                col_end: 2,
+                col_seg_start: 1,
+                col_seg_end: 2,
+                col_gene: Some(3),
+                column_for_chromosome: Some(0),
+                freq: 0.01,
+                af_threshold: 0.01,
+                vcf_all_alleles: all_alleles,
+                compat: COMPAT_OFF,
+                sv_mode: SvMode::Full,
+                tile_size: None,
+                threads: 1,
+                ..Config::default()
+            };
+            let vcf_untiled = run_core_vcf(&untiled_cfg).expect("untiled --sv=full");
+
+            // Verify co-located SNV (G>A) AND BND (G]chr5:101]) at chr1:101 + intra-chr2 BND + chr13 +75bp OEA all emit!
+            let rows = extract_variants(&vcf_untiled);
+            assert!(
+                rows.iter()
+                    .any(|r| r.starts_with("chr1\t101\t.\tG\tA\t") && r.contains("TYPE=SNV;")),
+                "co-located SNV at chr1:101 missing (all_alleles={all_alleles}):\n{vcf_untiled}"
+            );
+            assert!(
+                rows.iter().any(|r| r.starts_with("chr1\t101\tVRBND_")
+                    && r.contains("\tG]chr5:101]\t")
+                    && r.contains("SVTYPE=BND;")),
+                "co-located BND at chr1:101 missing (all_alleles={all_alleles}):\n{vcf_untiled}"
+            );
+            assert!(rows.iter().any(|r| r.starts_with("chr2\t101\tVRBND_")));
+            assert!(rows.iter().any(|r| r.starts_with("chr2\t302\tVRBND_")));
+            assert!(rows.iter().any(|r| {
+                let c: Vec<&str> = r.split('\t').collect();
+                c[0] == "chr13" && c[3].len() == 1 && c[4].len() == 76
+            }));
+
+            // (a) `Tiled == Untiled` across multi-tile `tile_size = Some(150)` and `threads = 4`:
+            let vcf_tiled = run_core_vcf(&Config {
+                tile_size: Some(150),
+                threads: 4,
+                ..untiled_cfg.clone()
+            })
+            .expect("tiled --sv=full");
+            assert_eq!(
+                vcf_tiled, vcf_untiled,
+                "Tiled == Untiled mismatch (sample={sample_arg}, all_alleles={all_alleles})"
+            );
+
+            // (b) `Spilled == Unspilled` (`max_mem_records = 1` forcing disk spill on every insert):
+            let vcf_spilled = vardictrust_core::with_test_vcf_max_mem_records(1, || {
+                run_core_vcf(&Config {
+                    threads: 1,
+                    ..untiled_cfg.clone()
+                })
+                .expect("spilled --sv=full")
+            });
+            assert_eq!(
+                vcf_spilled, vcf_untiled,
+                "Spilled == Unspilled mismatch (sample={sample_arg}, all_alleles={all_alleles})"
+            );
+        }
+
+        // (c) Default parity (`--sv` omitted / `--sv=off`): zero ##VarDictRustSv, zero BNDs,
+        //     and `--sv=off` == `no_sv: true` byte-for-byte!
+        let default_cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            bam: bam_arg.clone(),
+            sample: sample_arg.to_string(),
+            sample_explicit: true,
+            bed: Some(bed_path.to_string_lossy().into_owned()),
+            zero_based: true,
+            zero_based_defined: true,
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            col_gene: Some(3),
+            column_for_chromosome: Some(0),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            threads: 1,
+            ..Config::default()
+        };
+        let vcf_default = run_core_vcf(&default_cfg).expect("default omitted --sv");
+        assert!(!vcf_default.contains("##VarDictRustSv"));
+        assert!(!vcf_default.contains("SVTYPE=BND"));
+        assert!(!vcf_default.contains("ID=MATEID"));
+
+        let vcf_sv_off = run_core_vcf(&Config {
+            sv_mode: SvMode::Off,
+            ..default_cfg.clone()
+        })
+        .expect("--sv=off");
+        let vcf_nosv = run_core_vcf(&Config {
+            no_sv: true,
+            ..default_cfg
+        })
+        .expect("--nosv");
+        assert_eq!(vcf_sv_off, vcf_nosv);
+    }
 }

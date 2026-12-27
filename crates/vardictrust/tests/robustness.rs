@@ -11511,14 +11511,22 @@ fn sv_graph_full_and_bare_sv_fail_fast_with_pr3_and_default_off_byte_identical()
         assert!(!String::from_utf8_lossy(&out_sv_off.stdout).contains("##VarDictRustSv"));
     }
 
-    // 3. --sv=graph, --sv=full, and bare --sv still fail fast cleanly (!= 101) with PR 3 guidance.
+    // 3. Live --sv=graph, --sv=full, and bare --sv succeed in Simple & Somatic VCF modes
+    //    with ##VarDictRustSv=mode=graph|full and BND INFO headers, while --emit-intermediate
+    //    and AmpliconMode (-a, --preset amplicon, 8-col amplicon BED) fail fast cleanly (!= 101).
+    let amp_bed = bam_dir.join("beds/correct_8columns_amplicon.bed");
+    let hcc_paired = format!(
+        "{}|{}",
+        bam_dir.join("HCC2218_BL_realigins.bam").display(),
+        bam_dir.join("HCC2218_C_realigins.bam").display()
+    );
     for compat_args in [&["--compat=off"][..], &["--preset", "wes"][..]] {
         for (sv_flag, expected_label) in [
             ("--sv=graph", "graph"),
             ("--sv=full", "full"),
             ("--sv", "full"),
         ] {
-            let out = base_cmd()
+            let out_single = base_cmd()
                 .arg("-G")
                 .arg(&ref_hg19)
                 .arg("-b")
@@ -11527,23 +11535,133 @@ fn sv_graph_full_and_bare_sv_fail_fast_with_pr3_and_default_off_byte_identical()
                 .args(compat_args)
                 .args([sv_flag, "--threads=1"])
                 .output()
-                .expect("run un-wired graph/full --sv");
+                .expect("run live single graph/full --sv");
             assert!(
-                !out.status.success() && out.status.code() != Some(101),
-                "{compat_args:?} {sv_flag} must exit non-zero without panic"
+                out_single.status.success(),
+                "{compat_args:?} {sv_flag} single VCF failed: {}",
+                String::from_utf8_lossy(&out_single.stderr)
             );
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let single_vcf = String::from_utf8_lossy(&out_single.stdout);
+            assert!(
+                single_vcf.contains(&format!("##VarDictRustSv=mode={expected_label}\n")),
+                "missing ##VarDictRustSv=mode={expected_label} in single VCF:\n{single_vcf}"
+            );
+            for bnd_hdr in [
+                "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type: INV DUP DEL INS FUS BND\">",
+                "##INFO=<ID=MATEID,Number=.,Type=String,Description=\"ID of mate breakend\">",
+                "##INFO=<ID=EVENT,Number=1,Type=String,Description=\"ID of event associated to breakend\">",
+                "##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Imprecise structural variation\">",
+                "##INFO=<ID=OFFTARGET_MATE,Number=0,Type=Flag,Description=\"Mate breakend lies outside target BED regions\">",
+            ] {
+                assert!(
+                    single_vcf.contains(bnd_hdr),
+                    "missing {bnd_hdr} under {sv_flag}:\n{single_vcf}"
+                );
+            }
+            assert!(
+                single_vcf.lines().any(
+                    |ln| ln.starts_with("chr7\t55259524\t.\tT\tA\t") && ln.contains("\tPASS\t")
+                ),
+                "{sv_flag} must preserve EGFR L861Q call:\n{single_vcf}"
+            );
+
+            let out_som = base_cmd()
+                .arg("-G")
+                .arg(&ref_hg19)
+                .arg("-b")
+                .arg(&hcc_paired)
+                .args([
+                    "-N",
+                    "HCC2218_BL|HCC2218_C",
+                    "-R",
+                    "chrX:7811670-7811868",
+                    "-f",
+                    "0.001",
+                ])
+                .args(compat_args)
+                .args([sv_flag, "--threads=1"])
+                .output()
+                .expect("run live somatic graph/full --sv");
+            assert!(
+                out_som.status.success(),
+                "{compat_args:?} {sv_flag} somatic VCF failed: {}",
+                String::from_utf8_lossy(&out_som.stderr)
+            );
+            let som_vcf = String::from_utf8_lossy(&out_som.stdout);
+            assert!(som_vcf.contains(&format!("##VarDictRustSv=mode={expected_label}\n")));
+            assert!(som_vcf.contains("##INFO=<ID=MATEID,"));
+            assert!(som_vcf.contains("##INFO=<ID=OFFTARGET_MATE,"));
+        }
+    }
+
+    // Loud fail-fast for --sv=graph|full + --emit-intermediate AND --sv=graph|full + AmpliconMode.
+    for (sv_flag, expected_label) in [
+        ("--sv=graph", "graph"),
+        ("--sv=full", "full"),
+        ("--sv", "full"),
+    ] {
+        // (a) --emit-intermediate (single and paired)
+        for bam_arg in [l861q_bam.to_string_lossy().into_owned(), hcc_paired.clone()] {
+            let reg_arg = if bam_arg.contains('|') {
+                "chrX:7811670-7811868"
+            } else {
+                "chr7:55259400-55259600"
+            };
+            let out_inter = base_cmd()
+                .arg("-G")
+                .arg(&ref_hg19)
+                .arg("-b")
+                .arg(&bam_arg)
+                .args([
+                    "-R",
+                    reg_arg,
+                    "--compat=off",
+                    "--emit-intermediate",
+                    sv_flag,
+                    "--threads=1",
+                ])
+                .output()
+                .expect("run graph/full --emit-intermediate");
+            assert!(
+                !out_inter.status.success() && out_inter.status.code() != Some(101),
+                "{sv_flag} --emit-intermediate must fail cleanly"
+            );
+            let stderr = String::from_utf8_lossy(&out_inter.stderr);
             assert!(
                 stderr.contains(&format!("--sv={expected_label}"))
-                    && stderr.contains("not yet wired")
-                    && stderr.contains("PR 3"),
-                "expected PR 3 message for {compat_args:?} {sv_flag}, got: {stderr}"
+                    && stderr.contains("--emit-intermediate"),
+                "expected --emit-intermediate fail-fast for {sv_flag}, got: {stderr}"
             );
+            assert!(out_inter.stdout.is_empty());
+        }
+
+        // (b) AmpliconMode: explicit `-a`, `--preset amplicon`, and auto-detected 8-column amplicon BED
+        for amp_args in [
+            &["--compat=off", "-a", "10:0.95"][..],
+            &["--preset", "amplicon"][..],
+            &["--compat=off"][..],
+        ] {
+            let out_amp = base_cmd()
+                .arg("-G")
+                .arg(&ref_hg19)
+                .arg("-b")
+                .arg(&l861q_bam)
+                .args(amp_args)
+                .args([sv_flag, "--threads=1"])
+                .arg(&amp_bed)
+                .output()
+                .expect("run graph/full amplicon fail-fast");
             assert!(
-                out.stdout.is_empty(),
-                "failed {sv_flag} must emit zero stdout, got: {}",
-                String::from_utf8_lossy(&out.stdout)
+                !out_amp.status.success() && out_amp.status.code() != Some(101),
+                "{amp_args:?} {sv_flag} amplicon must fail cleanly"
             );
+            let stderr = String::from_utf8_lossy(&out_amp.stderr);
+            assert!(
+                stderr.contains(&format!("--sv={expected_label}"))
+                    && stderr.contains("not supported in amplicon mode"),
+                "expected amplicon fail-fast for {amp_args:?} {sv_flag}, got: {stderr}"
+            );
+            assert!(out_amp.stdout.is_empty());
         }
     }
 }

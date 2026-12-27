@@ -107,6 +107,10 @@ const SV_LEN_DIVERSITY_BIN_BP: u32 = 8;
 /// Maximum scoring haplotype flank (`8,192 bp`) loaded around large insertions/duplications.
 const MAX_SCORE_FLANK_BP: usize = 8_192;
 
+/// Minimum contiguous exact-match run (`15 bp`, matching `sv_align::CLUSTER_SEPARATOR_MATCH_BP`)
+/// separating independent mismatch clusters on an equal-length contig.
+const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+
 /// Minimum exact-match separation minus one (`14 bp = CLUSTER_SEPARATOR_MATCH_BP - 1`) below which events conflict.
 const MIN_CIS_EVENT_GAP_BP: u32 = 14;
 
@@ -131,6 +135,14 @@ const MIN_SV_RETAINED_FOR_EVICTION_SCALE: usize = 64;
 /// Maximum deduplicated candidate SV events scored via Smith-Waterman per active window (`8`),
 /// ranked deterministically with `|sv_len| / 8` length-bucket diversity before scoring.
 const MAX_SCORED_EVENTS_PER_WINDOW: usize = 8;
+
+/// Maximum conflicting `< 30 bp` indel/complex read-claiming competitors scored alongside
+/// `ranked_events` per active window (`4`).
+const MAX_SMALL_COMPETITORS_PER_WINDOW: usize = 4;
+
+/// Maximum combined `ranked_events` + conflicting `small_competitors` scored per window (`12`).
+const MAX_COMPETITIVE_EVENTS_PER_WINDOW: usize =
+    MAX_SCORED_EVENTS_PER_WINDOW + MAX_SMALL_COMPETITORS_PER_WINDOW;
 
 /// Banded contig-to-reference aligner configuration (`band_width = MIN_BAND_WIDTH = 256 bp`
 /// opposite-direction slack on top of `|contig_len - ref_len|`).
@@ -245,6 +257,34 @@ pub(crate) fn observe_record_for_local_sv(
         .observe_sam_record_with_index(record, color, None);
 }
 
+/// Default minimum supporting read count (`3`) required for low-VAF (`AF < 0.20`) `--sv=local`
+/// assembly calls when `-r` / `config.min_reads` is left at its default `2`.
+pub(crate) const LOCAL_SV_DEFAULT_MIN_VD: i32 = 3;
+
+/// Minimum allele frequency (`0.20`) required to emit a `2`-read (`cnt < 3 || hicnt < 3`)
+/// `--sv=local` call when `-r` / `config.min_reads == 2`.
+pub(crate) const LOCAL_SV_TWO_READ_MIN_AF: f64 = 0.20;
+
+#[inline]
+fn passes_local_sv_vd_af_gate(
+    cnt: i32,
+    hicnt: i32,
+    af: f64,
+    min_reads_i32: i32,
+    eff_min_af: f64,
+) -> bool {
+    if cnt < min_reads_i32 || hicnt < min_reads_i32 || af < eff_min_af {
+        return false;
+    }
+    if min_reads_i32 == 2
+        && (cnt < LOCAL_SV_DEFAULT_MIN_VD || hicnt < LOCAL_SV_DEFAULT_MIN_VD)
+        && af < LOCAL_SV_TWO_READ_MIN_AF
+    {
+        return false;
+    }
+    true
+}
+
 /// Runs single-sample local assembly, alignment, scoring, and planting into `var_data`.
 ///
 /// # Errors
@@ -298,10 +338,10 @@ pub(crate) fn run_local_sv_single(
         if !tile_owns_local_sv_pos(
             var_data.owning_range,
             var_data.split_parent_start,
-            var_data.split_parent_end,
             ctx.collector.tile_start(),
             ctx.collector.tile_end(),
             resolved_plant_pos,
+            spec.pre_anchored_dup,
         ) {
             continue;
         }
@@ -321,7 +361,13 @@ pub(crate) fn run_local_sv_single(
             win_downsampled,
         );
         let af = f64::from(scaled_tumor_accum.variation.cnt) / f64::from(est_dp.max(1));
-        if af < eff_min_af {
+        if !passes_local_sv_vd_af_gate(
+            scaled_tumor_accum.variation.cnt,
+            scaled_tumor_accum.variation.hicnt,
+            af,
+            min_reads_i32,
+            eff_min_af,
+        ) {
             continue;
         }
 
@@ -456,8 +502,14 @@ pub(crate) fn run_local_sv_somatic(
         );
         let tumor_af =
             f64::from(scaled_tumor_at_target.variation.cnt) / f64::from(tumor_est_dp.max(1));
-        let tumor_passes =
-            cand.tumor_passes_intrinsic(min_reads_i32, config) && tumor_af >= eff_min_af;
+        let tumor_passes = cand.tumor_passes_intrinsic(min_reads_i32, config)
+            && passes_local_sv_vd_af_gate(
+                scaled_tumor_at_target.variation.cnt,
+                scaled_tumor_at_target.variation.hicnt,
+                tumor_af,
+                min_reads_i32,
+                eff_min_af,
+            );
 
         let normal_raw_cov = var_data2
             .ref_coverage
@@ -478,25 +530,32 @@ pub(crate) fn run_local_sv_somatic(
         );
         let normal_af =
             f64::from(scaled_normal_accum.variation.cnt) / f64::from(normal_est_dp.max(1));
-        let normal_passes_primary =
-            cand.normal_passes_intrinsic(min_reads_i32, eff_min_mapq, config)
-                && normal_af >= eff_min_af;
+        let normal_passes_veto = cand.normal_passes_intrinsic(min_reads_i32, eff_min_mapq, config);
+        let normal_passes_primary = normal_passes_veto
+            && passes_local_sv_vd_af_gate(
+                scaled_normal_accum.variation.cnt,
+                scaled_normal_accum.variation.hicnt,
+                normal_af,
+                min_reads_i32,
+                eff_min_af,
+            );
+        let normal_veto_for_tumor = (tumor_passes || tumor_already_covered) && normal_passes_veto;
 
-        if !tumor_passes && !normal_passes_primary {
+        if !tumor_passes && !normal_passes_primary && !normal_veto_for_tumor {
             continue;
         }
 
-        let owns_pos = |pos: i32| {
+        let owns_pos = |pos: i32, pre_anchored_dup: bool| {
             tile_owns_local_sv_pos(
                 var_data2.owning_range,
                 var_data2.split_parent_start,
-                var_data2.split_parent_end,
-                ctx.collector.tile_start(),
-                ctx.collector.tile_end(),
+                builder_region.start,
+                builder_region.end,
                 pos,
+                pre_anchored_dup,
             )
         };
-        if !owns_pos(somatic_spec.target_pos) {
+        if !owns_pos(somatic_spec.target_pos, somatic_spec.pre_anchored_dup) {
             // Canonical `somatic_spec.target_pos` belongs to a neighboring split sub-tile, which
             // will plant the upgraded call there. Clean up any stale shifted partial inline copy
             // owned by this sub-tile so `-p` pileup or symbolic-vs-explicit upgrades never emit a
@@ -504,7 +563,7 @@ pub(crate) fn run_local_sv_somatic(
             if !tumor_already_covered && scaled_tumor_at_target.variation.cnt > 0 {
                 if let Some((aln1_pos, aln1_desc, _)) = aligned1_match.as_ref() {
                     if (*aln1_pos != somatic_spec.target_pos || *aln1_desc != somatic_spec.desc_key)
-                        && owns_pos(*aln1_pos)
+                        && owns_pos(*aln1_pos, false)
                     {
                         remove_variant_from_aligned1(aligned1, *aln1_pos, aln1_desc);
                     }
@@ -521,7 +580,7 @@ pub(crate) fn run_local_sv_somatic(
                     config,
                 ) {
                     if (ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key)
-                        && owns_pos(ep2)
+                        && owns_pos(ep2, false)
                     {
                         remove_variant_from_variation_data(var_data2, ep2, eins2, &edesc2, true);
                     }
@@ -593,7 +652,9 @@ pub(crate) fn run_local_sv_somatic(
 
         // Plant matched-normal SV evidence into `var_data2` under the exact same canonical
         // `(somatic_spec.target_pos, somatic_spec.desc_key)` as Tumor in `aligned1`.
-        if scaled_normal_accum.variation.cnt > 0 && (tumor_passes || normal_passes_primary) {
+        if scaled_normal_accum.variation.cnt > 0
+            && (tumor_passes || normal_passes_primary || normal_veto_for_tumor)
+        {
             let mut normal_same_pos_removed_prior = 0i32;
             if let Some((ep2, eins2, edesc2, ecnt2)) = find_existing_inline_match(
                 var_data2,
@@ -2057,30 +2118,97 @@ fn min_owned_target_pos(
     (ts > os).then_some(ts.0)
 }
 
-/// Fast pre-filter skipping equal-length ACGT contigs with `<= 3` total mismatches against
-/// `contig_ref`, which under [`DEFAULT_SV_ALIGN_CONFIG`] (`match=2, mismatch=4, o1=6, e1=1,
-/// o2=24, e2=0`) provably cannot produce an `Inversion` (`net_rc_score <= 2*L - 24 < fwd_score`)
-/// or an indel of `>= MIN_LOCAL_SV_INDEL_BP` (`30 bp`).
+/// Fast `O(L)` pre-filter skipping equal-length all-ACGT contigs whose mismatches against
+/// `contig_ref` form `>= 15 bp`-separated (`CLUSTER_SEPARATOR_MATCH_BP`) clusters each having
+/// `<= 3` (`MAX_FEW_SNP_EQUAL_LEN_MISMATCHES`) mismatches, while preserving inverted-repeat
+/// hairpin inversions (`total_mismatches >= 5`, `core_len >= 8`, `4 * rc_mismatches <= core_len`).
 #[inline]
-fn is_ineligible_equal_len_few_snps(contig_ref: &[u8], contig_seq: &[u8]) -> bool {
+fn is_ineligible_equal_len_scattered_snps(contig_ref: &[u8], contig_seq: &[u8]) -> bool {
     if contig_ref.len() != contig_seq.len() {
         return false;
     }
-    let mut mismatches = 0usize;
-    for (&r, &a) in contig_ref.iter().zip(contig_seq.iter()) {
+    let mut cluster_mismatches = 0usize;
+    let mut consecutive_matches = 0usize;
+    let mut total_mismatches = 0usize;
+    let mut first_mm: Option<usize> = None;
+    let mut last_mm = 0usize;
+    for (idx, (&r, &a)) in contig_ref.iter().zip(contig_seq.iter()).enumerate() {
         let ru = r.to_ascii_uppercase();
         let au = a.to_ascii_uppercase();
         if !matches!(ru, b'A' | b'C' | b'G' | b'T') || !matches!(au, b'A' | b'C' | b'G' | b'T') {
             return false;
         }
-        if ru != au {
-            mismatches = mismatches.saturating_add(1);
-            if mismatches > MAX_FEW_SNP_EQUAL_LEN_MISMATCHES {
+        if ru == au {
+            consecutive_matches = consecutive_matches.saturating_add(1);
+            if consecutive_matches >= CLUSTER_SEPARATOR_MATCH_BP {
+                cluster_mismatches = 0;
+            }
+        } else {
+            consecutive_matches = 0;
+            cluster_mismatches = cluster_mismatches.saturating_add(1);
+            if cluster_mismatches > MAX_FEW_SNP_EQUAL_LEN_MISMATCHES {
                 return false;
+            }
+            total_mismatches = total_mismatches.saturating_add(1);
+            if first_mm.is_none() {
+                first_mm = Some(idx);
+            }
+            last_mm = idx;
+        }
+    }
+    if total_mismatches >= 5 {
+        if let Some(first) = first_mm {
+            let core_len = last_mm.saturating_sub(first).saturating_add(1);
+            if core_len >= MIN_ELIGIBLE_INVERSION_LEN_BP as usize {
+                if let (Some(ref_core), Some(alt_core)) = (
+                    contig_ref.get(first..=last_mm),
+                    contig_seq.get(first..=last_mm),
+                ) {
+                    let mut rc_mismatches = 0usize;
+                    for (&r, &a) in ref_core.iter().zip(alt_core.iter().rev()) {
+                        if !r.eq_ignore_ascii_case(&crate::util::complement(a)) {
+                            rc_mismatches = rc_mismatches.saturating_add(1);
+                            if rc_mismatches.saturating_mul(4) > core_len {
+                                break;
+                            }
+                        }
+                    }
+                    if rc_mismatches.saturating_mul(4) <= core_len {
+                        return false;
+                    }
+                }
             }
         }
     }
     true
+}
+
+#[inline]
+fn is_small_indel_competitor_event(event: &AlignedSvEvent) -> bool {
+    !is_eligible_local_sv_event(event)
+        && event.ref_allele.len() != event.alt_allele.len()
+        && event.sv_len.unsigned_abs() < MIN_LOCAL_SV_INDEL_BP
+}
+
+#[inline]
+fn compare_ranked_window_events(
+    (key_a, cand_a): &(CanonicalEventKey, WindowEventCandidate),
+    (key_b, cand_b): &(CanonicalEventKey, WindowEventCandidate),
+) -> std::cmp::Ordering {
+    (
+        cand_b.best_contig_min_support,
+        cand_b.best_contig_has_tumor_unique,
+        cand_b.event.score,
+        Reverse(cand_b.event.edit_distance),
+        Reverse(key_b),
+    )
+        .cmp(&(
+            cand_a.best_contig_min_support,
+            cand_a.best_contig_has_tumor_unique,
+            cand_a.event.score,
+            Reverse(cand_a.event.edit_distance),
+            Reverse(key_a),
+        ))
 }
 
 #[inline]
@@ -2316,7 +2444,7 @@ fn discover_candidates(
             else {
                 continue;
             };
-            if is_ineligible_equal_len_few_snps(contig_ref, &contig.seq) {
+            if is_ineligible_equal_len_scattered_snps(contig_ref, &contig.seq) {
                 continue;
             }
             let contig_min_sup = contig.min_edge_support;
@@ -2344,24 +2472,32 @@ fn discover_candidates(
         }
 
         let mut window_events: BTreeMap<CanonicalEventKey, WindowEventCandidate> = BTreeMap::new();
+        let mut small_competitors: BTreeMap<CanonicalEventKey, WindowEventCandidate> =
+            BTreeMap::new();
         let mut record_aligned_event =
-            |events: &mut BTreeMap<CanonicalEventKey, WindowEventCandidate>,
+            |window_events: &mut BTreeMap<CanonicalEventKey, WindowEventCandidate>,
+             small_competitors: &mut BTreeMap<CanonicalEventKey, WindowEventCandidate>,
              mut event: AlignedSvEvent,
              score_add: i32,
              contig_min_support: u32,
              contig_has_tumor_unique: bool|
-             -> Result<(), VardictError> {
+             -> Result<bool, VardictError> {
                 event.score = event.score.saturating_add(score_add);
-                if !is_eligible_local_sv_event(&event) {
-                    return Ok(());
-                }
+                let is_sv = is_eligible_local_sv_event(&event);
+                let target_map = if is_sv {
+                    &mut *window_events
+                } else if is_small_indel_competitor_event(&event) {
+                    &mut *small_competitors
+                } else {
+                    return Ok(false);
+                };
                 left_align_event_on_reference(&mut event, reference, chr, chr_len, config)?;
                 let key = (
                     event.pos,
                     event.ref_allele.clone(),
                     event.alt_allele.clone(),
                 );
-                events
+                target_map
                     .entry(key)
                     .and_modify(|cur| {
                         cur.best_contig_min_support =
@@ -2376,7 +2512,7 @@ fn discover_candidates(
                         best_contig_min_support: contig_min_support,
                         best_contig_has_tumor_unique: contig_has_tumor_unique,
                     });
-                Ok(())
+                Ok(is_sv)
             };
 
         let mut sorted_groups: Vec<ContigCoreGroup<'_>> = core_groups.into_values().collect();
@@ -2392,7 +2528,18 @@ fn discover_candidates(
                 let grp_tier = (grp.best_min_support, grp.any_tumor_unique);
                 if let Some(&tier_k) = top_tiers.get(MAX_SCORED_EVENTS_PER_WINDOW - 1) {
                     if tier_k > grp_tier {
-                        break;
+                        let sub_ref_len = grp
+                            .best_sub
+                            .anchor_right_incl
+                            .0
+                            .saturating_sub(grp.best_sub.anchor_left.0)
+                            .saturating_add(1) as usize;
+                        let sub_alt_len = grp.best_sub.sub_alt.len();
+                        let maybe_small = sub_ref_len != sub_alt_len
+                            && sub_ref_len.abs_diff(sub_alt_len) < (MIN_LOCAL_SV_INDEL_BP as usize);
+                        if !maybe_small {
+                            continue;
+                        }
                     }
                 }
             }
@@ -2404,14 +2551,18 @@ fn discover_candidates(
                 grp.best_sub.anchor_right_incl,
                 &SV_LOCAL_ALIGN_CONFIG,
             ) {
-                record_aligned_event(
+                let recorded_sv = record_aligned_event(
                     &mut window_events,
+                    &mut small_competitors,
                     ev,
                     grp.best_sub.stripped_score,
                     grp.best_min_support,
                     grp.any_tumor_unique,
                 )?;
-                if can_early_stop && window_events.len() >= MAX_SCORED_EVENTS_PER_WINDOW {
+                if recorded_sv
+                    && can_early_stop
+                    && window_events.len() >= MAX_SCORED_EVENTS_PER_WINDOW
+                {
                     filled_buckets = recompute_top_bucket_tiers(&window_events, &mut top_tiers);
                 }
             }
@@ -2423,8 +2574,9 @@ fn discover_candidates(
                 &contig.seq,
                 &SV_LOCAL_ALIGN_CONFIG,
             ) {
-                record_aligned_event(
+                let _ = record_aligned_event(
                     &mut window_events,
+                    &mut small_competitors,
                     ev,
                     0,
                     contig.min_edge_support,
@@ -2439,23 +2591,26 @@ fn discover_candidates(
 
         let mut ranked_events: Vec<(CanonicalEventKey, WindowEventCandidate)> =
             window_events.into_iter().collect();
-        ranked_events.sort_by(|(key_a, cand_a), (key_b, cand_b)| {
-            (
-                cand_b.best_contig_min_support,
-                cand_b.best_contig_has_tumor_unique,
-                cand_b.event.score,
-                Reverse(cand_b.event.edit_distance),
-                Reverse(key_b),
-            )
-                .cmp(&(
-                    cand_a.best_contig_min_support,
-                    cand_a.best_contig_has_tumor_unique,
-                    cand_a.event.score,
-                    Reverse(cand_a.event.edit_distance),
-                    Reverse(key_a),
-                ))
-        });
+        ranked_events.sort_by(compare_ranked_window_events);
         let ranked_events = select_diversified_window_events(ranked_events);
+
+        let selected_small_competitors: Vec<(CanonicalEventKey, WindowEventCandidate)> =
+            if small_competitors.is_empty() {
+                Vec::new()
+            } else {
+                let mut conflicting: Vec<(CanonicalEventKey, WindowEventCandidate)> =
+                    small_competitors
+                        .into_iter()
+                        .filter(|(_, small_cand)| {
+                            ranked_events.iter().any(|(_, sv_cand)| {
+                                events_conflict(&small_cand.event, &sv_cand.event)
+                            })
+                        })
+                        .collect();
+                conflicting.sort_by(compare_ranked_window_events);
+                conflicting.truncate(MAX_SMALL_COMPETITORS_PER_WINDOW);
+                conflicting
+            };
 
         let active_ordered: Vec<&CollectedSvRead> = ordered_reads
             .into_iter()
@@ -2477,17 +2632,33 @@ fn discover_candidates(
             })
             .collect();
 
+        let small_score_cfg = SvScoreConfig {
+            min_alt_reads: asm_cfg.min_edge_support,
+            ..score_cfg
+        };
         type ScoredWindowCandidate = (
             CanonicalEventKey,
             AlignedSvEvent,
             u32,
+            bool,
             HaplotypeSupport,
             Vec<Option<(ReadHaplotypeScore, bool)>>,
         );
         let mut win_hap_cache = WindowHapScoreCache::default();
         let mut window_scored: Vec<ScoredWindowCandidate> = Vec::new();
         let flank_max_u32 = u32::try_from(MAX_SCORE_FLANK_BP).unwrap_or(8_192);
-        for (key, cand) in ranked_events {
+        for (key, cand, is_small_competitor) in
+            ranked_events.into_iter().map(|(k, c)| (k, c, false)).chain(
+                selected_small_competitors
+                    .into_iter()
+                    .map(|(k, c)| (k, c, true)),
+            )
+        {
+            let active_score_cfg = if is_small_competitor {
+                &small_score_cfg
+            } else {
+                &score_cfg
+            };
             let contig_min_support = cand.best_contig_min_support;
             let event = cand.event;
             let net_ins = event
@@ -2495,7 +2666,7 @@ fn discover_candidates(
                 .len()
                 .saturating_sub(event.ref_allele.len());
             let flank = u32::try_from(
-                score_cfg
+                active_score_cfg
                     .flank_bp
                     .saturating_add(net_ins)
                     .min(MAX_SCORE_FLANK_BP),
@@ -2530,20 +2701,34 @@ fn discover_candidates(
                 score_ref_start,
                 &event,
                 &score_reads,
-                &score_cfg,
+                active_score_cfg,
                 Some(&mut win_hap_cache),
             ) else {
                 continue;
             };
-            summary.events_scored = summary.events_scored.saturating_add(1);
+            if !is_small_competitor {
+                summary.events_scored = summary.events_scored.saturating_add(1);
+            }
 
+            let eff_min_alt = active_score_cfg.min_alt_reads;
             let has_candidate_reads = support.passes_margin_gate
                 || (is_somatic
-                    && support.normal_alt_vd >= min_reads_u32
-                    && aggregate_normal_only_support(&active_ordered, &read_scores, &score_cfg)
-                        .passes_margin_gate);
+                    && support.normal_alt_vd >= eff_min_alt
+                    && aggregate_normal_only_support(
+                        &active_ordered,
+                        &read_scores,
+                        active_score_cfg,
+                    )
+                    .passes_margin_gate);
             if has_candidate_reads {
-                window_scored.push((key, event, contig_min_support, support, read_scores));
+                window_scored.push((
+                    key,
+                    event,
+                    contig_min_support,
+                    is_small_competitor,
+                    support,
+                    read_scores,
+                ));
             }
         }
 
@@ -2553,7 +2738,10 @@ fn discover_candidates(
         let normal_sv_retained = win.sv_retained_count(SampleColor::Normal);
 
         if window_scored.len() <= 1 {
-            for (key, event, _, support, read_scores) in window_scored {
+            for (key, event, _, is_small_competitor, support, read_scores) in window_scored {
+                if is_small_competitor {
+                    continue;
+                }
                 let (tumor_accum, normal_accum, tumor_ref_var, normal_ref_var) =
                     build_sample_alt_accums(
                         &event,
@@ -2587,16 +2775,17 @@ fn discover_candidates(
             }
         } else {
             // Pairwise-conflict competitive read assignment across co-occurring candidate
-            // haplotypes in the same window:
+            // haplotypes (including up to `MAX_SMALL_COMPETITORS_PER_WINDOW` conflicting `< 30 bp`
+            // indel/complex competitors) in the same window:
             // - competes ONLY overlapping/conflicting events (`events_conflict`),
             // - NEVER clears `ReadSupportClass::Ref`, and
             // - breaks `ev_m == best_m` ties deterministically so each `Alt` read goes
             //   exclusively to 1 winner per conflict component ordered by
             //   `(alt_margin, contig_min_support, Reverse(edit_distance), event.score, Reverse(canonical_key))`.
             for r_idx in 0..active_ordered.len() {
-                let mut alt_cands = [0usize; MAX_SCORED_EVENTS_PER_WINDOW];
+                let mut alt_cands = [0usize; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
                 let mut alt_len = 0usize;
-                for (c_idx, (_, _, _, _, read_scores)) in window_scored.iter().enumerate() {
+                for (c_idx, (_, _, _, _, _, read_scores)) in window_scored.iter().enumerate() {
                     if let Some(Some((sc, _))) = read_scores.get(r_idx) {
                         if sc.class == ReadSupportClass::Alt
                             && sc.alt_margin >= score_cfg.min_score_margin
@@ -2613,7 +2802,7 @@ fn discover_candidates(
                 }
                 if let Some(active_slice) = alt_cands.get_mut(..alt_len) {
                     active_slice.sort_unstable_by(|&ia, &ib| {
-                        let (Some((ka, eva, sup_a, _, rsa)), Some((kb, evb, sup_b, _, rsb))) =
+                        let (Some((ka, eva, sup_a, _, _, rsa)), Some((kb, evb, sup_b, _, _, rsb))) =
                             (window_scored.get(ia), window_scored.get(ib))
                         else {
                             return std::cmp::Ordering::Equal;
@@ -2642,9 +2831,9 @@ fn discover_candidates(
                             ))
                     });
                 }
-                let mut kept = [0usize; MAX_SCORED_EVENTS_PER_WINDOW];
+                let mut kept = [0usize; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
                 let mut kept_len = 0usize;
-                let mut drop_mask = [false; MAX_SCORED_EVENTS_PER_WINDOW];
+                let mut drop_mask = [false; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
                 for pos_idx in 0..alt_len {
                     let Some(&c_idx) = alt_cands.get(pos_idx) else {
                         continue;
@@ -2654,7 +2843,7 @@ fn discover_candidates(
                         let Some(&w_idx) = kept.get(k_pos) else {
                             continue;
                         };
-                        if let (Some((_, ev_c, _, _, _)), Some((_, ev_w, _, _, _))) =
+                        if let (Some((_, ev_c, _, _, _, _)), Some((_, ev_w, _, _, _, _))) =
                             (window_scored.get(c_idx), window_scored.get(w_idx))
                         {
                             if events_conflict(ev_c, ev_w) {
@@ -2674,7 +2863,7 @@ fn discover_candidates(
                 }
                 for (c_idx, &should_drop) in drop_mask.iter().enumerate() {
                     if should_drop {
-                        if let Some((_, _, _, _, read_scores)) = window_scored.get_mut(c_idx) {
+                        if let Some((_, _, _, _, _, read_scores)) = window_scored.get_mut(c_idx) {
                             if let Some(score_opt) = read_scores.get_mut(r_idx) {
                                 *score_opt = None;
                             }
@@ -2683,7 +2872,10 @@ fn discover_candidates(
                 }
             }
 
-            for (key, event, _, _, read_scores) in window_scored {
+            for (key, event, _, is_small_competitor, _, read_scores) in window_scored {
+                if is_small_competitor {
+                    continue;
+                }
                 let support = aggregate_haplotype_support(&score_reads, &read_scores, &score_cfg);
                 let passes_after = support.passes_margin_gate
                     || (is_somatic
@@ -2738,19 +2930,21 @@ fn discover_candidates(
 fn tile_owns_local_sv_pos(
     owning_range: Option<(Pos1, Pos1)>,
     split_parent_start: Option<Pos1>,
-    split_parent_end: Option<Pos1>,
-    collector_tile_start: Pos1,
-    collector_tile_end: Pos1,
+    owner_start: Pos1,
+    owner_end: Pos1,
     target_pos: i32,
+    pre_anchored_dup: bool,
 ) -> bool {
-    let Some((ts, te)) = owning_range else {
+    let (lo, hi) = owning_range.unwrap_or((owner_start, owner_end));
+    let lo_i32 = i32::try_from(lo.0).unwrap_or(i32::MAX);
+    let hi_i32 = i32::try_from(hi.0).unwrap_or(i32::MAX);
+    if target_pos >= lo_i32 && target_pos <= hi_i32 {
         return true;
-    };
-    let os = split_parent_start.unwrap_or(collector_tile_start.min(ts));
-    let oe = split_parent_end.unwrap_or(collector_tile_end.max(te));
-    let ts_i = i32::try_from(ts.0).unwrap_or(i32::MAX);
-    let te_i = i32::try_from(te.0).unwrap_or(i32::MAX);
-    (ts == os || target_pos >= ts_i) && (te == oe || target_pos <= te_i)
+    }
+    pre_anchored_dup
+        && target_pos >= 1
+        && Some(target_pos) == lo_i32.checked_sub(1)
+        && split_parent_start.is_none_or(|ps| lo <= ps)
 }
 
 #[inline]
@@ -7580,5 +7774,1087 @@ mod tests {
             (1, 5),
             "fallback Normal REFBIAS must preserve (fwd=1, rev=5)"
         );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `CALR_REF_SEQ` (`chr19:12943650-12943938`) and verbatim
+    /// `C06-D4 SRR30868984` Type-1 *CALR* `52D` clinical reads (`m0_itd_calr.json`, canonical
+    /// deletion `target_pos = 12_943_751`) evaluated across the three overlapping `C06-D4`
+    /// AmpliSeq BED amplicon intervals:
+    /// - `AMPL200421`: `chr19:12943504..=12943781` (owns `12_943_751` -> plants `1`),
+    /// - `AMPL200422`: `chr19:12943709..=12943888` (owns `12_943_751` -> plants `1`),
+    /// - `AMPL117175`: `chr19:12943820..=12943997` (`12_943_751 < 12_943_820` -> plants `0`).
+    #[test]
+    fn c06_d4_overlapping_amplicon_bed_bounds_confine_planting_to_owning_interval() {
+        let single_cfg = compat_off_config();
+        let mut som_cfg = compat_off_config();
+        som_cfg.bam = "tumor.cram|normal.cram".to_string();
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr19".to_string(), 58_617_616usize);
+        let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+            rustc_hash::FxHashMap::default();
+
+        let amplicons: [(&str, Pos1, Pos1, usize); 4] = [
+            ("AMPL200421", Pos1(12_943_504), Pos1(12_943_781), 1),
+            ("AMPL200422", Pos1(12_943_709), Pos1(12_943_888), 1),
+            ("AMPL117175", Pos1(12_943_820), Pos1(12_943_997), 0),
+            ("UPSTREAM_BEFORE_751", Pos1(12_943_504), Pos1(12_943_750), 0),
+        ];
+
+        for (amp_id, bed_start, bed_end, exp_planted) in amplicons {
+            let mut ctx = new_local_sv_context("chr19", bed_start, bed_end, &single_cfg).unwrap();
+            for (idx, t) in SRR30868984_CALR_52D.iter().enumerate() {
+                let rec = tuple_to_sam_record("chr19", t);
+                observe_record_for_local_sv(&mut ctx, &rec, SampleColor::Tumor, &single_cfg);
+                // Also include 5'-clipped right-flank alignments (`55S95M` at `12_943_803..=12_943_897`)
+                // directly overlapping `AMPL117175` (`12_943_820..=12_943_997`) for the 6 mutant reads.
+                if idx < 6 {
+                    let mut right_anchored = rec;
+                    right_anchored.name = format!("{}.r5clip", t.qname).into_bytes();
+                    right_anchored.alignment_start = Some(Pos1(12_943_803));
+                    right_anchored.alignment_end = Some(Pos1(12_943_897));
+                    right_anchored.cigar = vec![(55, CigarKind::SoftClip), (95, CigarKind::Match)];
+                    observe_record_for_local_sv(
+                        &mut ctx,
+                        &right_anchored,
+                        SampleColor::Tumor,
+                        &single_cfg,
+                    );
+                }
+            }
+
+            // 1. Unsplit single-sample amplicon (`owning_range == None`):
+            let mut ref_single = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+            let mut vd_single = VariationData::new();
+            let sum_single = run_local_sv_single(
+                &ctx,
+                &mut vd_single,
+                &mut ref_single,
+                "chr19",
+                58_617_616,
+                &single_cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                sum_single.windows_assembled, 1,
+                "{amp_id} must assemble CALR 52D in its window"
+            );
+            assert_eq!(
+                sum_single.events_planted_tumor, exp_planted,
+                "{amp_id} ({bed_start:?}..={bed_end:?}) single-sample planted mismatch"
+            );
+            assert_eq!(
+                vd_single.non_insertion_variants.contains_key(&12_943_751),
+                exp_planted == 1,
+                "{amp_id} VariationData presence at 12943751 mismatch"
+            );
+
+            // 2. Unsplit paired somatic amplicon (`owning_range == None`, `builder_region = bed_start..=bed_end`):
+            let region = Region {
+                chr: "chr19".to_string(),
+                start: bed_start,
+                end: bed_end,
+                gene: "CALR".to_string(),
+                amplicon: None,
+            };
+            let mut ref_som = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+            let mut aligned1: JavaHashMap<i32, Vars> = JavaHashMap::new();
+            let mut vd2 = VariationData::new();
+            let sum_som = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut ref_som,
+                &region,
+                &chr_lens,
+                &som_cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                sum_som.events_planted_tumor, exp_planted,
+                "{amp_id} ({bed_start:?}..={bed_end:?}) somatic planted mismatch"
+            );
+            assert_eq!(
+                aligned1.contains_key(&12_943_751),
+                exp_planted == 1,
+                "{amp_id} somatic aligned1 presence at 12943751 mismatch"
+            );
+        }
+
+        // 3. Outer sub-tile of a split `AMPL117175` region (`owning_range = Some((12943820, 12943900))`,
+        //    `split_parent_start = Some(12943820)`): must ALSO reject `12_943_751 < 12_943_820`!
+        let mut split_ctx =
+            new_local_sv_context("chr19", Pos1(12_943_820), Pos1(12_943_997), &single_cfg).unwrap();
+        for (idx, t) in SRR30868984_CALR_52D.iter().enumerate() {
+            let rec = tuple_to_sam_record("chr19", t);
+            observe_record_for_local_sv(&mut split_ctx, &rec, SampleColor::Tumor, &single_cfg);
+            if idx < 6 {
+                let mut right_anchored = rec;
+                right_anchored.name = format!("{}.split_r5clip", t.qname).into_bytes();
+                right_anchored.alignment_start = Some(Pos1(12_943_803));
+                right_anchored.alignment_end = Some(Pos1(12_943_897));
+                right_anchored.cigar = vec![(55, CigarKind::SoftClip), (95, CigarKind::Match)];
+                observe_record_for_local_sv(
+                    &mut split_ctx,
+                    &right_anchored,
+                    SampleColor::Tumor,
+                    &single_cfg,
+                );
+            }
+        }
+        let mut split_ref = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+        let mut split_vd = VariationData::new();
+        split_vd.owning_range = Some((Pos1(12_943_820), Pos1(12_943_900)));
+        split_vd.split_parent_start = Some(Pos1(12_943_820));
+        split_vd.split_parent_end = Some(Pos1(12_943_997));
+        let split_sum = run_local_sv_single(
+            &split_ctx,
+            &mut split_vd,
+            &mut split_ref,
+            "chr19",
+            58_617_616,
+            &single_cfg,
+        )
+        .unwrap();
+        assert_eq!(split_sum.windows_assembled, 1);
+        assert_eq!(
+            split_sum.events_planted_tumor, 0,
+            "first sub-tile of split AMPL117175 must not leak planting upstream of 12943820"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Verbatim `GRCh38.d1.vd1.fa` `CALR_REF_SEQ` (`chr19:12943650-12943938`, *CALR* exon 9,
+    ///   where clinical Type-2 *CALR* `c.1154_1155insTTGTC` inserts the `5 bp` inverted repeat of
+    ///   `CALR_REF_SEQ[84..89]` at offset `235` `chr19:12943884|12943885`) and `FLT3_REF_SEQ`
+    ///   (`chr13:28033853-28034320`, *FLT3* exons 14-15);
+    /// - Verbatim `C06-D4 SRR30868984` *CALR* `52D` and `C08-D3` *FLT3*-ITD (`57/69/75/126/213 bp`)
+    ///   plus `SRR15006418` (`chr13:28034137 GAAA>G`, `-3 bp` del) clinical reads (`m0_itd_calr.json`).
+    ///
+    /// Proves that `< 30 bp` indel competitors (`+5 bp TTGTC`) claim their own spanning and
+    /// `AMPL200422`-ending (`12943888`) junction reads (`alt_margin >= sv_margin`) without being
+    /// planted by `--sv=local`, keeping co-occurring `2`-read chimeric `+113 bp` SV calls at exact
+    /// `VD = 2`, while all `5` `FLT3-ITD`s and `CALR 52D` keep full `VD = 6`.
+    #[test]
+    fn c06_d4_calr_type2_ttgtc_small_competitor_prevents_chimeric_113bp_vd_inflation_and_preserves_sv_vd(
+    ) {
+        let cfg = compat_off_config();
+        let qual_151 = SRR30868984_CALR_52D[0].qual;
+
+        // Derive clinical Type-2 CALR `+5 bp` insertion (`TTGTC` = revcomp of `CALR_REF_SEQ[84..89]`)
+        // at *CALR* exon 9 hotspot offset `235` (`chr19:12943884|12943885`), plus a `+113 bp`
+        // template-switched chimera (`+5 bp` + `10 bp` `CALR_REF_SEQ[235..245]` + `98 bp`
+        // duplicated `CALR_REF_SEQ[137..235]`).
+        let mut ttgtc = CALR_REF_SEQ[84..89].to_vec();
+        reverse_complement(&mut ttgtc);
+        let mut hap_ttgtc = Vec::with_capacity(CALR_REF_SEQ.len() + 5);
+        hap_ttgtc.extend_from_slice(&CALR_REF_SEQ[..235]);
+        hap_ttgtc.extend_from_slice(&ttgtc);
+        hap_ttgtc.extend_from_slice(&CALR_REF_SEQ[235..]);
+
+        let mut hap_chimera_113 = Vec::with_capacity(CALR_REF_SEQ.len() + 113);
+        hap_chimera_113.extend_from_slice(&CALR_REF_SEQ[..235]);
+        hap_chimera_113.extend_from_slice(&ttgtc);
+        hap_chimera_113.extend_from_slice(&CALR_REF_SEQ[235..245]);
+        hap_chimera_113.extend_from_slice(&CALR_REF_SEQ[137..235]);
+        hap_chimera_113.extend_from_slice(&CALR_REF_SEQ[235..]);
+        assert_eq!(hap_chimera_113.len(), CALR_REF_SEQ.len() + 113);
+
+        // Confirm Red-state premise: an `AMPL200422`-ending (`offset 245`) `+5 bp TTGTC` read
+        // (`hap_ttgtc[95..245]`, `150 bp`) scores `ReadSupportClass::Alt` (`alt_margin >= 12`)
+        // against `hap_chimera_113` with an exact `alt_margin` tie against `hap_ttgtc`!
+        let amp_end_ttgtc_seq = &hap_ttgtc[95..245];
+        let probe_score_cfg = SvScoreConfig {
+            min_score_margin: LOCAL_SV_MIN_SCORE_MARGIN,
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        let probe_sr = ScoreRead::tumor(
+            amp_end_ttgtc_seq,
+            QualSlice::Phred33(&qual_151[..150]),
+            false,
+            60,
+        );
+        let sc_on_113 = crate::sv_score::score_single_read(
+            CALR_REF_SEQ,
+            &hap_chimera_113,
+            &probe_sr,
+            &probe_score_cfg,
+        )
+        .unwrap();
+        let sc_on_5 = crate::sv_score::score_single_read(
+            CALR_REF_SEQ,
+            &hap_ttgtc,
+            &probe_sr,
+            &probe_score_cfg,
+        )
+        .unwrap();
+        assert_eq!(sc_on_113.class, ReadSupportClass::Alt);
+        assert!(sc_on_113.alt_margin >= LOCAL_SV_MIN_SCORE_MARGIN);
+        assert_eq!(
+            sc_on_5.alt_margin, sc_on_113.alt_margin,
+            "AMPL200422-ending +5bp read must tie alt_margin with +113bp chimera"
+        );
+
+        let mut ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg).unwrap();
+        // 6 spanning `+5 bp TTGTC` reads (`hap_ttgtc[144..294]`, `150 bp`, `91M5I54M`)
+        for idx in 0..6usize {
+            let span_rec = SamRecord {
+                name: format!("calr_ttgtc_span_{idx}").into_bytes(),
+                flags: if idx % 2 == 0 { 99 } else { 147 },
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(CALR_START1.0 + 144)),
+                alignment_end: Some(CALR_END1),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (91, CigarKind::Match),
+                    (5, CigarKind::Insertion),
+                    (54, CigarKind::Match),
+                ],
+                sequence: hap_ttgtc[144..294].to_vec(),
+                quality_scores: qual_151[..150].to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut ctx, &span_rec, SampleColor::Tumor, &cfg);
+        }
+        // 6 `AMPL200422`-ending `+5 bp TTGTC` reads (`hap_ttgtc[95..245]`, `140M10S`)
+        for idx in 0..6usize {
+            let amp_rec = SamRecord {
+                name: format!("calr_ttgtc_ampl200422_{idx}").into_bytes(),
+                flags: if idx % 2 == 0 { 99 } else { 147 },
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(CALR_START1.0 + 95)),
+                alignment_end: Some(Pos1(CALR_START1.0 + 234)),
+                mapping_quality: Some(60),
+                cigar: vec![(140, CigarKind::Match), (10, CigarKind::SoftClip)],
+                sequence: amp_end_ttgtc_seq.to_vec(),
+                quality_scores: qual_151[..150].to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut ctx, &amp_rec, SampleColor::Tumor, &cfg);
+        }
+        // Exactly `2` chimeric `+113 bp` reads (`hap_chimera_113[195..390]`, `195 bp`, `40M155S`)
+        let qual_195: Vec<u8> = qual_151.iter().cycle().take(195).copied().collect();
+        for idx in 0..2usize {
+            let chim_rec = SamRecord {
+                name: format!("calr_chimera_113bp_{idx}").into_bytes(),
+                flags: if idx == 0 { 99 } else { 147 },
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(CALR_START1.0 + 195)),
+                alignment_end: Some(Pos1(CALR_START1.0 + 234)),
+                mapping_quality: Some(60),
+                cigar: vec![(40, CigarKind::Match), (155, CigarKind::SoftClip)],
+                sequence: hap_chimera_113[195..390].to_vec(),
+                quality_scores: qual_195.clone(),
+                mate_reference_name: Some("=".to_string()),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut ctx, &chim_rec, SampleColor::Tumor, &cfg);
+        }
+        // 3 verbatim WT reads
+        for wt in &SRR30868984_CALR_52D[6..] {
+            observe_record_for_local_sv(
+                &mut ctx,
+                &tuple_to_sam_record("chr19", wt),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+
+        let mut calr_ref = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+        let mut calr_vd = VariationData::new();
+        calr_vd.max_read_length = 195;
+        let sum = run_local_sv_single(&ctx, &mut calr_vd, &mut calr_ref, "chr19", 58_617_616, &cfg)
+            .unwrap();
+        assert_eq!(
+            sum.events_planted_tumor, 1,
+            "only the >=30bp (+113bp) event may be planted; <30bp (+5bp) competitor must be skipped"
+        );
+        let planted_ins: Vec<(&str, &Variation)> = calr_vd
+            .insertion_variants
+            .iter()
+            .flat_map(|(_, vm)| vm.map.iter())
+            .collect();
+        assert_eq!(planted_ins.len(), 1);
+        assert_eq!(
+            planted_ins[0].0.len(),
+            1 + 113,
+            "planted insertion must be the +113bp event, not +5bp"
+        );
+        assert_eq!(
+            planted_ins[0].1.cnt, 2,
+            "+5bp TTGTC small competitor must claim all +5bp reads so +113bp keeps exact VD=2"
+        );
+
+        // Regression guard: CALR 52D co-occurring with `+5 bp TTGTC` reads keeps full `VD = 6`.
+        let mut calr_52d_ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg).unwrap();
+        for t in SRR30868984_CALR_52D {
+            observe_record_for_local_sv(
+                &mut calr_52d_ctx,
+                &tuple_to_sam_record("chr19", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+        for idx in 0..6usize {
+            let span_rec = SamRecord {
+                name: format!("co_ttgtc_{idx}").into_bytes(),
+                flags: if idx % 2 == 0 { 99 } else { 147 },
+                reference_name: Some("chr19".to_string()),
+                alignment_start: Some(Pos1(CALR_START1.0 + 144)),
+                alignment_end: Some(CALR_END1),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (91, CigarKind::Match),
+                    (5, CigarKind::Insertion),
+                    (54, CigarKind::Match),
+                ],
+                sequence: hap_ttgtc[144..294].to_vec(),
+                quality_scores: qual_151[..150].to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mq: Some(60),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut calr_52d_ctx, &span_rec, SampleColor::Tumor, &cfg);
+        }
+        let mut calr_52d_vd = VariationData::new();
+        let sum_52d = run_local_sv_single(
+            &calr_52d_ctx,
+            &mut calr_52d_vd,
+            &mut calr_ref,
+            "chr19",
+            58_617_616,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(sum_52d.events_planted_tumor, 1);
+        assert_eq!(
+            calr_52d_vd
+                .non_insertion_variants
+                .get(&12_943_751)
+                .and_then(|vm| vm.map.get("-52"))
+                .map(|v| v.cnt),
+            Some(6),
+            "CALR 52D must retain full VD=6 alongside +5bp TTGTC small competitor"
+        );
+
+        // Regression guard: all 5 clinical C08-D3 FLT3-ITDs (`57/69/75/126/213 bp`) keep full
+        // `VD = 6` when co-occurring with a `< 30 bp` (`-3 bp`) deletion competitor in the same
+        // `FLT3_REF_SEQ` window (downstream of `28034182` at offset `395..398` so all 5 ITD
+        // duplication cycles remain unperturbed).
+        let mut flt3_del3_seq = Vec::with_capacity(120);
+        flt3_del3_seq.extend_from_slice(&FLT3_REF_SEQ[335..395]);
+        flt3_del3_seq.extend_from_slice(&FLT3_REF_SEQ[398..458]);
+        let wt_tails = &SRR15006484_57BP_COHORT[6..];
+        let flt3_cases: [(&str, &[ClinicalReadTuple], i32); 5] = [
+            ("57bp", &SRR15006484_57BP_COHORT[..6], 28_034_124),
+            ("69bp", SRR15006504_69BP_MUT, 28_034_115),
+            ("75bp", SRR15006376_75BP_MUT, 28_034_081),
+            ("126bp", SRR15006376_126BP_MUT, 28_034_054),
+            ("213bp", SRR15006376_213BP_MUT, 28_033_946),
+        ];
+        for (label, mut_cohort, exp_pos) in flt3_cases {
+            let mut flt3_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+            for t in mut_cohort {
+                observe_record_for_local_sv(
+                    &mut flt3_ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    &cfg,
+                );
+            }
+            for idx in 0..6usize {
+                let del3_rec = SamRecord {
+                    name: format!("flt3_intron_del3_{idx}").into_bytes(),
+                    flags: if idx % 2 == 0 { 99 } else { 147 },
+                    reference_name: Some("chr13".to_string()),
+                    alignment_start: Some(Pos1(FLT3_START1.0 + 335)),
+                    alignment_end: Some(Pos1(FLT3_START1.0 + 457)),
+                    mapping_quality: Some(60),
+                    cigar: vec![
+                        (60, CigarKind::Match),
+                        (3, CigarKind::Deletion),
+                        (60, CigarKind::Match),
+                    ],
+                    sequence: flt3_del3_seq.clone(),
+                    quality_scores: qual_151[..flt3_del3_seq.len()].to_vec(),
+                    mate_reference_name: Some("=".to_string()),
+                    mq: Some(60),
+                    ..SamRecord::default()
+                };
+                observe_record_for_local_sv(&mut flt3_ctx, &del3_rec, SampleColor::Tumor, &cfg);
+            }
+            for wt in wt_tails {
+                observe_record_for_local_sv(
+                    &mut flt3_ctx,
+                    &tuple_to_sam_record("chr13", wt),
+                    SampleColor::Tumor,
+                    &cfg,
+                );
+            }
+            let mut flt3_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut flt3_vd = VariationData::new();
+            flt3_vd.max_read_length = 150;
+            let flt3_sum = run_local_sv_single(
+                &flt3_ctx,
+                &mut flt3_vd,
+                &mut flt3_ref,
+                "chr13",
+                114_364_328,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(flt3_sum.events_planted_tumor, 1, "{label}");
+            let planted_cnt = flt3_vd
+                .insertion_variants
+                .get(&exp_pos)
+                .and_then(|vm| vm.map.iter().next().map(|(_, v)| v.cnt));
+            assert_eq!(
+                planted_cnt,
+                Some(6),
+                "{label} FLT3-ITD must retain full VD=6 alongside -3bp small competitor"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `FLT3_REF_SEQ` (`chr13:28033853-28034320`) and `CALR_REF_SEQ`
+    /// (`chr19:12943650-12943938`).
+    ///
+    /// Verifies [`is_ineligible_equal_len_scattered_snps`]:
+    /// - `10` scattered SNPs separated by `>= 15 bp` (`CLUSTER_SEPARATOR_MATCH_BP`) exact matches
+    ///   (both singletons and `<= 3`-mismatch clusters separated by `15 bp` matches) -> `true`;
+    /// - `8 bp` local genomic inversion (`reverse_complement` of `CALR_REF_SEQ[100..108]`) -> `false`;
+    /// - `4` clustered mismatches (adjacent or separated by `14 < 15` exact matches) -> `false`.
+    #[test]
+    fn scattered_snps_equal_len_prefilter_accepts_separated_clusters_and_rejects_inversions() {
+        let flip_base = |b: u8| -> u8 {
+            let mut single = [b];
+            reverse_complement(&mut single);
+            single[0]
+        };
+
+        // 1a. `10` scattered single-base SNPs spaced every `30 bp >= 15 bp` on `FLT3_REF_SEQ`:
+        let mut scattered_10 = FLT3_REF_SEQ.to_vec();
+        for i in 0..10usize {
+            let pos = 20 + i * 30;
+            scattered_10[pos] = flip_base(scattered_10[pos]);
+        }
+        assert!(
+            is_ineligible_equal_len_scattered_snps(FLT3_REF_SEQ, &scattered_10),
+            "10 scattered SNPs separated by >=15bp exact matches must return true"
+        );
+
+        // 1b. `10` SNPs arranged as `3 + 3 + 3 + 1` clusters with exact `15 bp` match separators:
+        let mut multi_cluster_10 = FLT3_REF_SEQ.to_vec();
+        for &pos in &[20usize, 24, 28, 44, 46, 48, 64, 65, 66, 82] {
+            multi_cluster_10[pos] = flip_base(multi_cluster_10[pos]);
+        }
+        assert!(
+            is_ineligible_equal_len_scattered_snps(FLT3_REF_SEQ, &multi_cluster_10),
+            "clusters of <=3 SNPs separated by exact 15bp matches (total 10 SNPs) must return true"
+        );
+
+        // 2. `8 bp` local inversion (`reverse_complement(&CALR_REF_SEQ[100..108])`) -> `false`:
+        let mut inv_8bp = CALR_REF_SEQ.to_vec();
+        let mut core_8 = CALR_REF_SEQ[100..108].to_vec();
+        reverse_complement(&mut core_8);
+        inv_8bp[100..108].copy_from_slice(&core_8);
+        assert!(
+            !is_ineligible_equal_len_scattered_snps(CALR_REF_SEQ, &inv_8bp),
+            "8bp local inversion on CALR_REF_SEQ must NOT be skipped (must return false)"
+        );
+        let aligned_inv8 =
+            align_contig_to_ref(CALR_REF_SEQ, CALR_START1, &inv_8bp, &SV_LOCAL_ALIGN_CONFIG)
+                .expect("8bp inversion must align");
+        assert_eq!(aligned_inv8.kind, SvEventKind::Inversion);
+        assert_eq!(aligned_inv8.sv_len, 8);
+
+        // 3a. `4` adjacent clustered mismatches -> `false`:
+        let mut clustered_4 = CALR_REF_SEQ.to_vec();
+        for b in &mut clustered_4[80..84] {
+            *b = flip_base(*b);
+        }
+        assert!(
+            !is_ineligible_equal_len_scattered_snps(CALR_REF_SEQ, &clustered_4),
+            "4 adjacent mismatches must return false"
+        );
+
+        // 3b. `2 + 2 = 4` mismatches separated by only `14 < 15` (`CLUSTER_SEPARATOR_MATCH_BP - 1`)
+        //     exact matches -> `false`:
+        let mut gap14_4 = CALR_REF_SEQ.to_vec();
+        for &pos in &[50usize, 51, 66, 67] {
+            gap14_4[pos] = flip_base(gap14_4[pos]);
+        }
+        assert!(
+            !is_ineligible_equal_len_scattered_snps(CALR_REF_SEQ, &gap14_4),
+            "4 mismatches separated by 14 (< 15) exact matches must stay one cluster and return false"
+        );
+
+        // 4. Unequal length -> `false`:
+        assert!(!is_ineligible_equal_len_scattered_snps(
+            CALR_REF_SEQ,
+            &CALR_REF_SEQ[..CALR_REF_SEQ.len() - 1]
+        ));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `FLT3_REF_SEQ` (`chr13:28033853-28034320`, slice `105..144`)
+    /// where `A = FLT3_REF_SEQ[105..108]` (`3 bp`), `P = FLT3_REF_SEQ[108..123]` (`15 bp`),
+    /// `B = FLT3_REF_SEQ[123..126]` (`3 bp`), paired stem `[126..141] = revcomp(P)` (`15 bp`),
+    /// and `C = FLT3_REF_SEQ[141..144]` (`3 bp`).
+    ///
+    /// Inverting this `39 bp` (`3 + 15 + 3 + 15 + 3`) inverted-repeat hairpin produces three
+    /// `3 bp` mismatch clusters separated by two `15 bp` exact-match stems (`total_mismatches = 9`),
+    /// which [`is_ineligible_equal_len_scattered_snps`] MUST preserve (`false`) so
+    /// [`align_contig_to_ref`] calls the exact `39 bp` [`SvEventKind::Inversion`].
+    #[test]
+    fn hairpin_39bp_3_15_3_15_3_inversion_preserved_by_scattered_snps_prefilter() {
+        let mut hairpin_ref = FLT3_REF_SEQ.to_vec();
+        let mut rc_stem_15 = FLT3_REF_SEQ[108..123].to_vec();
+        reverse_complement(&mut rc_stem_15);
+        hairpin_ref[126..141].copy_from_slice(&rc_stem_15);
+
+        let mut hairpin_inv = hairpin_ref.clone();
+        reverse_complement(&mut hairpin_inv[105..144]);
+
+        // Verify the exact `3 + 15(match) + 3 + 15(match) + 3` mismatch geometry (`9` total mismatches):
+        let mm_indices: Vec<usize> = hairpin_ref
+            .iter()
+            .zip(hairpin_inv.iter())
+            .enumerate()
+            .filter_map(|(i, (&r, &a))| (r != a).then_some(i))
+            .collect();
+        assert_eq!(
+            mm_indices,
+            vec![105, 106, 107, 123, 124, 125, 141, 142, 143],
+            "must form exact 3 + 15(match) + 3 + 15(match) + 3 = 39bp hairpin pattern"
+        );
+
+        assert!(
+            !is_ineligible_equal_len_scattered_snps(&hairpin_ref, &hairpin_inv),
+            "39bp (3+15+3+15+3) hairpin inversion must NOT be filtered out"
+        );
+        let ev = align_contig_to_ref(
+            &hairpin_ref,
+            FLT3_START1,
+            &hairpin_inv,
+            &SV_LOCAL_ALIGN_CONFIG,
+        )
+        .expect("39bp hairpin inversion must align");
+        assert_eq!(ev.kind, SvEventKind::Inversion);
+        assert_eq!(ev.sv_len, 39);
+        assert_eq!(ev.pos, Pos1(FLT3_START1.0 + 105));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006376` `213 bp` (*FLT3* symbolic `<DUP>`, planted at `chr13:28033946`
+    /// with `pre_anchored_dup = true` under `COMPAT_OFF`, duplicating `28033947..28034159`) and
+    /// `75 bp` (`chr13:28034081`, explicit insertion with `pre_anchored_dup = false`) from
+    /// `scratch/m0/m0_itd_calr.json`.
+    ///
+    /// Verifies [`tile_owns_local_sv_pos`] and single/somatic planting when an outer BED/tile
+    /// boundary starts right at `lo = Pos1(28_033_947)` (`resolved_plant_pos == lo_i32 - 1`):
+    /// - Permitted when `pre_anchored_dup == true` and unsplit (`split_parent_start == None`) or
+    ///   at the outer first sub-tile (`split_parent_start == Some(lo)`);
+    /// - Rejected on an interior split sub-tile (`split_parent_start < lo`, avoiding seam duplicates)
+    ///   and whenever `pre_anchored_dup == false`.
+    #[test]
+    fn tile_owns_local_sv_pos_permits_outer_boundary_pre_anchored_dup_without_interior_seam_dup() {
+        let outer_lo = Pos1(28_033_947);
+        let outer_hi = FLT3_END1;
+
+        assert!(tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            None,
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            true,
+        ));
+        assert!(tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            Some(outer_lo),
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            true,
+        ));
+        assert!(!tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            Some(FLT3_START1),
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            true,
+        ));
+        assert!(!tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            None,
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            false,
+        ));
+
+        let mut cfg = compat_off_config();
+        cfg.sv_min_len = 50;
+        let mut som_cfg = compat_off_config();
+        som_cfg.sv_min_len = 50;
+        som_cfg.bam = "tumor.cram|normal.cram".to_string();
+
+        let mut flt3_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+        for t in SRR15006376_213BP_MUT {
+            observe_record_for_local_sv(
+                &mut flt3_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+        for wt in &SRR15006484_57BP_COHORT[6..] {
+            observe_record_for_local_sv(
+                &mut flt3_ctx,
+                &tuple_to_sam_record("chr13", wt),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr13".to_string(), 114_364_328usize);
+        let region = Region {
+            chr: "chr13".to_string(),
+            start: outer_lo,
+            end: outer_hi,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+            rustc_hash::FxHashMap::default();
+
+        for (split_ps, exp_planted, label) in [
+            (None, 1usize, "unsplit outer BED boundary"),
+            (Some(outer_lo), 1usize, "first split sub-tile (lo == ps)"),
+            (
+                Some(FLT3_START1),
+                0usize,
+                "interior split sub-tile (lo > ps, owned by upstream sub-tile)",
+            ),
+        ] {
+            let mut ref_single = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut vd_single = VariationData::new();
+            vd_single.max_read_length = 150;
+            vd_single.owning_range = Some((outer_lo, outer_hi));
+            vd_single.split_parent_start = split_ps;
+            vd_single.split_parent_end = Some(outer_hi);
+            let sum_single = run_local_sv_single(
+                &flt3_ctx,
+                &mut vd_single,
+                &mut ref_single,
+                "chr13",
+                114_364_328,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                sum_single.events_planted_tumor, exp_planted,
+                "{label} single"
+            );
+            assert_eq!(
+                vd_single.insertion_variants.contains_key(&28_033_946),
+                exp_planted == 1,
+                "{label} single insertion at 28033946"
+            );
+
+            let mut ref_som = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut aligned1 = JavaHashMap::default();
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            vd2.owning_range = Some((outer_lo, outer_hi));
+            vd2.split_parent_start = split_ps;
+            vd2.split_parent_end = Some(outer_hi);
+            let sum_som = run_local_sv_somatic(
+                &flt3_ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut ref_som,
+                &region,
+                &chr_lens,
+                &som_cfg,
+            )
+            .unwrap();
+            assert_eq!(sum_som.events_planted_tumor, exp_planted, "{label} somatic");
+            assert_eq!(
+                aligned1.contains_key(&28_033_946),
+                exp_planted == 1,
+                "{label} somatic aligned1 at 28033946"
+            );
+        }
+
+        // Explicit insertion (`sv_min_len = 1_000 > 213`, `pre_anchored_dup == false`) at `lo - 1`
+        // must still be rejected even on an unsplit tile:
+        let explicit_cfg = compat_off_config();
+        let mut ref_explicit = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+        let mut vd_explicit = VariationData::new();
+        vd_explicit.max_read_length = 150;
+        vd_explicit.owning_range = Some((outer_lo, outer_hi));
+        let sum_explicit = run_local_sv_single(
+            &flt3_ctx,
+            &mut vd_explicit,
+            &mut ref_explicit,
+            "chr13",
+            114_364_328,
+            &explicit_cfg,
+        )
+        .unwrap();
+        assert_eq!(sum_explicit.events_planted_tumor, 0);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD mutant and spanning wildtype alignments on
+    /// `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`m0_itd_calr.json`).
+    ///
+    /// Verifies Fix B (`LOCAL_SV_DEFAULT_MIN_VD = 3`, `LOCAL_SV_TWO_READ_MIN_AF = 0.20`,
+    /// [`passes_local_sv_vd_af_gate`]):
+    /// 1. `2 / 108` (`AF = 0.0185 < 0.20`) is rejected at default `-r 2` in single-sample, somatic
+    ///    Tumor, and standalone somatic Normal-only LOH emission (while allowed if `-r 1` is explicit);
+    /// 2. `2 / 8` (`AF = 0.25 >= 0.20`) passes at `-r 2` in single-sample, somatic Tumor, and
+    ///    Normal-only LOH emission;
+    /// 3. `3 / 111` (`cnt = 3, hicnt = 3, AF = 0.0270 >= 0.01`) passes at `-r 2`;
+    /// 4. Matched-normal germline veto at `VD = 2` (`2 / 108`, `AF = 0.0185 < 0.20`) still plants
+    ///    into `var_data2` at `-r 2` whenever `tumor_passes || tumor_already_covered`, vetoing
+    ///    somatic status to `Germline`.
+    #[test]
+    fn local_sv_two_read_vaf_gate_rejects_2_of_108_and_preserves_2_of_8_3_of_111_and_normal_vd2_veto(
+    ) {
+        assert_eq!(LOCAL_SV_DEFAULT_MIN_VD, 3);
+        assert!((LOCAL_SV_TWO_READ_MIN_AF - 0.20).abs() < f64::EPSILON);
+
+        // Direct boundary checks on `passes_local_sv_vd_af_gate`:
+        assert!(!passes_local_sv_vd_af_gate(2, 2, 2.0 / 108.0, 2, 0.01));
+        assert!(!passes_local_sv_vd_af_gate(3, 2, 3.0 / 108.0, 2, 0.01));
+        assert!(!passes_local_sv_vd_af_gate(2, 2, 2.0 / 11.0, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(2, 2, 0.20, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(2, 2, 2.0 / 8.0, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(3, 3, 3.0 / 111.0, 2, 0.01));
+        assert!(passes_local_sv_vd_af_gate(2, 2, 2.0 / 108.0, 1, 0.01));
+
+        let mut cfg = compat_off_config();
+        cfg.min_reads = 2;
+        cfg.freq = 0.01;
+
+        let mut som_cfg = cfg.clone();
+        som_cfg.bam = "tumor.cram|normal.cram".to_string();
+
+        let region = Region {
+            chr: "chr13".to_string(),
+            start: FLT3_START1,
+            end: FLT3_END1,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr13".to_string(), 114_364_328usize);
+
+        // Verbatim 150 bp spanning WT alignment at `chr13:28034105..=28034254` from `FLT3_REF_SEQ`
+        // (crossing BOTH junctions `28_034_124` and `28_034_181` of the `57 bp` tandem repeat):
+        let wt_start_pos: u32 = 28_034_105;
+        let wt_off = (wt_start_pos - FLT3_START1.0) as usize;
+        let wt_seq_150 = &FLT3_REF_SEQ[wt_off..(wt_off + 150)];
+        let wt_qual_150 = SRR15006504_69BP_MUT[0].qual;
+        let mk_wt = |tag: &str, idx: usize| -> SamRecord {
+            SamRecord {
+                name: format!("SRR15006418.{tag}.{idx}").into_bytes(),
+                flags: if idx.is_multiple_of(2) { 99 } else { 147 },
+                reference_name: Some("chr13".to_string()),
+                alignment_start: Some(Pos1(wt_start_pos)),
+                alignment_end: Some(Pos1(wt_start_pos + 149)),
+                mapping_quality: Some(60),
+                cigar: vec![(150, CigarKind::Match)],
+                sequence: wt_seq_150.to_vec(),
+                quality_scores: wt_qual_150.to_vec(),
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(wt_start_pos)),
+                mq: Some(60),
+                nm: Some(0),
+                ..SamRecord::default()
+            }
+        };
+
+        let run_single_counts = |mut_n: usize, wt_n: usize, run_cfg: &Config| -> LocalSvSummary {
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, run_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..mut_n] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    run_cfg,
+                );
+            }
+            for i in 0..wt_n {
+                observe_record_for_local_sv(&mut ctx, &mk_wt("S", i), SampleColor::Tumor, run_cfg);
+            }
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut vd = VariationData::new();
+            vd.max_read_length = 150;
+            run_local_sv_single(&ctx, &mut vd, &mut reference, "chr13", 114_364_328, run_cfg)
+                .unwrap()
+        };
+
+        // 1. `2 / 108` (`2` mut + `106` WT = `108` DP, `AF = 0.0185 < 0.20`) REJECTED at `-r 2`:
+        let single_2_108 = run_single_counts(2, 106, &cfg);
+        assert_eq!(
+            single_2_108.events_planted_tumor, 0,
+            "2/108 must be rejected at default -r 2"
+        );
+        // Same `2 / 108` passes when user explicitly requests `-r 1`:
+        let mut r1_cfg = cfg.clone();
+        r1_cfg.min_reads = 1;
+        assert_eq!(run_single_counts(2, 106, &r1_cfg).events_planted_tumor, 1);
+
+        // 2. `2 / 8` (`2` mut + `6` WT = `8` DP, `AF = 0.25 >= 0.20`) PASSES at `-r 2`:
+        assert_eq!(
+            run_single_counts(2, 6, &cfg).events_planted_tumor,
+            1,
+            "2/8 (AF=0.25 >= 0.20) must pass at -r 2"
+        );
+
+        // 3. `3 / 111` (`3` mut + `108` WT = `111` DP, `AF = 0.0270 >= 0.01`) PASSES at `-r 2`:
+        assert_eq!(
+            run_single_counts(3, 108, &cfg).events_planted_tumor,
+            1,
+            "3/111 (VD=3 >= 3) must pass at -r 2"
+        );
+
+        // 4. Somatic mode checks:
+        // 4a. Somatic Tumor `2 / 108` + clean Normal (`108` WT) -> REJECTED (`0` planted):
+        // 4b. Somatic standalone Normal-only LOH (`0 / 108` Tumor + `2 / 108` Normal) -> REJECTED (`0` planted):
+        // 4c. Somatic standalone Normal-only LOH (`0 / 8` Tumor + `2 / 8` Normal) -> PASSES (`1` planted):
+        for (t_mut, t_wt, n_mut, n_wt, exp_t, exp_n, label) in [
+            (
+                2usize,
+                106usize,
+                0usize,
+                108usize,
+                0usize,
+                0usize,
+                "somatic Tumor 2/108",
+            ),
+            (0, 108, 2, 106, 0, 0, "somatic Normal-only LOH 2/108"),
+            (0, 40, 2, 38, 0, 0, "somatic Normal-only LOH 2/40"),
+            (0, 8, 2, 6, 0, 1, "somatic Normal-only LOH 2/8"),
+            (3, 108, 0, 108, 1, 0, "somatic Tumor 3/111"),
+        ] {
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &som_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..t_mut] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    &som_cfg,
+                );
+            }
+            for i in 0..t_wt {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("ST", i),
+                    SampleColor::Tumor,
+                    &som_cfg,
+                );
+            }
+            for t in &SRR15006484_57BP_COHORT[..n_mut] {
+                let mut nr = tuple_to_sam_record("chr13", t);
+                nr.name = format!("NORM_{}", t.qname).into_bytes();
+                observe_record_for_local_sv(&mut ctx, &nr, SampleColor::Normal, &som_cfg);
+            }
+            for i in 0..n_wt {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("SN", i),
+                    SampleColor::Normal,
+                    &som_cfg,
+                );
+            }
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut aligned1 = JavaHashMap::default();
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            let sum = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut reference,
+                &region,
+                &chr_lens,
+                &som_cfg,
+            )
+            .unwrap();
+            assert_eq!(sum.events_planted_tumor, exp_t, "{label} tumor");
+            assert_eq!(sum.events_planted_normal, exp_n, "{label} normal");
+        }
+
+        // 4d. Normal germline veto at `VD = 2` (`AF < 0.20`!) MUST still plant into `var_data2`
+        //     BOTH when `tumor_passes` (`4 / 108` Tumor) AND when `tumor_already_covered`
+        //     (`aligned1` pre-populated with inline `+57 bp` ITD at `4 / 108` while `sv_local`
+        //     Tumor only saw `2 / 108`):
+        //     - `2 / 40` Normal (`AF = 0.05 >= VEXT_FREQ 0.025`, `< 0.20` so standalone `0/40`+`2/40`
+        //       LOH is rejected) vetoes `StrongSomatic` -> `Germline`;
+        //     - `2 / 108` Normal (`AF = 0.0185 < VEXT_FREQ 0.025`) plants `VD = 2` and downgrades
+        //       `StrongSomatic` -> `LikelySomatic` (even under `-f 0.03` where `normal_af < freq`).
+        let veto_cfg = som_cfg.clone();
+
+        // Build baseline Tumor `Vars` at `28_034_124` from `4 / 108` single-sample run for `tumor_already_covered`:
+        let mut pre_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &veto_cfg).unwrap();
+        for t in &SRR15006484_57BP_COHORT[..4] {
+            observe_record_for_local_sv(
+                &mut pre_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &veto_cfg,
+            );
+        }
+        for i in 0..104 {
+            observe_record_for_local_sv(
+                &mut pre_ctx,
+                &mk_wt("PRE", i),
+                SampleColor::Tumor,
+                &veto_cfg,
+            );
+        }
+        let mut pre_ref = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+        let mut pre_vd = VariationData::new();
+        pre_vd.max_read_length = 150;
+        run_local_sv_single(
+            &pre_ctx,
+            &mut pre_vd,
+            &mut pre_ref,
+            "chr13",
+            114_364_328,
+            &veto_cfg,
+        )
+        .unwrap();
+        let pre_aligned = ToVarsBuilder::new(&pre_ref, &region, &chr_lens, &veto_cfg)
+            .build_aligned_variants(&pre_vd);
+        assert!(pre_aligned.contains_key(&28_034_124));
+
+        for (t_mut, n_wt, pre_seed_aligned1, freq_override, exp_status, label) in [
+            (
+                4usize,
+                38usize,
+                false,
+                0.01f64,
+                "Germline",
+                "tumor_passes (4/108) + Normal veto VD=2 (2/40, AF=0.05 < 0.20)",
+            ),
+            (
+                2usize,
+                38usize,
+                true,
+                0.01f64,
+                "Germline",
+                "tumor_already_covered (inline 4/108, sv_local 2/108) + Normal veto VD=2 (2/40)",
+            ),
+            (
+                4usize,
+                106usize,
+                false,
+                0.03f64,
+                "LikelySomatic",
+                "tumor_passes (4/108) + sub-freq Normal veto VD=2 (2/108) at -f 0.03",
+            ),
+        ] {
+            let mut case_cfg = veto_cfg.clone();
+            case_cfg.freq = freq_override;
+            let mut ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &case_cfg).unwrap();
+            for t in &SRR15006484_57BP_COHORT[..t_mut] {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &tuple_to_sam_record("chr13", t),
+                    SampleColor::Tumor,
+                    &case_cfg,
+                );
+            }
+            for i in 0..(108 - t_mut) {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("VT", i),
+                    SampleColor::Tumor,
+                    &case_cfg,
+                );
+            }
+            for t in &SRR15006484_57BP_COHORT[..2] {
+                let mut nr = tuple_to_sam_record("chr13", t);
+                nr.name = format!("VETO_NORM_{}", t.qname).into_bytes();
+                observe_record_for_local_sv(&mut ctx, &nr, SampleColor::Normal, &case_cfg);
+            }
+            for i in 0..n_wt {
+                observe_record_for_local_sv(
+                    &mut ctx,
+                    &mk_wt("VN", i),
+                    SampleColor::Normal,
+                    &case_cfg,
+                );
+            }
+
+            let mut reference = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut aligned1 = if pre_seed_aligned1 {
+                pre_aligned.clone()
+            } else {
+                JavaHashMap::default()
+            };
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            let sum = run_local_sv_somatic(
+                &ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut reference,
+                &region,
+                &chr_lens,
+                &case_cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                sum.events_planted_normal, 1,
+                "{label}: Normal VD=2 veto must plant into var_data2"
+            );
+            let aligned2 = ToVarsBuilder::new(&reference, &region, &chr_lens, &case_cfg)
+                .build_aligned_variants(&vd2);
+            let out_rows = somatic_post_process_at(
+                &case_cfg,
+                &region,
+                &aligned1,
+                &aligned2,
+                &rustc_hash::FxHashSet::default(),
+                None,
+                150,
+            );
+            let hit = out_rows
+                .iter()
+                .find(|sv| sv.variant1.start_pos == 28_034_124)
+                .expect(label);
+            assert_eq!(
+                hit.status, exp_status,
+                "{label}: Normal VD=2 veto expected {exp_status}"
+            );
+            assert_eq!(
+                hit.variant2.as_ref().map(|v| v.pos_coverage),
+                Some(2),
+                "{label}: Normal VD must be 2"
+            );
+        }
     }
 }

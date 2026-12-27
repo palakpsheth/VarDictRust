@@ -61,9 +61,16 @@ VALID_SUITES = (
     "all",
 )
 
-VALID_ALT_RE = re.compile(
-    r"^(?:[ACGTN]+|<[A-Za-z0-9_-]+>)(?:,(?:[ACGTN]+|<[A-Za-z0-9_-]+>))*$"
+_BND_LOCUS_PAT = r"(?![*=])[^\x00-\x20\x7f-\U0010ffff,;<>\[\]]+:[1-9][0-9]*"
+_BND_ALT_PAT = (
+    rf"(?:[ACGTN]+\[{_BND_LOCUS_PAT}\["
+    rf"|\[{_BND_LOCUS_PAT}\[[ACGTN]+"
+    rf"|[ACGTN]+\]{_BND_LOCUS_PAT}\]"
+    rf"|\]{_BND_LOCUS_PAT}\][ACGTN]+)"
 )
+_SINGLE_ALT_PAT = rf"(?:[ACGTN]+|<[A-Za-z0-9_-]+>|{_BND_ALT_PAT})"
+VALID_ALT_RE = re.compile(rf"^{_SINGLE_ALT_PAT}(?:,{_SINGLE_ALT_PAT})*$")
+BND_ALT_RE = re.compile(rf"^{_BND_ALT_PAT}$")
 CORRUPT_SV_TOKENS = ("<INN>", "<NEL>", "<AUP>", "<INS_CORRUPT>")
 CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 TVAF_RE = re.compile(r"(?:^|;)TVAF=([0-9.eE+-]+)")
@@ -112,6 +119,8 @@ def resolve_data_root(root_dir: Path) -> Path:
 def expected_vartype(ref_a: str, alt_a: str) -> str:
     if alt_a == ".":
         return ""
+    if BND_ALT_RE.match(alt_a):
+        return "BND"
     if alt_a.startswith("<"):
         inner = alt_a[1:-1]
         return inner.split("-", 1)[0]
@@ -739,8 +748,39 @@ def audit_compat_off_vcf(
                     f"{label}: INFO HICNT={hicnt} outside [0, {hi_bound}]: {line}"
                 )
 
+        alt_tokens = [] if alt_a == "." else alt_a.split(",")
+        is_bnd = kv.get("SVTYPE") == "BND" or any(
+            BND_ALT_RE.match(a) for a in alt_tokens
+        )
         is_sv = alt_a.startswith("<")
-        if is_sv:
+        if is_bnd:
+            if not alt_tokens or not all(BND_ALT_RE.match(a) for a in alt_tokens):
+                raise AssertionError(
+                    f"{label}: SVTYPE=BND with non-BND ALT={alt_a!r}: {line}"
+                )
+            if len(ref_a) != 1 or ref_a not in ("A", "C", "G", "T", "N"):
+                raise AssertionError(
+                    f"{label}: BND non-1bp REF={ref_a!r}: {line}"
+                )
+            if kv.get("SVTYPE") != "BND":
+                raise AssertionError(
+                    f"{label}: BND record missing SVTYPE=BND: {line}"
+                )
+            for req_k in ("MATEID", "EVENT"):
+                if not kv.get(req_k):
+                    raise AssertionError(
+                        f"{label}: BND record missing {req_k}: {line}"
+                    )
+            for forbidden_k in ("END", "SVLEN"):
+                if forbidden_k in kv:
+                    raise AssertionError(
+                        f"{label}: BND record leaked INFO/{forbidden_k}: {line}"
+                    )
+            if "TYPE" in kv and kv["TYPE"] != "BND":
+                raise AssertionError(
+                    f"{label}: BND stale TYPE={kv['TYPE']} (expected BND): {line}"
+                )
+        elif is_sv:
             if len(ref_a) != 1 or ref_a not in ("A", "C", "G", "T", "N"):
                 raise AssertionError(
                     f"{label}: symbolic SV non-1bp REF={ref_a!r}: {line}"
@@ -1022,8 +1062,16 @@ def audit_compat_off_vcf(
             for ln in norm_vcf.splitlines()
             if ln and not ln.startswith("#")
         ]
-        c_split = [r for r in split_recs if r[4] != "." and not r[4].startswith("<")]
-        c_norm = [r for r in norm_recs if r[4] != "." and not r[4].startswith("<")]
+        c_split = [
+            r
+            for r in split_recs
+            if r[4] != "." and not r[4].startswith("<") and not BND_ALT_RE.match(r[4])
+        ]
+        c_norm = [
+            r
+            for r in norm_recs
+            if r[4] != "." and not r[4].startswith("<") and not BND_ALT_RE.match(r[4])
+        ]
         if len(split_recs) != len(norm_recs) or len(c_split) != len(c_norm):
             raise AssertionError(
                 f"{label}: bcftools norm record count mismatch (total {len(split_recs)} vs {len(norm_recs)}, concrete {len(c_split)} vs {len(c_norm)})"

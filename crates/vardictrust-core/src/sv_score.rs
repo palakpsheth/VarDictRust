@@ -1620,7 +1620,9 @@ pub(crate) fn aggregate_haplotype_support(
     }
 }
 
-type DetailedReadScores = Vec<Option<(ReadHaplotypeScore, bool)>>;
+/// Per-read `(ReadHaplotypeScore, used_rc)` vector aligned 1-to-1 with an input `reads` slice
+/// (`None` when a read is empty, outside an optional haplotype window, or exceeds length/DP caps).
+pub(crate) type DetailedReadScores = Vec<Option<(ReadHaplotypeScore, bool)>>;
 type ActiveReadScoreCache = FxHashMap<Box<[u8]>, Option<(ReadHaplotypeScore, bool)>>;
 
 fn score_reads_with_optional_window(
@@ -1725,6 +1727,19 @@ fn score_reads_with_optional_window(
     Some((support, scores))
 }
 
+/// Scores `reads` against `ref_hap` and `alt_hap`, returning both the aggregated
+/// [`HaplotypeSupport`] and per-read `(ReadHaplotypeScore, used_rc)` vector aligned 1-to-1
+/// with `reads` (`None` when a read is empty or exceeds configured length/DP caps).
+#[must_use]
+pub(crate) fn score_reads_against_haplotypes_detailed(
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    reads: &[ScoreRead<'_>],
+    config: &SvScoreConfig,
+) -> Option<(HaplotypeSupport, DetailedReadScores)> {
+    score_reads_with_optional_window(ref_hap, alt_hap, reads, config, None, None)
+}
+
 /// Scores `reads` against `ref_hap` and `alt_hap` into an aggregated [`HaplotypeSupport`].
 ///
 /// Uses reusable DP scratch buffers, 15-mer seeded Kadane short-circuiting, and a bounded
@@ -1738,8 +1753,7 @@ pub fn score_reads_against_haplotypes(
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
 ) -> Option<HaplotypeSupport> {
-    score_reads_with_optional_window(ref_hap, alt_hap, reads, config, None, None)
-        .map(|(sup, _)| sup)
+    score_reads_against_haplotypes_detailed(ref_hap, alt_hap, reads, config).map(|(sup, _)| sup)
 }
 
 /// Builds bounded `(ref_hap, alt_hap)` windows for `event`, scores overlapping `reads` once
@@ -3768,5 +3782,26 @@ mod tests {
         assert!(junc_sup.passes_margin_gate);
         assert_eq!(junc_detailed[0].unwrap().0.class, ReadSupportClass::Alt);
         assert_eq!(junc_detailed[1].unwrap().0.class, ReadSupportClass::Alt);
+
+        let (direct_sup, direct_detailed) = score_reads_against_haplotypes_detailed(
+            CHR21_REF_961,
+            &alt_hap_420,
+            &contained_junc_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("direct haplotype detailed scoring");
+        assert_eq!(
+            direct_sup,
+            score_reads_against_haplotypes(
+                CHR21_REF_961,
+                &alt_hap_420,
+                &contained_junc_reads,
+                &DEFAULT_SV_SCORE_CONFIG,
+            )
+            .unwrap()
+        );
+        assert_eq!(direct_detailed.len(), contained_junc_reads.len());
+        assert_eq!(direct_detailed[0].unwrap().0.class, ReadSupportClass::Alt);
+        assert_eq!(direct_detailed[1].unwrap().0.class, ReadSupportClass::Alt);
     }
 }

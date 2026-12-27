@@ -6085,22 +6085,25 @@ impl SharedFastaRepo {
     }
 
     fn reclaim_delegated_bytes(self: &std::sync::Arc<Self>, owner_contig: &[u8]) {
-        let mut state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(owner_slot) = state.slots.get(owner_contig).cloned() else {
-            return;
+        let owner_slot = {
+            let mut state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(owner_slot) = state.slots.get(owner_contig).cloned() else {
+                return;
+            };
+            let delegated = owner_slot
+                .delegated_bytes
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
+            if delegated == 0 {
+                return;
+            }
+            if owner_slot
+                .counted_in_registry
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                state.resident_bytes = state.resident_bytes.saturating_sub(delegated);
+            }
+            owner_slot
         };
-        let delegated = owner_slot
-            .delegated_bytes
-            .swap(0, std::sync::atomic::Ordering::Relaxed);
-        if delegated == 0 {
-            return;
-        }
-        if owner_slot
-            .counted_in_registry
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            state.resident_bytes = state.resident_bytes.saturating_sub(delegated);
-        }
         if let Some(Ok(loaded)) = owner_slot.loaded.get() {
             let fresh_repo =
                 noodles::fasta::Repository::new(RegistryDelegatingAdapter::from_primary_seq(
@@ -6108,7 +6111,9 @@ impl SharedFastaRepo {
                     loaded.seq.as_ref(),
                     std::sync::Arc::downgrade(self),
                 ));
-            let _ = fresh_repo.get(&owner_slot.name);
+            if loaded.seq.is_some() {
+                let _ = fresh_repo.get(&owner_slot.name);
+            }
             *loaded.repo.lock().unwrap_or_else(|e| e.into_inner()) = fresh_repo;
         }
     }
@@ -6259,6 +6264,7 @@ struct CraiSpanEntry {
     start: usize,
     end: usize,
     offset: u64,
+    slice_length: u64,
     orig_idx: usize,
 }
 
@@ -6273,15 +6279,22 @@ struct CraiRefGroup {
 #[derive(Clone, Debug, Default)]
 struct IndexedCrai {
     by_ref: HashMap<usize, CraiRefGroup>,
+    unplaced_offsets: Vec<u64>,
 }
 
 impl IndexedCrai {
     fn from_index(index: &noodles::cram::crai::Index) -> Self {
         let mut by_ref: HashMap<usize, CraiRefGroup> = HashMap::new();
-        let mut unbounded_seen: std::collections::HashSet<(usize, u64)> =
-            std::collections::HashSet::new();
+        let mut unbounded_seen: rustc_hash::FxHashSet<(usize, u64)> =
+            rustc_hash::FxHashSet::default();
+        let mut unplaced_offsets: Vec<u64> = Vec::new();
+        let mut unplaced_seen: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
         for (orig_idx, rec) in index.iter().enumerate() {
+            let offset = rec.offset();
             let Some(ref_id) = rec.reference_sequence_id() else {
+                if unplaced_seen.insert(offset) {
+                    unplaced_offsets.push(offset);
+                }
                 continue;
             };
             let group = by_ref.entry(ref_id).or_insert_with(|| CraiRefGroup {
@@ -6290,7 +6303,6 @@ impl IndexedCrai {
                 prefix_max_end: Vec::new(),
                 is_sorted_by_start: true,
             });
-            let offset = rec.offset();
             if unbounded_seen.insert((ref_id, offset)) {
                 group.unbounded_offsets.push(offset);
             }
@@ -6298,10 +6310,7 @@ impl IndexedCrai {
                 continue;
             };
             let span = rec.alignment_span();
-            if span == 0 {
-                continue;
-            }
-            let Some(end_pos) = start_pos.checked_add(span - 1) else {
+            let Some(end_pos) = start_pos.checked_add(span.saturating_sub(1)) else {
                 continue;
             };
             let start = usize::from(start_pos);
@@ -6315,6 +6324,7 @@ impl IndexedCrai {
                 start,
                 end,
                 offset,
+                slice_length: rec.slice_length(),
                 orig_idx,
             });
         }
@@ -6333,7 +6343,42 @@ impl IndexedCrai {
             }
         }
 
-        Self { by_ref }
+        Self {
+            by_ref,
+            unplaced_offsets,
+        }
+    }
+
+    #[inline]
+    fn unplaced_offsets(&self) -> &[u64] {
+        &self.unplaced_offsets
+    }
+
+    #[inline]
+    fn has_unplaced_unmapped(&self) -> bool {
+        !self.unplaced_offsets.is_empty()
+    }
+
+    fn slice_count_in_interval(&self, ref_id: usize, start: usize, end: usize) -> (usize, u64) {
+        if start > end {
+            return (0, 0);
+        }
+        let Some(group) = self.by_ref.get(&ref_id) else {
+            return (0, 0);
+        };
+        let upper = group.valid_spans.partition_point(|e| e.start <= end);
+        let prefix_slice = group.prefix_max_end.get(..upper).unwrap_or(&[]);
+        let lower = prefix_slice.partition_point(|&max_end| max_end < start);
+        let window = group.valid_spans.get(lower..upper).unwrap_or(&[]);
+        let mut slice_count = 0usize;
+        let mut byte_sum = 0u64;
+        for entry in window {
+            if entry.end >= start {
+                slice_count = slice_count.saturating_add(1);
+                byte_sum = byte_sum.saturating_add(entry.slice_length);
+            }
+        }
+        (slice_count, byte_sum)
     }
 
     #[inline]
@@ -6740,14 +6785,12 @@ fn acquire_cram_meta(
             (crai_rec.reference_sequence_id(), crai_rec.alignment_start())
         {
             let span = crai_rec.alignment_span();
-            if span > 0 {
-                let s_idx = usize::from(start);
-                let e_idx = s_idx.saturating_add(span - 1);
-                spans_by_offset
-                    .entry(crai_rec.offset())
-                    .or_default()
-                    .push((ref_id, s_idx, e_idx));
-            }
+            let s_idx = usize::from(start);
+            let e_idx = s_idx.saturating_add(span.saturating_sub(1));
+            spans_by_offset
+                .entry(crai_rec.offset())
+                .or_default()
+                .push((ref_id, s_idx, e_idx));
         }
     }
     let file = std::fs::File::open(path)?;
@@ -6980,6 +7023,30 @@ pub(crate) fn pin_cram_contig_for_spec(
         }
     }
     CramContigPinGuard { inner: None }
+}
+
+/// Returns `(overlapping_slice_count, overlapping_byte_sum)` for `[start, end]` on `chr`
+/// from cached [`SharedCramMeta`], or `None` when `bam_path` is not a CRAM file, CRAM
+/// metadata cannot be acquired, or `chr` is absent from the CRAM header.
+pub(crate) fn cram_slice_density_in_window(
+    bam_path: &Path,
+    chr: &str,
+    start: Pos1,
+    end: Pos1,
+    config: &crate::config::Config,
+) -> Option<(usize, u64)> {
+    if !is_cram_path(bam_path) || chr.is_empty() || config.reference.is_empty() {
+        return None;
+    }
+    let meta = acquire_cram_meta(bam_path, config).ok()?;
+    let ref_id = meta
+        .header
+        .reference_sequences()
+        .get_index_of(chr.as_bytes())?;
+    Some(
+        meta.indexed_crai
+            .slice_count_in_interval(ref_id, start.0 as usize, end.0 as usize),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -7368,10 +7435,7 @@ fn crai_record_intersects(
             return false;
         };
         let span = record.alignment_span();
-        if span == 0 {
-            return false;
-        }
-        let Some(end) = start.checked_add(span - 1) else {
+        let Some(end) = start.checked_add(span.saturating_sub(1)) else {
             return false;
         };
         let alignment_interval = (start..=end).into();
@@ -9037,92 +9101,15 @@ fn fetch_cram_container_in(
     )
 }
 
-fn fetch_cram_container_in_opts(
+fn read_and_prevalidate_cram_container(
     path: &Path,
     meta: &std::sync::Arc<SharedCramMeta>,
     container_offset: u64,
-    hint_contig: &[u8],
-    pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
-    cache: &[std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
-    max_cached_bytes: usize,
-    decode_methylation: bool,
-) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
+    pool_epoch: u64,
+    pre_hint_bounds: Option<(usize, usize, usize)>,
+) -> Result<Option<noodles::cram::io::reader::Container>, crate::types::VardictError> {
     use std::io::{Read as _, Seek as _, SeekFrom};
 
-    // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX == 0x7FFF_FFFF_FFFF_FFFF`),
-    // so bit 63 is guaranteed 0 on valid `container_offset`s and cleanly partitions
-    // `decode_methylation == false` vs `decode_methylation == true` cached blocks.
-    let key = (
-        meta.id,
-        container_offset | (u64::from(decode_methylation) << 63),
-    );
-    let shard_idx = cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta.id, container_offset);
-    let is_global_cache = CRAM_CONTAINER_CACHE
-        .get()
-        .is_some_and(|global| std::ptr::eq(cache, global));
-    let start_epoch =
-        is_global_cache.then(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
-    if let Some(ep) = start_epoch {
-        if let Some(records) = lookup_cram_container_tls(ep, key) {
-            return Ok(Some(records));
-        }
-    }
-
-    let inflight_guard = if let Some(shard_mutex) = cache.get(shard_idx) {
-        loop {
-            let waiter_opt = {
-                let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(records) = shard.lru.get(key) {
-                    if let Some(ep) = start_epoch {
-                        store_cram_container_tls(ep, key, std::sync::Arc::clone(&records));
-                    }
-                    return Ok(Some(records));
-                }
-                if let Some((_, waiter)) = shard.inflight.iter().find(|(k, _)| *k == key) {
-                    Some(std::sync::Arc::clone(waiter))
-                } else {
-                    let inflight = std::sync::Arc::new(InflightCramDecode::new());
-                    shard.inflight.push((key, std::sync::Arc::clone(&inflight)));
-                    break Some(InflightCramGuard {
-                        shard_mutex,
-                        key,
-                        entry: inflight,
-                        completed: false,
-                    });
-                }
-            };
-            if let Some(waiter) = waiter_opt {
-                let mut st = waiter.state.lock().unwrap_or_else(|e| e.into_inner());
-                while matches!(*st, InflightCramState::Pending) {
-                    st = waiter.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-                match *st {
-                    InflightCramState::Ready(ref opt) => return Ok(opt.clone()),
-                    InflightCramState::Failed | InflightCramState::Pending => continue,
-                }
-            }
-        }
-    } else {
-        None
-    };
-
-    let pre_hint_bounds = pinned_slot
-        .filter(|slot| slot.name.as_slice() == hint_contig)
-        .and_then(|slot| match slot.loaded.get() {
-            Some(Ok(loaded)) => {
-                let (ref_id, _, mr) = meta.header.reference_sequences().get_full(hint_contig)?;
-                let seq = loaded.seq.as_ref()?;
-                Some((
-                    ref_id,
-                    mr.length().get(),
-                    SharedFastaRepo::unpadded_slice(seq).len(),
-                ))
-            }
-            _ => None,
-        });
-
-    let pool_epoch =
-        start_epoch.unwrap_or_else(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
     let mut reader = match pop_pooled_cram_reader(path, meta, pool_epoch) {
         Some(r) => r,
         None => noodles::cram::io::Reader::new(std::fs::File::open(path)?),
@@ -9226,25 +9213,18 @@ fn fetch_cram_container_in_opts(
     match inmem_outcome {
         Some(Ok(Some(_bytes_read))) => {
             return_pooled_cram_reader(path, pool_epoch, std::sync::Arc::clone(meta), reader);
+            Ok(Some(container))
         }
         Some(Ok(None)) => {
             return_pooled_cram_reader(path, pool_epoch, std::sync::Arc::clone(meta), reader);
-            if let Some(g) = inflight_guard {
-                g.complete(None, max_cached_bytes, start_epoch);
-            }
-            return Ok(None);
+            Ok(None)
         }
-        Some(Err(err)) => {
-            return Err(err);
-        }
+        Some(Err(err)) => Err(err),
         None => {
             reader.seek(SeekFrom::Start(container_offset))?;
             let bytes_read = reader.read_container(&mut container)?;
             if bytes_read == 0 {
                 return_pooled_cram_reader(path, pool_epoch, std::sync::Arc::clone(meta), reader);
-                if let Some(g) = inflight_guard {
-                    g.complete(None, max_cached_bytes, start_epoch);
-                }
                 return Ok(None);
             }
             if container.header().record_count() > MAX_CRAM_CONTAINER_RECORDS {
@@ -9280,8 +9260,108 @@ fn fetch_cram_container_in_opts(
             }
             reader.get_mut().seek(SeekFrom::Start(post_container_pos))?;
             return_pooled_cram_reader(path, pool_epoch, std::sync::Arc::clone(meta), reader);
+            Ok(Some(container))
         }
     }
+}
+
+fn fetch_cram_container_in_opts(
+    path: &Path,
+    meta: &std::sync::Arc<SharedCramMeta>,
+    container_offset: u64,
+    hint_contig: &[u8],
+    pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
+    cache: &[std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
+    max_cached_bytes: usize,
+    decode_methylation: bool,
+) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
+    // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX == 0x7FFF_FFFF_FFFF_FFFF`),
+    // so bit 63 is guaranteed 0 on valid `container_offset`s and cleanly partitions
+    // `decode_methylation == false` vs `decode_methylation == true` cached blocks.
+    let key = (
+        meta.id,
+        container_offset | (u64::from(decode_methylation) << 63),
+    );
+    let shard_idx = cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta.id, container_offset);
+    let is_global_cache = CRAM_CONTAINER_CACHE
+        .get()
+        .is_some_and(|global| std::ptr::eq(cache, global));
+    let start_epoch =
+        is_global_cache.then(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
+    if let Some(ep) = start_epoch {
+        if let Some(records) = lookup_cram_container_tls(ep, key) {
+            return Ok(Some(records));
+        }
+    }
+
+    let inflight_guard = if let Some(shard_mutex) = cache.get(shard_idx) {
+        loop {
+            let waiter_opt = {
+                let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(records) = shard.lru.get(key) {
+                    if let Some(ep) = start_epoch {
+                        store_cram_container_tls(ep, key, std::sync::Arc::clone(&records));
+                    }
+                    return Ok(Some(records));
+                }
+                if let Some((_, waiter)) = shard.inflight.iter().find(|(k, _)| *k == key) {
+                    Some(std::sync::Arc::clone(waiter))
+                } else {
+                    let inflight = std::sync::Arc::new(InflightCramDecode::new());
+                    shard.inflight.push((key, std::sync::Arc::clone(&inflight)));
+                    break Some(InflightCramGuard {
+                        shard_mutex,
+                        key,
+                        entry: inflight,
+                        completed: false,
+                    });
+                }
+            };
+            if let Some(waiter) = waiter_opt {
+                let mut st = waiter.state.lock().unwrap_or_else(|e| e.into_inner());
+                while matches!(*st, InflightCramState::Pending) {
+                    st = waiter.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                match *st {
+                    InflightCramState::Ready(ref opt) => return Ok(opt.clone()),
+                    InflightCramState::Failed | InflightCramState::Pending => continue,
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let pre_hint_bounds = pinned_slot
+        .filter(|slot| slot.name.as_slice() == hint_contig)
+        .and_then(|slot| match slot.loaded.get() {
+            Some(Ok(loaded)) => {
+                let (ref_id, _, mr) = meta.header.reference_sequences().get_full(hint_contig)?;
+                let seq = loaded.seq.as_ref()?;
+                Some((
+                    ref_id,
+                    mr.length().get(),
+                    SharedFastaRepo::unpadded_slice(seq).len(),
+                ))
+            }
+            _ => None,
+        });
+
+    let pool_epoch =
+        start_epoch.unwrap_or_else(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
+    let Some(container) = read_and_prevalidate_cram_container(
+        path,
+        meta,
+        container_offset,
+        pool_epoch,
+        pre_hint_bounds,
+    )?
+    else {
+        if let Some(g) = inflight_guard {
+            g.complete(None, max_cached_bytes, start_epoch);
+        }
+        return Ok(None);
+    };
 
     let (hint_repo, hint_seq) = match pinned_slot {
         Some(slot) if slot.name.as_slice() == hint_contig => {
@@ -9807,6 +9887,456 @@ pub fn query_region_iter_with_prefilter(
             sam: SamRecord::new(),
         })))
     }
+}
+
+/// Maximum placed tail/decoy records (`65,536`) skipped past the last indexed BAM chunk or
+/// inside a multi-ref CRAM container while scanning for unplaced (`ref_id == -1`) records.
+const MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS: usize = 65_536;
+
+/// Unplaced unmapped (`ref_id == -1`, `0x4`) read retained by [`query_unplaced_unmapped_bounded`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnplacedOeaRead {
+    pub qname_hash: u64,
+    pub flags: u16,
+    pub seq: Vec<u8>,
+    pub qual: Vec<u8>,
+}
+
+/// Resource budget governing [`query_unplaced_unmapped_bounded`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnplacedScanBudget {
+    pub max_records_visited: usize,
+    pub max_retained_reads: usize,
+    pub max_retained_bytes: usize,
+    pub max_read_len: usize,
+}
+
+impl Default for UnplacedScanBudget {
+    fn default() -> Self {
+        Self {
+            max_records_visited: 2_000_000,
+            max_retained_reads: 65_536,
+            max_retained_bytes: 32 * 1024 * 1024,
+            max_read_len: 2_048,
+        }
+    }
+}
+
+#[inline]
+fn unplaced_oea_read_bytes(seq_len: usize, qual_len: usize) -> usize {
+    std::mem::size_of::<UnplacedOeaRead>()
+        .saturating_add(seq_len)
+        .saturating_add(qual_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_bam_unplaced_unmapped(
+    path: &Path,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    records_visited: &mut usize,
+    retained_bytes: &mut usize,
+    dedup_seen: &mut rustc_hash::FxHashSet<(u64, u16)>,
+    retained: &mut Vec<UnplacedOeaRead>,
+) -> Result<bool, crate::types::VardictError> {
+    use noodles::csi::BinningIndex as _;
+
+    let (epoch, meta, reader) = acquire_bam_meta_and_reader(path)?;
+    return_pooled_reader(path, epoch, std::sync::Arc::clone(&meta), reader);
+    if meta.index.unplaced_unmapped_record_count() == Some(0) {
+        return Ok(false);
+    }
+
+    let mut indexed_reader = noodles::bam::io::indexed_reader::Builder::default()
+        .set_index(meta.index.clone())
+        .build_from_path(path)
+        .map_err(crate::types::VardictError::Io)?;
+    let mut unmapped_iter = indexed_reader
+        .query_unmapped()
+        .map_err(crate::types::VardictError::Io)?;
+
+    let mut placed_skipped = 0usize;
+    while *records_visited < budget.max_records_visited
+        && retained.len() < budget.max_retained_reads
+    {
+        let Some(rec_res) = unmapped_iter.next() else {
+            return Ok(false);
+        };
+        let record = rec_res.map_err(crate::types::VardictError::Io)?;
+        if record
+            .reference_sequence_id()
+            .transpose()
+            .map_err(crate::types::VardictError::Io)?
+            .is_some()
+        {
+            placed_skipped = placed_skipped.saturating_add(1);
+            if placed_skipped > MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS {
+                return Ok(false);
+            }
+            continue;
+        }
+
+        *records_visited = records_visited.saturating_add(1);
+        let flags = record.flags().bits();
+        if (flags & 0x0004) == 0 || (flags & 0x0700) != 0 {
+            continue;
+        }
+        let seq_len = record.sequence().len();
+        if seq_len == 0 || seq_len > budget.max_read_len {
+            continue;
+        }
+        let Some(raw_name) = record.name() else {
+            continue;
+        };
+        let name_bytes: &[u8] = raw_name.as_ref();
+        if name_bytes.is_empty() || name_bytes == b"*" {
+            continue;
+        }
+        let qname_hash = crate::sv_collect::hash_qname(name_bytes);
+        if !needed_qname_hashes.contains(&qname_hash) {
+            continue;
+        }
+        let dedup_key = (qname_hash, flags & 0x00C0);
+        if dedup_seen.contains(&dedup_key) {
+            continue;
+        }
+
+        let mut seq = Vec::with_capacity(seq_len);
+        decode_bam_sequence_into(record.sequence(), &mut seq);
+        if seq.is_empty() || seq.as_slice() == b"*" || seq.len() > budget.max_read_len {
+            continue;
+        }
+        if seq.capacity() > seq.len() {
+            seq.shrink_to_fit();
+        }
+
+        let raw_quals = record.quality_scores();
+        let mut qual = Vec::new();
+        if !raw_quals.is_empty() {
+            qual.reserve_exact(raw_quals.len());
+            decode_bam_quality_scores_into(raw_quals, &mut qual);
+            if !qual.is_empty() && qual.len() != seq.len() {
+                continue;
+            }
+            if qual.capacity() > qual.len() {
+                qual.shrink_to_fit();
+            }
+        }
+
+        let read_bytes = unplaced_oea_read_bytes(seq.len(), qual.len());
+        let next_bytes = retained_bytes.saturating_add(read_bytes);
+        if next_bytes > budget.max_retained_bytes {
+            return Ok(true);
+        }
+        *retained_bytes = next_bytes;
+        dedup_seen.insert(dedup_key);
+        retained.push(UnplacedOeaRead {
+            qname_hash,
+            flags,
+            seq,
+            qual,
+        });
+        if retained.len() >= budget.max_retained_reads {
+            return Ok(true);
+        }
+    }
+    Ok(*records_visited >= budget.max_records_visited
+        || retained.len() >= budget.max_retained_reads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_cram_unplaced_unmapped(
+    path: &Path,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
+    records_visited: &mut usize,
+    retained_bytes: &mut usize,
+    dedup_seen: &mut rustc_hash::FxHashSet<(u64, u16)>,
+    retained: &mut Vec<UnplacedOeaRead>,
+) -> Result<bool, crate::types::VardictError> {
+    struct DelegatedFastaCleanupGuard<'a>(&'a std::sync::Arc<SharedFastaRepo>);
+    impl Drop for DelegatedFastaCleanupGuard<'_> {
+        fn drop(&mut self) {
+            self.0.reclaim_delegated_bytes(b"");
+            self.0.evict_unpinned();
+        }
+    }
+
+    let meta = acquire_cram_meta(path, config)?;
+    if !meta.indexed_crai.has_unplaced_unmapped() {
+        return Ok(false);
+    }
+
+    let pool_epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let (delegating_repo, _) = meta.fasta_repo.warm_contig(b"");
+    let _cleanup = DelegatedFastaCleanupGuard(&meta.fasta_repo);
+
+    for &container_offset in meta.indexed_crai.unplaced_offsets() {
+        if *records_visited >= budget.max_records_visited
+            || retained.len() >= budget.max_retained_reads
+        {
+            return Ok(true);
+        }
+
+        if let Some(spans) = meta.spans_by_offset.get(&container_offset) {
+            for &(ref_id, s_idx, e_idx) in spans {
+                validate_cram_span(path, &meta, ref_id, s_idx, e_idx, None)?;
+            }
+        }
+
+        let Some(container) =
+            read_and_prevalidate_cram_container(path, &meta, container_offset, pool_epoch, None)?
+        else {
+            break;
+        };
+
+        crate::count!(CramContainerDecodes);
+        #[cfg(test)]
+        meta.decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let mut cur_visited = *records_visited;
+        let mut cur_bytes = *retained_bytes;
+        let mut cur_retained_len = retained.len();
+        let mut container_candidates: Vec<(u64, u16, UnplacedOeaRead)> = Vec::new();
+        let mut container_seen: rustc_hash::FxHashSet<(u64, u16)> =
+            rustc_hash::FxHashSet::default();
+        let mut budget_exhausted = false;
+
+        // guideline deviation: M-PANIC-CONTINUATION — defensive boundary converting upstream noodles-cram parser panics on malformed untrusted CRAM inputs into io::ErrorKind::InvalidData without shared mutable state
+        let decoded_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), crate::types::VardictError> {
+                use noodles::sam::alignment::Record as _;
+
+                let compression_header = container.compression_header()?;
+                let mut container_decoded_total = 0usize;
+                let mut placed_skipped = 0usize;
+
+                'slice_loop: for slice_res in container.slices() {
+                    if cur_visited >= budget.max_records_visited
+                        || cur_retained_len >= budget.max_retained_reads
+                    {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    let slice = slice_res?;
+                    let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
+                    let cram_records = slice.records(
+                        delegating_repo.clone(),
+                        &meta.header,
+                        &compression_header,
+                        &core_data_src,
+                        &external_data_srcs,
+                    )?;
+                    container_decoded_total =
+                        container_decoded_total.saturating_add(cram_records.len());
+                    if container_decoded_total > MAX_CRAM_CONTAINER_RECORDS {
+                        return Err(crate::types::VardictError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "CRAM container decoded records in '{}' exceed maximum allowed ({MAX_CRAM_CONTAINER_RECORDS})",
+                                path.display()
+                            ),
+                        )));
+                    }
+                    crate::count!(CramRecordsVisited, cram_records.len());
+
+                    for record in cram_records {
+                        if record
+                            .reference_sequence_id(&meta.header)
+                            .transpose()?
+                            .is_some()
+                        {
+                            placed_skipped = placed_skipped.saturating_add(1);
+                            if placed_skipped > MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS {
+                                break 'slice_loop;
+                            }
+                            continue;
+                        }
+
+                        if cur_visited >= budget.max_records_visited
+                            || cur_retained_len >= budget.max_retained_reads
+                        {
+                            budget_exhausted = true;
+                            break 'slice_loop;
+                        }
+                        cur_visited = cur_visited.saturating_add(1);
+
+                        let flags = record.flags()?.bits();
+                        if (flags & 0x0004) == 0 || (flags & 0x0700) != 0 {
+                            continue;
+                        }
+                        let raw_seq = record.sequence();
+                        let seq_len = raw_seq.len();
+                        if seq_len == 0 || seq_len > budget.max_read_len {
+                            continue;
+                        }
+                        let Some(raw_name) = record.name() else {
+                            continue;
+                        };
+                        let name_bytes: &[u8] = raw_name.as_ref();
+                        if name_bytes.is_empty() || name_bytes == b"*" {
+                            continue;
+                        }
+                        let qname_hash = crate::sv_collect::hash_qname(name_bytes);
+                        if !needed_qname_hashes.contains(&qname_hash) {
+                            continue;
+                        }
+                        let flag_mate_bits = flags & 0x00C0;
+                        let dedup_key = (qname_hash, flag_mate_bits);
+                        if dedup_seen.contains(&dedup_key) || container_seen.contains(&dedup_key) {
+                            continue;
+                        }
+
+                        let mut seq = Vec::with_capacity(seq_len);
+                        for (idx, b) in raw_seq.iter().enumerate() {
+                            let Some(norm) = normalize_cram_base(b) else {
+                                return Err(crate::types::VardictError::Parse(format!(
+                                    "CRAM {} read {}: non-ASCII base 0x{:02x} at {}",
+                                    path.display(),
+                                    String::from_utf8_lossy(name_bytes),
+                                    b,
+                                    idx + 1,
+                                )));
+                            };
+                            seq.push(norm);
+                        }
+                        if seq.is_empty()
+                            || seq.as_slice() == b"*"
+                            || seq.len() > budget.max_read_len
+                        {
+                            continue;
+                        }
+                        if seq.capacity() > seq.len() {
+                            seq.shrink_to_fit();
+                        }
+
+                        let raw_quals = record.quality_scores();
+                        let mut qual = Vec::with_capacity(raw_quals.len());
+                        for q_res in raw_quals.iter() {
+                            let score = q_res?;
+                            qual.push(score.saturating_add(33));
+                        }
+                        if !qual.is_empty() && qual.len() != seq.len() {
+                            continue;
+                        }
+                        if qual.capacity() > qual.len() {
+                            qual.shrink_to_fit();
+                        }
+
+                        let read_bytes = unplaced_oea_read_bytes(seq.len(), qual.len());
+                        let next_bytes = cur_bytes.saturating_add(read_bytes);
+                        if next_bytes > budget.max_retained_bytes {
+                            budget_exhausted = true;
+                            break 'slice_loop;
+                        }
+                        cur_bytes = next_bytes;
+                        cur_retained_len = cur_retained_len.saturating_add(1);
+                        container_seen.insert(dedup_key);
+                        container_candidates.push((
+                            qname_hash,
+                            flag_mate_bits,
+                            UnplacedOeaRead {
+                                qname_hash,
+                                flags,
+                                seq,
+                                qual,
+                            },
+                        ));
+                        if cur_retained_len >= budget.max_retained_reads {
+                            budget_exhausted = true;
+                            break 'slice_loop;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+
+        match decoded_res {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(crate::types::VardictError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed CRAM container caused decoder panic",
+                )));
+            }
+        }
+
+        *records_visited = cur_visited;
+        *retained_bytes = cur_bytes;
+        retained.reserve(container_candidates.len());
+        for (qname_hash, flag_mate_bits, read) in container_candidates {
+            dedup_seen.insert((qname_hash, flag_mate_bits));
+            retained.push(read);
+        }
+        if budget_exhausted {
+            return Ok(true);
+        }
+    }
+
+    Ok(*records_visited >= budget.max_records_visited
+        || retained.len() >= budget.max_retained_reads)
+}
+
+/// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
+/// across all `:`-separated sub-BAMs/CRAMs in `bam_spec` under strict `budget` caps.
+pub(crate) fn query_unplaced_unmapped_bounded(
+    bam_spec: &str,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
+) -> Result<Vec<UnplacedOeaRead>, crate::types::VardictError> {
+    if needed_qname_hashes.is_empty()
+        || budget.max_records_visited == 0
+        || budget.max_retained_reads == 0
+        || budget.max_retained_bytes == 0
+        || budget.max_read_len == 0
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut records_visited = 0usize;
+    let mut retained_bytes = 0usize;
+    let mut dedup_seen: rustc_hash::FxHashSet<(u64, u16)> = rustc_hash::FxHashSet::default();
+    let mut retained: Vec<UnplacedOeaRead> = Vec::new();
+
+    for raw_sub_path in split_colon_bam_paths(bam_spec) {
+        if records_visited >= budget.max_records_visited
+            || retained.len() >= budget.max_retained_reads
+        {
+            break;
+        }
+        let path = Path::new(raw_sub_path);
+        let budget_exhausted = if is_cram_path(path) {
+            scan_cram_unplaced_unmapped(
+                path,
+                needed_qname_hashes,
+                budget,
+                config,
+                &mut records_visited,
+                &mut retained_bytes,
+                &mut dedup_seen,
+                &mut retained,
+            )?
+        } else {
+            scan_bam_unplaced_unmapped(
+                path,
+                needed_qname_hashes,
+                budget,
+                &mut records_visited,
+                &mut retained_bytes,
+                &mut dedup_seen,
+                &mut retained,
+            )?
+        };
+        if budget_exhausted {
+            break;
+        }
+    }
+
+    Ok(retained)
 }
 
 // Helper to reproduce getMateReferenceName(record) from VarDict
@@ -20418,6 +20948,1258 @@ pub(crate) mod tests {
             assert_eq!(cram_default_first, bam_default);
             assert_eq!(cram_oea_after_default, bam_oea);
             break;
+        }
+    }
+
+    /// Real-data provenance (`scratch/m0/m0_bnd_ont.json` `task3_crai_indexed_crai_analysis`):
+    /// - `C08-D3_AML_ITDpos_bwa_SRR15006376.cram.crai`: first 3 `chr1` rows + last 5 multi-ref
+    ///   container sharing rows (`container_offset = 171_143_141`, `ref_id = -1`, `span = 1`).
+    /// - `C08-D3_AML_ITDpos_mm2sr_SRR15006376.cram.crai`: 3 `ref_id = -1` container rows
+    ///   (`181_502_933`, `182_146_912`, `182_852_275`).
+    /// - `C08-D3_AML_ITDpos_bwa_SRR15006414.cram.crai`: `ref_id = -1` rows with BOTH `span = 1`
+    ///   (`228_380_274`) and `span = 0` (`228_946_995`).
+    /// - `C03-D1_HG008_T_195x.cram.crai`: 3 overlapping `chr1` (`ref_id = 0`) rows (`[9996..=17373]`,
+    ///   `[17224..=26430]`, `[26276..=36107]`) and `0` `ref_id = -1` rows, plus placed `span = 0`
+    ///   point interval at `HG008 SV_1` `chr1:23_272_628`.
+    #[test]
+    fn indexed_crai_unplaced_offsets_span_zero_and_slice_density_on_m0_real_crais() {
+        use noodles::core::Position;
+        use noodles::cram::crai;
+
+        // 1. HG008 P8 T verbatim first 3 chr1 rows + 0 unplaced rows + placed `span == 0` at SV_1:
+        let hg008_rows = vec![
+            crai::Record::new(Some(0), Position::new(9_996), 7_378, 11_448, 426, 340_353),
+            crai::Record::new(Some(0), Position::new(17_224), 9_207, 352_250, 308, 208_752),
+            crai::Record::new(Some(0), Position::new(26_276), 9_832, 561_335, 308, 229_152),
+            // Placed `span == 0` slice at HG008 SV_1 chr1:23_272_628 (indexed as [start, start]):
+            crai::Record::new(
+                Some(0),
+                Position::new(23_272_628),
+                0,
+                59_886_000_000,
+                234,
+                11_604,
+            ),
+        ];
+        let hg008_crai = IndexedCrai::from_index(&hg008_rows);
+        assert!(!hg008_crai.has_unplaced_unmapped());
+        assert!(hg008_crai.unplaced_offsets().is_empty());
+
+        // Placed `span == 0` must be indexed as [23_272_628, 23_272_628], never dropped:
+        let p_prev = Position::new(23_272_627).unwrap();
+        let p_sv1 = Position::new(23_272_628).unwrap();
+        let p_next = Position::new(23_272_629).unwrap();
+        assert_eq!(
+            hg008_crai.query_offsets(0, (p_sv1..=p_sv1).into()),
+            vec![59_886_000_000]
+        );
+        assert_eq!(
+            hg008_crai.query_offsets(0, (p_prev..=p_sv1).into()),
+            vec![59_886_000_000]
+        );
+        assert_eq!(
+            hg008_crai.query_offsets(0, (p_sv1..=p_next).into()),
+            vec![59_886_000_000]
+        );
+        assert!(hg008_crai
+            .query_offsets(0, (p_prev..=p_prev).into())
+            .is_empty());
+        assert!(hg008_crai
+            .query_offsets(0, (p_next..=p_next).into())
+            .is_empty());
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 23_272_628, 23_272_628),
+            (1, 11_604)
+        );
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 23_272_627, 23_272_627),
+            (0, 0)
+        );
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 23_272_629, 23_272_629),
+            (0, 0)
+        );
+
+        // `slice_count_in_interval` across verbatim HG008 overlapping chr1 slices:
+        // Row 0: [9_996, 17_373] (340_353 B)
+        // Row 1: [17_224, 26_430] (208_752 B) -> overlaps Row 0 on 17_224..=17_373
+        // Row 2: [26_276, 36_107] (229_152 B) -> overlaps Row 1 on 26_276..=26_430
+        assert_eq!(hg008_crai.slice_count_in_interval(0, 1, 9_995), (0, 0));
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 10_000, 15_000),
+            (1, 340_353)
+        );
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 17_224, 17_373),
+            (2, 340_353 + 208_752)
+        );
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 26_276, 26_430),
+            (2, 208_752 + 229_152)
+        );
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 9_996, 36_107),
+            (3, 340_353 + 208_752 + 229_152)
+        );
+        assert_eq!(
+            hg008_crai.slice_count_in_interval(0, 20_000, 10_000),
+            (0, 0)
+        );
+        assert_eq!(hg008_crai.slice_count_in_interval(99, 1, 50_000), (0, 0));
+
+        // Unsorted CRAI rows must yield identical `(slice_count, byte_sum)`:
+        let mut hg008_unsorted = hg008_rows.clone();
+        hg008_unsorted.reverse();
+        let hg008_unsorted_crai = IndexedCrai::from_index(&hg008_unsorted);
+        assert_eq!(
+            hg008_unsorted_crai.slice_count_in_interval(0, 17_224, 17_373),
+            (2, 340_353 + 208_752)
+        );
+        assert_eq!(
+            hg008_unsorted_crai.slice_count_in_interval(0, 23_272_628, 23_272_628),
+            (1, 11_604)
+        );
+
+        // 2. C08-D3 SRR15006376 (bwa + mm2sr) & SRR15006414 (`ref_id == -1` with `span = 1` & `span = 0` + dedup):
+        let srr_rows = vec![
+            // Verbatim bwa_SRR15006376 first 3 rows:
+            crai::Record::new(
+                Some(0),
+                Position::new(10_177),
+                32_414_865,
+                80_371,
+                355,
+                309_509,
+            ),
+            crai::Record::new(
+                Some(0),
+                Position::new(32_454_586),
+                4_012_227,
+                390_260,
+                329,
+                289_465,
+            ),
+            crai::Record::new(
+                Some(0),
+                Position::new(36_466_664),
+                720,
+                680_082,
+                283,
+                276_965,
+            ),
+            // Verbatim bwa_SRR15006376 last 5 multi-ref container rows (all offset = 171_143_141):
+            crai::Record::new(
+                Some(2578),
+                Position::new(1_526),
+                173,
+                171_143_141,
+                370,
+                302_329,
+            ),
+            crai::Record::new(
+                Some(2579),
+                Position::new(1_726),
+                156,
+                171_143_141,
+                370,
+                302_329,
+            ),
+            crai::Record::new(
+                Some(2582),
+                Position::new(9_414),
+                99,
+                171_143_141,
+                370,
+                302_329,
+            ),
+            crai::Record::new(
+                Some(2583),
+                Position::new(9_482),
+                93,
+                171_143_141,
+                370,
+                302_329,
+            ),
+            crai::Record::new(None, None, 1, 171_143_141, 370, 302_329),
+            // Verbatim mm2sr_SRR15006376 3 unplaced rows:
+            crai::Record::new(None, None, 1, 181_502_933, 645, 643_306),
+            crai::Record::new(None, None, 1, 182_146_912, 190, 705_145),
+            crai::Record::new(None, None, 1, 182_852_275, 190, 5_575),
+            // Verbatim bwa_SRR15006414 `span = 1` + `span = 0` + duplicate offset row:
+            crai::Record::new(None, None, 1, 228_380_274, 370, 566_323),
+            crai::Record::new(None, None, 0, 228_380_274, 900, 11_604),
+            crai::Record::new(None, None, 0, 228_946_995, 234, 11_604),
+        ];
+        let srr_crai = IndexedCrai::from_index(&srr_rows);
+        assert!(srr_crai.has_unplaced_unmapped());
+        assert_eq!(
+            srr_crai.unplaced_offsets(),
+            &[
+                171_143_141,
+                181_502_933,
+                182_146_912,
+                182_852_275,
+                228_380_274,
+                228_946_995,
+            ],
+            "must retain all ref_id == -1 offsets (both span=0 and span=1) deduplicated in file order"
+        );
+    }
+
+    /// Real-data provenance (`scratch/m0/m0_bnd_ont.json` `task1_hg008_bnd_orientations` `SV_1`):
+    /// - Verbatim `GRCh38_GIABv3.fasta` `chr1:23272528-23272728` (`201 bp`) &
+    ///   `chr5:52747259-52747459` (`201 bp`) reference sequences.
+    /// - Verbatim `HG008-T` `SV_1` reads `A00593:751:HVWWFDSX7:2:1352:30743:27461` (`151 bp`)
+    ///   and `A00433:815:HM22JDSX7:2:2443:14172:1611` (`151 bp`).
+    ///
+    /// Verifies `cram_slice_density_in_window` via cached `SharedCramMeta` (zero extra FASTA I/O,
+    /// `None` on BAM or absent contig) and `spans_by_offset` retention of placed `span == 0` rows.
+    #[test]
+    fn cram_slice_density_in_window_and_placed_span0_spans_by_offset_roundtrip() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+
+        const HG008_SV1_CHR1_REF: &[u8] = b"TGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGAT";
+        const HG008_SV1_CHR5_REF: &[u8] = b"GCGTTAATATTTCAATACATTTTCACTATACCAATTTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAATGACCTTTAAAAGATACCACAAACATGAGAACATTCCTAAGTCCATGCCAGGATTTCTGAATCCAATTCTGATACGAGAAGTTTAAGAAATTTCTTGACCA";
+        const HG008_SV1_R1_SEQ: &[u8] = b"CTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTAT";
+        const HG008_SV1_R1_QUAL: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const HG008_SV1_R2_SEQ: &[u8] = b"TGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGA";
+        const HG008_SV1_R2_QUAL: &[u8] = b"FFFFFFFFFFFFFFFF:FF:FFFF:FFFFFFF:F:FFF,,F,FF,F:F:FF,FFFFFF:FF:,FFFFFFF,FFF:FFFFFFFFFFFFFFFFF:,FFF::FFFFFFF,,:FFFFF,FFFF:FFFF:FFF:F,,FFF:F:FFFFFF,FFFFFF";
+
+        let to_raw_q = |ascii: &[u8]| -> QualityScores {
+            ascii
+                .iter()
+                .map(|&b| b.saturating_sub(33))
+                .collect::<Vec<u8>>()
+                .into()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("hg008_sv1.fa");
+        let ref_fai = dir.path().join("hg008_sv1.fa.fai");
+        let chr1_seq = [HG008_SV1_CHR1_REF, HG008_SV1_CHR5_REF].concat(); // 402 bp real GIABv3 bases
+        std::fs::write(
+            &ref_fa,
+            format!(
+                ">chr1\n{}\n>chr5\n{}\n",
+                std::str::from_utf8(&chr1_seq).unwrap(),
+                std::str::from_utf8(HG008_SV1_CHR5_REF).unwrap(),
+            ),
+        )
+        .unwrap();
+        let chr5_off = 6 + chr1_seq.len() + 1 + 6;
+        std::fs::write(
+            &ref_fai,
+            format!(
+                "chr1\t{l1}\t6\t{l1}\t{l1p}\nchr5\t{l5}\t{off5}\t{l5}\t{l5p}\n",
+                l1 = chr1_seq.len(),
+                l1p = chr1_seq.len() + 1,
+                l5 = HG008_SV1_CHR5_REF.len(),
+                off5 = chr5_off,
+                l5p = HG008_SV1_CHR5_REF.len() + 1,
+            ),
+        )
+        .unwrap();
+
+        let coord_hd = || {
+            HeaderMap::<noodles::sam::header::record::value::map::Header>::builder()
+                .insert(
+                    noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                    "coordinate",
+                )
+                .build()
+                .unwrap()
+        };
+        let header = noodles::sam::Header::builder()
+            .set_header(coord_hd())
+            .add_reference_sequence(
+                "chr1",
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(chr1_seq.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .add_reference_sequence(
+                "chr5",
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(HG008_SV1_CHR5_REF.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+
+        let recs = vec![
+            RecordBuf::builder()
+                .set_name("A00593:751:HVWWFDSX7:2:1352:30743:27461")
+                .set_flags(Flags::from(65u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(10).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(1)
+                .set_mate_alignment_start(Position::new(10).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 138),
+                    Op::new(Kind::SoftClip, 13),
+                ]))
+                .set_sequence(Sequence::from(HG008_SV1_R1_SEQ.to_vec()))
+                .set_quality_scores(to_raw_q(HG008_SV1_R1_QUAL))
+                .build(),
+            RecordBuf::builder()
+                .set_name("A00433:815:HM22JDSX7:2:2443:14172:1611")
+                .set_flags(Flags::from(65u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(25).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(1)
+                .set_mate_alignment_start(Position::new(20).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(HG008_SV1_R2_SEQ.to_vec()))
+                .set_quality_scores(to_raw_q(HG008_SV1_R2_QUAL))
+                .build(),
+        ];
+
+        let bam_path = dir.path().join("hg008_sv1.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_alignment_header(&header).unwrap();
+            for rec in &recs {
+                bw.write_alignment_record(&header, rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+
+        let cram_path = dir.path().join("hg008_sv1.cram");
+        let crai_records = {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &recs {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+            crai
+        };
+        assert_eq!(crai_records.len(), 1);
+        let expected_slice_len = crai_records[0].slice_length();
+        assert!(expected_slice_len > 0);
+
+        NEXT_BAM_META_ID.fetch_max(TEST_META_ID_BASE, std::sync::atomic::Ordering::Relaxed);
+        let cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        // Non-CRAM, empty chr, empty reference, and absent contig all return `None`:
+        assert_eq!(
+            cram_slice_density_in_window(&bam_path, "chr1", Pos1(1), Pos1(200), &cfg),
+            None
+        );
+        assert_eq!(
+            cram_slice_density_in_window(&cram_path, "", Pos1(1), Pos1(200), &cfg),
+            None
+        );
+        assert_eq!(
+            cram_slice_density_in_window(
+                &cram_path,
+                "chr1",
+                Pos1(1),
+                Pos1(200),
+                &Config::default()
+            ),
+            None
+        );
+        assert_eq!(
+            cram_slice_density_in_window(&cram_path, "chrUn_absent", Pos1(1), Pos1(200), &cfg),
+            None
+        );
+
+        // Warm SharedCramMeta and verify zero extra FASTA contig loads on repeated calls:
+        let meta = acquire_cram_meta(&cram_path, &cfg).unwrap();
+        let loads_before = meta
+            .fasta_repo
+            .load_count
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            cram_slice_density_in_window(&cram_path, "chr1", Pos1(10), Pos1(175), &cfg),
+            Some((1, expected_slice_len))
+        );
+        assert_eq!(
+            cram_slice_density_in_window(&cram_path, "chr1", Pos1(300), Pos1(400), &cfg),
+            Some((0, 0))
+        );
+        assert_eq!(
+            cram_slice_density_in_window(&cram_path, "chr5", Pos1(1), Pos1(200), &cfg),
+            Some((0, 0))
+        );
+        assert_eq!(
+            cram_slice_density_in_window(&cram_path, "chr1", Pos1(200), Pos1(10), &cfg),
+            Some((0, 0))
+        );
+        assert_eq!(
+            meta.fasta_repo
+                .load_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            loads_before,
+            "cram_slice_density_in_window must answer purely from cached SharedCramMeta without FASTA I/O"
+        );
+
+        // Verify placed `span == 0` CRAI row populates BOTH `indexed_crai` and `spans_by_offset` as `[s, s]`:
+        let span0_cram = dir.path().join("hg008_sv1_span0.cram");
+        std::fs::copy(&cram_path, &span0_cram).unwrap();
+        let mut crai_with_span0 = crai_records.clone();
+        crai_with_span0.push(noodles::cram::crai::Record::new(
+            Some(1), // chr5
+            Position::new(150),
+            0, // span == 0 placed row
+            crai_records[0].offset(),
+            crai_records[0].landmark(),
+            11_604,
+        ));
+        noodles::cram::crai::fs::write(span0_cram.with_extension("cram.crai"), &crai_with_span0)
+            .unwrap();
+        let span0_meta = acquire_cram_meta(&span0_cram, &cfg).unwrap();
+        let spans = span0_meta
+            .spans_by_offset
+            .get(&crai_records[0].offset())
+            .expect("spans_by_offset entry for container");
+        assert!(
+            spans.contains(&(1, 150, 150)),
+            "placed span == 0 CRAI row must be recorded in spans_by_offset as (ref_id, start, start), got {spans:?}"
+        );
+        assert_eq!(
+            cram_slice_density_in_window(&span0_cram, "chr5", Pos1(150), Pos1(150), &cfg),
+            Some((1, 11_604))
+        );
+    }
+
+    /// Real-data provenance (`scratch/m0/m0_bnd_ont.json`):
+    /// - Verbatim `HG008-T` `SV_1` `chr1` reference & primary read `A00593:751:HVWWFDSX7:2:1352:30743:27461`.
+    /// - Verbatim `C08-D3` *FLT3* `chr13:28033853-28034320` (`468 bp`, `GRCh38.d1.vd1.fa`) reference.
+    /// - Verbatim `C08-D3` `SRR15006376` (`bwa` & `mm2sr`) and `SRR15006414` unplaced EOF `*` reads
+    ///   (`SRR15006376.641` R1/R2, `SRR15006376.4044` R1/R2, `SRR15006376.65` R1, `SRR15006376.545` R1).
+    ///
+    /// Verifies `query_unplaced_unmapped_bounded` across `.bam` (both `.bai` and `.csi`) and
+    /// multi-container `.cram` (`.crai` with a placed-only container + a multi-ref container
+    /// sharing placed contigs with `ref_id == -1` unplaced `*` reads):
+    /// 1. Empty `needed_qname_hashes` fast exit (zero I/O);
+    /// 2. Zero-unmapped BAM (`unplaced_unmapped_record_count() == Some(0)`) & CRAM
+    ///    (`unplaced_offsets().is_empty()`) skip without decoding containers (`decodes == 0`);
+    /// 3. CRAM decodes ONLY `unplaced_offsets()` containers (`decodes_delta == 1`, never placed-only containers);
+    /// 4. Multi-ref container sharing strictly filters out placed mapped AND placed-unmapped OEA reads;
+    /// 5. Canonical `crate::sv_collect::hash_qname` matching, `(qname_hash, flags & 0xC0)` dedup,
+    ///    `QUAL = *` preservation, and `0x100`/`0x200`/`0x400`/empty-SEQ/oversized-SEQ filtering
+    ///    produce byte-identical `Vec<UnplacedOeaRead>` across BAM (`.bai`), BAM (`.csi`), and CRAM!
+    #[test]
+    fn query_unplaced_unmapped_bounded_multiref_cram_and_bai_csi_bam_symmetry() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+
+        const HG008_CHR1_REF: &[u8] = b"TGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGAT";
+        const FLT3_CHR13_REF: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAA";
+        const HG008_PLACED_SEQ: &[u8] = b"CTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTAT";
+        const HG008_PLACED_QUAL: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        const SRR6376_641_R1_SEQ: &[u8] = b"CACCACCGGTACTGGAATTTGTTATTTCTTCATCTGTTGGAAAATAATGATGCATGTGCGCACGGTCTGGGTGTGTGCTTGGAAGGTTAGCTTGGGTGTGTGTAATATGGTTGTGTTCCACCGCCCGAGGGTTTTGTCGTTGTGGTGCTT";
+        const SRR6376_641_R1_QUAL: &[u8] = b"A/AAAEAEEEE////AEE/E66AAEE///E//EEEE/E//6EEEE/EE/E////<</A///////A<<////E/////</E///E////EE////E////A////E//////////E/////E//A//EE/<//E//////<A/E///</";
+        const SRR6376_641_R2_SEQ: &[u8] = b"GCAAGAGGTAATGGAGACCTCCGGTCTGCTGCAACATTCCGTCAGCGTACGGCGTTGATGGCTGTGGTGGCTGATAGGATGGAGGCTGGTCTTGCGTGGGCTGCAGACGTTGTTTGCGGGGTGGGGGCGTGGGCTGGTGGCGGGACTGTG";
+        const SRR6376_641_R2_QUAL: &[u8] = b"A////////A/////E//////<//E/EA<//////////////E/////EA//A////////E/E/EE6////6/////6//EE////E///<////EE//E//E/////////////E////E/E/A//EA//A//<////////6/6";
+        const SRR6376_4044_R1_SEQ: &[u8] = b"ATAACTTAATACATAAATACAGTTCAGCTCCTGTCATTTTCAACAGCTCTCTTAATGCCATTCATCTCAAAAACAATGATAATTACATGCTTTACAACAAAGATAATGGTTTATAAAATATGCTTACAGATCTTAACAATGATAGAAATT";
+        const SRR6376_4044_R2_SEQ: &[u8] = b"CCTTTGACAAAATCAGTTCTATCATTGTTAAGAGCTGTAAGAATCTTTGATAACCAATTAGCTGTTTGGGAAATCATGTCATTATCCTTGTTTTTTAGATGAAGGGCATGAATATATATGTTTCAAATTAACGGAGCTTCACTTTAGTTA";
+        const SRR6376_4044_R2_QUAL: &[u8] = b"AAAA/EEEA/E/EE//A<//EEE6EEEE//E///E///EE6/EE/6/E<EEAE/6//</A/A<///A///E6E6AAA/E/<EE////<EEEEEE//EE/AA<//<//<A/EEAE/<A/E<E//////<///6/6///E/<<AA/A/<AA<";
+        const SRR6376_65_R1_SEQ: &[u8] = b"GCCAAATATTTATTTGTAAATTTACAGTTCATGGGTATTAGAATCATATTAATATATAAATCTACCAAAAAATTATGTAGTATTTTAAAATTAACAATGTGTGGTATCATCTTATATAAAGTCTTTGGCAATCTATGCTTTTATCAAATA";
+        const SRR6376_65_R1_QUAL: &[u8] = b"AAAAAE6/EAEE/66/EE/EEEE66E/EEE/E/EEEEE6AEE/EAE/E6AE/E/EE/66EE6E6EE/EE//E/EE/EEA/<///EAA/EAE/A<EEEE/E/EE/AEEAEEEE</E/EE/AEEEEAAEE//EE/A/EE6A/<E/EEE//E/";
+        const SRR6376_545_R1_SEQ: &[u8] = b"CAAAGAAGAGGAGGCTCTGTTTTGCAGATAAAATGTTGCAAGAATGGAATTCCACCTAGGACCCTAGGAGCAGAATTAGCTCTGGCACGTAACGCACCAGCTCAAAAGTCTCAGAGGAGCATTGTGGGGATCTGTCGACAAAGCCTCCAG";
+        const SRR6376_545_R1_QUAL: &[u8] = b"6///AAEEA/EE6666<E/E/E6/E/////EEEE/E///A//E//E/AEE//<EE6E/E////6AAE//A///A//E///E/E/////A/E/6/////EE/AE/</A/<<E<EAE//EE//A/E/////AE/E//A</A</A<///</</";
+
+        let to_raw_q = |ascii: &[u8]| -> QualityScores {
+            ascii
+                .iter()
+                .map(|&b| b.saturating_sub(33))
+                .collect::<Vec<u8>>()
+                .into()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("m0_unplaced_ref.fa");
+        let ref_fai = dir.path().join("m0_unplaced_ref.fa.fai");
+        let chr1_full = [HG008_CHR1_REF, FLT3_CHR13_REF].concat(); // 669 bp real bases
+        std::fs::write(
+            &ref_fa,
+            format!(
+                ">chr1\n{}\n>chr13\n{}\n",
+                std::str::from_utf8(&chr1_full).unwrap(),
+                std::str::from_utf8(FLT3_CHR13_REF).unwrap(),
+            ),
+        )
+        .unwrap();
+        let chr13_off = 6 + chr1_full.len() + 1 + 7;
+        std::fs::write(
+            &ref_fai,
+            format!(
+                "chr1\t{l1}\t6\t{l1}\t{l1p}\nchr13\t{l13}\t{off13}\t{l13}\t{l13p}\n",
+                l1 = chr1_full.len(),
+                l1p = chr1_full.len() + 1,
+                l13 = FLT3_CHR13_REF.len(),
+                off13 = chr13_off,
+                l13p = FLT3_CHR13_REF.len() + 1,
+            ),
+        )
+        .unwrap();
+
+        let coord_hd = HeaderMap::<noodles::sam::header::record::value::map::Header>::builder()
+            .insert(
+                noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate",
+            )
+            .build()
+            .unwrap();
+        let header = noodles::sam::Header::builder()
+            .set_header(coord_hd)
+            .add_reference_sequence(
+                "chr1",
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(chr1_full.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .add_reference_sequence(
+                "chr13",
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(FLT3_CHR13_REF.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+
+        let mk_unplaced = |name: &str, flags: u16, seq: &[u8], q: QualityScores| -> RecordBuf {
+            let mut b = RecordBuf::builder()
+                .set_name(name)
+                .set_flags(Flags::from(flags))
+                .set_cigar(Cigar::default());
+            if !seq.is_empty() {
+                b = b.set_sequence(Sequence::from(seq.to_vec()));
+            }
+            if !q.as_ref().is_empty() {
+                b = b.set_quality_scores(q);
+            }
+            b.build()
+        };
+
+        let placed_chr1 = RecordBuf::builder()
+            .set_name("A00593:751:HVWWFDSX7:2:1352:30743:27461")
+            .set_flags(Flags::from(65u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(10).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 138),
+                Op::new(Kind::SoftClip, 13),
+            ]))
+            .set_sequence(Sequence::from(HG008_PLACED_SEQ.to_vec()))
+            .set_quality_scores(to_raw_q(HG008_PLACED_QUAL))
+            .build();
+        let placed_chr13_mapped = RecordBuf::builder()
+            .set_name("SRR15006376.placed_mapped_decoy")
+            .set_flags(Flags::from(99u16))
+            .set_reference_sequence_id(1)
+            .set_alignment_start(Position::new(20).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 150)]))
+            .set_sequence(Sequence::from(FLT3_CHR13_REF[20..170].to_vec()))
+            .set_quality_scores(to_raw_q(SRR6376_641_R1_QUAL))
+            .build();
+        // Placed-unmapped OEA read on chr13 (`ref_id == Some(1)`, `0x4` set): MUST be skipped!
+        let placed_chr13_oea = RecordBuf::builder()
+            .set_name("SRR15006376.placed_oea_must_skip")
+            .set_flags(Flags::from(0x0045u16))
+            .set_reference_sequence_id(1)
+            .set_alignment_start(Position::new(20).unwrap())
+            .set_mapping_quality(MappingQuality::new(0).unwrap())
+            .set_mate_reference_sequence_id(1)
+            .set_mate_alignment_start(Position::new(20).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(SRR6376_545_R1_SEQ.to_vec()))
+            .set_quality_scores(to_raw_q(SRR6376_545_R1_QUAL))
+            .build();
+
+        let oversized_2049_seq: Vec<u8> = SRR6376_545_R1_SEQ
+            .iter()
+            .copied()
+            .cycle()
+            .take(2_049)
+            .collect();
+        let oversized_2049_qual: Vec<u8> = SRR6376_545_R1_QUAL
+            .iter()
+            .map(|&b| b.saturating_sub(33))
+            .cycle()
+            .take(2_049)
+            .collect();
+
+        let tail_records = vec![
+            placed_chr13_mapped.clone(),
+            placed_chr13_oea,
+            mk_unplaced(
+                "SRR15006376.641",
+                77,
+                SRR6376_641_R1_SEQ,
+                to_raw_q(SRR6376_641_R1_QUAL),
+            ),
+            // Duplicate `(qname_hash, 0x40)` must be deduplicated:
+            mk_unplaced(
+                "SRR15006376.641",
+                77,
+                SRR6376_641_R1_SEQ,
+                to_raw_q(SRR6376_641_R1_QUAL),
+            ),
+            // Mate R2 `(qname_hash, 0x80)` has distinct mate bit -> retained:
+            mk_unplaced(
+                "SRR15006376.641",
+                141,
+                SRR6376_641_R2_SEQ,
+                to_raw_q(SRR6376_641_R2_QUAL),
+            ),
+            // Missing `QUAL = *` -> retained with empty `qual`:
+            mk_unplaced(
+                "SRR15006376.4044",
+                77,
+                SRR6376_4044_R1_SEQ,
+                QualityScores::default(),
+            ),
+            // Unneeded QNAME -> filtered out:
+            mk_unplaced(
+                "SRR15006376.65",
+                77,
+                SRR6376_65_R1_SEQ,
+                to_raw_q(SRR6376_65_R1_QUAL),
+            ),
+            // Flagged secondary (`0x100`), QC-fail (`0x200`), duplicate (`0x400`) -> filtered out:
+            mk_unplaced(
+                "SRR15006376.rej_sec",
+                77 | 0x0100,
+                SRR6376_4044_R2_SEQ,
+                to_raw_q(SRR6376_4044_R2_QUAL),
+            ),
+            mk_unplaced(
+                "SRR15006376.rej_qcfail",
+                77 | 0x0200,
+                SRR6376_4044_R2_SEQ,
+                to_raw_q(SRR6376_4044_R2_QUAL),
+            ),
+            mk_unplaced(
+                "SRR15006376.rej_dup",
+                77 | 0x0400,
+                SRR6376_4044_R2_SEQ,
+                to_raw_q(SRR6376_4044_R2_QUAL),
+            ),
+            // Empty `SEQ = *` -> filtered out:
+            mk_unplaced(
+                "SRR15006376.rej_empty_seq",
+                77,
+                b"",
+                QualityScores::default(),
+            ),
+            // Oversized `> max_read_len (2048)` -> filtered out:
+            mk_unplaced(
+                "SRR15006376.rej_oversized",
+                77,
+                &oversized_2049_seq,
+                oversized_2049_qual.into(),
+            ),
+        ];
+
+        let mut all_bam_records = vec![placed_chr1.clone()];
+        all_bam_records.extend(tail_records.clone());
+
+        // Write BAM + `.bam.bai`, plus a `.csi`-indexed BAM copy:
+        let bam_bai_path = dir.path().join("m0_unplaced_bai.bam");
+        {
+            let mut bw =
+                noodles::bam::io::Writer::new(std::fs::File::create(&bam_bai_path).unwrap());
+            bw.write_alignment_header(&header).unwrap();
+            for rec in &all_bam_records {
+                bw.write_alignment_record(&header, rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_bai_path).unwrap()
+            else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(bam_bai_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let bam_csi_path = dir.path().join("m0_unplaced_csi.bam");
+        std::fs::copy(&bam_bai_path, &bam_csi_path).unwrap();
+        {
+            use noodles::csi::binning_index::{
+                index::reference_sequence::{bin::Chunk, index::BinnedIndex},
+                Indexer,
+            };
+            let mut rdr =
+                noodles::bam::io::Reader::new(std::fs::File::open(&bam_csi_path).unwrap());
+            let _ = rdr.read_header().unwrap();
+            let mut idxr = Indexer::<BinnedIndex>::new(14, 5).unwrap();
+            let mut rec = noodles::bam::Record::default();
+            loop {
+                let s_vp = rdr.get_ref().virtual_position();
+                if rdr.read_record(&mut rec).unwrap() == 0 {
+                    break;
+                }
+                let e_vp = rdr.get_ref().virtual_position();
+                let ctx = match (
+                    rec.reference_sequence_id().transpose().unwrap(),
+                    rec.alignment_start().transpose().unwrap(),
+                    bam_alignment_end(&rec).transpose().unwrap(),
+                ) {
+                    (Some(rid), Some(s), Some(e)) => Some((rid, s, e, !rec.flags().is_unmapped())),
+                    _ => None,
+                };
+                idxr.add_record(ctx, Chunk::new(s_vp, e_vp)).unwrap();
+            }
+            noodles::csi::fs::write(bam_csi_path.with_extension("bam.csi"), &idxr.build(2))
+                .unwrap();
+        }
+
+        // Build a 2-container CRAM:
+        // - Container 0: pure placed `chr1` read (MUST NOT be decoded by `query_unplaced_unmapped_bounded`)
+        // - Container 1: multi-ref container sharing placed `chr13` mapped + OEA reads with unplaced `ref_id == -1` `*` reads
+        let open_repo = || {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            )
+        };
+        let pure_placed_cram = dir.path().join("m0_pure_placed.cram");
+        {
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(open_repo())
+                .build_from_path(&pure_placed_cram)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            cw.write_alignment_record(&header, &placed_chr1).unwrap();
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&pure_placed_cram).unwrap();
+            noodles::cram::crai::fs::write(pure_placed_cram.with_extension("cram.crai"), &crai)
+                .unwrap();
+        }
+        let pure_placed_bam = dir.path().join("m0_pure_placed.bam");
+        {
+            let mut bw =
+                noodles::bam::io::Writer::new(std::fs::File::create(&pure_placed_bam).unwrap());
+            bw.write_alignment_header(&header).unwrap();
+            bw.write_alignment_record(&header, &placed_chr1).unwrap();
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&pure_placed_bam).unwrap()
+            else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(pure_placed_bam.with_extension("bam.bai"), &bai).unwrap();
+        }
+
+        let tail_part_cram = dir.path().join("m0_tail_part.cram");
+        {
+            let mut cram_tail = tail_records.clone();
+            // CRAM v3.0 §10.6 requires 0xFF QS array on write for `QUAL = *` when `seq_len > 0`.
+            *cram_tail[5].quality_scores_mut() = vec![0xff; SRR6376_4044_R1_SEQ.len()].into();
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(open_repo())
+                .build_from_path(&tail_part_cram)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &cram_tail {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+        }
+        let two_cont_cram = dir.path().join("m0_two_cont_multiref.cram");
+        {
+            let bytes0 = std::fs::read(&pure_placed_cram).unwrap();
+            let bytes1 = std::fs::read(&tail_part_cram).unwrap();
+            let mut r1 = noodles::cram::io::Reader::new(std::io::Cursor::new(&bytes1));
+            let _ = r1.read_header().unwrap();
+            let c1_start = r1.get_ref().position() as usize;
+            const CRAM_EOF_LEN: usize = 38;
+            let mut combined = bytes0[..bytes0.len() - CRAM_EOF_LEN].to_vec();
+            combined.extend_from_slice(&bytes1[c1_start..]);
+            std::fs::write(&two_cont_cram, &combined).unwrap();
+
+            // `noodles::cram::fs::index` passes `fasta::Repository::default()` on multi-ref slices;
+            // extract both container offsets + slice landmarks directly (mirroring htslib `.crai`).
+            let mut rdr =
+                noodles::cram::io::Reader::new(std::fs::File::open(&two_cont_cram).unwrap());
+            let _ = rdr.read_header().unwrap();
+            let c0_pos = rdr.position().unwrap();
+            let mut cont = noodles::cram::io::reader::Container::default();
+            let c0_len = rdr.read_container(&mut cont).unwrap();
+            let c0_lm = cont.header().landmarks()[0] as u64;
+            let c0_slen = (c0_len as u64) - c0_lm;
+
+            let c1_pos = rdr.position().unwrap();
+            let c1_len = rdr.read_container(&mut cont).unwrap();
+            let c1_lm = cont.header().landmarks()[0] as u64;
+            let c1_slen = (c1_len as u64) - c1_lm;
+
+            let crai = vec![
+                noodles::cram::crai::Record::new(
+                    Some(0),
+                    Position::new(10),
+                    138,
+                    c0_pos,
+                    c0_lm,
+                    c0_slen,
+                ),
+                noodles::cram::crai::Record::new(
+                    Some(1),
+                    Position::new(20),
+                    150,
+                    c1_pos,
+                    c1_lm,
+                    c1_slen,
+                ),
+                noodles::cram::crai::Record::new(None, None, 1, c1_pos, c1_lm, c1_slen),
+            ];
+            noodles::cram::crai::fs::write(two_cont_cram.with_extension("cram.crai"), &crai)
+                .unwrap();
+        }
+
+        NEXT_BAM_META_ID.fetch_max(TEST_META_ID_BASE, std::sync::atomic::Ordering::Relaxed);
+        let cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let budget = UnplacedScanBudget::default();
+
+        let mut needed: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        for qn in [
+            &b"A00593:751:HVWWFDSX7:2:1352:30743:27461"[..],
+            b"SRR15006376.placed_mapped_decoy",
+            b"SRR15006376.placed_oea_must_skip",
+            b"SRR15006376.641",
+            b"SRR15006376.4044",
+            b"SRR15006376.rej_sec",
+            b"SRR15006376.rej_qcfail",
+            b"SRR15006376.rej_dup",
+            b"SRR15006376.rej_empty_seq",
+            b"SRR15006376.rej_oversized",
+        ] {
+            needed.insert(crate::sv_collect::hash_qname(qn));
+        }
+
+        // 1. Empty `needed_qname_hashes` early-returns `Ok(vec![])` without touching disk:
+        let empty_needed: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        assert!(query_unplaced_unmapped_bounded(
+            "/nonexistent/should_never_open.bam",
+            &empty_needed,
+            &budget,
+            &cfg
+        )
+        .unwrap()
+        .is_empty());
+
+        // 2. Pure-mapped BAM (`unplaced_unmapped_record_count() == Some(0)`) & CRAM (`unplaced_offsets() == &[]`):
+        let pure_cram_meta = acquire_cram_meta(&pure_placed_cram, &cfg).unwrap();
+        assert!(!pure_cram_meta.indexed_crai.has_unplaced_unmapped());
+        let d_pure_before = pure_cram_meta
+            .decodes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(query_unplaced_unmapped_bounded(
+            pure_placed_bam.to_str().unwrap(),
+            &needed,
+            &budget,
+            &cfg
+        )
+        .unwrap()
+        .is_empty());
+        assert!(query_unplaced_unmapped_bounded(
+            pure_placed_cram.to_str().unwrap(),
+            &needed,
+            &budget,
+            &cfg
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            pure_cram_meta
+                .decodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            d_pure_before,
+            "CRAM without ref_id == -1 rows must decode zero containers"
+        );
+
+        // 3. Verify 2-container CRAM shares multi-ref container 1 between chr13 and ref_id == -1,
+        //    and decodes ONLY container 1 (`decodes_delta == 1`, skipping placed container 0):
+        let two_meta = acquire_cram_meta(&two_cont_cram, &cfg).unwrap();
+        assert_eq!(two_meta.indexed_crai.unplaced_offsets().len(), 1);
+        let unplaced_off = two_meta.indexed_crai.unplaced_offsets()[0];
+        assert!(
+            two_meta
+                .spans_by_offset
+                .get(&unplaced_off)
+                .is_some_and(|spans| spans.iter().any(|&(rid, _, _)| rid == 1)),
+            "container 1 must share placed chr13 spans with ref_id == -1 unplaced records"
+        );
+        let d_two_before = two_meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+        let out_cram = query_unplaced_unmapped_bounded(
+            two_cont_cram.to_str().unwrap(),
+            &needed,
+            &budget,
+            &cfg,
+        )
+        .unwrap();
+        let d_two_after = two_meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            d_two_after - d_two_before,
+            1,
+            "must decode ONLY the 1 unplaced_offsets container and skip placed container 0"
+        );
+
+        let out_bam_bai =
+            query_unplaced_unmapped_bounded(bam_bai_path.to_str().unwrap(), &needed, &budget, &cfg)
+                .unwrap();
+        let out_bam_csi =
+            query_unplaced_unmapped_bounded(bam_csi_path.to_str().unwrap(), &needed, &budget, &cfg)
+                .unwrap();
+
+        let expected = vec![
+            UnplacedOeaRead {
+                qname_hash: crate::sv_collect::hash_qname(b"SRR15006376.641"),
+                flags: 77,
+                seq: SRR6376_641_R1_SEQ.to_vec(),
+                qual: SRR6376_641_R1_QUAL.to_vec(),
+            },
+            UnplacedOeaRead {
+                qname_hash: crate::sv_collect::hash_qname(b"SRR15006376.641"),
+                flags: 141,
+                seq: SRR6376_641_R2_SEQ.to_vec(),
+                qual: SRR6376_641_R2_QUAL.to_vec(),
+            },
+            UnplacedOeaRead {
+                qname_hash: crate::sv_collect::hash_qname(b"SRR15006376.4044"),
+                flags: 77,
+                seq: SRR6376_4044_R1_SEQ.to_vec(),
+                qual: Vec::new(),
+            },
+        ];
+        assert_eq!(out_bam_bai, expected);
+        assert_eq!(out_bam_csi, expected);
+        assert_eq!(out_cram, expected);
+    }
+
+    /// Real-data provenance (`scratch/m0/m0_bnd_ont.json`):
+    /// - Verbatim `C08-D3` *FLT3* `chr13:28033853-28034320` (`468 bp`, `GRCh38.d1.vd1.fa`) reference.
+    /// - Verbatim `SRR15006376` (`641`, `4044`, `65`, `545`) and `SRR15006414` (`2391`, `5274`)
+    ///   unplaced EOF `*` `150 bp` read pairs.
+    ///
+    /// Verifies `b1:b2` colon-delimited multi-file BAM/CRAM iteration, cross-file
+    /// `(qname_hash, flags & 0xC0)` deduplication, and strict enforcement of all four
+    /// `UnplacedScanBudget` caps (`max_records_visited`, `max_retained_reads`,
+    /// `max_retained_bytes`, `max_read_len`).
+    #[test]
+    fn query_unplaced_unmapped_bounded_multi_file_colon_spec_and_strict_budgets() {
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record::Flags;
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+
+        const FLT3_REF: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAA";
+        const READS: [(&str, u16, &[u8], &[u8]); 6] = [
+            (
+                "SRR15006376.641",
+                77,
+                b"CACCACCGGTACTGGAATTTGTTATTTCTTCATCTGTTGGAAAATAATGATGCATGTGCGCACGGTCTGGGTGTGTGCTTGGAAGGTTAGCTTGGGTGTGTGTAATATGGTTGTGTTCCACCGCCCGAGGGTTTTGTCGTTGTGGTGCTT",
+                b"A/AAAEAEEEE////AEE/E66AAEE///E//EEEE/E//6EEEE/EE/E////<</A///////A<<////E/////</E///E////EE////E////A////E//////////E/////E//A//EE/<//E//////<A/E///</",
+            ),
+            (
+                "SRR15006376.4044",
+                77,
+                b"ATAACTTAATACATAAATACAGTTCAGCTCCTGTCATTTTCAACAGCTCTCTTAATGCCATTCATCTCAAAAACAATGATAATTACATGCTTTACAACAAAGATAATGGTTTATAAAATATGCTTACAGATCTTAACAATGATAGAAATT",
+                b"/AAAA6EAE6/AEEEA6EEE6EA//A//E///A/A/E/AE//EEA//EEE//6/E///<///E/6//E/EEEEEE66E//6E<///EEA</E</AEEEAA//AE/EA<//EEEE//EE//<A/A/AEAE/E</EEE/<//A<EEE<E/E/",
+            ),
+            (
+                "SRR15006376.65",
+                77,
+                b"GCCAAATATTTATTTGTAAATTTACAGTTCATGGGTATTAGAATCATATTAATATATAAATCTACCAAAAAATTATGTAGTATTTTAAAATTAACAATGTGTGGTATCATCTTATATAAAGTCTTTGGCAATCTATGCTTTTATCAAATA",
+                b"AAAAAE6/EAEE/66/EE/EEEE66E/EEE/E/EEEEE6AEE/EAE/E6AE/E/EE/66EE6E6EE/EE//E/EE/EEA/<///EAA/EAE/A<EEEE/E/EE/AEEAEEEE</E/EE/AEEEEAAEE//EE/A/EE6A/<E/EEE//E/",
+            ),
+            (
+                "SRR15006376.545",
+                77,
+                b"CAAAGAAGAGGAGGCTCTGTTTTGCAGATAAAATGTTGCAAGAATGGAATTCCACCTAGGACCCTAGGAGCAGAATTAGCTCTGGCACGTAACGCACCAGCTCAAAAGTCTCAGAGGAGCATTGTGGGGATCTGTCGACAAAGCCTCCAG",
+                b"6///AAEEA/EE6666<E/E/E6/E/////EEEE/E///A//E//E/AEE//<EE6E/E////6AAE//A///A//E///E/E/////A/E/6/////EE/AE/</A/<<E<EAE//EE//A/E/////AE/E//A</A</A<///</</",
+            ),
+            (
+                "SRR15006414.2391",
+                77,
+                b"CATATATAGCCAACAACAAAGAAAAAGAAAAAGCACACATGCGTACGCCCATACAGCACATCTTACCTACAGAGAAAAAGGTACAAATAACACAAGTCTCGTCATGACAACTACCACCAGCACCACCCAACTCTAACTCTCGTAAACCCA",
+                b"A6A6A66E////A//EEE/E//E//EE/E/E///AAAA/E////E//<////EEA6E/E//E///AE</E//A6///E///EEEE//<<///<//E/A<<///<//<EEEE//6/6/EEE/A<A//E//A<//E//6/66//////E<A/",
+            ),
+            (
+                "SRR15006414.5274",
+                141,
+                b"CATTACAAACTTAGAGAAAAAATCTTAATCTATATTGACAGTATACAAGAATCAAAAAAAACAATAGTCGATAATAAACAAGATGAAGACAACTGAATAAAAAAGAAACAAAATCAAAAGTATCTACATAATAATATATAGATTAAGATA",
+                b"6AAAAA///E/A//////E///E//E///</////E//6EA//6//A//////6E/////////////EAEE/E//E//////E/EE/A6E/A<//E<E///<///6/6/////66/<E//////A6///E//A///E/E///////AE/",
+            ),
+        ];
+
+        let def_budget = UnplacedScanBudget::default();
+        assert_eq!(def_budget.max_records_visited, 2_000_000);
+        assert_eq!(def_budget.max_retained_reads, 65_536);
+        assert_eq!(def_budget.max_retained_bytes, 32 * 1024 * 1024);
+        assert_eq!(def_budget.max_read_len, 2_048);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("flt3_budget.fa");
+        let ref_fai = dir.path().join("flt3_budget.fa.fai");
+        std::fs::write(
+            &ref_fa,
+            format!(">chr13\n{}\n", std::str::from_utf8(FLT3_REF).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!(
+                "chr13\t{l}\t7\t{l}\t{lp}\n",
+                l = FLT3_REF.len(),
+                lp = FLT3_REF.len() + 1
+            ),
+        )
+        .unwrap();
+        let coord_hd = HeaderMap::<noodles::sam::header::record::value::map::Header>::builder()
+            .insert(
+                noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate",
+            )
+            .build()
+            .unwrap();
+        let header = noodles::sam::Header::builder()
+            .set_header(coord_hd)
+            .add_reference_sequence(
+                "chr13",
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(FLT3_REF.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+
+        let mk_rec = |(qn, fl, seq, qual): (&str, u16, &[u8], &[u8])| -> RecordBuf {
+            let raw_q: QualityScores = qual
+                .iter()
+                .map(|&b| b.saturating_sub(33))
+                .collect::<Vec<u8>>()
+                .into();
+            RecordBuf::builder()
+                .set_name(qn)
+                .set_flags(Flags::from(fl))
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(raw_q)
+                .build()
+        };
+
+        let write_pair = |stem: &str, recs: &[RecordBuf]| -> (PathBuf, PathBuf) {
+            let bam = dir.path().join(format!("{stem}.bam"));
+            {
+                let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam).unwrap());
+                bw.write_alignment_header(&header).unwrap();
+                for r in recs {
+                    bw.write_alignment_record(&header, r).unwrap();
+                }
+                bw.try_finish().unwrap();
+                let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam).unwrap() else {
+                    panic!("expected BAI");
+                };
+                noodles::bam::bai::fs::write(bam.with_extension("bam.bai"), &bai).unwrap();
+            }
+            let cram = dir.path().join(format!("{stem}.cram"));
+            {
+                let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                    std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                    noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+                );
+                let repo = noodles::fasta::Repository::new(
+                    noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+                );
+                let mut cw = noodles::cram::io::writer::Builder::default()
+                    .set_reference_sequence_repository(repo)
+                    .build_from_path(&cram)
+                    .unwrap();
+                cw.write_alignment_header(&header).unwrap();
+                for r in recs {
+                    cw.write_alignment_record(&header, r).unwrap();
+                }
+                cw.try_finish(&header).unwrap();
+                let crai = noodles::cram::fs::index(&cram).unwrap();
+                noodles::cram::crai::fs::write(cram.with_extension("cram.crai"), &crai).unwrap();
+            }
+            (bam, cram)
+        };
+
+        // Sub-file 1 holds READS[0..4]; Sub-file 2 repeats READS[3] (cross-file dedup!) + READS[4..6],
+        // plus a shorter 100-bp prefix of `SRR15006414.5274` R1 (`flag = 77`) for `max_read_len = 120`.
+        let short_100 = RecordBuf::builder()
+            .set_name("SRR15006414.5274")
+            .set_flags(Flags::from(77u16))
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(READS[5].2[..100].to_vec()))
+            .set_quality_scores(
+                READS[5].3[..100]
+                    .iter()
+                    .map(|&b| b.saturating_sub(33))
+                    .collect::<Vec<u8>>()
+                    .into(),
+            )
+            .build();
+
+        let b1_recs: Vec<RecordBuf> = READS[0..4].iter().copied().map(mk_rec).collect();
+        let mut b2_recs: Vec<RecordBuf> = READS[3..6].iter().copied().map(mk_rec).collect();
+        b2_recs.push(short_100);
+
+        let (bam1, cram1) = write_pair("part1", &b1_recs);
+        let (bam2, cram2) = write_pair("part2", &b2_recs);
+
+        NEXT_BAM_META_ID.fetch_max(TEST_META_ID_BASE, std::sync::atomic::Ordering::Relaxed);
+        let cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let all_needed: rustc_hash::FxHashSet<u64> = READS
+            .iter()
+            .map(|&(qn, _, _, _)| crate::sv_collect::hash_qname(qn.as_bytes()))
+            .collect();
+
+        let spec_bam_cram = format!("{}:{}", bam1.display(), cram2.display());
+        let spec_cram_bam = format!("{}:{}", cram1.display(), bam2.display());
+        let spec_bam_bam = format!("{}:{}", bam1.display(), bam2.display());
+        let spec_cram_cram = format!("{}:{}", cram1.display(), cram2.display());
+
+        // 1. Full `b1:b2` scan merges both files and deduplicates cross-file `READS[3]` (`6 + 1 = 7` reads):
+        let full_bc =
+            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &def_budget, &cfg)
+                .unwrap();
+        let full_cb =
+            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &def_budget, &cfg)
+                .unwrap();
+        let full_bb =
+            query_unplaced_unmapped_bounded(&spec_bam_bam, &all_needed, &def_budget, &cfg).unwrap();
+        let full_cc =
+            query_unplaced_unmapped_bounded(&spec_cram_cram, &all_needed, &def_budget, &cfg)
+                .unwrap();
+        assert_eq!(full_bc.len(), 7);
+        assert_eq!(full_bc, full_cb);
+        assert_eq!(full_bc, full_bb);
+        assert_eq!(full_bc, full_cc);
+
+        // 2. `max_records_visited = 5`: visits 4 in `b1` + 1st in `b2` (which is duplicate `READS[3]`) -> 4 retained:
+        let b_visited_5 = UnplacedScanBudget {
+            max_records_visited: 5,
+            ..def_budget
+        };
+        let v5_bc =
+            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_visited_5, &cfg)
+                .unwrap();
+        let v5_cb =
+            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_visited_5, &cfg)
+                .unwrap();
+        assert_eq!(v5_bc.len(), 4);
+        assert_eq!(v5_bc, v5_cb);
+
+        // 3. `max_retained_reads = 3`: caps retained output at 3 reads across all specs:
+        let b_reads_3 = UnplacedScanBudget {
+            max_retained_reads: 3,
+            ..def_budget
+        };
+        let r3_bc =
+            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_reads_3, &cfg).unwrap();
+        let r3_cb =
+            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_reads_3, &cfg).unwrap();
+        assert_eq!(r3_bc.len(), 3);
+        assert_eq!(r3_bc, r3_cb);
+
+        // 4. `max_retained_bytes = 2 * one_150bp_read_bytes + 10`: retains strictly 2 reads:
+        let one_150bp_bytes = unplaced_oea_read_bytes(150, 150);
+        let b_bytes_2 = UnplacedScanBudget {
+            max_retained_bytes: one_150bp_bytes * 2 + 10,
+            ..def_budget
+        };
+        let by2_bc =
+            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_bytes_2, &cfg).unwrap();
+        let by2_cb =
+            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_bytes_2, &cfg).unwrap();
+        assert_eq!(by2_bc.len(), 2);
+        assert_eq!(by2_bc, by2_cb);
+
+        // 5. `max_read_len = 120`: filters out all 150-bp reads and retains ONLY the 100-bp read:
+        let b_len_120 = UnplacedScanBudget {
+            max_read_len: 120,
+            ..def_budget
+        };
+        let l120_bc =
+            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_len_120, &cfg).unwrap();
+        let l120_cb =
+            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_len_120, &cfg).unwrap();
+        assert_eq!(l120_bc.len(), 1);
+        assert_eq!(l120_bc[0].seq.len(), 100);
+        assert_eq!(l120_bc, l120_cb);
+
+        // 6. Zero budgets return empty without opening files:
+        for zero_b in [
+            UnplacedScanBudget {
+                max_records_visited: 0,
+                ..def_budget
+            },
+            UnplacedScanBudget {
+                max_retained_reads: 0,
+                ..def_budget
+            },
+            UnplacedScanBudget {
+                max_retained_bytes: 0,
+                ..def_budget
+            },
+            UnplacedScanBudget {
+                max_read_len: 0,
+                ..def_budget
+            },
+        ] {
+            assert!(query_unplaced_unmapped_bounded(
+                "/nonexistent/never_opened.cram",
+                &all_needed,
+                &zero_b,
+                &cfg
+            )
+            .unwrap()
+            .is_empty());
         }
     }
 }

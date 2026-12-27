@@ -118,7 +118,16 @@ for req in (fa_b37, fa_hg1k, fa_hg19, fa_hg38, fa_hs38dh, perl_valid, perl_paire
     if not os.path.isfile(req):
         raise SystemExit(f"ERROR: missing portable asset {req}")
 
-valid_alt_re = re.compile(r"^(?:[ACGTN]+|<[A-Za-z0-9_-]+>)(?:,(?:[ACGTN]+|<[A-Za-z0-9_-]+>))*$")
+_bnd_locus_pat = r"(?![*=])[^\x00-\x20\x7f-\U0010ffff,;<>\[\]]+:[1-9][0-9]*"
+_bnd_alt_pat = (
+    rf"(?:[ACGTN]+\[{_bnd_locus_pat}\["
+    rf"|\[{_bnd_locus_pat}\[[ACGTN]+"
+    rf"|[ACGTN]+\]{_bnd_locus_pat}\]"
+    rf"|\]{_bnd_locus_pat}\][ACGTN]+)"
+)
+_single_alt_pat = rf"(?:[ACGTN]+|<[A-Za-z0-9_-]+>|{_bnd_alt_pat})"
+valid_alt_re = re.compile(rf"^{_single_alt_pat}(?:,{_single_alt_pat})*$")
+bnd_alt_re = re.compile(rf"^{_bnd_alt_pat}$")
 
 
 def verify_bgzf_header(gz_path: str) -> int:
@@ -179,8 +188,21 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
         if alt_a != "." and not valid_alt_re.match(alt_a):
             raise AssertionError(f"{label}: invalid ALT {alt_a!r} in {line}")
         kv = dict(x.split("=", 1) for x in info_s.split(";") if "=" in x)
+        alt_tokens = [] if alt_a == "." else alt_a.split(",")
+        is_bnd = kv.get("SVTYPE") == "BND" or any(bnd_alt_re.match(a) for a in alt_tokens)
         is_sv = alt_a.startswith("<")
-        if is_sv:
+        if is_bnd:
+            if not alt_tokens or not all(bnd_alt_re.match(a) for a in alt_tokens):
+                raise AssertionError(f"{label}: SVTYPE=BND with non-BND ALT {alt_a!r} in {line}")
+            if len(ref_a) != 1 or ref_a not in ("A", "C", "G", "T", "N"):
+                raise AssertionError(f"{label}: BND non-1bp REF {ref_a!r} in {line}")
+            if kv.get("SVTYPE") != "BND":
+                raise AssertionError(f"{label}: BND ALT missing SVTYPE=BND in {line}")
+            if not kv.get("MATEID") or not kv.get("EVENT"):
+                raise AssertionError(f"{label}: BND missing MATEID/EVENT in {line}")
+            if "END" in kv or "SVLEN" in kv:
+                raise AssertionError(f"{label}: BND leaked INFO/END or INFO/SVLEN in {line}")
+        elif is_sv:
             end_p, svlen = int(kv["END"]), int(kv["SVLEN"])
             if alt_a == "<INS>":
                 if len(ref_a) != 1 or end_p != pos or svlen <= 0:
@@ -294,8 +316,16 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
         )
         split_recs = [l.split("\t", 5)[:5] for l in split_out.splitlines() if l and not l.startswith("#")]
         norm_recs = [l.split("\t", 5)[:5] for l in norm_out.splitlines() if l and not l.startswith("#")]
-        c_split = [r for r in split_recs if r[4] != "." and not r[4].startswith("<")]
-        c_norm = [r for r in norm_recs if r[4] != "." and not r[4].startswith("<")]
+        c_split = [
+            r
+            for r in split_recs
+            if r[4] != "." and not r[4].startswith("<") and not bnd_alt_re.match(r[4])
+        ]
+        c_norm = [
+            r
+            for r in norm_recs
+            if r[4] != "." and not r[4].startswith("<") and not bnd_alt_re.match(r[4])
+        ]
         if len(split_recs) != len(norm_recs) or len(c_split) != len(c_norm):
             raise AssertionError(
                 f"{label}: bcftools norm record count mismatch ({len(split_recs)}->{len(norm_recs)}, concrete {len(c_split)}->{len(c_norm)})"
