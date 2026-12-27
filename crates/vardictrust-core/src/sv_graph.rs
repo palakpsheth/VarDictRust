@@ -7,7 +7,8 @@
 //!   (empirically verified across `72/72` curated `HG008` `BND`s in `M0`).
 //! - [`TlenHistogram`]: fixed `4 KiB` (`[u64; 512]`, `16 bp` bins `0..8176+`) associative and
 //!   commutative R1 proper-pair (`0x2`, `MAPQ >= 20`) insert-size sketch computing
-//!   `max_normal_tlen = (median + 6 * mad).clamp(500, 10_000)` (`1_000` fallback).
+//!   `max_normal_tlen` (`max(median + 6 * mad, p99_9 + 2 * mad).clamp(500, 10_000)` when
+//!   `total >= 1,000`, `(median + 6 * mad).clamp(500, 10_000)` when `>= 32`, `1_000` fallback).
 //! - [`TileSvSketch`]: single-owner (`alignment_start ∈ [owned_start, owned_end]`), zero-sequence
 //!   per-tile sketch capturing inter-chromosomal and discordant intra-chromosomal read pairs,
 //!   `SA:Z:` split-read transitions, and opt-in `SvMode::Full` unmapped-mate [`OeaAnchorBucket`]s
@@ -21,10 +22,11 @@
 #![forbid(unsafe_code)]
 
 use crate::bam::{mate_reference_is_equal, SamRecord};
+#[doc(inline)]
 pub use crate::sv_collect::hash_qname;
 use crate::types::Pos1;
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Number of `16 bp` bins (`512`, covering `0..8176+ bp`) in [`TlenHistogram`].
@@ -41,6 +43,10 @@ pub const MIN_TLEN_HIST_MAPQ: u8 = 20;
 /// Minimum R1 proper-pair count (`32`) required before [`TlenHistogram::max_normal_tlen`]
 /// switches from [`DEFAULT_FALLBACK_MAX_NORMAL_TLEN`] (`1,000 bp`) to `median + 6 * mad`.
 pub const MIN_TLEN_HIST_OBS: u64 = 32;
+
+/// Minimum R1 proper-pair count (`1,000`) required before [`TlenHistogram::max_normal_tlen`]
+/// activates its right-skewed tail guard `max(median + 6 * mad, p99_9 + 2 * mad)`.
+pub const MIN_TLEN_RIGHT_TAIL_OBS: u64 = 1_000;
 
 /// Fallback `max_normal_tlen` (`1,000 bp`) when fewer than [`MIN_TLEN_HIST_OBS`] proper pairs were observed.
 pub const DEFAULT_FALLBACK_MAX_NORMAL_TLEN: u32 = 1_000;
@@ -514,9 +520,13 @@ impl TlenHistogram {
         Some(MAX_TLEN_HIST_BIN_U32.saturating_mul(TLEN_BIN_WIDTH_BP))
     }
 
-    /// Returns the normal concordant insert-size upper bound `(median + 6 * mad).clamp(500, 10_000)`,
-    /// falling back to [`DEFAULT_FALLBACK_MAX_NORMAL_TLEN`] (`1,000 bp`) when fewer than
-    /// [`MIN_TLEN_HIST_OBS`] (`32`) proper-pair observations are present.
+    /// Returns the normal concordant insert-size upper bound:
+    /// - `max(median + 6 * mad, p99_9 + 2 * mad).clamp(500, 10_000)` when at least
+    ///   [`MIN_TLEN_RIGHT_TAIL_OBS`] (`1,000`) proper-pair observations are present,
+    ///   guarding right-skewed insert-size tails without reacting to `< 0.1%` chimeric outliers;
+    /// - `(median + 6 * mad).clamp(500, 10_000)` when `32..1_000` observations are present;
+    /// - [`DEFAULT_FALLBACK_MAX_NORMAL_TLEN`] (`1,000 bp`) when fewer than
+    ///   [`MIN_TLEN_HIST_OBS`] (`32`) proper-pair observations are present.
     #[must_use]
     pub fn max_normal_tlen(&self) -> u32 {
         let Some((med_bin, total)) = self.median_bin_and_total() else {
@@ -551,9 +561,27 @@ impl TlenHistogram {
             }
         }
         let mad_bp = mad_bins.saturating_mul(TLEN_BIN_WIDTH_BP);
-        med_bp
-            .saturating_add(mad_bp.saturating_mul(6))
-            .clamp(MIN_MAX_NORMAL_TLEN_BP, MAX_MAX_NORMAL_TLEN_BP)
+        let mut upper_bp = med_bp.saturating_add(mad_bp.saturating_mul(6));
+
+        if total >= u128::from(MIN_TLEN_RIGHT_TAIL_OBS) {
+            let p99_9_target = total.saturating_mul(999).div_ceil(1_000);
+            let mut tail_cum = 0u128;
+            let mut p99_9_bin = MAX_TLEN_HIST_BIN_U32;
+            for (idx, &count) in self.bins.iter().enumerate() {
+                tail_cum = tail_cum.saturating_add(u128::from(count));
+                if tail_cum >= p99_9_target {
+                    p99_9_bin = u32::try_from(idx).unwrap_or(MAX_TLEN_HIST_BIN_U32);
+                    break;
+                }
+            }
+            let p99_9_bp = p99_9_bin
+                .saturating_mul(TLEN_BIN_WIDTH_BP)
+                .saturating_add(TLEN_BIN_WIDTH_BP / 2);
+            let tail_bound = p99_9_bp.saturating_add(mad_bp.saturating_mul(2));
+            upper_bp = upper_bp.max(tail_bound);
+        }
+
+        upper_bp.clamp(MIN_MAX_NORMAL_TLEN_BP, MAX_MAX_NORMAL_TLEN_BP)
     }
 }
 
@@ -578,6 +606,8 @@ pub struct SketchEdge {
     pub tid2: u32,
     /// Canonical 1-based Breakend 2 coordinate estimate.
     pub pos2: Pos1,
+    /// Clamped outer template span (`<= i32::MAX as u32`; `0` for inter-chromosomal edges).
+    pub abs_tlen: u32,
     /// Canonical VCFv4.2/v4.3 orientation from `(tid1, pos1)` to `(tid2, pos2)`.
     pub orient: BndOrientation,
     /// Discordant-pair vs `SA:Z:` split-read modality.
@@ -608,8 +638,10 @@ pub struct OeaAnchorBucket {
     pub normal_count: u32,
     /// Number of Tumor OEA anchors carrying an inward-facing soft/hard clip (`>= 6 bp`).
     pub tumor_clipped_count: u32,
-    /// Maximum anchor `MAPQ` observed across anchors in this bucket.
+    /// Maximum anchor `MAPQ` observed across Tumor anchors in this bucket (`0` when `tumor_count == 0`).
     pub max_mapq: u8,
+    /// Maximum anchor `MAPQ` observed across Matched Normal anchors in this bucket (`0` when `normal_count == 0`).
+    pub normal_max_mapq: u8,
     /// Tightest inward breakpoint coordinate estimate across Tumor anchors (`max(end)` for `+`, `min(start)` for `-`).
     pub inner_pos_est: Pos1,
 }
@@ -794,7 +826,6 @@ impl QuerySaSeg {
 ///   `eff_span >= max_normal_tlen_opt.unwrap_or(MIN_DISCORDANT_INTRA_TLEN_BP)` when `!is_proper`.
 #[inline]
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn is_discordant_intra_pair(
     is_proper: bool,
     rec_is_rev: bool,
@@ -832,8 +863,7 @@ pub struct TileSvSketch {
     tlen_hist: TlenHistogram,
     edges: Vec<SketchEdge>,
     oea_anchors: BTreeMap<(u32, u32, bool), OeaAnchorBucket>,
-    /// Unplaced-mate `QNAME` digests (`RNEXT == "*"` or `PNEXT == 0`) collected under `SvMode::Full`.
-    pub unplaced_qname_hashes: Vec<u64>,
+    unplaced_qname_hashes: Vec<u64>,
     unplaced_seen: BTreeSet<u64>,
     edges_overflowed: bool,
     oea_overflowed: bool,
@@ -1084,19 +1114,23 @@ impl TileSvSketch {
             let key = (rec_tid, bin_idx, rec_is_rev);
             if let Some(bucket) = self.oea_anchors.get_mut(&key) {
                 if is_tumor {
+                    let had_tumor = bucket.tumor_count > 0;
                     bucket.tumor_count = bucket.tumor_count.saturating_add(1);
                     if inward_clipped {
                         bucket.tumor_clipped_count = bucket.tumor_clipped_count.saturating_add(1);
                     }
-                    bucket.inner_pos_est = if rec_is_rev {
+                    bucket.max_mapq = bucket.max_mapq.max(rec_mapq);
+                    bucket.inner_pos_est = if !had_tumor {
+                        inner_pos
+                    } else if rec_is_rev {
                         bucket.inner_pos_est.min(inner_pos)
                     } else {
                         bucket.inner_pos_est.max(inner_pos)
                     };
                 } else {
                     bucket.normal_count = bucket.normal_count.saturating_add(1);
+                    bucket.normal_max_mapq = bucket.normal_max_mapq.max(rec_mapq);
                 }
-                bucket.max_mapq = bucket.max_mapq.max(rec_mapq);
             } else if self.oea_anchors.len() < MAX_TILE_OEA_ANCHORS {
                 self.oea_anchors.insert(
                     key,
@@ -1107,7 +1141,8 @@ impl TileSvSketch {
                         tumor_count: u32::from(is_tumor),
                         normal_count: u32::from(!is_tumor),
                         tumor_clipped_count: u32::from(is_tumor && inward_clipped),
-                        max_mapq: rec_mapq,
+                        max_mapq: if is_tumor { rec_mapq } else { 0 },
+                        normal_max_mapq: if is_tumor { 0 } else { rec_mapq },
                         inner_pos_est: inner_pos,
                     },
                 );
@@ -1183,31 +1218,43 @@ impl TileSvSketch {
                                 });
                             Pos1(mate_end)
                         };
-                        let raw_orient = BndOrientation::from_dp_strands(rec_is_rev, mate_is_rev);
-                        let (tid1, pos1, tid2, pos2, orient) = BndOrientation::canonical_pair_key(
-                            rec_tid, bp_self, mate_tid, bp_mate, raw_orient,
-                        );
-                        let swapped =
-                            tid1 != rec_tid || (tid1 == tid2 && bp_self != pos1 && bp_mate == pos1);
-                        let mate_mq = record.mq.filter(|&m| m != u8::MAX);
-                        let (mapq1, mapq2) = if swapped {
-                            (mate_mq, Some(rec_mapq))
-                        } else {
-                            (Some(rec_mapq), mate_mq)
-                        };
-                        let qh = get_qh();
-                        self.push_edge(SketchEdge {
-                            tid1,
-                            pos1,
-                            tid2,
-                            pos2,
-                            orient,
-                            kind: EdgeKind::DiscordantPair,
-                            is_tumor,
-                            qname_hash: qh,
-                            mapq1,
-                            mapq2,
-                        });
+                        if !(rec_tid == mate_tid && bp_self == bp_mate) {
+                            let edge_abs_tlen = if is_inter {
+                                0
+                            } else {
+                                abs_tlen
+                                    .max(aln_start.0.abs_diff(mate_start.0))
+                                    .min(i32::MAX as u32)
+                            };
+                            let raw_orient =
+                                BndOrientation::from_dp_strands(rec_is_rev, mate_is_rev);
+                            let (tid1, pos1, tid2, pos2, orient) =
+                                BndOrientation::canonical_pair_key(
+                                    rec_tid, bp_self, mate_tid, bp_mate, raw_orient,
+                                );
+                            let swapped = tid1 != rec_tid
+                                || (tid1 == tid2 && bp_self != pos1 && bp_mate == pos1);
+                            let mate_mq = record.mq.filter(|&m| m != u8::MAX);
+                            let (mapq1, mapq2) = if swapped {
+                                (mate_mq, Some(rec_mapq))
+                            } else {
+                                (Some(rec_mapq), mate_mq)
+                            };
+                            let qh = get_qh();
+                            self.push_edge(SketchEdge {
+                                tid1,
+                                pos1,
+                                tid2,
+                                pos2,
+                                abs_tlen: edge_abs_tlen,
+                                orient,
+                                kind: EdgeKind::DiscordantPair,
+                                is_tumor,
+                                qname_hash: qh,
+                                mapq1,
+                                mapq2,
+                            });
+                        }
                     }
                 }
             }
@@ -1384,12 +1431,18 @@ impl TileSvSketch {
             } else {
                 (Some(prev.mapq), Some(next.mapq))
             };
+            let sr_abs_tlen = if prev.tid == next.tid {
+                bp_prev.0.abs_diff(bp_next.0).min(i32::MAX as u32)
+            } else {
+                0
+            };
             let qh = get_qh();
             self.push_edge(SketchEdge {
                 tid1,
                 pos1,
                 tid2,
                 pos2,
+                abs_tlen: sr_abs_tlen,
                 orient,
                 kind: EdgeKind::SplitRead,
                 is_tumor,
@@ -1527,18 +1580,29 @@ pub fn normalize_bed_intervals(intervals: &[(u32, u32)]) -> Vec<(u32, u32)> {
     merged
 }
 
+/// Binary-searches pre-normalized sorted disjoint 1-based closed intervals (`merged`, produced by
+/// [`normalize_bed_intervals`]) for point membership of `pos` in $O(\log K)$ time.
 #[inline]
-fn sorted_disjoint_contains(merged: &[(u32, u32)], pos: Pos1) -> bool {
-    if pos.0 == 0 || merged.is_empty() {
+#[must_use]
+pub(crate) fn sorted_disjoint_contains(merged: &[(u32, u32)], pos: Pos1) -> bool {
+    sorted_disjoint_overlaps(merged, pos, pos)
+}
+
+/// Binary-searches pre-normalized sorted disjoint 1-based closed intervals (`merged`, produced by
+/// [`normalize_bed_intervals`]) for any overlap with `[lo, hi]` in $O(\log K)$ time.
+#[inline]
+#[must_use]
+pub(crate) fn sorted_disjoint_overlaps(merged: &[(u32, u32)], lo: Pos1, hi: Pos1) -> bool {
+    if lo.0 == 0 || hi.0 == 0 || lo.0 > hi.0 || merged.is_empty() {
         return false;
     }
-    let idx = merged.partition_point(|&(lo, _)| lo <= pos.0);
+    let idx = merged.partition_point(|&(start, _)| start <= hi.0);
     let Some(cand_idx) = idx.checked_sub(1) else {
         return false;
     };
     merged
         .get(cand_idx)
-        .is_some_and(|&(lo, hi)| lo <= pos.0 && pos.0 <= hi)
+        .is_some_and(|&(start, end)| start <= hi.0 && lo.0 <= end)
 }
 
 /// Checks whether 1-based coordinate `pos` on `tid` lies inside any 1-based closed `(start, end)`
@@ -1577,13 +1641,16 @@ type PartitionKey = (u32, u32, BndOrientation);
 
 #[derive(Clone, Copy, Debug)]
 struct PartitionEdge {
+    qname_hash: u64,
     pos1: u32,
     pos2: u32,
-    qname_hash: u64,
+    abs_tlen: u32,
     packed_flags: u8,
     mq1: u8,
     mq2: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<PartitionEdge>() == 24);
 
 impl PartitionEdge {
     const FLAG_IS_TUMOR: u8 = 1 << 0;
@@ -1599,9 +1666,10 @@ impl PartitionEdge {
             packed_flags |= Self::FLAG_IS_SR;
         }
         Self {
+            qname_hash: edge.qname_hash,
             pos1: edge.pos1.0,
             pos2: edge.pos2.0,
-            qname_hash: edge.qname_hash,
+            abs_tlen: edge.abs_tlen,
             packed_flags,
             mq1: encode_opt_mapq(edge.mapq1),
             mq2: encode_opt_mapq(edge.mapq2),
@@ -1675,7 +1743,7 @@ struct ActiveCluster {
     max_pos1: u32,
     min_pos2: u32,
     max_pos2: u32,
-    has_sr_seed: bool,
+    inline_first: Option<(bool, u64, FragmentAcc)>,
     tumor_frags: BTreeMap<u64, FragmentAcc>,
     normal_frags: BTreeMap<u64, FragmentAcc>,
 }
@@ -1683,15 +1751,8 @@ struct ActiveCluster {
 impl ActiveCluster {
     #[inline]
     fn new(edge: PartitionEdge, orient: BndOrientation) -> Self {
-        let mut tumor_frags = BTreeMap::new();
-        let mut normal_frags = BTreeMap::new();
         let mut acc = FragmentAcc::default();
         acc.observe(edge, orient.bp1_clip_is_right(), orient.bp2_clip_is_right());
-        if edge.is_tumor() {
-            tumor_frags.insert(edge.qname_hash, acc);
-        } else {
-            normal_frags.insert(edge.qname_hash, acc);
-        }
         Self {
             seed_pos1: edge.pos1,
             seed_pos2: edge.pos2,
@@ -1699,9 +1760,9 @@ impl ActiveCluster {
             max_pos1: edge.pos1,
             min_pos2: edge.pos2,
             max_pos2: edge.pos2,
-            has_sr_seed: edge.is_sr() && edge.is_tumor(),
-            tumor_frags,
-            normal_frags,
+            inline_first: Some((edge.is_tumor(), edge.qname_hash, acc)),
+            tumor_frags: BTreeMap::new(),
+            normal_frags: BTreeMap::new(),
         }
     }
 
@@ -1731,21 +1792,38 @@ impl ActiveCluster {
         self.max_pos1 = self.max_pos1.max(edge.pos1);
         self.min_pos2 = self.min_pos2.min(edge.pos2);
         self.max_pos2 = self.max_pos2.max(edge.pos2);
-        if !self.has_sr_seed && edge.is_sr() && edge.is_tumor() {
-            self.seed_pos1 = edge.pos1;
-            self.seed_pos2 = edge.pos2;
-            self.has_sr_seed = true;
+        let c1_right = orient.bp1_clip_is_right();
+        let c2_right = orient.bp2_clip_is_right();
+        if let Some((first_tumor, first_qh, first_acc)) = &mut self.inline_first {
+            if *first_tumor == edge.is_tumor() && *first_qh == edge.qname_hash {
+                first_acc.observe(edge, c1_right, c2_right);
+                return;
+            }
+        }
+        if let Some((first_tumor, first_qh, first_acc)) = self.inline_first.take() {
+            if first_tumor {
+                self.tumor_frags.insert(first_qh, first_acc);
+            } else {
+                self.normal_frags.insert(first_qh, first_acc);
+            }
         }
         let map = if edge.is_tumor() {
             &mut self.tumor_frags
         } else {
             &mut self.normal_frags
         };
-        map.entry(edge.qname_hash).or_default().observe(
-            edge,
-            orient.bp1_clip_is_right(),
-            orient.bp2_clip_is_right(),
-        );
+        map.entry(edge.qname_hash)
+            .or_default()
+            .observe(edge, c1_right, c2_right);
+    }
+
+    #[inline]
+    fn tumor_frag_count(&self) -> usize {
+        if let Some((is_tumor, _, _)) = self.inline_first {
+            usize::from(is_tumor)
+        } else {
+            self.tumor_frags.len()
+        }
     }
 }
 
@@ -1872,7 +1950,7 @@ impl GlobalSvGraph {
         &self.tlen_hist
     }
 
-    /// Global `max_normal_tlen` (`(median + 6 * mad).clamp(500, 10_000)`, fallback `1,000`).
+    /// Global `max_normal_tlen` ([`TlenHistogram::max_normal_tlen`]).
     #[inline]
     #[must_use]
     pub fn max_normal_tlen(&self) -> u32 {
@@ -1913,7 +1991,7 @@ impl GlobalSvGraph {
     /// (`bam::query_unplaced_unmapped_bounded`).
     #[inline]
     #[must_use]
-    pub const fn unplaced_qname_hashes(&self) -> &FxHashSet<u64> {
+    pub(crate) const fn unplaced_qname_hashes(&self) -> &FxHashSet<u64> {
         &self.unplaced_qname_hashes
     }
 
@@ -2025,19 +2103,23 @@ impl GlobalSvGraph {
             .saturating_add(BTREE_NODE_OVERHEAD_BYTES);
         for (key, incoming) in sketch.oea_anchors {
             if let Some(existing) = self.oea_anchors.get_mut(&key) {
+                let had_tumor = existing.tumor_count > 0;
                 existing.tumor_count = existing.tumor_count.saturating_add(incoming.tumor_count);
                 existing.normal_count = existing.normal_count.saturating_add(incoming.normal_count);
                 existing.tumor_clipped_count = existing
                     .tumor_clipped_count
                     .saturating_add(incoming.tumor_clipped_count);
-                existing.max_mapq = existing.max_mapq.max(incoming.max_mapq);
                 if incoming.tumor_count > 0 {
-                    existing.inner_pos_est = if existing.is_rev {
+                    existing.max_mapq = existing.max_mapq.max(incoming.max_mapq);
+                    existing.inner_pos_est = if !had_tumor {
+                        incoming.inner_pos_est
+                    } else if existing.is_rev {
                         existing.inner_pos_est.min(incoming.inner_pos_est)
                     } else {
                         existing.inner_pos_est.max(incoming.inner_pos_est)
                     };
                 }
+                existing.normal_max_mapq = existing.normal_max_mapq.max(incoming.normal_max_mapq);
             } else if self.used_bytes.saturating_add(oea_entry_bytes) <= self.max_bytes {
                 self.oea_anchors.insert(key, incoming);
                 self.used_bytes = self.used_bytes.saturating_add(oea_entry_bytes);
@@ -2095,17 +2177,14 @@ impl GlobalSvGraph {
                 continue;
             }
             let is_intra_plus_minus = tid1 == tid2 && part_orient == BndOrientation::PlusMinus;
-            // Filter intra-chromosomal `PlusMinus` (`+-`) discordant-pair edges shorter than the
-            // library's finalized `max_normal_tlen` while keeping all `SplitRead` (`SA:Z:`) edges,
-            // then seed split-read edges before discordant-pair edges in deterministic order.
+            // Filter intra-chromosomal `PlusMinus` (`+-`) discordant-pair edges whose outer
+            // `abs_tlen` is shorter than the library's finalized `max_normal_tlen` while keeping
+            // all `SplitRead` (`SA:Z:`) edges, then seed split-read edges before discordant-pair
+            // edges in deterministic order.
             let mut sorted: Vec<PartitionEdge> = raw_edges
                 .iter()
                 .copied()
-                .filter(|e| {
-                    !is_intra_plus_minus
-                        || e.is_sr()
-                        || e.pos2.saturating_sub(e.pos1) >= max_normal_tlen
-                })
+                .filter(|e| !(is_intra_plus_minus && !e.is_sr() && e.abs_tlen < max_normal_tlen))
                 .collect();
             if sorted.is_empty() {
                 continue;
@@ -2114,17 +2193,30 @@ impl GlobalSvGraph {
                 (!e.is_sr(), !e.is_tumor(), e.pos1, e.pos2, e.qname_hash)
             });
 
+            let radius_nz = radius.max(1);
             let mut clusters: Vec<ActiveCluster> = Vec::new();
+            let mut buckets_by_pos1: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
             for &edge in &sorted {
+                let b = edge.pos1 / radius_nz;
                 let mut best_idx: Option<(usize, u64)> = None;
-                for (c_idx, cl) in clusters.iter().enumerate() {
-                    if let Some(dist) = cl.can_accept(edge, radius) {
-                        let better = match best_idx {
-                            None => true,
-                            Some((_, best_dist)) => dist < best_dist,
+                for probe_b in b.saturating_sub(1)..=b.saturating_add(1) {
+                    let Some(c_indices) = buckets_by_pos1.get(&probe_b) else {
+                        continue;
+                    };
+                    for &c_idx in c_indices {
+                        let Some(cl) = clusters.get(c_idx) else {
+                            continue;
                         };
-                        if better {
-                            best_idx = Some((c_idx, dist));
+                        if let Some(dist) = cl.can_accept(edge, radius) {
+                            let better = match best_idx {
+                                None => true,
+                                Some((best_c_idx, best_dist)) => {
+                                    (dist, c_idx) < (best_dist, best_c_idx)
+                                }
+                            };
+                            if better {
+                                best_idx = Some((c_idx, dist));
+                            }
                         }
                     }
                 }
@@ -2133,11 +2225,20 @@ impl GlobalSvGraph {
                         cl.insert(edge, part_orient);
                     }
                 } else {
+                    let new_idx = clusters.len();
+                    let seed_bucket = edge.pos1 / radius_nz;
                     clusters.push(ActiveCluster::new(edge, part_orient));
+                    buckets_by_pos1
+                        .entry(seed_bucket)
+                        .or_default()
+                        .push(new_idx);
                 }
             }
 
             for cl in clusters {
+                if cl.tumor_frag_count() < 2 {
+                    continue;
+                }
                 let mut tumor_sr = 0u32;
                 let mut tumor_dp = 0u32;
                 let mut mq1_sum = 0u64;
@@ -2392,7 +2493,9 @@ fn build_oea_ins_locus(tid: u32, buckets: &[OeaAnchorBucket], radius: u32) -> Op
                 .0
                 .saturating_add(OEA_ANCHOR_BIN_BP.saturating_sub(1)),
         );
-        max_mapq = max_mapq.max(b.max_mapq);
+        if b.tumor_count > 0 {
+            max_mapq = max_mapq.max(b.max_mapq);
+        }
         tumor_clipped_count = tumor_clipped_count.saturating_add(b.tumor_clipped_count);
         if b.is_rev {
             tumor_rev_count = tumor_rev_count.saturating_add(b.tumor_count);
@@ -4168,5 +4271,695 @@ mod tests {
         assert!(cands[1].bp1_est.0 >= 900_150 && cands[1].bp2_est.0 >= 905_650);
         assert_eq!(cands[1].orient, BndOrientation::PlusMinus);
         assert_eq!(cands[1].tumor_dp, 4);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 SV_8` (`chr2:80401505 <-> chr2:80401784`, `--`/`++` sequence & quality bytes
+    /// from `C03-D1_HG008_T_195x.cram`, `scratch/m0/m0_bnd_ont.json`) and `SV_1` (`chr1 <-> chr5`)
+    /// verifying that zero-span intra-chromosomal DP self-edges (`rec_tid == mate_tid && bp_self == bp_mate`)
+    /// are skipped in [`TileSvSketch::observe_record`] without suppressing valid `SA:Z:` split edges
+    /// on the same alignment or inter-chromosomal pairs at identical numeric coordinates.
+    #[test]
+    fn zero_span_intra_chr_dp_self_edges_rejected_while_preserving_sa_and_inter_chr() {
+        const SV8_SEQ: &[u8] = b"TGACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTGTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTA";
+        const SV8_QUAL: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFF,FFF,FFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        let mut sk = TileSvSketch::new(1, Pos1(1), Pos1(250_000_000));
+
+        // 1. Reverse-reverse (`--`, `flag = 113`) intra-chr self-edge (`bp_self == bp_mate == 80_401_505`):
+        let zero_rev = make_verbatim_sam_record(
+            "HG008:SV8:ZERO_REV",
+            113,
+            "chr2",
+            80_401_505,
+            80_401_655,
+            60,
+            "151M",
+            Some("="),
+            Some(80_401_505),
+            0,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        sk.observe_record(&zero_rev, true, false, false, tid_for_hg008_chr);
+        assert!(
+            sk.edges().is_empty(),
+            "zero-span intra-chr `--` DP self-edge must be skipped"
+        );
+
+        // 2. Forward-forward (`++`, `flag = 65`) intra-chr self-edges (both with `MC` yielding
+        //    `mate_end == aln_end` and without `MC` where `mate_start == aln_end`):
+        let zero_fwd_with_mc = make_verbatim_sam_record(
+            "HG008:SV8:ZERO_FWD_MC",
+            65,
+            "chr2",
+            80_401_505,
+            80_401_655,
+            60,
+            "151M",
+            Some("chr2"),
+            Some(80_401_505),
+            0,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let zero_fwd_no_mc = make_verbatim_sam_record(
+            "HG008:SV8:ZERO_FWD_NOMC",
+            65,
+            "chr2",
+            80_401_505,
+            80_401_655,
+            60,
+            "151M",
+            Some("="),
+            Some(80_401_655),
+            0,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            None,
+            Some(60),
+        );
+        sk.observe_record(&zero_fwd_with_mc, true, false, false, tid_for_hg008_chr);
+        sk.observe_record(&zero_fwd_no_mc, true, false, false, tid_for_hg008_chr);
+        assert!(
+            sk.edges().is_empty(),
+            "zero-span intra-chr `++` DP self-edges (with or without MC) must be skipped"
+        );
+
+        // 3. Zero-span DP self-mate on a record that ALSO carries a valid `SA:Z:` split transition
+        //    (`SV_8` `chr2:80401505 -> chr2:80401784`) must still record the `SplitRead` edge:
+        let zero_dp_with_valid_sa = make_verbatim_sam_record(
+            "A00433:815:HM22JDSX7:2:1568:13792:25755",
+            113,
+            "chr2",
+            80_401_505,
+            80_401_578,
+            60,
+            "77S74M",
+            Some("="),
+            Some(80_401_505),
+            0,
+            SV8_SEQ,
+            SV8_QUAL,
+            Some("chr2,80401784,+,80S71M,60,0;"),
+            Some("151M"),
+            Some(60),
+        );
+        sk.observe_record(
+            &zero_dp_with_valid_sa,
+            true,
+            false,
+            false,
+            tid_for_hg008_chr,
+        );
+        assert_eq!(sk.edges().len(), 1);
+        assert_eq!(sk.edges()[0].kind, EdgeKind::SplitRead);
+        assert_eq!(sk.edges()[0].pos1, Pos1(80_401_505));
+        assert_eq!(sk.edges()[0].pos2, Pos1(80_401_784));
+
+        // 4. Inter-chromosomal (`chr1` <-> `chr5`) pair with identical numeric coordinate is KEPT:
+        let mut inter_sk = TileSvSketch::new(0, Pos1(1), Pos1(250_000_000));
+        let inter_same_coord = make_verbatim_sam_record(
+            "HG008:SV1:INTER_SAME_POS",
+            113,
+            "chr1",
+            23_272_628,
+            23_272_778,
+            60,
+            "151M",
+            Some("chr5"),
+            Some(23_272_628),
+            0,
+            SV8_SEQ,
+            SV8_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        inter_sk.observe_record(&inter_same_coord, true, false, false, tid_for_hg008_chr);
+        assert_eq!(inter_sk.edges().len(), 1);
+        assert_eq!(inter_sk.edges()[0].kind, EdgeKind::DiscordantPair);
+        assert_eq!(inter_sk.edges()[0].abs_tlen, 0);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006376` & `SRR15006484` (*FLT3* `chr13:28033956..28034185`,
+    /// `128M12S` & `14S101M`, `scratch/m0/m0_itd_calr.json`) verifying that Normal-first
+    /// [`OeaAnchorBucket`] creation (both in-tile and across tile seams in [`GlobalSvGraph::merge_tile_sketch`])
+    /// never contaminates Tumor `inner_pos_est` or Tumor `max_mapq`, guaranteeing `Tiled == Untiled`.
+    #[test]
+    fn normal_first_oea_anchor_bucket_preserves_tumor_inner_pos_mapq_and_tiled_eq_untiled() {
+        const SRR6376_RIGHT_CLIP_SEQ: &[u8] = b"TAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTAGAGATGAA";
+        const SRR6376_RIGHT_CLIP_QUAL: &[u8] = b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEE<AA<AA";
+        const SRR6376_LEFT_CLIP_SEQ: &[u8] = b"GGAGCCGGTCACCGGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTAC";
+        const SRR6376_LEFT_CLIP_QUAL: &[u8] = b"AE<AEAAAEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+
+        // Both `28_034_083` (Tumor `+` end) and `28_034_095` (Normal `+` end) share 64 bp bin
+        // `(28_034_083 - 1) / 64 == 438_032` (`bin_pos = 28_034_049..=28_034_112`);
+        // both `28_034_085` (Tumor `-` start) and `28_034_060` (Normal `-` start) share that same bin!
+        let normal_fwd = make_verbatim_sam_record(
+            "SRR15006376.norm_fwd",
+            73,
+            "chr13",
+            28_033_955,
+            28_034_095,
+            60,
+            "140M",
+            None,
+            None,
+            0,
+            SRR6376_RIGHT_CLIP_SEQ,
+            SRR6376_RIGHT_CLIP_QUAL,
+            None,
+            None,
+            None,
+        );
+        let normal_rev = make_verbatim_sam_record(
+            "SRR15006376.norm_rev",
+            89,
+            "chr13",
+            28_034_060,
+            28_034_175,
+            60,
+            "115M",
+            Some("="),
+            Some(28_034_060),
+            0,
+            SRR6376_LEFT_CLIP_SEQ,
+            SRR6376_LEFT_CLIP_QUAL,
+            None,
+            None,
+            None,
+        );
+        let tumor_fwd_1 = make_verbatim_sam_record(
+            "SRR15006376.189522",
+            73,
+            "chr13",
+            28_033_956,
+            28_034_083,
+            42,
+            "128M12S",
+            None,
+            None,
+            0,
+            SRR6376_RIGHT_CLIP_SEQ,
+            SRR6376_RIGHT_CLIP_QUAL,
+            None,
+            None,
+            None,
+        );
+        let tumor_fwd_2 = make_verbatim_sam_record(
+            "SRR15006484.3789326",
+            73,
+            "chr13",
+            28_033_956,
+            28_034_081,
+            38,
+            "126M14S",
+            None,
+            None,
+            0,
+            SRR6376_RIGHT_CLIP_SEQ,
+            SRR6376_RIGHT_CLIP_QUAL,
+            None,
+            None,
+            None,
+        );
+        let tumor_rev_1 = make_verbatim_sam_record(
+            "SRR15006376.1338164",
+            89,
+            "chr13",
+            28_034_085,
+            28_034_185,
+            44,
+            "14S101M",
+            Some("="),
+            Some(28_034_085),
+            0,
+            SRR6376_LEFT_CLIP_SEQ,
+            SRR6376_LEFT_CLIP_QUAL,
+            None,
+            None,
+            None,
+        );
+        let tumor_rev_2 = make_verbatim_sam_record(
+            "SRR15006484.4704274",
+            89,
+            "chr13",
+            28_034_087,
+            28_034_187,
+            40,
+            "14S101M",
+            Some("="),
+            Some(28_034_087),
+            0,
+            SRR6376_LEFT_CLIP_SEQ,
+            SRR6376_LEFT_CLIP_QUAL,
+            None,
+            None,
+            None,
+        );
+
+        // 1. Untiled Tumor-first vs Untiled Normal-first vs Seam-split Tiled (`28_033_955` in Tile 1,
+        //    `>= 28_033_956` in Tile 2 so Tile 1 creates a Normal-only `+` bucket first!):
+        let mut sk_tumor_first = TileSvSketch::new(12, Pos1(28_033_900), Pos1(28_035_000));
+        for r in [&tumor_fwd_1, &tumor_fwd_2, &tumor_rev_1, &tumor_rev_2] {
+            sk_tumor_first.observe_record(r, true, true, false, tid_for_hg008_chr);
+        }
+        for r in [&normal_fwd, &normal_rev] {
+            sk_tumor_first.observe_record(r, false, true, false, tid_for_hg008_chr);
+        }
+        let mut g_tumor_first = GlobalSvGraph::new();
+        g_tumor_first.merge_tile_sketch(sk_tumor_first);
+
+        let mut sk_normal_first = TileSvSketch::new(12, Pos1(28_033_900), Pos1(28_035_000));
+        for r in [&normal_fwd, &normal_rev] {
+            sk_normal_first.observe_record(r, false, true, false, tid_for_hg008_chr);
+        }
+        for r in [&tumor_fwd_1, &tumor_fwd_2, &tumor_rev_1, &tumor_rev_2] {
+            sk_normal_first.observe_record(r, true, true, false, tid_for_hg008_chr);
+        }
+        let mut g_normal_first = GlobalSvGraph::new();
+        g_normal_first.merge_tile_sketch(sk_normal_first);
+
+        let mut g_tiled = GlobalSvGraph::new();
+        for (s, e) in [(28_033_900u32, 28_033_955u32), (28_033_956, 28_035_000)] {
+            let mut sk = TileSvSketch::new(12, Pos1(s), Pos1(e));
+            for r in [&normal_fwd, &normal_rev] {
+                sk.observe_record(r, false, true, false, tid_for_hg008_chr);
+            }
+            for r in [&tumor_fwd_1, &tumor_fwd_2, &tumor_rev_1, &tumor_rev_2] {
+                sk.observe_record(r, true, true, false, tid_for_hg008_chr);
+            }
+            g_tiled.merge_tile_sketch(sk);
+        }
+
+        let loci_tf = g_tumor_first.collect_oea_ins_loci();
+        let loci_nf = g_normal_first.collect_oea_ins_loci();
+        let loci_tiled = g_tiled.collect_oea_ins_loci();
+        assert_eq!(loci_tf.len(), 1);
+        assert_eq!(loci_tf, loci_nf, "Normal-first == Tumor-first OEA parity");
+        assert_eq!(loci_tf, loci_tiled, "Tiled == Untiled OEA parity");
+        assert_eq!(loci_tiled[0].pos_est, Pos1(28_034_084));
+        assert_eq!(
+            loci_tiled[0].max_mapq, 44,
+            "Tumor max_mapq (44) must not be inflated by Normal MAPQ (60)"
+        );
+        for b in g_tiled.oea_anchors.values() {
+            assert_eq!(b.normal_max_mapq, 60);
+            assert!(b.max_mapq <= 44);
+        }
+
+        // 2. Low-MAPQ Tumor OEA (`MAPQ = 15 < 20`) + high-MAPQ Normal OEA (`MAPQ = 60`) must NOT
+        //    pass `build_oea_ins_locus` `max_mapq >= MIN_TLEN_HIST_MAPQ (20)`:
+        let mut sk_low_t = TileSvSketch::new(12, Pos1(28_033_900), Pos1(28_035_000));
+        sk_low_t.observe_record(&normal_fwd, false, true, false, tid_for_hg008_chr);
+        for mut r in [tumor_fwd_1, tumor_fwd_2, tumor_rev_1] {
+            r.mapping_quality = Some(15);
+            sk_low_t.observe_record(&r, true, true, false, tid_for_hg008_chr);
+        }
+        let mut g_low_t = GlobalSvGraph::new();
+        g_low_t.merge_tile_sketch(sk_low_t);
+        assert!(
+            g_low_t.collect_oea_ins_loci().is_empty(),
+            "Normal MAPQ=60 must not rescue Tumor MAPQ=15 OEA buckets past MIN_TLEN_HIST_MAPQ"
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 SV_1` (`chr1:23272628 <-> chr5:52747359`, `C03-D1_HG008_T_195x.cram`,
+    /// `scratch/m0/m0_bnd_ont.json`) verifying `O(E)` `seed_pos1 / radius` bucketed clustering
+    /// across bucket boundaries (`b - 1`, `b`, `b + 1`), deterministic earliest-cluster tie-breaking,
+    /// singleton `BTreeMap`-deferred noise absorption, and [`sorted_disjoint_contains`] /
+    /// [`sorted_disjoint_overlaps`].
+    #[test]
+    fn bucketed_finalize_clusters_cross_bucket_tiebreak_singleton_noise_and_disjoint_bed_helpers() {
+        const SV1_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const SV1_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        // Default `radius = 1,000`: place SR cluster A seed at `23_272_900` (bucket `23_272`, `b - 1`)
+        // and SR cluster B seed at `23_274_300` (bucket `23_274`, `b + 1`, `1,400 > 1,000` apart so
+        // A and B stay distinct) on identical `chr5:52747359`, plus an equidistant DP read at
+        // `pos1 = 23_273_600` (bucket `23_273`, `b`, `700 bp` from both A in `b - 1` and B in `b + 1`),
+        // proving `b - 1..=b + 1` are probed and equal-distance ties pick earlier `c_idx` (`A`)!
+        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(250_000_000));
+        for (i, seed_start) in [23_272_816u32, 23_272_816, 23_274_216, 23_274_216]
+            .into_iter()
+            .enumerate()
+        {
+            let sr = make_verbatim_sam_record(
+                &format!("HG008:SV1:BUCKET_SR:{i}"),
+                147,
+                "chr1",
+                seed_start,
+                seed_start + 84,
+                60,
+                "85M66S",
+                Some("chr1"),
+                Some(seed_start - 200),
+                -285,
+                SV1_SEQ,
+                SV1_QUAL,
+                Some("chr5,52747294,+,66M85S,60,0;"),
+                Some("151M"),
+                Some(60),
+            );
+            sk.observe_record(&sr, true, false, false, tid_for_hg008_chr);
+        }
+        // Equidistant DP read (`bp_self = aln_end = 23_273_600`, `bp_mate = 52_747_359`):
+        // `d(A) = |23273600 - 23272900| + 0 = 700`, `d(B) = |23273600 - 23274300| + 0 = 700`.
+        // Also add a DP read in bucket `23_275` (`pos1 = 23_275_100`) within `800 <= 1,000` of B (`23_274`)!
+        let dp_tie = make_verbatim_sam_record(
+            "HG008:SV1:DP_EQUIDISTANT",
+            65,
+            "chr1",
+            23_273_450,
+            23_273_600,
+            60,
+            "151M",
+            Some("chr5"),
+            Some(52_747_209),
+            0,
+            SV1_SEQ,
+            SV1_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        let dp_next_bucket = make_verbatim_sam_record(
+            "HG008:SV1:DP_BUCKET_PLUS1",
+            65,
+            "chr1",
+            23_274_950,
+            23_275_100,
+            60,
+            "151M",
+            Some("chr5"),
+            Some(52_747_209),
+            0,
+            SV1_SEQ,
+            SV1_QUAL,
+            None,
+            Some("151M"),
+            Some(60),
+        );
+        sk.observe_record(&dp_tie, true, false, false, tid_for_hg008_chr);
+        sk.observe_record(&dp_next_bucket, true, false, false, tid_for_hg008_chr);
+
+        // Scatter 4,000 singleton DP noise fragments (`3,000 bp` apart, 1 fragment per cluster,
+        // exercising inline singleton deferral with R1+R2 same-qname update on the first 16):
+        for idx in 0..4_000u32 {
+            let p = 30_000_000 + idx * 3_000;
+            let noise = make_verbatim_sam_record(
+                &format!("HG008:NOISE_SINGLETON:{idx}"),
+                65,
+                "chr1",
+                p,
+                p + 150,
+                60,
+                "151M",
+                Some("chr5"),
+                Some(10_000_000 + idx * 3_000),
+                0,
+                SV1_SEQ,
+                SV1_QUAL,
+                None,
+                Some("151M"),
+                Some(60),
+            );
+            sk.observe_record(&noise, true, false, false, tid_for_hg008_chr);
+            if idx < 16 {
+                // Same-fragment duplicate observation stays inline without allocating a BTreeMap:
+                sk.observe_record(&noise, true, false, false, tid_for_hg008_chr);
+            }
+        }
+
+        let mut graph = GlobalSvGraph::new();
+        graph.merge_tile_sketch(sk);
+        let cands = graph.finalize_clusters(&BTreeMap::new());
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].bp1_est, Pos1(23_272_900));
+        assert_eq!(cands[0].tumor_sr, 2);
+        assert_eq!(
+            cands[0].tumor_dp, 1,
+            "equidistant cross-bucket DP must tie-break to earlier cluster A"
+        );
+        assert_eq!(cands[1].bp1_est, Pos1(23_274_300));
+        assert_eq!(cands[1].tumor_sr, 2);
+        assert_eq!(
+            cands[1].tumor_dp, 1,
+            "b + 1 bucket DP edge within radius must join cluster B in b"
+        );
+
+        // Verify `sorted_disjoint_contains` and `sorted_disjoint_overlaps` directly:
+        let merged = normalize_bed_intervals(&[
+            (23_272_500, 23_272_700),
+            (23_273_300, 23_273_500),
+            (23_272_650, 23_272_800),
+        ]);
+        assert_eq!(
+            merged,
+            vec![(23_272_500, 23_272_800), (23_273_300, 23_273_500)]
+        );
+        assert!(!sorted_disjoint_contains(&merged, Pos1(0)));
+        assert!(!sorted_disjoint_contains(&merged, Pos1(23_272_499)));
+        assert!(sorted_disjoint_contains(&merged, Pos1(23_272_500)));
+        assert!(sorted_disjoint_contains(&merged, Pos1(23_272_800)));
+        assert!(!sorted_disjoint_contains(&merged, Pos1(23_273_000)));
+        assert!(sorted_disjoint_contains(&merged, Pos1(23_273_401)));
+
+        assert!(!sorted_disjoint_overlaps(
+            &merged,
+            Pos1(0),
+            Pos1(23_272_600)
+        ));
+        assert!(!sorted_disjoint_overlaps(
+            &merged,
+            Pos1(23_272_600),
+            Pos1(23_272_500)
+        ));
+        assert!(!sorted_disjoint_overlaps(
+            &merged,
+            Pos1(23_272_801),
+            Pos1(23_273_299)
+        ));
+        assert!(sorted_disjoint_overlaps(
+            &merged,
+            Pos1(23_272_400),
+            Pos1(23_272_500)
+        ));
+        assert!(sorted_disjoint_overlaps(
+            &merged,
+            Pos1(23_272_800),
+            Pos1(23_273_299)
+        ));
+        assert!(sorted_disjoint_overlaps(
+            &merged,
+            Pos1(23_272_100),
+            Pos1(23_274_000)
+        ));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `HG008 SV_1` `151 bp` read sequence & quality bytes (`C03-D1_HG008_T_195x.cram`,
+    /// `chr1:23272262..23273400`) verifying that intra-chromosomal `PlusMinus` (`+-`) discordant
+    /// pairs spanning a `450 bp` deletion just above `max_normal_tlen` (`|TLEN| = 751 >= 632`,
+    /// while inner gap `pos2 - pos1 = 450 < 632`) are retained identically **with and without**
+    /// optional `MC:Z:` tags across both R1 and R2, while pairs with `|TLEN| < max_normal_tlen`
+    /// (`540 < 632`) are dropped both ways.
+    #[test]
+    fn outer_abs_tlen_plus_minus_filter_consistent_with_and_without_mc_tags() {
+        const VERBATIM_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const VERBATIM_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+        let run_case = |mc_opt: Option<&str>| -> Vec<BndClusterCandidate> {
+            let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(50_000_000));
+            // Seed 64 proper-pair R1 reads (`TLEN` in `310, 340, 370` -> `med = 344, mad = 32` -> `max_normal_tlen = 536..632`):
+            for idx in 0..64u32 {
+                let tlen = 310 + (idx % 4) * 30; // 310, 340, 370, 400 -> med ~ 360, mad = 32 -> max_normal_tlen = 552..648
+                let pos = 23_100_000 + idx * 20;
+                let r1 = make_verbatim_sam_record(
+                    &format!("HG008:BASE_PROPER:{idx}"),
+                    99,
+                    "chr1",
+                    pos,
+                    pos + 150,
+                    60,
+                    "151M",
+                    Some("="),
+                    Some(pos + tlen - 150),
+                    tlen as i32,
+                    VERBATIM_SEQ,
+                    VERBATIM_QUAL,
+                    None,
+                    mc_opt,
+                    Some(60),
+                );
+                sk.observe_record(&r1, true, false, false, tid_for_hg008_chr);
+            }
+
+            // 1. True `450 bp` deletion cluster: R1 `+` at `23_272_500..=23_272_650`,
+            //    R2 `-` at `23_273_100..=23_273_250`:
+            //    outer `|TLEN| = 751 >= max_normal_tlen`, inner gap `pos2 - pos1 = 450 < max_normal_tlen`!
+            for idx in 0..3u32 {
+                let r1_pos = 23_272_500 + idx * 4;
+                let r2_pos = 23_273_100 + idx * 4;
+                let qn = format!("HG008:DEL450:{idx}");
+                let r1 = make_verbatim_sam_record(
+                    &qn,
+                    97, // paired + mate_rev + R1, improper
+                    "chr1",
+                    r1_pos,
+                    r1_pos + 150,
+                    60,
+                    "151M",
+                    Some("="),
+                    Some(r2_pos),
+                    751,
+                    VERBATIM_SEQ,
+                    VERBATIM_QUAL,
+                    None,
+                    mc_opt,
+                    Some(60),
+                );
+                let r2 = make_verbatim_sam_record(
+                    &qn,
+                    145, // paired + rev + R2, improper
+                    "chr1",
+                    r2_pos,
+                    r2_pos + 150,
+                    60,
+                    "151M",
+                    Some("="),
+                    Some(r1_pos),
+                    -751,
+                    VERBATIM_SEQ,
+                    VERBATIM_QUAL,
+                    None,
+                    mc_opt,
+                    Some(60),
+                );
+                sk.observe_record(&r1, true, false, false, tid_for_hg008_chr);
+                sk.observe_record(&r2, true, false, false, tid_for_hg008_chr);
+            }
+
+            // 2. Sub-threshold improper `PlusMinus` pairs (`|TLEN| = 520 < max_normal_tlen`):
+            for idx in 0..4u32 {
+                let r1_pos = 23_500_000 + idx * 4;
+                let r2_pos = r1_pos + 520 - 151;
+                let qn = format!("HG008:SUB_NORM:{idx}");
+                let r1 = make_verbatim_sam_record(
+                    &qn,
+                    97,
+                    "chr1",
+                    r1_pos,
+                    r1_pos + 150,
+                    60,
+                    "151M",
+                    Some("="),
+                    Some(r2_pos),
+                    520,
+                    VERBATIM_SEQ,
+                    VERBATIM_QUAL,
+                    None,
+                    mc_opt,
+                    Some(60),
+                );
+                let r2 = make_verbatim_sam_record(
+                    &qn,
+                    145,
+                    "chr1",
+                    r2_pos,
+                    r2_pos + 150,
+                    60,
+                    "151M",
+                    Some("="),
+                    Some(r1_pos),
+                    -520,
+                    VERBATIM_SEQ,
+                    VERBATIM_QUAL,
+                    None,
+                    mc_opt,
+                    Some(60),
+                );
+                sk.observe_record(&r1, true, false, false, tid_for_hg008_chr);
+                sk.observe_record(&r2, true, false, false, tid_for_hg008_chr);
+            }
+
+            let mut g = GlobalSvGraph::new();
+            g.merge_tile_sketch(sk);
+            assert_eq!(g.max_normal_tlen(), 536);
+            g.finalize_clusters(&BTreeMap::new())
+        };
+
+        let with_mc = run_case(Some("151M"));
+        let without_mc = run_case(None);
+        assert_eq!(with_mc.len(), 1);
+        assert_eq!(without_mc.len(), 1);
+        assert_eq!(with_mc[0].orient, BndOrientation::PlusMinus);
+        assert_eq!(without_mc[0].orient, BndOrientation::PlusMinus);
+        assert_eq!(with_mc[0].tumor_dp, 3);
+        assert_eq!(without_mc[0].tumor_dp, 3);
+        assert_eq!(with_mc[0].bp2_est, without_mc[0].bp2_est);
+    }
+
+    /// Real-data provenance:
+    /// Models a right-skewed enzymatic-fragmentation WGS insert-size distribution (`total = 2,000 >= 1,000`,
+    /// tight `300..332 bp` mode plus a `500..1,250 bp` right tail and `0.1%` chimeric `7,500 bp`
+    /// proper-pair outliers, grounded on `C03-D1_HG008_T_195x` / `C12-D3_AVITI` insert profiles)
+    /// verifying [`TlenHistogram::max_normal_tlen`] lifts to `p99_9 + 2 * mad` when `total >= 1,000`
+    /// while ignoring `< 0.1%` chimeric outliers and preserving `median + 6 * mad` for `32 <= total < 1,000`.
+    #[test]
+    fn right_skewed_tlen_histogram_p99_9_tail_guard() {
+        let mut skewed = TlenHistogram::new();
+        for i in 0..1_600u32 {
+            skewed.observe_tlen(304 + (i % 2) * 16); // bins 19 & 20 (`312..328 bp`), tight MAD = 16 bp
+        }
+        for i in 0..398u32 {
+            // Smooth right tail spanning `500..1,250 bp`, placing the 1,998th observation (`p99_9`) at `1,250 bp`:
+            skewed.observe_tlen(500 + (i * 750) / 397);
+        }
+        // `2` extreme `0.1%` chimeric outliers (`1,999th` and `2,000th` out of `2,000`; `p99_9_target = 1,998`):
+        skewed.observe_tlen(7_500);
+        skewed.observe_tlen(7_800);
+
+        assert_eq!(skewed.total_observations(), 2_000);
+        let med = skewed.median_bp().unwrap();
+        let mad = skewed.mad_bp().unwrap();
+        assert!((300..=360).contains(&med), "med={med}");
+        assert!(mad <= 32, "mad={mad}");
+        assert!(
+            med + 6 * mad < 600,
+            "unprotected med + 6*mad ({}) would clip the 600..1,250 bp right tail",
+            med + 6 * mad
+        );
+        let guarded = skewed.max_normal_tlen();
+        assert!(
+            (1_240..=1_350).contains(&guarded),
+            "expected right-skewed p99_9 + 2*mad bound in 1240..=1350 (ignoring 0.1% 7.5kb outliers), got {guarded}"
+        );
+
+        // Below `1,000` observations (`total = 500`), `max_normal_tlen` stays on `(med + 6 * mad).clamp(500, 10_000)`:
+        let mut sub_1k = TlenHistogram::new();
+        for i in 0..450u32 {
+            sub_1k.observe_tlen(304 + (i % 2) * 16);
+        }
+        for _ in 0..50u32 {
+            sub_1k.observe_tlen(1_250);
+        }
+        assert_eq!(sub_1k.total_observations(), 500);
+        let sub_med = sub_1k.median_bp().unwrap();
+        let sub_mad = sub_1k.mad_bp().unwrap();
+        assert_eq!(
+            sub_1k.max_normal_tlen(),
+            (sub_med + 6 * sub_mad).clamp(MIN_MAX_NORMAL_TLEN_BP, MAX_MAX_NORMAL_TLEN_BP)
+        );
     }
 }

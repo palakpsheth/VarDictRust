@@ -309,9 +309,11 @@ pub(crate) fn run_local_sv_single(
             .map_or(spec.target_pos, |(ep, _, _, _)| *ep);
         if !tile_owns_local_sv_pos(
             var_data.owning_range,
+            var_data.split_parent_start,
             ctx.collector.tile_start(),
             ctx.collector.tile_end(),
             resolved_plant_pos,
+            spec.pre_anchored_dup,
         ) {
             continue;
         }
@@ -496,15 +498,17 @@ pub(crate) fn run_local_sv_somatic(
             continue;
         }
 
-        let owns_pos = |pos: i32| {
+        let owns_pos = |pos: i32, pre_anchored_dup: bool| {
             tile_owns_local_sv_pos(
                 var_data2.owning_range,
+                var_data2.split_parent_start,
                 builder_region.start,
                 builder_region.end,
                 pos,
+                pre_anchored_dup,
             )
         };
-        if !owns_pos(somatic_spec.target_pos) {
+        if !owns_pos(somatic_spec.target_pos, somatic_spec.pre_anchored_dup) {
             // Canonical `somatic_spec.target_pos` belongs to a neighboring split sub-tile, which
             // will plant the upgraded call there. Clean up any stale shifted partial inline copy
             // owned by this sub-tile so `-p` pileup or symbolic-vs-explicit upgrades never emit a
@@ -512,7 +516,7 @@ pub(crate) fn run_local_sv_somatic(
             if !tumor_already_covered && scaled_tumor_at_target.variation.cnt > 0 {
                 if let Some((aln1_pos, aln1_desc, _)) = aligned1_match.as_ref() {
                     if (*aln1_pos != somatic_spec.target_pos || *aln1_desc != somatic_spec.desc_key)
-                        && owns_pos(*aln1_pos)
+                        && owns_pos(*aln1_pos, false)
                     {
                         remove_variant_from_aligned1(aligned1, *aln1_pos, aln1_desc);
                     }
@@ -529,7 +533,7 @@ pub(crate) fn run_local_sv_somatic(
                     config,
                 ) {
                     if (ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key)
-                        && owns_pos(ep2)
+                        && owns_pos(ep2, false)
                     {
                         remove_variant_from_variation_data(var_data2, ep2, eins2, &edesc2, true);
                     }
@@ -2067,9 +2071,8 @@ fn min_owned_target_pos(
 
 /// Fast `O(L)` pre-filter skipping equal-length all-ACGT contigs whose mismatches against
 /// `contig_ref` form `>= 15 bp`-separated (`CLUSTER_SEPARATOR_MATCH_BP`) clusters each having
-/// `<= 3` (`MAX_FEW_SNP_EQUAL_LEN_MISMATCHES`) mismatches. Under [`SV_LOCAL_ALIGN_CONFIG`]
-/// (`match=2, mismatch=4, o1=6, e1=1, o2=24, e2=0`), such contigs cannot produce an eligible
-/// `>= 8 bp` `Inversion` or `>= 30 bp` (`MIN_LOCAL_SV_INDEL_BP`) indel.
+/// `<= 3` (`MAX_FEW_SNP_EQUAL_LEN_MISMATCHES`) mismatches, while preserving inverted-repeat
+/// hairpin inversions (`total_mismatches >= 5`, `core_len >= 8`, `4 * rc_mismatches <= core_len`).
 #[inline]
 fn is_ineligible_equal_len_scattered_snps(contig_ref: &[u8], contig_seq: &[u8]) -> bool {
     if contig_ref.len() != contig_seq.len() {
@@ -2077,7 +2080,10 @@ fn is_ineligible_equal_len_scattered_snps(contig_ref: &[u8], contig_seq: &[u8]) 
     }
     let mut cluster_mismatches = 0usize;
     let mut consecutive_matches = 0usize;
-    for (&r, &a) in contig_ref.iter().zip(contig_seq.iter()) {
+    let mut total_mismatches = 0usize;
+    let mut first_mm: Option<usize> = None;
+    let mut last_mm = 0usize;
+    for (idx, (&r, &a)) in contig_ref.iter().zip(contig_seq.iter()).enumerate() {
         let ru = r.to_ascii_uppercase();
         let au = a.to_ascii_uppercase();
         if !matches!(ru, b'A' | b'C' | b'G' | b'T') || !matches!(au, b'A' | b'C' | b'G' | b'T') {
@@ -2093,6 +2099,35 @@ fn is_ineligible_equal_len_scattered_snps(contig_ref: &[u8], contig_seq: &[u8]) 
             cluster_mismatches = cluster_mismatches.saturating_add(1);
             if cluster_mismatches > MAX_FEW_SNP_EQUAL_LEN_MISMATCHES {
                 return false;
+            }
+            total_mismatches = total_mismatches.saturating_add(1);
+            if first_mm.is_none() {
+                first_mm = Some(idx);
+            }
+            last_mm = idx;
+        }
+    }
+    if total_mismatches >= 5 {
+        if let Some(first) = first_mm {
+            let core_len = last_mm.saturating_sub(first).saturating_add(1);
+            if core_len >= MIN_ELIGIBLE_INVERSION_LEN_BP as usize {
+                if let (Some(ref_core), Some(alt_core)) = (
+                    contig_ref.get(first..=last_mm),
+                    contig_seq.get(first..=last_mm),
+                ) {
+                    let mut rc_mismatches = 0usize;
+                    for (&r, &a) in ref_core.iter().zip(alt_core.iter().rev()) {
+                        if !r.eq_ignore_ascii_case(&crate::util::complement(a)) {
+                            rc_mismatches = rc_mismatches.saturating_add(1);
+                            if rc_mismatches.saturating_mul(4) > core_len {
+                                break;
+                            }
+                        }
+                    }
+                    if rc_mismatches.saturating_mul(4) <= core_len {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -2845,13 +2880,22 @@ fn discover_candidates(
 #[inline]
 fn tile_owns_local_sv_pos(
     owning_range: Option<(Pos1, Pos1)>,
+    split_parent_start: Option<Pos1>,
     owner_start: Pos1,
     owner_end: Pos1,
     target_pos: i32,
+    pre_anchored_dup: bool,
 ) -> bool {
     let (lo, hi) = owning_range.unwrap_or((owner_start, owner_end));
-    target_pos >= i32::try_from(lo.0).unwrap_or(i32::MAX)
-        && target_pos <= i32::try_from(hi.0).unwrap_or(i32::MAX)
+    let lo_i32 = i32::try_from(lo.0).unwrap_or(i32::MAX);
+    let hi_i32 = i32::try_from(hi.0).unwrap_or(i32::MAX);
+    if target_pos >= lo_i32 && target_pos <= hi_i32 {
+        return true;
+    }
+    pre_anchored_dup
+        && target_pos >= 1
+        && Some(target_pos) == lo_i32.checked_sub(1)
+        && split_parent_start.is_none_or(|ps| lo <= ps)
 }
 
 #[inline]
@@ -8208,5 +8252,219 @@ mod tests {
             CALR_REF_SEQ,
             &CALR_REF_SEQ[..CALR_REF_SEQ.len() - 1]
         ));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `FLT3_REF_SEQ` (`chr13:28033853-28034320`, slice `105..144`)
+    /// where `A = FLT3_REF_SEQ[105..108]` (`3 bp`), `P = FLT3_REF_SEQ[108..123]` (`15 bp`),
+    /// `B = FLT3_REF_SEQ[123..126]` (`3 bp`), paired stem `[126..141] = revcomp(P)` (`15 bp`),
+    /// and `C = FLT3_REF_SEQ[141..144]` (`3 bp`).
+    ///
+    /// Inverting this `39 bp` (`3 + 15 + 3 + 15 + 3`) inverted-repeat hairpin produces three
+    /// `3 bp` mismatch clusters separated by two `15 bp` exact-match stems (`total_mismatches = 9`),
+    /// which [`is_ineligible_equal_len_scattered_snps`] MUST preserve (`false`) so
+    /// [`align_contig_to_ref`] calls the exact `39 bp` [`SvEventKind::Inversion`].
+    #[test]
+    fn hairpin_39bp_3_15_3_15_3_inversion_preserved_by_scattered_snps_prefilter() {
+        let mut hairpin_ref = FLT3_REF_SEQ.to_vec();
+        let mut rc_stem_15 = FLT3_REF_SEQ[108..123].to_vec();
+        reverse_complement(&mut rc_stem_15);
+        hairpin_ref[126..141].copy_from_slice(&rc_stem_15);
+
+        let mut hairpin_inv = hairpin_ref.clone();
+        reverse_complement(&mut hairpin_inv[105..144]);
+
+        // Verify the exact `3 + 15(match) + 3 + 15(match) + 3` mismatch geometry (`9` total mismatches):
+        let mm_indices: Vec<usize> = hairpin_ref
+            .iter()
+            .zip(hairpin_inv.iter())
+            .enumerate()
+            .filter_map(|(i, (&r, &a))| (r != a).then_some(i))
+            .collect();
+        assert_eq!(
+            mm_indices,
+            vec![105, 106, 107, 123, 124, 125, 141, 142, 143],
+            "must form exact 3 + 15(match) + 3 + 15(match) + 3 = 39bp hairpin pattern"
+        );
+
+        assert!(
+            !is_ineligible_equal_len_scattered_snps(&hairpin_ref, &hairpin_inv),
+            "39bp (3+15+3+15+3) hairpin inversion must NOT be filtered out"
+        );
+        let ev = align_contig_to_ref(
+            &hairpin_ref,
+            FLT3_START1,
+            &hairpin_inv,
+            &SV_LOCAL_ALIGN_CONFIG,
+        )
+        .expect("39bp hairpin inversion must align");
+        assert_eq!(ev.kind, SvEventKind::Inversion);
+        assert_eq!(ev.sv_len, 39);
+        assert_eq!(ev.pos, Pos1(FLT3_START1.0 + 105));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006376` `213 bp` (*FLT3* symbolic `<DUP>`, planted at `chr13:28033946`
+    /// with `pre_anchored_dup = true` under `COMPAT_OFF`, duplicating `28033947..28034159`) and
+    /// `75 bp` (`chr13:28034081`, explicit insertion with `pre_anchored_dup = false`) from
+    /// `scratch/m0/m0_itd_calr.json`.
+    ///
+    /// Verifies [`tile_owns_local_sv_pos`] and single/somatic planting when an outer BED/tile
+    /// boundary starts right at `lo = Pos1(28_033_947)` (`resolved_plant_pos == lo_i32 - 1`):
+    /// - Permitted when `pre_anchored_dup == true` and unsplit (`split_parent_start == None`) or
+    ///   at the outer first sub-tile (`split_parent_start == Some(lo)`);
+    /// - Rejected on an interior split sub-tile (`split_parent_start < lo`, avoiding seam duplicates)
+    ///   and whenever `pre_anchored_dup == false`.
+    #[test]
+    fn tile_owns_local_sv_pos_permits_outer_boundary_pre_anchored_dup_without_interior_seam_dup() {
+        let outer_lo = Pos1(28_033_947);
+        let outer_hi = FLT3_END1;
+
+        assert!(tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            None,
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            true,
+        ));
+        assert!(tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            Some(outer_lo),
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            true,
+        ));
+        assert!(!tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            Some(FLT3_START1),
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            true,
+        ));
+        assert!(!tile_owns_local_sv_pos(
+            Some((outer_lo, outer_hi)),
+            None,
+            outer_lo,
+            outer_hi,
+            28_033_946,
+            false,
+        ));
+
+        let mut cfg = compat_off_config();
+        cfg.sv_min_len = 50;
+        let mut som_cfg = compat_off_config();
+        som_cfg.sv_min_len = 50;
+        som_cfg.bam = "tumor.cram|normal.cram".to_string();
+
+        let mut flt3_ctx = new_local_sv_context("chr13", FLT3_START1, FLT3_END1, &cfg).unwrap();
+        for t in SRR15006376_213BP_MUT {
+            observe_record_for_local_sv(
+                &mut flt3_ctx,
+                &tuple_to_sam_record("chr13", t),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+        for wt in &SRR15006484_57BP_COHORT[6..] {
+            observe_record_for_local_sv(
+                &mut flt3_ctx,
+                &tuple_to_sam_record("chr13", wt),
+                SampleColor::Tumor,
+                &cfg,
+            );
+        }
+
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr13".to_string(), 114_364_328usize);
+        let region = Region {
+            chr: "chr13".to_string(),
+            start: outer_lo,
+            end: outer_hi,
+            gene: "FLT3".to_string(),
+            amplicon: None,
+        };
+        let empty_ref1: rustc_hash::FxHashMap<i32, CompactRefSite> =
+            rustc_hash::FxHashMap::default();
+
+        for (split_ps, exp_planted, label) in [
+            (None, 1usize, "unsplit outer BED boundary"),
+            (Some(outer_lo), 1usize, "first split sub-tile (lo == ps)"),
+            (
+                Some(FLT3_START1),
+                0usize,
+                "interior split sub-tile (lo > ps, owned by upstream sub-tile)",
+            ),
+        ] {
+            let mut ref_single = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut vd_single = VariationData::new();
+            vd_single.max_read_length = 150;
+            vd_single.owning_range = Some((outer_lo, outer_hi));
+            vd_single.split_parent_start = split_ps;
+            vd_single.split_parent_end = Some(outer_hi);
+            let sum_single = run_local_sv_single(
+                &flt3_ctx,
+                &mut vd_single,
+                &mut ref_single,
+                "chr13",
+                114_364_328,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                sum_single.events_planted_tumor, exp_planted,
+                "{label} single"
+            );
+            assert_eq!(
+                vd_single.insertion_variants.contains_key(&28_033_946),
+                exp_planted == 1,
+                "{label} single insertion at 28033946"
+            );
+
+            let mut ref_som = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+            let mut aligned1 = JavaHashMap::default();
+            let mut vd2 = VariationData::new();
+            vd2.max_read_length = 150;
+            vd2.owning_range = Some((outer_lo, outer_hi));
+            vd2.split_parent_start = split_ps;
+            vd2.split_parent_end = Some(outer_hi);
+            let sum_som = run_local_sv_somatic(
+                &flt3_ctx,
+                &empty_ref1,
+                &mut aligned1,
+                &mut vd2,
+                &mut ref_som,
+                &region,
+                &chr_lens,
+                &som_cfg,
+            )
+            .unwrap();
+            assert_eq!(sum_som.events_planted_tumor, exp_planted, "{label} somatic");
+            assert_eq!(
+                aligned1.contains_key(&28_033_946),
+                exp_planted == 1,
+                "{label} somatic aligned1 at 28033946"
+            );
+        }
+
+        // Explicit insertion (`sv_min_len = 1_000 > 213`, `pre_anchored_dup == false`) at `lo - 1`
+        // must still be rejected even on an unsplit tile:
+        let explicit_cfg = compat_off_config();
+        let mut ref_explicit = make_in_memory_reference("chr13", FLT3_START1, FLT3_REF_SEQ);
+        let mut vd_explicit = VariationData::new();
+        vd_explicit.max_read_length = 150;
+        vd_explicit.owning_range = Some((outer_lo, outer_hi));
+        let sum_explicit = run_local_sv_single(
+            &flt3_ctx,
+            &mut vd_explicit,
+            &mut ref_explicit,
+            "chr13",
+            114_364_328,
+            &explicit_cfg,
+        )
+        .unwrap();
+        assert_eq!(sum_explicit.events_planted_tumor, 0);
     }
 }
