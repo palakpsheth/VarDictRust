@@ -7028,7 +7028,6 @@ pub(crate) fn pin_cram_contig_for_spec(
 /// Returns `(overlapping_slice_count, overlapping_byte_sum)` for `[start, end]` on `chr`
 /// from cached [`SharedCramMeta`], or `None` when `bam_path` is not a CRAM file, CRAM
 /// metadata cannot be acquired, or `chr` is absent from the CRAM header.
-#[allow(dead_code)] // Wired by sv_sink / sv_pass2 in PR 3 Wave B
 pub(crate) fn cram_slice_density_in_window(
     bam_path: &Path,
     chr: &str,
@@ -9895,7 +9894,6 @@ pub fn query_region_iter_with_prefilter(
 const MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS: usize = 65_536;
 
 /// Unplaced unmapped (`ref_id == -1`, `0x4`) read retained by [`query_unplaced_unmapped_bounded`].
-#[allow(dead_code)] // Wired by sv_pass2 in PR 3 Wave B
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnplacedOeaRead {
     pub qname_hash: u64,
@@ -9905,7 +9903,6 @@ pub(crate) struct UnplacedOeaRead {
 }
 
 /// Resource budget governing [`query_unplaced_unmapped_bounded`].
-#[allow(dead_code)] // Wired by sv_pass2 in PR 3 Wave B
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnplacedScanBudget {
     pub max_records_visited: usize,
@@ -10103,6 +10100,8 @@ fn scan_cram_unplaced_unmapped(
         let mut cur_bytes = *retained_bytes;
         let mut cur_retained_len = retained.len();
         let mut container_candidates: Vec<(u64, u16, UnplacedOeaRead)> = Vec::new();
+        let mut container_seen: rustc_hash::FxHashSet<(u64, u16)> =
+            rustc_hash::FxHashSet::default();
         let mut budget_exhausted = false;
 
         // guideline deviation: M-PANIC-CONTINUATION — defensive boundary converting upstream noodles-cram parser panics on malformed untrusted CRAM inputs into io::ErrorKind::InvalidData without shared mutable state
@@ -10186,11 +10185,7 @@ fn scan_cram_unplaced_unmapped(
                         }
                         let flag_mate_bits = flags & 0x00C0;
                         let dedup_key = (qname_hash, flag_mate_bits);
-                        if dedup_seen.contains(&dedup_key)
-                            || container_candidates
-                                .iter()
-                                .any(|&(h, fb, _)| (h, fb) == dedup_key)
-                        {
+                        if dedup_seen.contains(&dedup_key) || container_seen.contains(&dedup_key) {
                             continue;
                         }
 
@@ -10238,6 +10233,7 @@ fn scan_cram_unplaced_unmapped(
                         }
                         cur_bytes = next_bytes;
                         cur_retained_len = cur_retained_len.saturating_add(1);
+                        container_seen.insert(dedup_key);
                         container_candidates.push((
                             qname_hash,
                             flag_mate_bits,
@@ -10286,7 +10282,6 @@ fn scan_cram_unplaced_unmapped(
 
 /// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
 /// across all `:`-separated sub-BAMs/CRAMs in `bam_spec` under strict `budget` caps.
-#[allow(dead_code)] // Wired by sv_pass2 in PR 3 Wave B
 pub(crate) fn query_unplaced_unmapped_bounded(
     bam_spec: &str,
     needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
