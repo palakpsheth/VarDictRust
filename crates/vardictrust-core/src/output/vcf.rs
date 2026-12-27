@@ -1276,14 +1276,12 @@ pub(crate) fn is_bnd_alt(alt: &str) -> bool {
     {
         return false;
     }
-    let Some((chr, pos_str)) = p.split_once(':') else {
+    let Some((chr, pos_str)) = p.rsplit_once(':') else {
         return false;
     };
-    if chr.is_empty()
+    if !crate::reference::is_valid_contig_name_bytes(chr.as_bytes())
         || matches!(chr.as_bytes().first(), Some(b'*' | b'='))
-        || !chr.bytes().all(|b| {
-            b > 0x20 && b < 0x7F && !matches!(b, b',' | b';' | b':' | b'[' | b']' | b'<' | b'>')
-        })
+        || chr.bytes().any(|b| matches!(b, b';' | b'[' | b']' | b'<'))
     {
         return false;
     }
@@ -5047,7 +5045,6 @@ pub fn finish_paired_records(records: Vec<PairedVcfRecord>, opt_c: i32) -> Vec<S
 
 /// Per-breakend single-sample VCF serialization payload for `SVTYPE=BND` records
 /// (`--sv=graph|full`, VCFv4.2/v4.3 §5.4).
-#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
 #[derive(Clone, Debug)]
 pub(crate) struct BndVcfFormatInput<'a> {
     /// Breakend chromosome / contig name (`CHROM`).
@@ -5096,7 +5093,6 @@ pub(crate) struct BndVcfFormatInput<'a> {
 
 /// Per-breakend paired tumor/normal somatic VCF serialization payload for `SVTYPE=BND` records
 /// (`--sv=graph|full`, VCFv4.2/v4.3 §5.4).
-#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
 #[derive(Clone, Debug)]
 pub(crate) struct SomaticBndVcfFormatInput<'a> {
     /// Tumor breakend coordinates, identifiers, flags, atomic pair `FILTER`, `QUAL`, and tumor counts.
@@ -5120,8 +5116,16 @@ pub(crate) struct SomaticBndVcfFormatInput<'a> {
     /// Matched-normal mean mapping quality (`FORMAT/MQ`).
     pub normal_mean_mapq: f64,
     /// Matched-normal supporting split-read count.
+    #[expect(
+        dead_code,
+        reason = "removed together with lib.rs call site in Wave D2b"
+    )]
     pub normal_sr: u32,
     /// Matched-normal supporting discordant spanning-pair count.
+    #[expect(
+        dead_code,
+        reason = "removed together with lib.rs call site in Wave D2b"
+    )]
     pub normal_sp: u32,
 }
 
@@ -5210,7 +5214,6 @@ fn sanitize_bnd_qual_col(qual: f64) -> i32 {
 /// ready for [`SingleRecordStreamer`] / `SpillableVcfAccumulator` without `INFO/END` or
 /// `INFO/SVLEN`, bypassing `Switch 35` left-alignment and `Switch 52`, and keeping `type_snv: false`
 /// so co-located concrete SNVs never collide or lose `Cluster{c}bp` evaluation.
-#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
 pub(crate) fn build_single_bnd_vcf_event(
     buf: &mut String,
     input: &BndVcfFormatInput<'_>,
@@ -5515,7 +5518,6 @@ fn push_bnd_paired_sample_field(
 /// [`PairedVcfRecord`] carrying atomic pair `FILTER` and `STATUS`, omitting `INFO/END` and
 /// `INFO/SVLEN`, bypassing `Switch 35` left-alignment and `Switch 52`, and keeping
 /// `type_snv: false` so [`PairedRecordStreamer`] emits without colliding with concrete SNVs.
-#[allow(dead_code)] // Wired by lib.rs in PR 3 Wave C
 pub(crate) fn build_somatic_bnd_vcf_event(
     buf: &mut String,
     input: &SomaticBndVcfFormatInput<'_>,
@@ -13002,7 +13004,8 @@ mod tests {
             "G[chr5:052747359[",
             "G[chr5:-52747359[",
             "G[chr5:+52747359[",
-            "G[chr5:52747359:1[",
+            "G[chr5:52747359:0[",
+            "G[chr5:52747359:abc[",
             "G[chr 5:52747359[",
             "G[chr5,1:52747359[",
             "G[chr5;1:52747359[",
@@ -13017,6 +13020,62 @@ mod tests {
         }
     }
 
+    /// Real-data provenance: `GRCh38` / `hs38DH.fa` colon-bearing HLA ALT contig
+    /// `HLA-A*01:01:01:01` (matching `regions.rs` and `robustness.rs`) verifying `rsplit_once(':')`
+    /// mate-locus parsing across all 4 VCFv4.2/v4.3 BND orientations and strict invalid-suffix rejection.
+    #[test]
+    fn bnd_alt_validator_accepts_grch38_hla_colon_contig_mate_locus() {
+        use crate::sv_graph::BndOrientation;
+        use crate::types::Pos1;
+
+        let valid_hla_cases = [
+            BndOrientation::PlusMinus.format_vcf_alt(b'G', "HLA-A*01:01:01:01", Pos1(1234)),
+            BndOrientation::MinusPlus.format_vcf_alt(b'G', "HLA-A*01:01:01:01", Pos1(1234)),
+            BndOrientation::PlusPlus.format_vcf_alt(b'A', "HLA-A*01:01:01:01", Pos1(1234)),
+            BndOrientation::MinusMinus.format_vcf_alt(b'T', "HLA-A*01:01:01:01", Pos1(1234)),
+            BndOrientation::PlusMinus.format_vcf_alt_with_ins(
+                b'G',
+                b"CCA",
+                "HLA-A*01:01:01:01",
+                Pos1(1234),
+            ),
+            "G[HLA-A*01:01:01:01:1234[".to_string(),
+            "]HLA-A*01:01:01:01:1234]G".to_string(),
+            "G]HLA-A*01:01:01:01:1234]".to_string(),
+            "[HLA-A*01:01:01:01:1234[G".to_string(),
+        ];
+        for alt in &valid_hla_cases {
+            assert!(is_bnd_alt(alt), "expected valid HLA BND ALT: {alt}");
+            let vcf_line =
+                format!("chr6\t29942532\tVRBND_HLA_1\tG\t{alt}\t120\tPASS\tSVTYPE=BND\tGT\t0/1");
+            assert!(
+                vcf_line_has_symbolic_sv_alt(&vcf_line),
+                "vcf_line_has_symbolic_sv_alt must detect HLA BND ALT: {alt}"
+            );
+        }
+
+        let invalid_hla_cases = [
+            "G[HLA-A*01:01:01:01:0[",
+            "G[HLA-A*01:01:01:01:01234[",
+            "G[HLA-A*01:01:01:01:[",
+            "G[HLA-A*01:01:01:01:abc[",
+            "G[*HLA-A*01:01:01:01:1234[",
+            "G[=HLA-A*01:01:01:01:1234[",
+            "G[HLA-A*01:01:01:01,1:1234[",
+            "G[HLA-A*01:01:01:01;1:1234[",
+            "G[HLA-A*01:01:01:01>1:1234[",
+            "G[HLA-A*01:01:01:01<1:1234[",
+            "G[[HLA-A*01:01:01:01:1234[",
+            "G[HLA-A*01:01:01:01]1:1234]",
+            "G[HLA-A*01:01:01:01\u{00e9}:1234[",
+        ];
+        for bad in &invalid_hla_cases {
+            assert!(!is_bnd_alt(bad), "expected invalid HLA BND ALT: {bad:?}");
+        }
+    }
+
+    /// Real-data provenance: `GRCh38` / `NIST GIAB HG008` `chr1` (`248_956_422` bp) and `chr5`
+    /// (`181_538_259` bp) contigs for `HG008_T|HG008_N` VCFv4.2/v4.3 `SVTYPE=BND` header gating.
     #[test]
     fn sv_graph_header_emits_bnd_info_strictly_when_graph_enabled_with_zero_legacy_local_diff() {
         use crate::config::{SvMode, WorkflowPreset, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
@@ -13107,6 +13166,10 @@ mod tests {
         }
     }
 
+    /// Real-data provenance: verbatim `NIST GIAB HG008` breakend tuples (`SV_1` `chr1:23272628`
+    /// `G]chr5:52747359]`, `SV_8` `chr2:80401505` `[chr2:80401784[A`, `SV_26` `chr3:192188390`
+    /// `T[chr11:68233078[`, `SV_93` `chr11:68233078` `]chr3:192188390]TA`, and `SV_140` DP-only
+    /// `IMPRECISE`).
     #[test]
     fn single_and_somatic_bnd_vcf_events_format_all_orientations_flags_and_omit_end_svlen() {
         use crate::config::{SvMode, WorkflowPreset, COMPAT_OFF};
@@ -13390,6 +13453,9 @@ mod tests {
         }
     }
 
+    /// Real-data provenance: verbatim `NIST GIAB HG008` `SV_1` breakend (`chr1:23272628`
+    /// `G]chr5:52747359]`) exercising `SingleRecordStreamer` and `PairedRecordStreamer` isolation
+    /// from co-located SNV `Cluster10bp` windows.
     #[test]
     fn single_and_paired_streamers_isolate_bnd_from_colocated_snv_clustering() {
         use crate::config::{SvMode, VcfThreshold, COMPAT_OFF};

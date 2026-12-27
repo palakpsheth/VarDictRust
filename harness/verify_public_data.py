@@ -61,7 +61,7 @@ VALID_SUITES = (
     "all",
 )
 
-_BND_LOCUS_PAT = r"(?![*=])[^\x00-\x20\x7f,;:<>\[\]]+:[1-9][0-9]*"
+_BND_LOCUS_PAT = r"(?![*=])[^\x00-\x20\x7f-\U0010ffff,;<>\[\]]+:[1-9][0-9]*"
 _BND_ALT_PAT = (
     rf"(?:[ACGTN]+\[{_BND_LOCUS_PAT}\["
     rf"|\[{_BND_LOCUS_PAT}\[[ACGTN]+"
