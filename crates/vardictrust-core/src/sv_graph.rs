@@ -102,8 +102,20 @@ pub const MIN_CLUSTER_RADIUS_BP: u32 = 500;
 /// Upper clamp (`1,500 bp`) on `GlobalSvGraph` 2D breakpoint clustering radius.
 pub const MAX_CLUSTER_RADIUS_BP: u32 = 1_500;
 
-/// Minimum per-side mean mapping quality (`10.0`) required for [`BndClusterCandidate`] admission.
+/// Minimum per-side mean mapping quality (`10.0`) required for bilateral [`BndClusterCandidate`] admission.
 pub const MIN_CLUSTER_MEAN_MAPQ: f64 = 10.0;
+
+/// Minimum high-MAPQ anchor mean mapping quality (`30.0`) required to admit an asymmetric
+/// anchor-repeat somatic [`BndClusterCandidate`] (`normal_sr == 0 && normal_dp == 0`).
+pub const MIN_ASYM_ANCHOR_MEAN_MAPQ: f64 = 30.0;
+
+/// Maximum aligned span (`2,000 bp`) of an internal `SA:Z:` transduced mobile-element donor hop
+/// (`chrA -> chrSrc(<= 2 kbp) -> chrA`) suppressed from spawning inter-chromosomal shadow BNDs.
+const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
+
+/// Maximum recipient target-site duplication / deletion return offset (`50 bp`) between the
+/// flanking `chrA` segments of a 3-hop `chrA -> chrSrc -> chrA` transduced-MEI `SA:Z:` chain.
+const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
 
 const SAM_FLAG_PAIRED: u16 = 0x0001;
 const SAM_FLAG_PROPER_PAIR: u16 = 0x0002;
@@ -632,6 +644,8 @@ pub struct SketchEdge {
     pub kind: EdgeKind,
     /// `true` for Tumor (or single-sample case), `false` for Matched Normal.
     pub is_tumor: bool,
+    /// Compact 4-bit directional diversity mask (`bits 0..=1` for `bp1`, `bits 2..=3` for `bp2`).
+    pub(crate) dir_bits: u8,
     /// Canonical 64-bit `QNAME` digest ([`qname_hash`]) for R1+R2+supplementary deduplication.
     pub qname_hash: u64,
     /// Observed mapping quality at Breakend 1 (`None` when only Breakend 2 was observed without `MQ`).
@@ -1329,6 +1343,25 @@ impl TileSvSketch {
                             } else {
                                 (Some(rec_mapq), mate_mq)
                             };
+                            let has_r1 = (record.flags & SAM_FLAG_READ1) != 0;
+                            let has_r2 = (record.flags & SAM_FLAG_READ2) != 0;
+                            let (self_dir, mate_dir) = if has_r1 || has_r2 {
+                                (
+                                    u8::from(has_r1) | (u8::from(has_r2) << 1),
+                                    u8::from(has_r2) | (u8::from(has_r1) << 1),
+                                )
+                            } else {
+                                (
+                                    u8::from(!rec_is_rev) | (u8::from(rec_is_rev) << 1),
+                                    u8::from(!mate_is_rev) | (u8::from(mate_is_rev) << 1),
+                                )
+                            };
+                            let (dir1, dir2) = if swapped {
+                                (mate_dir, self_dir)
+                            } else {
+                                (self_dir, mate_dir)
+                            };
+                            let dir_bits = (dir1 & 0x03) | ((dir2 & 0x03) << 2);
                             let qh = get_qh();
                             self.push_edge(SketchEdge {
                                 tid1,
@@ -1339,6 +1372,7 @@ impl TileSvSketch {
                                 orient,
                                 kind: EdgeKind::DiscordantPair,
                                 is_tumor,
+                                dir_bits,
                                 qname_hash: qh,
                                 mapq1,
                                 mapq2,
@@ -1486,7 +1520,64 @@ impl TileSvSketch {
             return;
         };
 
-        for pair in segments.windows(2) {
+        // Suppress internal transduced-MEI 3-hop `chrA -> chrSrc(<= 2 kbp) -> chrA` `SA:Z:`
+        // transitions returning within `±50 bp` of the same recipient insertion site (`SV_80/100`),
+        // while preserving true multi-hop chromothripsis chains (`SV_140/141/187`).
+        let mut suppressed_internal_hop = [false; MAX_SA_SEGMENTS_PER_RECORD];
+        if segments.len() >= 3 {
+            for mid_idx in 1..segments.len().saturating_sub(1) {
+                let (Some(&s_left), Some(&s_mid), Some(&s_right)) = (
+                    segments.get(mid_idx.saturating_sub(1)),
+                    segments.get(mid_idx),
+                    segments.get(mid_idx.saturating_add(1)),
+                ) else {
+                    continue;
+                };
+                if s_left.tid != s_right.tid || s_left.is_rev != s_right.is_rev {
+                    continue;
+                }
+                let dq_in = i64::from(s_mid.q_start) - i64::from(s_left.q_end);
+                let dq_out = i64::from(s_right.q_start) - i64::from(s_mid.q_end);
+                if !(-MAX_SA_QUERY_OVERLAP_BP..=MAX_SA_QUERY_INSERT_GAP_BP).contains(&dq_in)
+                    || !(-MAX_SA_QUERY_OVERLAP_BP..=MAX_SA_QUERY_INSERT_GAP_BP).contains(&dq_out)
+                {
+                    continue;
+                }
+                let mid_r_span = s_mid.r_end.saturating_sub(s_mid.r_start).saturating_add(1);
+                let mid_q_span = s_mid.q_end.saturating_sub(s_mid.q_start);
+                if mid_r_span > MAX_MEI_TRANSDUCTION_HOP_BP
+                    || mid_q_span > MAX_MEI_TRANSDUCTION_HOP_BP
+                {
+                    continue;
+                }
+                let (bp_left, _, _) = s_left.exit_3prime_junction();
+                let (bp_right, _, _) = s_right.entry_5prime_junction();
+                if bp_left.0.abs_diff(bp_right.0) > MAX_MEI_TSD_RETURN_SPAN_BP {
+                    continue;
+                }
+                if s_mid.tid == s_left.tid
+                    && s_mid.r_start.abs_diff(bp_left.0) <= MAX_MEI_TRANSDUCTION_HOP_BP
+                {
+                    continue;
+                }
+                if let Some(slot) = suppressed_internal_hop.get_mut(mid_idx) {
+                    *slot = true;
+                }
+            }
+        }
+
+        for (pair_idx, pair) in segments.windows(2).enumerate() {
+            if suppressed_internal_hop
+                .get(pair_idx)
+                .copied()
+                .unwrap_or(false)
+                || suppressed_internal_hop
+                    .get(pair_idx.saturating_add(1))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             let (Some(&prev), Some(&next)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
@@ -1520,6 +1611,14 @@ impl TileSvSketch {
             } else {
                 (Some(prev.mapq), Some(next.mapq))
             };
+            let prev_dir = if prev.is_rev { 0b10 } else { 0b01 };
+            let next_dir = if next.is_rev { 0b10 } else { 0b01 };
+            let (dir1, dir2) = if swapped {
+                (next_dir, prev_dir)
+            } else {
+                (prev_dir, next_dir)
+            };
+            let dir_bits = (dir1 & 0x03) | ((dir2 & 0x03) << 2);
             let sr_abs_tlen = if prev.tid == next.tid {
                 bp_prev.0.abs_diff(bp_next.0).min(i32::MAX as u32)
             } else {
@@ -1535,6 +1634,7 @@ impl TileSvSketch {
                 orient,
                 kind: EdgeKind::SplitRead,
                 is_tumor,
+                dir_bits,
                 qname_hash: qh,
                 mapq1,
                 mapq2,
@@ -1756,10 +1856,12 @@ const _: () = assert!(std::mem::size_of::<PartitionEdge>() == 24);
 impl PartitionEdge {
     const FLAG_IS_TUMOR: u8 = 1 << 0;
     const FLAG_IS_SR: u8 = 1 << 1;
+    const DIR_SHIFT: u8 = 2;
+    const DIR_MASK: u8 = 0x0F;
 
     #[inline]
     const fn from_sketch(edge: SketchEdge) -> Self {
-        let mut packed_flags = 0u8;
+        let mut packed_flags = (edge.dir_bits & Self::DIR_MASK) << Self::DIR_SHIFT;
         if edge.is_tumor {
             packed_flags |= Self::FLAG_IS_TUMOR;
         }
@@ -1786,12 +1888,18 @@ impl PartitionEdge {
     const fn is_sr(self) -> bool {
         (self.packed_flags & Self::FLAG_IS_SR) != 0
     }
+
+    #[inline]
+    const fn dir_bits(self) -> u8 {
+        (self.packed_flags >> Self::DIR_SHIFT) & Self::DIR_MASK
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 struct FragmentAcc {
     has_sr: bool,
     has_dp: bool,
+    dir_bits: u8,
     mq1: Option<u8>,
     mq2: Option<u8>,
     sr_pos1: Option<u32>,
@@ -1803,6 +1911,7 @@ struct FragmentAcc {
 impl FragmentAcc {
     #[inline]
     fn observe(&mut self, edge: PartitionEdge, bp1_clip_is_right: bool, bp2_clip_is_right: bool) {
+        self.dir_bits |= edge.dir_bits();
         if let Some(m1) = decode_opt_mapq(edge.mq1) {
             self.mq1 = Some(self.mq1.map_or(m1, |cur| cur.max(m1)));
         }
@@ -2256,6 +2365,18 @@ impl GlobalSvGraph {
         &self,
         bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
     ) -> Vec<BndClusterCandidate> {
+        self.finalize_clusters_with_mode(bed_intervals, true)
+    }
+
+    /// Clusters retained Pass 1 edges with optional asymmetric high-MAPQ anchor admission
+    /// (`allow_asym_anchor_mapq = true` for paired somatic runs where `normal_sr == 0 && normal_dp == 0`
+    /// is measured against a Matched Normal BAM, and `false` for single-sample runs).
+    #[must_use]
+    pub(crate) fn finalize_clusters_with_mode(
+        &self,
+        bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
+        allow_asym_anchor_mapq: bool,
+    ) -> Vec<BndClusterCandidate> {
         if self.partitions.is_empty() {
             return Vec::new();
         }
@@ -2342,18 +2463,26 @@ impl GlobalSvGraph {
                 }
                 let mut tumor_sr = 0u32;
                 let mut tumor_dp = 0u32;
+                let mut tumor_dir_bits = 0u8;
                 let mut mq1_sum = 0u64;
                 let mut mq1_cnt = 0u32;
+                let mut mq1_ge30 = 0u32;
                 let mut mq2_sum = 0u64;
                 let mut mq2_cnt = 0u32;
+                let mut mq2_ge30 = 0u32;
                 let mut sr_pos1_hist: BTreeMap<u32, u32> = BTreeMap::new();
                 let mut sr_pos2_hist: BTreeMap<u32, u32> = BTreeMap::new();
                 let mut dp_pos1_ext: Option<u32> = None;
                 let mut dp_pos2_ext: Option<u32> = None;
+                let mut dp_pos1_distinct = 0u32;
+                let mut dp_pos1_first: Option<u32> = None;
+                let mut dp_pos2_distinct = 0u32;
+                let mut dp_pos2_first: Option<u32> = None;
                 let c1_right = part_orient.bp1_clip_is_right();
                 let c2_right = part_orient.bp2_clip_is_right();
 
                 for frag in cl.tumor_frags.values() {
+                    tumor_dir_bits |= frag.dir_bits;
                     if frag.has_sr {
                         tumor_sr = tumor_sr.saturating_add(1);
                         if let Some(p1) = frag.sr_pos1 {
@@ -2368,6 +2497,12 @@ impl GlobalSvGraph {
                         tumor_dp = tumor_dp.saturating_add(1);
                     }
                     if let Some(p1) = frag.dp_pos1 {
+                        if dp_pos1_first.is_none() {
+                            dp_pos1_first = Some(p1);
+                            dp_pos1_distinct = 1;
+                        } else if dp_pos1_first != Some(p1) {
+                            dp_pos1_distinct = 2;
+                        }
                         dp_pos1_ext = Some(match dp_pos1_ext {
                             Some(cur) if c1_right => cur.max(p1),
                             Some(cur) => cur.min(p1),
@@ -2375,6 +2510,12 @@ impl GlobalSvGraph {
                         });
                     }
                     if let Some(p2) = frag.dp_pos2 {
+                        if dp_pos2_first.is_none() {
+                            dp_pos2_first = Some(p2);
+                            dp_pos2_distinct = 1;
+                        } else if dp_pos2_first != Some(p2) {
+                            dp_pos2_distinct = 2;
+                        }
                         dp_pos2_ext = Some(match dp_pos2_ext {
                             Some(cur) if c2_right => cur.max(p2),
                             Some(cur) => cur.min(p2),
@@ -2384,10 +2525,16 @@ impl GlobalSvGraph {
                     if let Some(m1) = frag.mq1 {
                         mq1_sum = mq1_sum.saturating_add(u64::from(m1));
                         mq1_cnt = mq1_cnt.saturating_add(1);
+                        if f64::from(m1) >= MIN_ASYM_ANCHOR_MEAN_MAPQ {
+                            mq1_ge30 = mq1_ge30.saturating_add(1);
+                        }
                     }
                     if let Some(m2) = frag.mq2 {
                         mq2_sum = mq2_sum.saturating_add(u64::from(m2));
                         mq2_cnt = mq2_cnt.saturating_add(1);
+                        if f64::from(m2) >= MIN_ASYM_ANCHOR_MEAN_MAPQ {
+                            mq2_ge30 = mq2_ge30.saturating_add(1);
+                        }
                     }
                 }
 
@@ -2397,28 +2544,27 @@ impl GlobalSvGraph {
                     continue;
                 }
 
-                let (mean_mapq1, mean_mapq2) = match (mq1_cnt > 0, mq2_cnt > 0) {
-                    (true, true) => (
-                        (mq1_sum as f64) / f64::from(mq1_cnt),
-                        (mq2_sum as f64) / f64::from(mq2_cnt),
-                    ),
-                    // When one breakend lies in an unvisited off-BED mate region and DP records
-                    // carry no optional `MQ` tag, preserve the anchor side's measured MAPQ so
-                    // Pass 2 can fetch the off-target mate window and measure its exact MAPQ.
-                    (true, false) => {
-                        let m1 = (mq1_sum as f64) / f64::from(mq1_cnt);
-                        (m1, m1)
-                    }
-                    (false, true) => {
-                        let m2 = (mq2_sum as f64) / f64::from(mq2_cnt);
-                        (m2, m2)
-                    }
-                    (false, false) => (0.0, 0.0),
-                };
-
-                if mean_mapq1 < MIN_CLUSTER_MEAN_MAPQ || mean_mapq2 < MIN_CLUSTER_MEAN_MAPQ {
-                    continue;
-                }
+                let (mean_mapq1, mean_mapq2, eff_ge30_1, eff_ge30_2) =
+                    match (mq1_cnt > 0, mq2_cnt > 0) {
+                        (true, true) => (
+                            (mq1_sum as f64) / f64::from(mq1_cnt),
+                            (mq2_sum as f64) / f64::from(mq2_cnt),
+                            mq1_ge30,
+                            mq2_ge30,
+                        ),
+                        // When one breakend lies in an unvisited off-BED mate region and DP records
+                        // carry no optional `MQ` tag, preserve the anchor side's measured MAPQ so
+                        // Pass 2 can fetch the off-target mate window and measure its exact MAPQ.
+                        (true, false) => {
+                            let m1 = (mq1_sum as f64) / f64::from(mq1_cnt);
+                            (m1, m1, mq1_ge30, mq1_ge30)
+                        }
+                        (false, true) => {
+                            let m2 = (mq2_sum as f64) / f64::from(mq2_cnt);
+                            (m2, m2, mq2_ge30, mq2_ge30)
+                        }
+                        (false, false) => (0.0, 0.0, 0, 0),
+                    };
 
                 let mut normal_sr = 0u32;
                 let mut normal_dp = 0u32;
@@ -2428,6 +2574,28 @@ impl GlobalSvGraph {
                     } else if frag.has_dp {
                         normal_dp = normal_dp.saturating_add(1);
                     }
+                }
+
+                let bilateral_mq_ok =
+                    mean_mapq1 >= MIN_CLUSTER_MEAN_MAPQ && mean_mapq2 >= MIN_CLUSTER_MEAN_MAPQ;
+                let bidir_anchor = if mean_mapq1 >= mean_mapq2 {
+                    (tumor_dir_bits & 0x03) == 0x03 && (tumor_sr > 0 || dp_pos1_distinct >= 2)
+                } else {
+                    ((tumor_dir_bits >> 2) & 0x03) == 0x03
+                        && (tumor_sr > 0 || dp_pos2_distinct >= 2)
+                };
+                let anchor_has_mq30 = mean_mapq1.max(mean_mapq2) >= MIN_ASYM_ANCHOR_MEAN_MAPQ
+                    || (mean_mapq1 >= 20.0 && eff_ge30_1 >= 2)
+                    || (mean_mapq2 >= 20.0 && eff_ge30_2 >= 2);
+                let asym_anchor_mq_ok = allow_asym_anchor_mapq
+                    && anchor_has_mq30
+                    && normal_sr == 0
+                    && normal_dp == 0
+                    && (tumor_sr >= 2
+                        || (tumor_sr >= 1 && tumor_dp >= 3)
+                        || (tumor_dp >= 4 && bidir_anchor));
+                if !bilateral_mq_ok && !asym_anchor_mq_ok {
+                    continue;
                 }
 
                 let raw_bp1 = estimate_sr_mode_coordinate(&sr_pos1_hist, c1_right)
@@ -3678,7 +3846,9 @@ mod tests {
         assert_eq!(dp_cands[0].tumor_dp, 3);
         assert_eq!(dp_cands[0].tumor_sr, 0);
 
-        // Low-MAPQ `bp2` (`SA:Z:` `mapq = 0`) rejected by `mean_mapq2 < 10.0`:
+        // Asymmetric anchor-repeat MAPQ (`mq1 = 60 >= 30, mq2 = 2.5 < 10, sr = 2, N = 0`) is
+        // admitted in somatic mode (`SV_10/160`), but rejected in single-sample mode, when
+        // `max(mq1, mq2) < 30.0`, or when `N > 0`:
         let mut low_mq_sr1 = sr1.clone();
         low_mq_sr1.sa = Some("chr5,52747294,+,66M85S,0,0;".to_string());
         let mut low_mq_sr2 = sr1;
@@ -3689,7 +3859,31 @@ mod tests {
         low_sk.observe_record(&low_mq_sr2, true, false, false, tid_for_hg008_chr);
         let mut low_g = GlobalSvGraph::new();
         low_g.merge_tile_sketch(low_sk);
-        assert!(low_g.finalize_clusters(&BTreeMap::new()).is_empty());
+        assert_eq!(low_g.finalize_clusters(&BTreeMap::new()).len(), 1);
+        assert!(low_g
+            .finalize_clusters_with_mode(&BTreeMap::new(), false)
+            .is_empty());
+
+        let mut both_sub30_sr1 = low_mq_sr1.clone();
+        both_sub30_sr1.mapping_quality = Some(25);
+        let mut both_sub30_sr2 = low_mq_sr2.clone();
+        both_sub30_sr2.mapping_quality = Some(25);
+        let mut both_sub30_sk = TileSvSketch::new(0, Pos1(1), Pos1(250_000_000));
+        both_sub30_sk.observe_record(&both_sub30_sr1, true, false, false, tid_for_hg008_chr);
+        both_sub30_sk.observe_record(&both_sub30_sr2, true, false, false, tid_for_hg008_chr);
+        let mut both_sub30_g = GlobalSvGraph::new();
+        both_sub30_g.merge_tile_sketch(both_sub30_sk);
+        assert!(both_sub30_g.finalize_clusters(&BTreeMap::new()).is_empty());
+
+        let mut norm_present_sk = TileSvSketch::new(0, Pos1(1), Pos1(250_000_000));
+        norm_present_sk.observe_record(&low_mq_sr1, true, false, false, tid_for_hg008_chr);
+        norm_present_sk.observe_record(&low_mq_sr2, true, false, false, tid_for_hg008_chr);
+        norm_present_sk.observe_record(&low_mq_sr1, false, false, false, tid_for_hg008_chr);
+        let mut norm_present_g = GlobalSvGraph::new();
+        norm_present_g.merge_tile_sketch(norm_present_sk);
+        assert!(norm_present_g
+            .finalize_clusters(&BTreeMap::new())
+            .is_empty());
     }
 
     /// Real-data provenance:
@@ -5684,5 +5878,286 @@ mod tests {
         assert!(tracker_chr2.check_pos(Pos1(80_401_505)).is_none());
         sk_chr2.prune_sunk_bins(|pos| tracker_chr2.check_pos(pos).is_some());
         assert!(sk_chr2.edges().is_empty());
+    }
+
+    /// Real-data provenance (`C15-D3_HG008_Revio_HiFi_T_106x.cram` `SV_80`/`SV_100` & `C03-D1` `SV_50`/`SV_205`):
+    /// 1. Suppresses 3-hop `chrA -> chrSrc(<=2kb) -> chrA (<=50bp TSD)` internal `SA:Z:` transduced-MEI
+    ///    hops regardless of which segment is primary (`m84101_240226_232018_s3/95097979/ccs`), while
+    ///    preserving multi-contig chromoplexy (`SV_26/27`), `> 2 kb` donor shards, and `> 50 bp` returns.
+    /// 2. Verifies `finalize_clusters_with_mode` asymmetric anchor-repeat MAPQ gates (`sr=1 && dp=3` `SV_50`
+    ///    and `dp=4 && bidir_anchor (R1+R2)` `SV_205` vs single-sample, R1-only, and `N > 0` rejections).
+    #[test]
+    fn fix1_three_hop_mei_sa_suppression_and_fix4_asym_anchor_mapq_modes() {
+        const SEQ_151: &[u8] = b"CTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTAT";
+        const QUAL_151: &[u8] = &[b'F'; 151];
+        let full_tid = |chr: &str| -> Option<u32> {
+            match chr {
+                "chr1" => Some(0),
+                "chr2" => Some(1),
+                "chr3" => Some(2),
+                "chr4" => Some(3),
+                "chr5" => Some(4),
+                "chr6" => Some(5),
+                "chr10" => Some(9),
+                "chr11" => Some(10),
+                "chr13" => Some(12),
+                "chr14" => Some(13),
+                "chr18" => Some(17),
+                "chr20" => Some(19),
+                "chrX" => Some(22),
+                _ => None,
+            }
+        };
+
+        // 1a. Verbatim `SV_80` 3-hop HiFi geometry:
+        // seg0: `chr10:25506000..=25515241` (`9242M10327S`, `+`)
+        // seg1: `chr14:58754053..=58754380` (`9242S328M9999S`, `+`, `328 bp <= 2,000 bp`)
+        // seg2: `chr10:25515230..=25525228` (`9570S9999M`, `+`, TSD return `|25515241 - 25515230| = 11 <= 50 bp`)
+        let sv80_primary_flank1 = make_verbatim_sam_record(
+            "m84101_240226_232018_s3/95097979/ccs",
+            0,
+            "chr10",
+            25_506_000,
+            25_515_241,
+            60,
+            "9242M10327S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr14,58754053,+,9242S328M9999S,60,2;chr10,25515230,+,9570S9999M,60,4;"),
+            None,
+            None,
+        );
+        // Also test when the internal `chr14` transduction hop is the primary alignment:
+        let sv80_primary_internal = make_verbatim_sam_record(
+            "m84101_240226_232018_s3/95097979/ccs",
+            2048,
+            "chr14",
+            58_754_053,
+            58_754_380,
+            60,
+            "9242S328M9999S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr10,25506000,+,9242M10327S,60,1;chr10,25515230,+,9570S9999M,60,4;"),
+            None,
+            None,
+        );
+        let mut sk_mei10 = TileSvSketch::new(9, Pos1(1), Pos1(200_000_000));
+        sk_mei10.observe_record(&sv80_primary_flank1, true, false, false, full_tid);
+        let mut sk_mei14 = TileSvSketch::new(13, Pos1(1), Pos1(200_000_000));
+        sk_mei14.observe_record(&sv80_primary_internal, true, false, false, full_tid);
+        assert!(
+            sk_mei10.edges().is_empty() && sk_mei14.edges().is_empty(),
+            "3-hop SV_80 MEI transduction SA chain must emit 0 inter-chr shadow BND edges"
+        );
+
+        // 1b. Chromoplexy (`chr3 -> chr11(847 bp) -> chr6`, different return contig) MUST be preserved:
+        let chromoplexy_3hop = make_verbatim_sam_record(
+            "m84101_240226_232018_s3/100001/ccs",
+            0,
+            "chr3",
+            192_180_000,
+            192_188_390,
+            60,
+            "8391M10609S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr11,68232231,+,8391S848M9761S,60,1;chr6,157972805,+,9239S9761M,60,2;"),
+            None,
+            None,
+        );
+        // 1c. Large `3,500 bp` (`> 2,000 bp`) donor shard returning to `chr10` MUST be preserved:
+        let large_shard_3hop = make_verbatim_sam_record(
+            "m84101_240226_232018_s3/100002/ccs",
+            0,
+            "chr10",
+            25_506_000,
+            25_515_241,
+            60,
+            "9242M13500S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr14,58754053,+,9242S3500M10000S,60,2;chr10,25515230,+,12742S10000M,60,4;"),
+            None,
+            None,
+        );
+        let chromoplexy_3hop_mid = make_verbatim_sam_record(
+            "m84101_240226_232018_s3/100001/ccs",
+            2048,
+            "chr11",
+            68_232_231,
+            68_233_078,
+            60,
+            "8391S848M9761S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr3,192180000,+,8391M10609S,60,1;chr6,157972805,+,9239S9761M,60,2;"),
+            None,
+            None,
+        );
+        let large_shard_3hop_mid = make_verbatim_sam_record(
+            "m84101_240226_232018_s3/100002/ccs",
+            2048,
+            "chr14",
+            58_754_053,
+            58_757_552,
+            60,
+            "9242S3500M10000S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr10,25506000,+,9242M13500S,60,2;chr10,25515230,+,12742S10000M,60,4;"),
+            None,
+            None,
+        );
+        let mut sk_keep = TileSvSketch::new(2, Pos1(1), Pos1(200_000_000));
+        sk_keep.observe_record(&chromoplexy_3hop, true, false, false, full_tid);
+        assert_eq!(
+            sk_keep.edges().len(),
+            1,
+            "seg0 on chr3 must keep its adjacent chr3<->chr11 BND edge"
+        );
+        let mut sk_keep_mid = TileSvSketch::new(10, Pos1(1), Pos1(200_000_000));
+        sk_keep_mid.observe_record(&chromoplexy_3hop_mid, true, false, false, full_tid);
+        assert_eq!(
+            sk_keep_mid.edges().len(),
+            2,
+            "middle seg1 on multi-contig chromoplexy 3-hop must keep both BND edges"
+        );
+
+        let mut sk_large = TileSvSketch::new(9, Pos1(1), Pos1(200_000_000));
+        sk_large.observe_record(&large_shard_3hop, true, false, false, full_tid);
+        assert_eq!(
+            sk_large.edges().len(),
+            1,
+            ">2kb donor shard seg0 must keep its adjacent BND edge"
+        );
+        let mut sk_large_mid = TileSvSketch::new(13, Pos1(1), Pos1(200_000_000));
+        sk_large_mid.observe_record(&large_shard_3hop_mid, true, false, false, full_tid);
+        assert_eq!(
+            sk_large_mid.edges().len(),
+            2,
+            ">2kb donor shard middle seg1 must keep both BND edges"
+        );
+
+        // 2a. Fix 4: `SV_50` topology (`sr = 1, dp = 3`, `mq1 = 60 >= 30, mq2 = 4 < 10, N = 0`):
+        let sv50_sr = make_verbatim_sam_record(
+            "HG008:SV50:SR1",
+            99,
+            "chr6",
+            86_269_786,
+            86_269_895,
+            60,
+            "110M41S",
+            Some("="),
+            Some(86_279_748),
+            9962,
+            SEQ_151,
+            QUAL_151,
+            Some("chr6,86279748,+,110S41M,4,0;"),
+            Some("151M"),
+            Some(4),
+        );
+        let mut sk_sv50 = TileSvSketch::new(5, Pos1(1), Pos1(200_000_000));
+        sk_sv50.observe_record(&sv50_sr, true, false, false, full_tid);
+        for i in 0..3u32 {
+            let dp = make_verbatim_sam_record(
+                &format!("HG008:SV50:DP{i}"),
+                97, // paired (1) + mate_rev (32) + R1 (64) -> `PlusMinus` (`+-`) matching `sv50_sr`
+                "chr6",
+                86_269_740 + i,
+                86_269_890 + i,
+                60,
+                "151M",
+                Some("="),
+                Some(86_279_750 + i),
+                10_010,
+                SEQ_151,
+                QUAL_151,
+                None,
+                Some("151M"),
+                Some(4),
+            );
+            sk_sv50.observe_record(&dp, true, false, false, full_tid);
+        }
+        let mut g_sv50 = GlobalSvGraph::new();
+        g_sv50.merge_tile_sketch(sk_sv50);
+        assert_eq!(
+            g_sv50
+                .finalize_clusters_with_mode(&BTreeMap::new(), true)
+                .len(),
+            1,
+            "somatic SV_50 (sr=1, dp=3, mq1=60, mq2=4, N=0) must be admitted"
+        );
+        assert!(
+            g_sv50
+                .finalize_clusters_with_mode(&BTreeMap::new(), false)
+                .is_empty(),
+            "single-sample mode must not admit low-partner-MAPQ cluster"
+        );
+
+        // 2b. Fix 4: `SV_205` topology (`sr = 0, dp = 4, mq1 = 60, mq2 = 3, N = 0`):
+        // Admitted iff anchor has BOTH `R1` (`0x40`) and `R2` (`0x80`) (`bidir_anchor == true`).
+        let mut sk_sv205_bidir = TileSvSketch::new(17, Pos1(1), Pos1(200_000_000));
+        let mut sk_sv205_r1only = TileSvSketch::new(17, Pos1(1), Pos1(200_000_000));
+        for i in 0..4u32 {
+            let flags_bidir = if i < 2 { 81u16 } else { 145u16 }; // 2x R1 rev + 2x R2 rev
+            let dp_bidir = make_verbatim_sam_record(
+                &format!("HG008:SV205:BIDIR:{i}"),
+                flags_bidir,
+                "chr18",
+                28_482_570 + i * 5,
+                28_482_720 + i * 5,
+                60,
+                "151M",
+                Some("chrX"),
+                Some(95_810_300 + i * 10),
+                0,
+                SEQ_151,
+                QUAL_151,
+                None,
+                Some("151M"),
+                Some(3),
+            );
+            sk_sv205_bidir.observe_record(&dp_bidir, true, false, false, full_tid);
+
+            let mut dp_r1 = dp_bidir;
+            dp_r1.flags = 81; // R1-only
+            sk_sv205_r1only.observe_record(&dp_r1, true, false, false, full_tid);
+        }
+        let mut g_bidir = GlobalSvGraph::new();
+        g_bidir.merge_tile_sketch(sk_sv205_bidir);
+        assert_eq!(
+            g_bidir
+                .finalize_clusters_with_mode(&BTreeMap::new(), true)
+                .len(),
+            1,
+            "somatic SV_205 (dp=4, R1+R2 bidir anchor, mq1=60, mq2=3, N=0) must be admitted"
+        );
+        let mut g_r1only = GlobalSvGraph::new();
+        g_r1only.merge_tile_sketch(sk_sv205_r1only);
+        assert!(
+            g_r1only
+                .finalize_clusters_with_mode(&BTreeMap::new(), true)
+                .is_empty(),
+            "R1-only (!bidir_anchor) dp=4 low-partner-MAPQ cluster must be rejected"
+        );
     }
 }
