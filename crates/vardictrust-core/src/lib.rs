@@ -8365,17 +8365,20 @@ fn vcf_line_local_sv_pos(line: &str) -> Option<crate::types::Pos1> {
     let ref_col = cols.next()?;
     let alt_col = cols.next()?;
     let _qual = cols.next()?;
-    let _flt = cols.next()?;
+    let flt = cols.next()?;
     let info_col = cols.next()?;
 
+    if flt != "PASS" {
+        return None;
+    }
     let pos_u32 = pos_str.parse::<u32>().ok().filter(|&p| p >= 1)?;
     if alt_col == "." || crate::output::vcf::is_bnd_alt(alt_col) {
         return None;
     }
-    let is_sv_or_30bp_ins = alt_col.starts_with('<')
+    let is_local_sv = alt_col.starts_with('<')
         || info_col.split(';').any(|tok| tok.starts_with("SVTYPE="))
-        || alt_col.len().saturating_sub(ref_col.len()) >= 30;
-    is_sv_or_30bp_ins.then_some(crate::types::Pos1(pos_u32))
+        || ref_col.len().abs_diff(alt_col.len()) >= 30;
+    is_local_sv.then_some(crate::types::Pos1(pos_u32))
 }
 
 fn ensure_pass2_partner_contigs_in_header(
@@ -10106,9 +10109,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                 u32,
                 Vec<crate::types::Pos1>,
             > = std::collections::BTreeMap::new();
-            if config.sv_mode == crate::config::SvMode::Full
-                && !graph.unplaced_qname_hashes().is_empty()
-            {
+            if config.sv_mode.is_graph_enabled() {
                 vcf_acc.visit_winners(|chr, cand| {
                     if let crate::output::vcf::SingleVcfEvent::Record(ref rec) = cand.event {
                         if let (Some(&tid), Some(pos)) = (
@@ -12312,9 +12313,7 @@ fn run_somatic<W: EngineWriter>(
                 u32,
                 Vec<crate::types::Pos1>,
             > = std::collections::BTreeMap::new();
-            if config.sv_mode == crate::config::SvMode::Full
-                && !graph.unplaced_qname_hashes().is_empty()
-            {
+            if config.sv_mode.is_graph_enabled() {
                 vcf_acc.visit_winners(|chr, cand| {
                     if let Some(ref rec) = cand.record {
                         if let (Some(&tid), Some(pos)) = (
@@ -23272,5 +23271,130 @@ mod shared_helper_tests {
         let mut cursor = std::io::Cursor::new(raw_bytes);
         let err = RawVcfCandidate::read_from(&mut cursor).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn vcf_line_local_sv_pos_recognizes_pass_local_svs_only() {
+        let mk_line = |pos: u32, ref_a: &str, alt_a: &str, flt: &str, info: &str| {
+            format!("chr1\t{pos}\t.\t{ref_a}\t{alt_a}\t40\t{flt}\t{info}\tGT\t0/1")
+        };
+
+        let seq30 = "A".repeat(31);
+        let seq45 = "C".repeat(46);
+        let seq29 = "G".repeat(30);
+
+        // PASS >= 30 bp DEL -> Some(pos)
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(1000, &seq30, "A", "PASS", "TYPE=Deletion")),
+            Some(Pos1(1000))
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(1050, &seq45, "C", "PASS", "TYPE=Deletion")),
+            Some(Pos1(1050))
+        );
+
+        // PASS >= 30 bp INS -> Some(pos)
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(2000, "A", &seq30, "PASS", "TYPE=Insertion")),
+            Some(Pos1(2000))
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(2050, "C", &seq45, "PASS", "TYPE=Insertion")),
+            Some(Pos1(2050))
+        );
+
+        // PASS symbolic <DEL> / <DUP> and SVTYPE= -> Some(pos)
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(
+                3000,
+                "G",
+                "<DEL>",
+                "PASS",
+                "SVTYPE=DEL;END=3500;SVLEN=-500"
+            )),
+            Some(Pos1(3000))
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(
+                3100,
+                "T",
+                "<DUP>",
+                "PASS",
+                "SVTYPE=DUP;END=3600;SVLEN=500"
+            )),
+            Some(Pos1(3100))
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(3200, "A", "<DEL>", "PASS", "TYPE=Deletion")),
+            Some(Pos1(3200))
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(
+                3300,
+                "ACGT",
+                "A",
+                "PASS",
+                "SAMPLE=S;SVTYPE=DEL;SVLEN=-3"
+            )),
+            Some(Pos1(3300))
+        );
+
+        // Filtered Pass-1 calls (e.g. f0.01) must never shadow PASS Pass-2 calls -> None
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(4000, &seq45, "C", "f0.01", "TYPE=Deletion")),
+            None
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(4100, "G", "<DEL>", "f0.01;Bias", "SVTYPE=DEL")),
+            None
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(4200, "A", &seq30, ".", "TYPE=Insertion")),
+            None
+        );
+
+        // < 30 bp indels and SNVs -> None
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(5000, &seq29, "G", "PASS", "TYPE=Deletion")),
+            None
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(5100, "G", &seq29, "PASS", "TYPE=Insertion")),
+            None
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(5200, "A", "T", "PASS", "TYPE=SNV")),
+            None
+        );
+
+        // BND records (all 4 bracketed forms, even with PASS and SVTYPE=BND) -> None
+        for bnd_alt in [
+            "G[chr2:7000[",
+            "G]chr2:7000]",
+            "[chr2:7000[G",
+            "]chr2:7000]G",
+        ] {
+            assert_eq!(
+                vcf_line_local_sv_pos(&mk_line(
+                    6000,
+                    "G",
+                    bnd_alt,
+                    "PASS",
+                    "TYPE=BND;SVTYPE=BND;MATEID=VRBND_1_2;EVENT=VRBND_1"
+                )),
+                None,
+                "expected BND alt {bnd_alt} to return None"
+            );
+        }
+
+        // Monomorphic "." ALT and zero pos -> None
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(7000, "A", ".", "PASS", "SVTYPE=DEL")),
+            None
+        );
+        assert_eq!(
+            vcf_line_local_sv_pos(&mk_line(0, "A", "<DEL>", "PASS", "SVTYPE=DEL")),
+            None
+        );
     }
 }

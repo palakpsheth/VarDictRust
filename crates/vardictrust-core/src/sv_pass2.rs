@@ -88,8 +88,15 @@ pub const NORMAL_VETO_MIN_DP: u32 = 2;
 /// Matched-normal exact-breakpoint split-read count (`1`) triggering germline `STATUS` veto.
 pub const NORMAL_VETO_MIN_SR: u32 = 1;
 
-/// Coordinate deduplication radius (`128 bp`) suppressing rescued `SvMode::Full` `<INS>` calls near existing `--sv=local` calls.
+/// Coordinate deduplication radius (`128 bp`) suppressing rescued `SvMode::Full` `<INS>` calls
+/// and short (`<= MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP`) collinear Pass 2 `BND` pairs near
+/// existing `PASS` `--sv=local` calls.
 pub const OEA_LOCAL_SV_DEDUP_RADIUS_BP: u32 = 128;
+
+/// Maximum intra-chromosomal breakpoint span (`1,000 bp`) for suppressing collinear
+/// (`PlusMinus` / `MinusPlus`) Pass 2 `BND` pairs duplicated by an existing `PASS` Pass 1 local
+/// SV within [`OEA_LOCAL_SV_DEDUP_RADIUS_BP`] of either breakend.
+pub const MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP: u32 = 1_000;
 
 /// Hard memory ceiling (`128 MiB`) on junction-overlapping reads retained simultaneously between Wave A and Wave B.
 pub const MAX_PASS2_RETAINED_READ_BYTES: usize = 128 * 1024 * 1024;
@@ -4610,6 +4617,27 @@ fn rescue_eof_unplaced_oea_insertions(
     Ok(rescued)
 }
 
+#[inline]
+fn is_suppressed_by_local_sv(
+    ev: &PendingBndEvent,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<Pos1>>,
+) -> bool {
+    ev.bp1_tid == ev.bp2_tid
+        && matches!(
+            ev.bp1_orient,
+            BndOrientation::PlusMinus | BndOrientation::MinusPlus
+        )
+        && ev.bp2_pos.0.saturating_sub(ev.bp1_pos.0) <= MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP
+        && existing_local_sv_positions
+            .get(&ev.bp1_tid)
+            .is_some_and(|ps| {
+                ps.iter().any(|p| {
+                    p.0.abs_diff(ev.bp1_pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                        || p.0.abs_diff(ev.bp2_pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                })
+            })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pass2_impl(
     graph: &GlobalSvGraph,
@@ -4848,6 +4876,9 @@ fn run_pass2_impl(
                 is_somatic,
                 config,
             ) {
+                if is_suppressed_by_local_sv(&pending, existing_local_sv_positions) {
+                    continue;
+                }
                 let key = (
                     pending.bp1_tid,
                     pending.bp1_pos,
@@ -8224,5 +8255,150 @@ mod tests {
             "expected MAF0.05 and P0.05 on --paired-strict germline OEA <INS>, got {}",
             ins_germ.filter
         );
+    }
+
+    #[test]
+    fn collinear_local_sv_dedup_suppresses_short_collinear_only() {
+        let mk_pending =
+            |bp1_tid: u32, bp1_pos: u32, bp2_tid: u32, bp2_pos: u32, orient: BndOrientation| {
+                PendingBndEvent {
+                    bp1_tid,
+                    bp1_chrom: format!("chr{}", bp1_tid + 1),
+                    bp1_pos: Pos1(bp1_pos),
+                    bp1_ref: b'A',
+                    bp1_alt: String::new(),
+                    bp1_orient: orient,
+                    bp1_offtarget_mate: false,
+                    bp1_dp: 40,
+                    bp1_vd: 10,
+                    bp1_ref_fwd: 15,
+                    bp1_ref_rev: 15,
+                    bp1_alt_fwd: 5,
+                    bp1_alt_rev: 5,
+                    bp1_mean_qual: 35.0,
+                    bp1_mean_mapq: 60.0,
+                    bp1_sr: 6,
+                    bp1_sp: 4,
+                    bp1_normal_dp: 0,
+                    bp1_normal_vd: 0,
+                    bp1_normal_ref_fwd: 0,
+                    bp1_normal_ref_rev: 0,
+                    bp1_normal_alt_fwd: 0,
+                    bp1_normal_alt_rev: 0,
+                    bp1_normal_mean_qual: 0.0,
+                    bp1_normal_mean_mapq: 0.0,
+                    bp1_normal_sr: 0,
+                    bp1_normal_sp: 0,
+                    bp1_qual: 100.0,
+                    bp2_tid,
+                    bp2_chrom: format!("chr{}", bp2_tid + 1),
+                    bp2_pos: Pos1(bp2_pos),
+                    bp2_ref: b'C',
+                    bp2_alt: String::new(),
+                    bp2_orient: orient.reciprocal(),
+                    bp2_offtarget_mate: false,
+                    bp2_dp: 40,
+                    bp2_vd: 10,
+                    bp2_ref_fwd: 15,
+                    bp2_ref_rev: 15,
+                    bp2_alt_fwd: 5,
+                    bp2_alt_rev: 5,
+                    bp2_mean_qual: 35.0,
+                    bp2_mean_mapq: 60.0,
+                    bp2_sr: 6,
+                    bp2_sp: 4,
+                    bp2_normal_dp: 0,
+                    bp2_normal_vd: 0,
+                    bp2_normal_ref_fwd: 0,
+                    bp2_normal_ref_rev: 0,
+                    bp2_normal_alt_fwd: 0,
+                    bp2_normal_alt_rev: 0,
+                    bp2_normal_mean_qual: 0.0,
+                    bp2_normal_mean_mapq: 0.0,
+                    bp2_normal_sr: 0,
+                    bp2_normal_sp: 0,
+                    bp2_qual: 100.0,
+                    imprecise: false,
+                    filter: "PASS".to_string(),
+                    status: String::new(),
+                }
+            };
+
+        let mut existing: BTreeMap<u32, Vec<Pos1>> = BTreeMap::new();
+        existing.insert(0, vec![Pos1(10_000)]);
+
+        // (a) <= 1,000 bp intra-chr PlusMinus / MinusPlus within +/-128 bp of bp1 or bp2 -> suppressed.
+        for orient in [BndOrientation::PlusMinus, BndOrientation::MinusPlus] {
+            // Exact match at bp1_pos (span 300 bp)
+            let ev_exact = mk_pending(0, 10_000, 0, 10_300, orient);
+            assert!(is_suppressed_by_local_sv(&ev_exact, &existing));
+
+            // Boundary +128 bp from bp1_pos with exact max span (1,000 bp)
+            let ev_bp1_edge = mk_pending(
+                0,
+                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP,
+                0,
+                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP,
+                orient,
+            );
+            assert!(is_suppressed_by_local_sv(&ev_bp1_edge, &existing));
+
+            // Near bp2_pos only (bp1_pos is 600 bp away, bp2_pos is within -128 bp)
+            let ev_bp2_edge =
+                mk_pending(0, 9_400, 0, 10_000 - OEA_LOCAL_SV_DEDUP_RADIUS_BP, orient);
+            assert!(is_suppressed_by_local_sv(&ev_bp2_edge, &existing));
+        }
+
+        // (b) Inversion orientations (PlusPlus 70 bp, MinusMinus 279 bp) at the exact same pos -> NOT suppressed.
+        let ev_pp_70 = mk_pending(0, 10_000, 0, 10_070, BndOrientation::PlusPlus);
+        assert!(!is_suppressed_by_local_sv(&ev_pp_70, &existing));
+        let ev_mm_279 = mk_pending(0, 10_000, 0, 10_279, BndOrientation::MinusMinus);
+        assert!(!is_suppressed_by_local_sv(&ev_mm_279, &existing));
+
+        // (c) > 1,000 bp collinear intra-chr OR inter-chromosomal -> NOT suppressed.
+        for orient in [BndOrientation::PlusMinus, BndOrientation::MinusPlus] {
+            let ev_long = mk_pending(
+                0,
+                10_000,
+                0,
+                10_000 + MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP + 1,
+                orient,
+            );
+            assert!(!is_suppressed_by_local_sv(&ev_long, &existing));
+
+            let ev_inter = mk_pending(0, 10_000, 1, 10_200, orient);
+            assert!(!is_suppressed_by_local_sv(&ev_inter, &existing));
+        }
+
+        // (d) <= 1,000 bp collinear with no nearby local SV entry -> NOT suppressed.
+        let empty_existing: BTreeMap<u32, Vec<Pos1>> = BTreeMap::new();
+        for orient in [BndOrientation::PlusMinus, BndOrientation::MinusPlus] {
+            let ev_empty = mk_pending(0, 10_000, 0, 10_300, orient);
+            assert!(!is_suppressed_by_local_sv(&ev_empty, &empty_existing));
+
+            // Different contig tid
+            let ev_other_tid = mk_pending(1, 10_000, 1, 10_300, orient);
+            assert!(!is_suppressed_by_local_sv(&ev_other_tid, &existing));
+
+            // Just outside +/-128 bp from both bp1_pos (+129) and bp2_pos (+429)
+            let ev_outside_hi = mk_pending(
+                0,
+                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + 1,
+                0,
+                10_000 + OEA_LOCAL_SV_DEDUP_RADIUS_BP + 301,
+                orient,
+            );
+            assert!(!is_suppressed_by_local_sv(&ev_outside_hi, &existing));
+
+            // Just outside +/-128 bp below (-429 and -129)
+            let ev_outside_lo = mk_pending(
+                0,
+                10_000 - OEA_LOCAL_SV_DEDUP_RADIUS_BP - 301,
+                0,
+                10_000 - OEA_LOCAL_SV_DEDUP_RADIUS_BP - 1,
+                orient,
+            );
+            assert!(!is_suppressed_by_local_sv(&ev_outside_lo, &existing));
+        }
     }
 }
