@@ -187,6 +187,36 @@ pub struct AssembledContig {
     pub ref_anchor_right: Pos1,
 }
 
+/// Resource-cap flags observed during a single window's local De Bruijn graph assembly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsmWindowCaps {
+    /// `true` if any `k` order reached `config.max_graph_kmers` (`<= MAX_GRAPH_KMERS = 65,536`).
+    pub graph_kmers_capped: bool,
+    /// `true` if best-first search stopped early at `MAX_SEARCH_EXPANSIONS` (`32,768`) or
+    /// `MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION` (`2,048`) while unexpanded states remained.
+    pub search_truncated: bool,
+    /// `true` if single-`k` search or multi-`k` merge truncated candidate haplotypes at
+    /// `config.max_candidate_paths` (`<= MAX_CANDIDATE_PATHS = 32`).
+    pub candidate_paths_capped: bool,
+}
+
+impl AsmWindowCaps {
+    /// Combines cap flags from another assembly pass on the same window.
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.graph_kmers_capped |= other.graph_kmers_capped;
+        self.search_truncated |= other.search_truncated;
+        self.candidate_paths_capped |= other.candidate_paths_capped;
+    }
+
+    /// Returns `true` if any of the three assembly window caps triggered.
+    #[inline]
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.graph_kmers_capped || self.search_truncated || self.candidate_paths_capped
+    }
+}
+
 /// Configuration parameters for reference-seeded multi-`k` local De Bruijn graph assembly.
 ///
 /// Validated via [`SvAssemblerConfig::validate`] against [`HARD_MAX_GRAPH_KMERS`],
@@ -357,13 +387,28 @@ pub fn assemble_local_contigs(
     reads: &[AsmRead<'_>],
     config: &SvAssemblerConfig,
 ) -> Result<Vec<AssembledContig>, VardictError> {
+    assemble_local_contigs_with_caps(ref_seq, ref_start, reads, config).map(|(c, _)| c)
+}
+
+/// Assembles alternative haplotypes across a reference window using the adaptive multi-`k` ladder,
+/// returning both the ranked [`AssembledContig`]s and per-window [`AsmWindowCaps`] telemetry.
+///
+/// # Errors
+/// Returns [`VardictError::Parse`] if [`SvAssemblerConfig::validate`] rejects `config`.
+pub fn assemble_local_contigs_with_caps(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    reads: &[AsmRead<'_>],
+    config: &SvAssemblerConfig,
+) -> Result<(Vec<AssembledContig>, AsmWindowCaps), VardictError> {
     config.validate()?;
+    let mut caps = AsmWindowCaps::default();
     if reads.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), caps));
     }
     let med_rl = median_read_length(reads);
     if med_rl == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), caps));
     }
 
     let ladder = adaptive_k_ladder(med_rl);
@@ -371,9 +416,10 @@ pub fn assemble_local_contigs(
     let mut merged: BTreeMap<(Pos1, Pos1, Vec<u8>), MergedCandidate> = BTreeMap::new();
 
     for &k in ladder {
-        for cand in
-            assemble_single_k_dedup(ref_seq, ref_start, &dedup_reads, reads.len(), k, config).0
-        {
+        let (k_cands, _, k_caps) =
+            assemble_single_k_dedup(ref_seq, ref_start, &dedup_reads, reads.len(), k, config);
+        caps.merge(k_caps);
+        for cand in k_cands {
             let key = (
                 cand.contig.ref_anchor_left,
                 cand.contig.ref_anchor_right,
@@ -397,12 +443,16 @@ pub fn assemble_local_contigs(
     }
 
     let mut ranked: Vec<MergedCandidate> = merged.into_values().collect();
+    if ranked.len() > config.max_candidate_paths {
+        caps.candidate_paths_capped = true;
+    }
     ranked.sort_by(compare_merged_candidates);
-    Ok(ranked
+    let contigs = ranked
         .into_iter()
         .take(config.max_candidate_paths)
         .map(|m| m.best.contig)
-        .collect())
+        .collect();
+    Ok((contigs, caps))
 }
 
 /// Assembles alternative haplotypes across a reference window at one explicit `k`-mer order.
@@ -421,14 +471,34 @@ pub fn assemble_local_contigs_at_k(
     k: usize,
     config: &SvAssemblerConfig,
 ) -> Result<Vec<AssembledContig>, VardictError> {
+    assemble_local_contigs_at_k_with_caps(ref_seq, ref_start, reads, k, config).map(|(c, _)| c)
+}
+
+/// Assembles alternative haplotypes across a reference window at one explicit `k`-mer order,
+/// returning both the ranked [`AssembledContig`]s and per-window [`AsmWindowCaps`] telemetry.
+///
+/// # Errors
+/// Returns [`VardictError::Parse`] if [`SvAssemblerConfig::validate`] rejects `config` or
+/// `k` is outside `2..=MAX_KMER_LEN`.
+pub fn assemble_local_contigs_at_k_with_caps(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    reads: &[AsmRead<'_>],
+    k: usize,
+    config: &SvAssemblerConfig,
+) -> Result<(Vec<AssembledContig>, AsmWindowCaps), VardictError> {
     config.validate()?;
     validate_k_order(k)?;
     if reads.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), AsmWindowCaps::default()));
     }
-    let mut cands = assemble_single_k_with_meta(ref_seq, ref_start, reads, k, config).0;
+    let (mut cands, _, mut caps) =
+        assemble_single_k_with_meta(ref_seq, ref_start, reads, k, config);
+    if cands.len() > config.max_candidate_paths {
+        caps.candidate_paths_capped = true;
+    }
     cands.truncate(config.max_candidate_paths);
-    Ok(cands.into_iter().map(|c| c.contig).collect())
+    Ok((cands.into_iter().map(|c| c.contig).collect(), caps))
 }
 
 fn compare_merged_candidates(a: &MergedCandidate, b: &MergedCandidate) -> Ordering {
@@ -1071,6 +1141,7 @@ fn seed_reference_spine(
     k: usize,
     need_rev_edges: bool,
     config: &SvAssemblerConfig,
+    graph_kmers_capped: &mut bool,
 ) -> Option<ReferenceSpine> {
     if !(2..=MAX_KMER_LEN).contains(&k)
         || ref_start.0 == 0
@@ -1112,6 +1183,7 @@ fn seed_reference_spine(
                 .push(prev_off);
             if !edge_tallies.contains_key(&edge_kmer) {
                 if edge_tallies.len() >= config.max_graph_kmers {
+                    *graph_kmers_capped = true;
                     return None;
                 }
                 edge_keys.push(edge_kmer);
@@ -1204,6 +1276,7 @@ fn tally_read_edges_dedup(
     raw_reads_len: usize,
     k: usize,
     config: &SvAssemblerConfig,
+    graph_kmers_capped: &mut bool,
 ) -> bool {
     let min_sup_usize = usize::try_from(config.min_edge_support).unwrap_or(usize::MAX);
     if raw_reads_len < min_sup_usize {
@@ -1281,6 +1354,7 @@ fn tally_read_edges_dedup(
                     }
                 }
                 if spine.edge_tallies.len() >= config.max_graph_kmers {
+                    *graph_kmers_capped = true;
                     return false;
                 }
                 spine.edge_keys.push(edge_kmer);
@@ -1314,7 +1388,8 @@ fn tally_read_edges(
     config: &SvAssemblerConfig,
 ) -> bool {
     let dedup = deduplicate_asm_reads(reads, config.min_base_q);
-    tally_read_edges_dedup(spine, &dedup, reads.len(), k, config)
+    let mut ignored_capped = false;
+    tally_read_edges_dedup(spine, &dedup, reads.len(), k, config, &mut ignored_capped)
 }
 
 struct PrunedGraph {
@@ -2368,8 +2443,9 @@ fn search_candidate_paths(
     links: &ReadThreadLinks,
     k: usize,
     config: &SvAssemblerConfig,
-) -> (Vec<SingleKCandidate>, usize) {
+) -> (Vec<SingleKCandidate>, usize, AsmWindowCaps) {
     let max_visits_u8 = u8::try_from(config.max_edge_visits).unwrap_or(u8::MAX);
+    let mut caps = AsmWindowCaps::default();
     let mut heap: BinaryHeap<SearchState> = BinaryHeap::new();
     let mut path_arena: Vec<PathStep> = Vec::new();
     let mut visited_states: BTreeSet<VisitedStateKey> = BTreeSet::new();
@@ -2410,10 +2486,14 @@ fn search_candidate_paths(
     };
 
     while let Some(state) = heap.pop() {
-        if out_candidates.len() >= config.max_candidate_paths
-            || expansions >= MAX_SEARCH_EXPANSIONS
+        if out_candidates.len() >= config.max_candidate_paths {
+            caps.candidate_paths_capped = true;
+            break;
+        }
+        if expansions >= MAX_SEARCH_EXPANSIONS
             || (sink_saturated && stale_expansions >= MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION)
         {
+            caps.search_truncated = true;
             break;
         }
         expansions = expansions.saturating_add(1);
@@ -2435,6 +2515,14 @@ fn search_candidate_paths(
             if emitted {
                 stale_expansions = 0;
                 if out_candidates.len() >= config.max_candidate_paths {
+                    if !heap.is_empty()
+                        || compacted
+                            .branch_unitigs
+                            .get(state.node)
+                            .is_some_and(|u| !u.is_empty())
+                    {
+                        caps.candidate_paths_capped = true;
+                    }
                     break;
                 }
             } else if sink_saturated {
@@ -2515,7 +2603,7 @@ fn search_candidate_paths(
         }
     }
 
-    (out_candidates, expansions)
+    (out_candidates, expansions, caps)
 }
 
 fn assemble_single_k_dedup(
@@ -2525,26 +2613,43 @@ fn assemble_single_k_dedup(
     raw_reads_len: usize,
     k: usize,
     config: &SvAssemblerConfig,
-) -> (Vec<SingleKCandidate>, usize) {
+) -> (Vec<SingleKCandidate>, usize, AsmWindowCaps) {
+    let mut caps = AsmWindowCaps::default();
     if dedup_reads.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, caps);
     }
     let need_rev_edges = dedup_reads.iter().any(|r| r.is_placed_oea);
-    let Some(mut spine) = seed_reference_spine(ref_seq, ref_start, k, need_rev_edges, config)
-    else {
-        return (Vec::new(), 0);
+    let Some(mut spine) = seed_reference_spine(
+        ref_seq,
+        ref_start,
+        k,
+        need_rev_edges,
+        config,
+        &mut caps.graph_kmers_capped,
+    ) else {
+        return (Vec::new(), 0, caps);
     };
-    if !tally_read_edges_dedup(&mut spine, dedup_reads, raw_reads_len, k, config) {
-        return (Vec::new(), 0);
+    if !tally_read_edges_dedup(
+        &mut spine,
+        dedup_reads,
+        raw_reads_len,
+        k,
+        config,
+        &mut caps.graph_kmers_capped,
+    ) {
+        return (Vec::new(), 0, caps);
     }
     let Some(graph) = build_pruned_graph(&spine, config) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, caps);
     };
     let Some(compacted) = compact_unitigs(&graph) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, caps);
     };
     let links = thread_reads_onto_unitigs_dedup(dedup_reads, k, &spine, &compacted);
-    search_candidate_paths(&spine, &graph, &compacted, &links, k, config)
+    let (cands, expansions, search_caps) =
+        search_candidate_paths(&spine, &graph, &compacted, &links, k, config);
+    caps.merge(search_caps);
+    (cands, expansions, caps)
 }
 
 fn assemble_single_k_with_meta(
@@ -2553,9 +2658,9 @@ fn assemble_single_k_with_meta(
     reads: &[AsmRead<'_>],
     k: usize,
     config: &SvAssemblerConfig,
-) -> (Vec<SingleKCandidate>, usize) {
+) -> (Vec<SingleKCandidate>, usize, AsmWindowCaps) {
     if reads.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, AsmWindowCaps::default());
     }
     let dedup_reads = deduplicate_asm_reads(reads, config.min_base_q);
     assemble_single_k_dedup(ref_seq, ref_start, &dedup_reads, reads.len(), k, config)
@@ -3719,7 +3824,7 @@ mod tests {
         }
 
         // 1. Pure 102 sequential `len_delta == 0` SNP bubbles (`2^102` paths, previously 32,768 pops):
-        let (snp_cands, snp_expansions) = assemble_single_k_with_meta(
+        let (snp_cands, snp_expansions, _) = assemble_single_k_with_meta(
             &real_3914_ref,
             FLT3_START1,
             &snp_only_reads,
@@ -3737,7 +3842,7 @@ mod tests {
         for r in &SRR15006484_57BP_READS[..6] {
             reads.push(r.as_tumor());
         }
-        let (cands, expansions) = assemble_single_k_with_meta(
+        let (cands, expansions, _) = assemble_single_k_with_meta(
             &real_3914_ref,
             FLT3_START1,
             &reads,
@@ -3781,7 +3886,7 @@ mod tests {
                 mixed_reads.push(AsmRead::tumor(tile, QualSlice::Raw(&[])));
             }
         }
-        let (mixed_cands, mixed_expansions) = assemble_single_k_with_meta(
+        let (mixed_cands, mixed_expansions, _) = assemble_single_k_with_meta(
             &real_3914_ref,
             FLT3_START1,
             &mixed_reads,
@@ -3881,12 +3986,14 @@ mod tests {
         }
         link_reads.push(AsmRead::tumor(&bridged_with_1x_err, QualSlice::Raw(&[])));
 
+        let mut ignored_capped = false;
         let mut spine = seed_reference_spine(
             FLT3_REF_SEQ,
             FLT3_START1,
             31,
             false,
             &DEFAULT_SV_ASSEMBLER_CONFIG,
+            &mut ignored_capped,
         )
         .unwrap();
         assert!(tally_read_edges(
@@ -4548,5 +4655,166 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sv_asm_window_caps_report_kmers_paths_and_search_truncation() {
+        let reads_69: Vec<AsmRead<'_>> = SRR15006504_69BP_READS
+            .iter()
+            .map(|r| r.as_tumor())
+            .collect();
+        // Clean run: zero caps triggered.
+        let (clean_contigs, clean_caps) = assemble_local_contigs_with_caps(
+            FLT3_REF_SEQ,
+            FLT3_START1,
+            &reads_69,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .unwrap();
+        assert!(!clean_contigs.is_empty());
+        assert_eq!(clean_caps, AsmWindowCaps::default());
+        assert!(!clean_caps.any());
+
+        // 1. `graph_kmers_capped`: spine + read edges exceed `max_graph_kmers = 100`.
+        let cap100_cfg = SvAssemblerConfig {
+            max_graph_kmers: 100,
+            ..DEFAULT_SV_ASSEMBLER_CONFIG
+        };
+        let (km_contigs, km_caps) =
+            assemble_local_contigs_with_caps(FLT3_REF_SEQ, FLT3_START1, &reads_69, &cap100_cfg)
+                .unwrap();
+        assert!(km_contigs.is_empty());
+        assert!(km_caps.graph_kmers_capped);
+
+        // 2. `candidate_paths_capped`: 5 pooled ITD subclones capped at `max_candidate_paths = 2`.
+        let mut all_five_reads: Vec<AsmRead<'_>> = Vec::new();
+        for r in SRR15006484_57BP_READS {
+            all_five_reads.push(r.as_tumor());
+        }
+        for r in SRR15006504_69BP_READS {
+            all_five_reads.push(r.as_tumor());
+        }
+        for r in SRR15006376_75BP_MUT_READS {
+            all_five_reads.push(r.as_tumor());
+        }
+        let cap2_cfg = SvAssemblerConfig {
+            max_candidate_paths: 2,
+            ..DEFAULT_SV_ASSEMBLER_CONFIG
+        };
+        let (p2_contigs, p2_caps) =
+            assemble_local_contigs_with_caps(FLT3_REF_SEQ, FLT3_START1, &all_five_reads, &cap2_cfg)
+                .unwrap();
+        assert_eq!(p2_contigs.len(), 2);
+        assert!(p2_caps.candidate_paths_capped);
+        assert!(!p2_caps.graph_kmers_capped);
+
+        // 3. `search_truncated`: 295 independent `0 bp` SNP bubbles (`13 bp` spacing at `k = 12`
+        //    across the `3,914 bp` GRCh38 composite spine deduplicated to unique `11`-mer nodes)
+        //    have only ONE `len_delta == 0` bucket (emitting `MAX_PATHS_PER_LEN_DELTA = 8 < 32`
+        //    candidates total, never tripping `candidate_paths_capped`) while generating `> 2,300
+        //    > 2,048` consecutive stale pops (`MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION`).
+        const DUP_SR1_REF_BP1: &[u8] = b"CCAACACGGTGAAACCCCATCTCTACTAAAAATACAAAAAGTTAGCCGAGCATGGTGGCACACACCTGTAATCTCAGCTACTCAGGAGGCTGAGGCAAGAAAATCCCTTGATCTGGGGAGGTGGAAATTGCATGAGCTGAGATTGCACCACTGCACTCCAGCCTGGGTGACAGAGTTAGACTCCATCTCAAAAAAAAAAAAAAAGAATTTTGAAGCTTCTTAATTCCATTTATTTAAGACATTATTCTCATTGGGATTACGGGGGAATCCCTGAATTTTGGTAAAAACAAATCCAAGTCACAAAATCAGAAAAAAAAAGGGAAGATATAGGATGATGCGTTTCATTCTTCATATGAATATGCATTTTACAAATATATAACTAAGACCAATTTTGGATTTAT";
+        const DUP_SR1_BP2_LEFT: &[u8] = b"TTCTACACCTGGGGCTGCCTTGCCCCCTCTTGCTAACTGCCTGGTGGTAACTTGGCACTCCACTTAGTTACTACTTAACGTTACAGCTCACCCTTTTTTACATCATATTTATGAAGCATTAAATATTCTAAAAGTGGCCGGGTGCAGTGATTCATGCCTGTAATCTCAGCACTTTGGGAGGCCAAAGCGGGCGGATCATG";
+        const DUP_SR0_REF_BP1: &[u8] = b"TTTTTTTTTGAGATGGAGTCTGCTCTGTCGGCCAGGCTGGAGTGCAGTGGCACGATCTCGGCTCACTGCAAGCTCTGCAACCCGGATTCACGACATTCTCACGCCTCAGCCTCCCGAGTAGCTGGGACTACAGGTGCCTGCCACCACGACAGGCTACTTTTGTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTAGCCAGGATGGTCTCCATCTCCTGACCTTGTGACCTGCCCACCTCGGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCACCCGGCCTGCGTTTGTTAAAAAACAAAGAATCTCACAGCACAAAGAGTGTCACTTAATATATGCAAATTTTAAAACAACAACAACAACAAAGTAGGTGTTCTGGGGATCCTGGGAT";
+        const DUP_SR0_BP2_LEFT: &[u8] = b"GGGGCCAGGAGCGGCTCTGTCAAGCAGGCCATGTGGCAGGGAGCCCCCCACGTTCCGCTGTAAGGAGCCCTGCCAGCCCGATAGCGCCTCAGTAGCAGGTGCCACCTGCACGCCGTGCTGGGCGAAGCGCAGCCAGGGCGGTTTCCTGCCTCGCGTGCCTCCCAGGTCTGCTGAGTTGCGCATGCGCTGTTGCCTAACGG";
+        const ALT_BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+
+        let mut fwd_half = Vec::with_capacity(1_957);
+        fwd_half.extend_from_slice(FLT3_REF_SEQ);
+        fwd_half.extend_from_slice(CALR_REF_SEQ);
+        fwd_half.extend_from_slice(DUP_SR1_REF_BP1);
+        fwd_half.extend_from_slice(DUP_SR1_BP2_LEFT);
+        fwd_half.extend_from_slice(DUP_SR0_REF_BP1);
+        fwd_half.extend_from_slice(DUP_SR0_BP2_LEFT);
+        let mut rev_half = fwd_half.clone();
+        reverse_complement(&mut rev_half);
+        let mut real_3914_ref = Vec::with_capacity(3_914);
+        real_3914_ref.extend_from_slice(&fwd_half);
+        real_3914_ref.extend_from_slice(&rev_half);
+
+        // Ensure every 10-mer (`k - 1` at `k = 11`) on the spine is unique and homopolymer-free
+        // so no repeat or 1-bp self-loop collapses branch nodes or creates non-zero `len_delta`.
+        let mut seen_10mers: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for idx in 9..real_3914_ref.len() {
+            let is_homopoly = real_3914_ref[idx] == real_3914_ref[idx - 1]
+                && real_3914_ref[idx] == real_3914_ref[idx - 2];
+            if is_homopoly || seen_10mers.contains(&real_3914_ref[idx - 9..=idx]) {
+                let orig = real_3914_ref[idx];
+                for cand_b in ALT_BASES {
+                    if cand_b == orig {
+                        continue;
+                    }
+                    real_3914_ref[idx] = cand_b;
+                    let still_hp = real_3914_ref[idx] == real_3914_ref[idx - 1]
+                        && real_3914_ref[idx] == real_3914_ref[idx - 2];
+                    if !still_hp && !seen_10mers.contains(&real_3914_ref[idx - 9..=idx]) {
+                        break;
+                    }
+                }
+            }
+            seen_10mers.insert(real_3914_ref[idx - 9..=idx].to_vec());
+        }
+
+        let mut snp_tiles: Vec<Vec<u8>> = Vec::with_capacity(320);
+        for b_idx in 0..320usize {
+            let pos = 25 + b_idx * 12;
+            let mut tile = real_3914_ref[pos - 10..=pos + 10].to_vec();
+            let orig = tile[10];
+            let mut found = false;
+            for step in 1..=3usize {
+                let alt_b = ALT_BASES[((base_2bit(orig) as usize) + step) & 3];
+                tile[10] = alt_b;
+                let collides = (1..=10).any(|s| {
+                    seen_10mers.contains(&tile[s..s + 10])
+                        || tile[s - 1..s + 9] == tile[s..s + 10]
+                        || tile[s..s + 10] == tile[s + 1..s + 11]
+                });
+                if !collides {
+                    for s in 1..=10 {
+                        seen_10mers.insert(tile[s..s + 10].to_vec());
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                snp_tiles.push(tile);
+            }
+        }
+        let mut bubble_reads: Vec<AsmRead<'_>> = Vec::with_capacity(320 * 4 + 24);
+        for _ in 0..8 {
+            bubble_reads.push(AsmRead::tumor(&real_3914_ref, QualSlice::Raw(&[])));
+        }
+        for (b_idx, tile) in snp_tiles.iter().enumerate() {
+            let copies = if b_idx + 8 >= snp_tiles.len() { 6 } else { 4 };
+            for _ in 0..copies {
+                bubble_reads.push(AsmRead::tumor(tile, QualSlice::Raw(&[])));
+            }
+        }
+        let (_, trunc_expansions, meta_caps) = assemble_single_k_with_meta(
+            &real_3914_ref,
+            FLT3_START1,
+            &bubble_reads,
+            11,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        );
+        let (trunc_contigs, trunc_caps) = assemble_local_contigs_at_k_with_caps(
+            &real_3914_ref,
+            FLT3_START1,
+            &bubble_reads,
+            11,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .unwrap();
+        assert_eq!(
+            trunc_caps, meta_caps,
+            "wrapper caps must match single-k caps"
+        );
+        assert!(
+            trunc_caps.search_truncated,
+            "expected search_truncated with cands={}, expansions={trunc_expansions}, caps={trunc_caps:?}",
+            trunc_contigs.len()
+        );
+        assert!(!trunc_caps.candidate_paths_capped);
     }
 }

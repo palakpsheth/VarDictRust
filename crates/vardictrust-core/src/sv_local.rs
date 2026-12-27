@@ -14,6 +14,7 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 
 use crate::bam::{is_placed_oea_flags, mate_reference_is_equal, SamRecord};
 use crate::config::Config;
+use crate::counters::{SvCapCategory, SvCapTelemetry};
 use crate::javamap::JavaHashMap;
 use crate::reference::{ensure_overhang_reference_loaded, Reference};
 use crate::regions::Region;
@@ -23,8 +24,9 @@ use crate::sv_align::{
     DEFAULT_SV_ALIGN_CONFIG, MIN_BAND_WIDTH,
 };
 use crate::sv_asm::{
-    assemble_local_contigs, assemble_local_contigs_at_k, median_read_length, AsmRead,
-    AssembledContig, SvAssemblerConfig, DEFAULT_MIN_EDGE_SUPPORT, DEFAULT_SV_ASSEMBLER_CONFIG,
+    assemble_local_contigs_at_k_with_caps, assemble_local_contigs_with_caps, median_read_length,
+    AsmRead, AsmWindowCaps, AssembledContig, SvAssemblerConfig, DEFAULT_MIN_EDGE_SUPPORT,
+    DEFAULT_SV_ASSEMBLER_CONFIG,
 };
 use crate::sv_collect::{
     hash_qname, CollectedSvRead, CollectorConfig, LocalSvCollector, ReadStratum, SampleColor,
@@ -36,6 +38,7 @@ use crate::sv_poa::{
     LongReadCluster, LongReadCollectorConfig, LongReadObserveOutcome, LongReadSvCollector,
     LongReadSvKind, SampleSpanCounts, DEFAULT_CLUSTER_MIN_LEN_RATIO, DEFAULT_CLUSTER_POS_TOL_BP,
     DEFAULT_LONG_READ_COLLECTOR_CONFIG, DEFAULT_POA_CONFIG, DEFAULT_POA_FLANK_BP,
+    MAX_POA_CLUSTER_READS,
 };
 use crate::sv_score::{
     aggregate_haplotype_support, score_event_reads_detailed_cached, HaplotypeSupport,
@@ -403,6 +406,53 @@ pub(crate) struct LocalSvContext {
     pub(crate) sink_tracker: BinDensityTracker,
     pub(crate) long_read_collector: Option<LongReadSvCollector>,
     pub(crate) poa_phasing: PoaPhasingTracker,
+    pub(crate) sv_caps: Option<std::sync::Arc<SvCapTelemetry>>,
+}
+
+impl LocalSvContext {
+    #[inline]
+    pub(crate) fn with_sv_caps(mut self, sv_caps: Option<std::sync::Arc<SvCapTelemetry>>) -> Self {
+        self.sv_caps = sv_caps;
+        self
+    }
+}
+
+fn record_collector_caps_once(ctx: &LocalSvContext) {
+    let Some(ref tel) = ctx.sv_caps else {
+        return;
+    };
+    let col_stats = ctx.collector.stats();
+    if col_stats.sv_evicted_or_skipped > 0 {
+        let loci = ctx.collector.sv_evicted_example_loci();
+        tel.record_loci(
+            SvCapCategory::LocalSvReadsEvicted,
+            col_stats.sv_evicted_or_skipped,
+            loci.iter().map(String::as_str),
+        );
+    }
+    if col_stats.wt_evicted_or_skipped > 0 {
+        tel.record_local_wt_reads_downsampled(col_stats.wt_evicted_or_skipped);
+    }
+    if let Some(ref lr_col) = ctx.long_read_collector {
+        let lr_evictions = lr_col.stats().total_tile_cap_evictions();
+        if lr_evictions > 0 {
+            let loc = format!(
+                "{}:{}-{}",
+                lr_col.chr(),
+                lr_col.tile_start().0,
+                lr_col.tile_end().0
+            );
+            tel.record(SvCapCategory::PoaTileCapEvictions, lr_evictions, Some(&loc));
+        }
+        let subsampled_clusters = lr_col
+            .clusters()
+            .iter()
+            .filter(|c| (c.total_read_count() as usize) > MAX_POA_CLUSTER_READS)
+            .count() as u64;
+        if subsampled_clusters > 0 {
+            tel.record_poa_clusters_subsampled(subsampled_clusters);
+        }
+    }
 }
 
 /// Window and candidate counters collected during a local SV calling pass.
@@ -485,6 +535,7 @@ pub(crate) fn new_local_sv_context(
         sink_tracker,
         long_read_collector,
         poa_phasing: PoaPhasingTracker::default(),
+        sv_caps: None,
     })
 }
 
@@ -732,11 +783,15 @@ pub(crate) fn run_local_sv_single(
     chr_len: u32,
     config: &Config,
 ) -> Result<LocalSvSummary, VardictError> {
+    if config.no_sv {
+        return Ok(LocalSvSummary::default());
+    }
+    record_collector_caps_once(ctx);
     let has_lr_clusters = ctx
         .long_read_collector
         .as_ref()
         .is_some_and(|lr| lr.cluster_count() > 0);
-    if config.no_sv || (ctx.collector.windows().is_empty() && !has_lr_clusters) {
+    if ctx.collector.windows().is_empty() && !has_lr_clusters {
         return Ok(LocalSvSummary::default());
     }
 
@@ -982,11 +1037,15 @@ pub(crate) fn run_local_sv_somatic(
     chromosomes_lengths: &HashMap<String, usize>,
     config: &Config,
 ) -> Result<LocalSvSummary, VardictError> {
+    if config.no_sv {
+        return Ok(LocalSvSummary::default());
+    }
+    record_collector_caps_once(ctx);
     let has_lr_clusters = ctx
         .long_read_collector
         .as_ref()
         .is_some_and(|lr| lr.cluster_count() > 0);
-    if config.no_sv || (ctx.collector.windows().is_empty() && !has_lr_clusters) {
+    if ctx.collector.windows().is_empty() && !has_lr_clusters {
         return Ok(LocalSvSummary::default());
     }
 
@@ -2560,9 +2619,10 @@ fn load_contiguous_reference_span(
     }
 }
 
-/// Computes bounded `[asm_lo, asm_hi]` (`<= MAX_ASM_WINDOW_REF_SPAN_BP`) centered on `win`.
+/// Computes bounded `[asm_lo, asm_hi]` (`<= MAX_ASM_WINDOW_REF_SPAN_BP`) centered on `win`,
+/// returning `(asm_lo, asm_hi, was_clamped)`.
 #[inline]
-fn window_asm_ref_bounds(win: &SvWindow, chr_len: u32) -> (u32, u32) {
+fn window_asm_ref_bounds_with_clamp(win: &SvWindow, chr_len: u32) -> (u32, u32, bool) {
     let raw_lo = win
         .capture_start()
         .0
@@ -2576,7 +2636,7 @@ fn window_asm_ref_bounds(win: &SvWindow, chr_len: u32) -> (u32, u32) {
     };
     let span = max_hi.saturating_sub(raw_lo).saturating_add(1);
     if span <= MAX_ASM_WINDOW_REF_SPAN_BP {
-        return (raw_lo, max_hi);
+        return (raw_lo, max_hi, false);
     }
     let mid = win
         .core_start()
@@ -2588,7 +2648,14 @@ fn window_asm_ref_bounds(win: &SvWindow, chr_len: u32) -> (u32, u32) {
     if chr_len > 0 && centered_hi > chr_len {
         centered_hi = chr_len;
     }
-    (centered_lo.min(centered_hi), centered_hi)
+    (centered_lo.min(centered_hi), centered_hi, true)
+}
+
+#[cfg(test)]
+#[inline]
+fn window_asm_ref_bounds(win: &SvWindow, chr_len: u32) -> (u32, u32) {
+    let (lo, hi, _) = window_asm_ref_bounds_with_clamp(win, chr_len);
+    (lo, hi)
 }
 
 /// Shared `Tan et al. 2015` 5' parsimonious left-alignment and prefix/suffix trimming core.
@@ -3209,15 +3276,16 @@ fn matches_exact_junction_short_overhang(
     }
 }
 
-fn assemble_window_contigs_ext(
+fn assemble_window_contigs_with_caps(
     asm_ref_seq: &[u8],
     asm_ref_start: Pos1,
     asm_reads: &[AsmRead<'_>],
     tile_max_rl: usize,
     allow_k21_fallback: bool,
     asm_cfg: &SvAssemblerConfig,
-) -> Result<Vec<AssembledContig>, VardictError> {
-    let mut contigs = assemble_local_contigs(asm_ref_seq, asm_ref_start, asm_reads, asm_cfg)?;
+) -> Result<(Vec<AssembledContig>, AsmWindowCaps), VardictError> {
+    let (mut contigs, mut caps) =
+        assemble_local_contigs_with_caps(asm_ref_seq, asm_ref_start, asm_reads, asm_cfg)?;
     let med_rl = median_read_length(asm_reads);
     if med_rl > 0
         && med_rl <= SHORT_READ_K_MAX_MEDIAN_RL
@@ -3228,36 +3296,42 @@ fn assemble_window_contigs_ext(
             .map(|c| (c.ref_anchor_left, c.ref_anchor_right, c.seq.clone()))
             .collect();
         for k_extra in MIXED_RL_EXTRA_K_ORDERS {
-            for extra in assemble_local_contigs_at_k(
+            let (extra_contigs, extra_caps) = assemble_local_contigs_at_k_with_caps(
                 asm_ref_seq,
                 asm_ref_start,
                 asm_reads,
                 k_extra,
                 asm_cfg,
-            )? {
-                if contigs.len() >= asm_cfg.max_candidate_paths {
-                    break;
-                }
+            )?;
+            caps.merge(extra_caps);
+            for extra in extra_contigs {
                 let key = (
                     extra.ref_anchor_left,
                     extra.ref_anchor_right,
                     extra.seq.clone(),
                 );
-                if seen.insert(key) {
-                    contigs.push(extra);
+                if seen.contains(&key) {
+                    continue;
                 }
+                if contigs.len() >= asm_cfg.max_candidate_paths {
+                    caps.candidate_paths_capped = true;
+                    break;
+                }
+                seen.insert(key);
+                contigs.push(extra);
             }
         }
     }
     let any_indel_contig_ge_30bp = contigs.iter().any(contig_has_indel_ge_30bp);
     if !any_indel_contig_ge_30bp && allow_k21_fallback {
-        let k21_contigs = assemble_local_contigs_at_k(
+        let (k21_contigs, k21_caps) = assemble_local_contigs_at_k_with_caps(
             asm_ref_seq,
             asm_ref_start,
             asm_reads,
             FALLBACK_CLIP_K_ORDER,
             asm_cfg,
         )?;
+        caps.merge(k21_caps);
         if contigs.is_empty() {
             contigs = k21_contigs;
         } else if !k21_contigs.is_empty() {
@@ -3291,21 +3365,44 @@ fn assemble_window_contigs_ext(
                 .map(|c| (c.ref_anchor_left, c.ref_anchor_right, c.seq.clone()))
                 .collect();
             for extra in k21_contigs {
-                if contigs.len() >= asm_cfg.max_candidate_paths {
-                    break;
-                }
                 let key = (
                     extra.ref_anchor_left,
                     extra.ref_anchor_right,
                     extra.seq.clone(),
                 );
-                if seen.insert(key) {
-                    contigs.push(extra);
+                if seen.contains(&key) {
+                    continue;
                 }
+                if contigs.len() >= asm_cfg.max_candidate_paths {
+                    caps.candidate_paths_capped = true;
+                    break;
+                }
+                seen.insert(key);
+                contigs.push(extra);
             }
         }
     }
-    Ok(contigs)
+    Ok((contigs, caps))
+}
+
+#[cfg(test)]
+fn assemble_window_contigs_ext(
+    asm_ref_seq: &[u8],
+    asm_ref_start: Pos1,
+    asm_reads: &[AsmRead<'_>],
+    tile_max_rl: usize,
+    allow_k21_fallback: bool,
+    asm_cfg: &SvAssemblerConfig,
+) -> Result<Vec<AssembledContig>, VardictError> {
+    assemble_window_contigs_with_caps(
+        asm_ref_seq,
+        asm_ref_start,
+        asm_reads,
+        tile_max_rl,
+        allow_k21_fallback,
+        asm_cfg,
+    )
+    .map(|(c, _)| c)
 }
 
 #[cfg(test)]
@@ -3606,16 +3703,26 @@ fn discover_candidates_with_poa(
         }
         if window_tripped_sink(&ctx.sink_tracker, win) {
             summary.windows_sunk = summary.windows_sunk.saturating_add(1);
+            if let Some(ref tel) = ctx.sv_caps {
+                let loc = format!("{chr}:{}-{}", win.core_start().0, win.core_end().0);
+                tel.record(SvCapCategory::SinkGuardLocalWindows, 1, Some(&loc));
+            }
             continue;
         }
 
-        let (asm_lo, asm_hi) = window_asm_ref_bounds(win, chr_len);
+        let (asm_lo, asm_hi, span_clamped) = window_asm_ref_bounds_with_clamp(win, chr_len);
         if let Some(min_owned) = min_owned_pos {
             if asm_hi.saturating_add(seam_dedup_pad_u32) < min_owned {
                 continue;
             }
         }
         summary.windows_assembled = summary.windows_assembled.saturating_add(1);
+        if span_clamped {
+            if let Some(ref tel) = ctx.sv_caps {
+                let loc = format!("{chr}:{}-{}", win.core_start().0, win.core_end().0);
+                tel.record(SvCapCategory::LocalWindowSpanClampedWindows, 1, Some(&loc));
+            }
+        }
 
         let Some((asm_ref_seq, asm_ref_start)) = load_contiguous_reference_span(
             reference,
@@ -3658,7 +3765,7 @@ fn discover_candidates_with_poa(
             continue;
         }
 
-        let contigs = assemble_window_contigs_ext(
+        let (contigs, asm_caps) = assemble_window_contigs_with_caps(
             &asm_ref_seq,
             asm_ref_start,
             &asm_reads,
@@ -3666,6 +3773,20 @@ fn discover_candidates_with_poa(
             clipped_sv_reads >= min_reads_usize,
             &asm_cfg,
         )?;
+        if asm_caps.any() {
+            if let Some(ref tel) = ctx.sv_caps {
+                let loc = format!("{chr}:{}-{}", win.core_start().0, win.core_end().0);
+                if asm_caps.graph_kmers_capped {
+                    tel.record(SvCapCategory::AsmGraphKmersCappedWindows, 1, Some(&loc));
+                }
+                if asm_caps.search_truncated {
+                    tel.record(SvCapCategory::AsmSearchTruncatedWindows, 1, Some(&loc));
+                }
+                if asm_caps.candidate_paths_capped {
+                    tel.record(SvCapCategory::AsmCandidatePathsCappedWindows, 1, Some(&loc));
+                }
+            }
+        }
         if contigs.is_empty() {
             continue;
         }
@@ -3777,6 +3898,7 @@ fn discover_candidates_with_poa(
         let can_early_stop = ungrouped_contigs.is_empty();
         let mut top_tiers = [(0u32, false); MAX_SCORED_EVENTS_PER_WINDOW];
         let mut filled_buckets = 0usize;
+        let mut early_stopped_sv_group = false;
 
         for grp in sorted_groups {
             if can_early_stop && filled_buckets >= MAX_SCORED_EVENTS_PER_WINDOW {
@@ -3793,6 +3915,7 @@ fn discover_candidates_with_poa(
                         let maybe_small = sub_ref_len != sub_alt_len
                             && sub_ref_len.abs_diff(sub_alt_len) < (MIN_LOCAL_SV_INDEL_BP as usize);
                         if !maybe_small {
+                            early_stopped_sv_group = true;
                             continue;
                         }
                     }
@@ -3853,6 +3976,12 @@ fn discover_candidates_with_poa(
 
         let mut ranked_events: Vec<(CanonicalEventKey, WindowEventCandidate)> =
             window_events.into_iter().collect();
+        if early_stopped_sv_group || ranked_events.len() > MAX_SCORED_EVENTS_PER_WINDOW {
+            if let Some(ref tel) = ctx.sv_caps {
+                let loc = format!("{chr}:{}-{}", win.core_start().0, win.core_end().0);
+                tel.record(SvCapCategory::LocalScoredEventsCappedWindows, 1, Some(&loc));
+            }
+        }
         ranked_events.sort_by(compare_ranked_window_events);
         let ranked_events = select_diversified_window_events(ranked_events);
 
@@ -7726,6 +7855,14 @@ fn discover_long_read_poa_candidates(
         }
         if cluster_tripped_sink(&ctx.sink_tracker, cluster) {
             summary.windows_sunk = summary.windows_sunk.saturating_add(1);
+            if let Some(ref tel) = ctx.sv_caps {
+                let loc = format!(
+                    "{chr}:{}-{}",
+                    cluster.anchor_pos.0,
+                    cluster.anchor_end_pos.0.max(cluster.anchor_pos.0)
+                );
+                tel.record(SvCapCategory::SinkGuardLocalWindows, 1, Some(&loc));
+            }
             continue;
         }
         summary.windows_assembled = summary.windows_assembled.saturating_add(1);
@@ -7733,6 +7870,25 @@ fn discover_long_read_poa_candidates(
         let Some(consensus) = cluster.run_consensus(&DEFAULT_POA_CONFIG)? else {
             continue;
         };
+        let poa_node_capped = match consensus {
+            ClusterConsensus::Explicit(ref cons) => cons.reads_capped_by_nodes as u64,
+            ClusterConsensus::SplitJunction(ref sj) => (sj.left.reads_capped_by_nodes as u64)
+                .saturating_add(sj.right.reads_capped_by_nodes as u64),
+        };
+        if poa_node_capped > 0 {
+            if let Some(ref tel) = ctx.sv_caps {
+                let loc = format!(
+                    "{chr}:{}-{}",
+                    cluster.anchor_pos.0,
+                    cluster.anchor_end_pos.0.max(cluster.anchor_pos.0)
+                );
+                tel.record(
+                    SvCapCategory::PoaReadsCappedByNodes,
+                    poa_node_capped,
+                    Some(&loc),
+                );
+            }
+        }
         let aligned_opt = match consensus {
             ClusterConsensus::Explicit(ref cons) => {
                 if cluster.kind == LongReadSvKind::Deletion
@@ -7856,6 +8012,7 @@ mod tests {
     use crate::postprocess::somatic::somatic_post_process_at;
     use crate::reference::LoadedRegion;
     use crate::stats::FisherExact;
+    use crate::sv_asm::assemble_local_contigs_at_k;
     use crate::sv_collect::{MAX_LOGICAL_WINDOWS, MAX_WINDOW_BYTES};
     use crate::util::reverse_complement;
     use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
@@ -8931,6 +9088,7 @@ mod tests {
             sink_tracker: BinDensityTracker::new(DEFAULT_SINK_GUARD_CONFIG),
             long_read_collector: None,
             poa_phasing: PoaPhasingTracker::default(),
+            sv_caps: None,
         };
         let mut dummy_rec = tuple_to_sam_record("chr13", &SRR15006484_57BP_COHORT[0]);
         dummy_rec.alignment_start = Some(Pos1(1_500));
@@ -9826,6 +9984,7 @@ mod tests {
             sink_tracker: BinDensityTracker::new(DEFAULT_SINK_GUARD_CONFIG),
             long_read_collector: None,
             poa_phasing: PoaPhasingTracker::default(),
+            sv_caps: None,
         };
         for rep in 0..32usize {
             let mut mrec = tuple_to_sam_record("chr13", &SRR15006484_57BP_COHORT[rep % 6]);
@@ -14169,5 +14328,88 @@ mod tests {
             "POA upgrade must preserve PS:i:45199268"
         );
         assert!((dom_frac - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sv_local_cap_telemetry_tracks_sunk_evicted_span_clamped_and_clean_silence() {
+        let cfg = compat_off_config();
+        let tel_clean = std::sync::Arc::new(SvCapTelemetry::new());
+        let mut clean_ctx = new_local_sv_context("chr19", CALR_START1, CALR_END1, &cfg)
+            .unwrap()
+            .with_sv_caps(Some(std::sync::Arc::clone(&tel_clean)));
+        for tup in SRR30868984_CALR_52D {
+            let rec = tuple_to_sam_record("chr19", tup);
+            observe_record_for_local_sv(&mut clean_ctx, &rec, SampleColor::Tumor, &cfg);
+        }
+        let mut ref_calr = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
+        let mut clean_vd = VariationData::new();
+        clean_vd.max_read_length = 151;
+        let _ = run_local_sv_single(
+            &clean_ctx,
+            &mut clean_vd,
+            &mut ref_calr,
+            "chr19",
+            58_617_616,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            !tel_clean.any_triggered(),
+            "clean CALR 52D window must trigger zero SV caps: {:?}",
+            tel_clean.format_stderr_warning()
+        );
+
+        // Wide window (`window_size_bp = 3072`) triggers `local_window_span_clamped_windows`,
+        // and tight SV reservoir triggers `local_sv_reads_evicted`.
+        let tel_capped = std::sync::Arc::new(SvCapTelemetry::new());
+        let tight_col_cfg = CollectorConfig {
+            window_size_bp: 3_072,
+            max_window_bytes: 1_536,
+            max_tile_bytes: 1_000_000,
+            allow_placed_oea: true,
+            ..CollectorConfig::default()
+        };
+        let mut capped_ctx = LocalSvContext {
+            collector: LocalSvCollector::new(
+                "chr19",
+                CALR_START1,
+                Pos1(CALR_START1.0 + 3_071),
+                tight_col_cfg,
+            )
+            .unwrap(),
+            sink_tracker: BinDensityTracker::new(DEFAULT_SINK_GUARD_CONFIG),
+            long_read_collector: None,
+            poa_phasing: PoaPhasingTracker::default(),
+            sv_caps: Some(std::sync::Arc::clone(&tel_capped)),
+        };
+        for i in 0..16usize {
+            let mut rec = tuple_to_sam_record("chr19", &SRR30868984_CALR_52D[i % 4]);
+            rec.name = format!("evict_sv_{i}").into_bytes();
+            observe_record_for_local_sv(&mut capped_ctx, &rec, SampleColor::Tumor, &cfg);
+        }
+        let mut wide_ref_bytes = CALR_REF_SEQ.to_vec();
+        wide_ref_bytes.resize(3_600, b'A');
+        let mut ref_wide = make_in_memory_reference("chr19", CALR_START1, &wide_ref_bytes);
+        let mut capped_vd = VariationData::new();
+        capped_vd.max_read_length = 151;
+        let _ = run_local_sv_single(
+            &capped_ctx,
+            &mut capped_vd,
+            &mut ref_wide,
+            "chr19",
+            58_617_616,
+            &cfg,
+        )
+        .unwrap();
+        assert!(tel_capped.any_triggered());
+        assert!(tel_capped.count(SvCapCategory::LocalSvReadsEvicted) > 0);
+        assert_eq!(
+            tel_capped.count(SvCapCategory::LocalWindowSpanClampedWindows),
+            1
+        );
+        assert_eq!(
+            tel_capped.example_loci_for(SvCapCategory::LocalWindowSpanClampedWindows),
+            vec![format!("chr19:{}-{}", CALR_START1.0, CALR_START1.0 + 3_071)]
+        );
     }
 }

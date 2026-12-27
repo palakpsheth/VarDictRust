@@ -1198,6 +1198,38 @@ impl LocalSvCollector {
                 .contains_key(&(window_index, ReadStratum::Wildtype))
     }
 
+    /// Returns up to [`crate::counters::MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest
+    /// `chrom:start-end` window/tile loci where [`ReadStratum::SvCandidate`] reads were evicted.
+    ///
+    /// Allocates nothing when `self.stats.sv_evicted_or_skipped == 0`.
+    #[must_use]
+    pub fn sv_evicted_example_loci(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if self.stats.sv_evicted_or_skipped == 0 {
+            return out;
+        }
+        for &(w_idx, stratum) in self.window_cutoffs.keys() {
+            if stratum != ReadStratum::SvCandidate {
+                continue;
+            }
+            let (core_start, core_end, _, _) = self.window_bounds(w_idx);
+            let loc = format!("{}:{}-{}", self.chr, core_start.0, core_end.0);
+            if out.len() < crate::counters::MAX_SV_CAP_EXAMPLE_LOCI {
+                out.insert(loc);
+            } else if out.last().is_some_and(|max_cur| loc < *max_cur) {
+                out.pop_last();
+                out.insert(loc);
+            }
+        }
+        if out.is_empty() {
+            out.insert(format!(
+                "{}:{}-{}",
+                self.chr, self.tile_start.0, self.tile_end.0
+            ));
+        }
+        out
+    }
+
     /// Maps a 1-based coordinate inside `[tile_start, tile_end]` to its core 0-based window index.
     #[inline]
     #[must_use]
@@ -5749,5 +5781,9 @@ mod tests {
             8,
             "all 8 >=6bp discovery SV reads must evict low-tier 3S98M recount-only reads"
         );
+        assert!(tight_sv_col.stats().sv_evicted_or_skipped > 0);
+        let evicted_loci = tight_sv_col.sv_evicted_example_loci();
+        assert_eq!(evicted_loci.len(), 1);
+        assert!(evicted_loci.iter().next().unwrap().starts_with("chr13:"));
     }
 }

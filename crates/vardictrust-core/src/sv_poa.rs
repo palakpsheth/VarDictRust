@@ -3448,8 +3448,22 @@ pub struct LongReadCollectorStats {
     pub sv_obs_dropped_cluster_cap: u64,
     /// POA payloads or metadata entries skipped/evicted to honor `max_tile_bytes` (`16 MiB`).
     pub byte_cap_evictions_or_skips: u64,
+    /// Primary 1-D read spans evicted or skipped to honor `max_spans` (`8,192`).
+    pub span_cap_evictions_or_skips: u64,
     /// Records rejected by flags, `MAPQ`, invalid CIGAR/coordinates, or outside tile.
     pub records_filtered_or_outside: u64,
+}
+
+impl LongReadCollectorStats {
+    /// Total long-read collector evictions/skips across `MAX_LONG_READ_TILE_BYTES` (`16 MiB`),
+    /// `MAX_LONG_READ_CLUSTERS` (`1,024`), and `MAX_LONG_READ_TILE_SPANS` (`8,192`).
+    #[inline]
+    #[must_use]
+    pub const fn total_tile_cap_evictions(&self) -> u64 {
+        self.byte_cap_evictions_or_skips
+            .saturating_add(self.sv_obs_dropped_cluster_cap)
+            .saturating_add(self.span_cap_evictions_or_skips)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3737,13 +3751,17 @@ impl LongReadSvCollector {
                 self.stats.byte_cap_evictions_or_skips =
                     self.stats.byte_cap_evictions_or_skips.saturating_add(1);
             }
-        } else if self
-            .read_spans
-            .last_key_value()
-            .is_some_and(|(lk, _)| key < *lk)
-        {
-            self.read_spans.pop_last();
-            self.read_spans.insert(key, span);
+        } else {
+            self.stats.span_cap_evictions_or_skips =
+                self.stats.span_cap_evictions_or_skips.saturating_add(1);
+            if self
+                .read_spans
+                .last_key_value()
+                .is_some_and(|(lk, _)| key < *lk)
+            {
+                self.read_spans.pop_last();
+                self.read_spans.insert(key, span);
+            }
         }
     }
 
@@ -5871,5 +5889,34 @@ mod tests {
         );
         assert_eq!(obs_gap_65.len(), 2);
         assert_eq!((obs_gap_65[0].sv_len, obs_gap_65[1].sv_len), (594, 749));
+
+        // Verify `span_cap_evictions_or_skips` and `total_tile_cap_evictions` on `max_spans = 2`.
+        let mut tiny_span_col = LongReadSvCollector::new(
+            "chr21",
+            Pos1(1),
+            Pos1(100_000),
+            LongReadCollectorConfig {
+                max_spans: 2,
+                ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
+            },
+        )
+        .unwrap();
+        let wt_cigar = [(570u32, CigarKind::Match)];
+        for i in 0..5u32 {
+            let qn = format!("wt_span_{i}");
+            let _ = tiny_span_col.observe_long_read(BorrowedLongRead {
+                qname: qn.as_bytes(),
+                flags: 0,
+                pos: Pos1(1_000 + i * 10),
+                mapq: 60,
+                cigar: &wt_cigar,
+                seq: SV150_SEQ,
+                qual: QualSlice::Phred33(SV150_QUAL),
+                color: SampleColor::Tumor,
+            });
+        }
+        assert_eq!(tiny_span_col.span_count(), 2);
+        assert_eq!(tiny_span_col.stats().span_cap_evictions_or_skips, 3);
+        assert_eq!(tiny_span_col.stats().total_tile_cap_evictions(), 3);
     }
 }

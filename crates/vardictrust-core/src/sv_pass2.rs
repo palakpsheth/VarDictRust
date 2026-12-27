@@ -37,6 +37,7 @@ use crate::config::{
     validate_vcf_nonneg_float_token, validate_vcf_nonneg_i32_token, validate_vcf_pval_token,
     Config, SvMode, VcfThreshold,
 };
+use crate::counters::{SvCapCategory, SvCapTelemetry};
 use crate::reference::{base_2bit, ensure_overhang_reference_loaded, fetch_subsequence, Reference};
 use crate::stats::FisherExact;
 use crate::sv_align::{
@@ -44,8 +45,8 @@ use crate::sv_align::{
     SvAlignConfig, SvEventKind, DEFAULT_SV_ALIGN_CONFIG, MIN_BAND_WIDTH,
 };
 use crate::sv_asm::{
-    assemble_local_contigs, assemble_local_contigs_at_k, AsmRead, AssembledContig,
-    SvAssemblerConfig, DEFAULT_SV_ASSEMBLER_CONFIG, MAX_CONTIG_LEN,
+    assemble_local_contigs_at_k_with_caps, assemble_local_contigs_with_caps, AsmRead,
+    AssembledContig, SvAssemblerConfig, DEFAULT_SV_ASSEMBLER_CONFIG, MAX_CONTIG_LEN,
 };
 use crate::sv_graph::{
     is_discordant_intra_pair, normalize_bed_intervals, qname_hash, sorted_disjoint_contains,
@@ -1699,13 +1700,13 @@ fn stream_window_records_with_fallback(
     scan_cap: usize,
     config: &Config,
     mut on_record: impl FnMut(SamRecord, Pos1, u64),
-) -> Result<(), VardictError> {
+) -> Result<bool, VardictError> {
     if bam_spec.is_empty() || chr.is_empty() || win_end < win_start || scan_cap == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let sub_paths = split_colon_bam_paths(bam_spec);
     if sub_paths.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let prefilter = BamPreFilter::from_config(config).with_allow_placed_oea(include_placed_oea);
     let anchor_reach = anchor_pos.0.saturating_add(16);
@@ -1719,6 +1720,7 @@ fn stream_window_records_with_fallback(
     let base_sub_cap = scan_cap / num_subs;
     let rem_sub_cap = scan_cap % num_subs;
     let mut sub_keys: Vec<(u64, u16, u32)> = Vec::new();
+    let mut any_scan_truncated = false;
 
     for (sub_idx, raw_sub) in sub_paths.into_iter().enumerate() {
         let sub_cap = base_sub_cap
@@ -1743,6 +1745,7 @@ fn stream_window_records_with_fallback(
                 continue;
             };
             if sub_scanned >= sub_cap {
+                any_scan_truncated = true;
                 if sub_last_aln_start < anchor_reach {
                     sub_need_fallback = true;
                 }
@@ -1775,6 +1778,7 @@ fn stream_window_records_with_fallback(
                     continue;
                 };
                 if fb_scanned >= sub_cap {
+                    any_scan_truncated = true;
                     break;
                 }
                 let qh = qname_hash(&rec.name);
@@ -1787,7 +1791,7 @@ fn stream_window_records_with_fallback(
         }
     }
 
-    Ok(())
+    Ok(any_scan_truncated)
 }
 
 /// Checks whether a new item with priority `key` enters a bounded priority buffer `buf` of
@@ -2126,6 +2130,8 @@ struct StreamedBndSampleSide {
     pileup_obs: Vec<CompactPileupObs>,
     tier1: Vec<(usize, BndTier1Rank, RetainedJunctionRead)>,
     tier2: Vec<(usize, BndTier2Rank, RetainedJunctionRead)>,
+    scan_truncated: bool,
+    window_reads_capped: bool,
 }
 
 fn stream_bnd_side_sample(
@@ -2165,8 +2171,9 @@ fn stream_bnd_side_sample(
     let mut tier1: Vec<(usize, BndTier1Rank, RetainedJunctionRead)> = Vec::new();
     let mut tier2: Vec<(usize, BndTier2Rank, RetainedJunctionRead)> = Vec::new();
     let mut arrival_seq = 0usize;
+    let mut window_reads_capped = false;
 
-    stream_window_records_with_fallback(
+    let scan_truncated = stream_window_records_with_fallback(
         bam_spec,
         chr,
         win_start,
@@ -2284,17 +2291,20 @@ fn stream_bnd_side_sample(
                 } else {
                     let can_insert = if frags.len() < MAX_PASS2_FRAGS_PER_SIDE {
                         true
-                    } else if sa_is_sr {
-                        if let Some(evict_qh) =
-                            frags.iter().find_map(|(&k, v)| (!v.has_sr).then_some(k))
-                        {
-                            frags.remove(&evict_qh);
-                            true
+                    } else {
+                        window_reads_capped = true;
+                        if sa_is_sr {
+                            if let Some(evict_qh) =
+                                frags.iter().find_map(|(&k, v)| (!v.has_sr).then_some(k))
+                            {
+                                frags.remove(&evict_qh);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
-                    } else {
-                        false
                     };
                     if can_insert {
                         frags.insert(
@@ -2352,9 +2362,11 @@ fn stream_bnd_side_sample(
                     expected_soft,
                     mq,
                 );
-                if let Some(slot_opt) =
-                    slot_for_bounded_priority(&tier1, MAX_PASS2_TIER1_READS, &rank)
-                {
+                let slot_res = slot_for_bounded_priority(&tier1, MAX_PASS2_TIER1_READS, &rank);
+                if matches!(slot_res, None | Some(Some(_))) {
+                    window_reads_capped = true;
+                }
+                if let Some(slot_opt) = slot_res {
                     let (sliced_seq, sliced_qual, retained_clip) =
                         slice_retained_junction_read_window(
                             rec.sequence,
@@ -2450,6 +2462,8 @@ fn stream_bnd_side_sample(
         pileup_obs,
         tier1,
         tier2,
+        scan_truncated,
+        window_reads_capped,
     })
 }
 
@@ -2519,7 +2533,47 @@ fn summarize_pileup_at_pos(
     )
 }
 
+#[cfg(test)]
 fn stream_and_analyze_side_window(
+    is_side1: bool,
+    cand: &BndClusterCandidate,
+    chrom1: &str,
+    chrom2: &str,
+    win_start: Pos1,
+    win_end: Pos1,
+    ref_seq: Vec<u8>,
+    ref_start: Pos1,
+    tumor_bam_spec: &str,
+    normal_bam_spec: &str,
+    is_somatic: bool,
+    cluster_radius: u32,
+    max_normal_tlen: u32,
+    scan_cap: usize,
+    max_window_bytes: usize,
+    config: &Config,
+) -> Result<SideWindowEvidence, VardictError> {
+    stream_and_analyze_side_window_with_caps(
+        is_side1,
+        cand,
+        chrom1,
+        chrom2,
+        win_start,
+        win_end,
+        ref_seq,
+        ref_start,
+        tumor_bam_spec,
+        normal_bam_spec,
+        is_somatic,
+        cluster_radius,
+        max_normal_tlen,
+        scan_cap,
+        max_window_bytes,
+        config,
+        None,
+    )
+}
+
+fn stream_and_analyze_side_window_with_caps(
     is_side1: bool,
     cand: &BndClusterCandidate,
     chrom1: &str,
@@ -2536,6 +2590,7 @@ fn stream_and_analyze_side_window(
     scan_cap: usize,
     max_window_bytes: usize,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<SideWindowEvidence, VardictError> {
     let self_chr = if is_side1 { chrom1 } else { chrom2 };
     let bp_est = if is_side1 { cand.bp1_est } else { cand.bp2_est };
@@ -2640,6 +2695,9 @@ fn stream_and_analyze_side_window(
         allow_low_mq_partner,
     );
 
+    let mut any_scan_truncated = tumor_scan.scan_truncated;
+    let mut any_window_reads_capped = tumor_scan.window_reads_capped;
+
     let (normal_frags, mut normal_pileup_obs, normal_t1, normal_t2) =
         if is_somatic && !normal_bam_spec.is_empty() {
             let normal_scan = stream_bnd_side_sample(
@@ -2657,6 +2715,8 @@ fn stream_and_analyze_side_window(
                 scan_cap,
                 config,
             )?;
+            any_scan_truncated |= normal_scan.scan_truncated;
+            any_window_reads_capped |= normal_scan.window_reads_capped;
             let n_obs: Vec<CompactPileupObs> = normal_scan
                 .pileup_obs
                 .into_iter()
@@ -2683,6 +2743,11 @@ fn stream_and_analyze_side_window(
         normal_pileup_obs.len(),
     );
     if raw_meta_bytes > max_window_bytes {
+        if tumor_pileup_obs.len() > MAX_PASS2_WINDOW_READS
+            || normal_pileup_obs.len() > MAX_PASS2_WINDOW_READS
+        {
+            any_window_reads_capped = true;
+        }
         tumor_pileup_obs.truncate(MAX_PASS2_WINDOW_READS);
         normal_pileup_obs.truncate(MAX_PASS2_WINDOW_READS);
     }
@@ -2714,6 +2779,9 @@ fn stream_and_analyze_side_window(
             avail_obs / 2
         };
         let n_cap = avail_obs.saturating_sub(t_cap.min(tumor_pileup_obs.len()));
+        if tumor_pileup_obs.len() > t_cap || normal_pileup_obs.len() > n_cap {
+            any_window_reads_capped = true;
+        }
         tumor_pileup_obs.truncate(t_cap);
         normal_pileup_obs.truncate(n_cap);
         tumor_pileup_obs.shrink_to_fit();
@@ -2738,6 +2806,8 @@ fn stream_and_analyze_side_window(
             if window_bytes.saturating_add(rb) <= max_window_bytes {
                 window_bytes = window_bytes.saturating_add(rb);
                 retained_reads.push(r);
+            } else {
+                any_window_reads_capped = true;
             }
         } else {
             deferred_t2.push(r);
@@ -2755,6 +2825,8 @@ fn stream_and_analyze_side_window(
         if window_bytes.saturating_add(rb) <= max_window_bytes {
             window_bytes = window_bytes.saturating_add(rb);
             retained_reads.push(r);
+        } else {
+            any_window_reads_capped = true;
         }
     }
     for (_, _, r) in normal_t2 {
@@ -2765,6 +2837,18 @@ fn stream_and_analyze_side_window(
         }
     }
     retained_reads.shrink_to_fit();
+
+    if any_scan_truncated || any_window_reads_capped {
+        if let Some(tel) = sv_caps {
+            let loc = format!("{self_chr}:{}-{}", win_start.0, win_end.0);
+            if any_scan_truncated {
+                tel.record(SvCapCategory::Pass2ScanTruncatedWindows, 1, Some(&loc));
+            }
+            if any_window_reads_capped {
+                tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
+            }
+        }
+    }
 
     Ok(SideWindowEvidence {
         refined_pos,
@@ -5603,6 +5687,8 @@ type OeaRetainRank = (u8, u8, u8, u32, u8);
 struct StreamedOeaSampleWindow {
     retained_records: Vec<SamRecord>,
     pileup_obs: Vec<CompactOeaPileupObs>,
+    scan_truncated: bool,
+    window_reads_capped: bool,
 }
 
 fn stream_oea_window_sample(
@@ -5626,8 +5712,9 @@ fn stream_oea_window_sample(
     let mut prio_buf: Vec<(usize, OeaRetainRank, SamRecord)> = Vec::new();
     let mut pileup_obs: Vec<CompactOeaPileupObs> = Vec::new();
     let mut arrival_seq = 0usize;
+    let mut window_reads_capped = false;
 
-    stream_window_records_with_fallback(
+    let scan_truncated = stream_window_records_with_fallback(
         bam_spec,
         chr,
         win_start,
@@ -5654,15 +5741,21 @@ fn stream_oea_window_sample(
                     u32::MAX.saturating_sub(aln_start.0.abs_diff(pos_est.0)),
                     anchor_mq,
                 );
-                if let Some(slot_opt) =
-                    slot_for_bounded_priority(&prio_buf, MAX_PASS2_WINDOW_READS, &rank)
-                {
-                    match slot_opt {
-                        None => prio_buf.push((cur_seq, rank, rec)),
-                        Some(idx) => {
-                            if let Some(dst) = prio_buf.get_mut(idx) {
-                                *dst = (cur_seq, rank, rec);
-                            }
+                let slot_res = slot_for_bounded_priority(&prio_buf, MAX_PASS2_WINDOW_READS, &rank);
+                match slot_res {
+                    None => {
+                        window_reads_capped = true;
+                    }
+                    Some(None) => prio_buf.push((cur_seq, rank, rec)),
+                    Some(Some(idx)) => {
+                        if prio_buf
+                            .get(idx)
+                            .is_some_and(|(_, ev_rank, _)| ev_rank.0 >= 1)
+                        {
+                            window_reads_capped = true;
+                        }
+                        if let Some(dst) = prio_buf.get_mut(idx) {
+                            *dst = (cur_seq, rank, rec);
                         }
                     }
                 }
@@ -5749,15 +5842,24 @@ fn stream_oea_window_sample(
             };
 
             if let Some(rank) = rank_opt {
-                if let Some(slot_opt) =
-                    slot_for_bounded_priority(&prio_buf, MAX_PASS2_WINDOW_READS, &rank)
-                {
-                    match slot_opt {
-                        None => prio_buf.push((cur_seq, rank, rec)),
-                        Some(idx) => {
-                            if let Some(dst) = prio_buf.get_mut(idx) {
-                                *dst = (cur_seq, rank, rec);
-                            }
+                let slot_res = slot_for_bounded_priority(&prio_buf, MAX_PASS2_WINDOW_READS, &rank);
+                match slot_res {
+                    None => {
+                        if rank.0 >= 1 {
+                            window_reads_capped = true;
+                        }
+                    }
+                    Some(None) => prio_buf.push((cur_seq, rank, rec)),
+                    Some(Some(idx)) => {
+                        if rank.0 >= 1
+                            && prio_buf
+                                .get(idx)
+                                .is_some_and(|(_, ev_rank, _)| ev_rank.0 >= 1)
+                        {
+                            window_reads_capped = true;
+                        }
+                        if let Some(dst) = prio_buf.get_mut(idx) {
+                            *dst = (cur_seq, rank, rec);
                         }
                     }
                 }
@@ -5770,6 +5872,8 @@ fn stream_oea_window_sample(
     Ok(StreamedOeaSampleWindow {
         retained_records,
         pileup_obs,
+        scan_truncated,
+        window_reads_capped,
     })
 }
 
@@ -5900,11 +6004,37 @@ fn rescue_eof_unplaced_oea_insertions(
     config: &Config,
     windows_sunk: &mut usize,
     windows_refined: &mut usize,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<Vec<Pass2RescuedIns>, VardictError> {
     if config.sv_mode != SvMode::Full || config.no_sv {
         return Ok(rescued);
     }
-    let loci = graph.collect_oea_ins_loci();
+    let mut dropped_oea_loci_examples: BTreeSet<String> = BTreeSet::new();
+    let (loci, dropped_oea_loci) = graph.collect_oea_ins_loci_with_caps(|tid, lo, hi| {
+        if sv_caps.is_some() {
+            if let Some((cname, _)) = contigs.get(&tid) {
+                let loc = format!("{cname}:{}-{}", lo.0, hi.0);
+                if dropped_oea_loci_examples.len() < crate::counters::MAX_SV_CAP_EXAMPLE_LOCI {
+                    dropped_oea_loci_examples.insert(loc);
+                } else if dropped_oea_loci_examples
+                    .last()
+                    .is_some_and(|max_cur| loc < *max_cur)
+                {
+                    dropped_oea_loci_examples.pop_last();
+                    dropped_oea_loci_examples.insert(loc);
+                }
+            }
+        }
+    });
+    if dropped_oea_loci > 0 {
+        if let Some(tel) = sv_caps {
+            tel.record_loci(
+                SvCapCategory::Pass2ClustersCapped,
+                dropped_oea_loci,
+                dropped_oea_loci_examples.iter().map(String::as_str),
+            );
+        }
+    }
     if loci.is_empty() {
         rescued.sort_by_key(|r| (r.tid, r.pos));
         return Ok(rescued);
@@ -6012,6 +6142,10 @@ fn rescue_eof_unplaced_oea_insertions(
                     ))
             {
                 *windows_sunk = windows_sunk.saturating_add(1);
+                if let Some(tel) = sv_caps {
+                    let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
+                    tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
+                }
                 continue;
             }
 
@@ -6052,8 +6186,25 @@ fn rescue_eof_unplaced_oea_insertions(
                 StreamedOeaSampleWindow {
                     retained_records: Vec::new(),
                     pileup_obs: Vec::new(),
+                    scan_truncated: false,
+                    window_reads_capped: false,
                 }
             };
+            if tumor_scan.scan_truncated
+                || normal_scan.scan_truncated
+                || tumor_scan.window_reads_capped
+                || normal_scan.window_reads_capped
+            {
+                if let Some(tel) = sv_caps {
+                    let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
+                    if tumor_scan.scan_truncated || normal_scan.scan_truncated {
+                        tel.record(SvCapCategory::Pass2ScanTruncatedWindows, 1, Some(&loc));
+                    }
+                    if tumor_scan.window_reads_capped || normal_scan.window_reads_capped {
+                        tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
+                    }
+                }
+            }
             let tumor_records = tumor_scan.retained_records;
             let normal_records = normal_scan.retained_records;
             *windows_refined = windows_refined.saturating_add(1);
@@ -6244,16 +6395,32 @@ fn rescue_eof_unplaced_oea_insertions(
                 });
             }
 
-            let mut contigs_out =
-                assemble_local_contigs(&ref_seq, ref_start, &asm_reads, &asm_cfg)?;
+            let (mut contigs_out, mut asm_caps) =
+                assemble_local_contigs_with_caps(&ref_seq, ref_start, &asm_reads, &asm_cfg)?;
             if contigs_out.is_empty() {
-                contigs_out = assemble_local_contigs_at_k(
+                let (k_contigs, k_caps) = assemble_local_contigs_at_k_with_caps(
                     &ref_seq,
                     ref_start,
                     &asm_reads,
                     FALLBACK_SHORT_CLIP_K,
                     &asm_cfg,
                 )?;
+                contigs_out = k_contigs;
+                asm_caps.merge(k_caps);
+            }
+            if asm_caps.any() {
+                if let Some(tel) = sv_caps {
+                    let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
+                    if asm_caps.graph_kmers_capped {
+                        tel.record(SvCapCategory::AsmGraphKmersCappedWindows, 1, Some(&loc));
+                    }
+                    if asm_caps.search_truncated {
+                        tel.record(SvCapCategory::AsmSearchTruncatedWindows, 1, Some(&loc));
+                    }
+                    if asm_caps.candidate_paths_capped {
+                        tel.record(SvCapCategory::AsmCandidatePathsCappedWindows, 1, Some(&loc));
+                    }
+                }
             }
 
             let mut best_rescued: Option<(u32, i32, Pass2RescuedIns)> = None;
@@ -7128,6 +7295,7 @@ fn flush_wave_b_batch(
     windows_refined: &mut usize,
     deduped_events: &mut DedupedBndEventsMap,
     polya_marks: &mut BTreeSet<SomaticPolyATsdMark>,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if pending_batch.is_empty() {
         *retained_byte_budget = 0;
@@ -7194,6 +7362,10 @@ fn flush_wave_b_batch(
                 ))
             {
                 *windows_sunk = windows_sunk.saturating_add(1);
+                if let Some(tel) = sv_caps {
+                    let loc = format!("{chrom2}:{}-{}", win_start.0, win_end.0);
+                    tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
+                }
                 continue;
             }
 
@@ -7204,7 +7376,7 @@ fn flush_wave_b_batch(
                 continue;
             };
 
-            let ev2 = stream_and_analyze_side_window(
+            let ev2 = stream_and_analyze_side_window_with_caps(
                 false,
                 cand,
                 chrom1,
@@ -7221,6 +7393,7 @@ fn flush_wave_b_batch(
                 MAX_PASS2_SCAN_READS,
                 ctx.max_window_bytes,
                 ctx.config,
+                sv_caps,
             )?;
             *windows_refined = windows_refined.saturating_add(1);
 
@@ -7276,6 +7449,7 @@ fn flush_wave_b_batch(
     Ok(())
 }
 
+#[cfg(test)]
 fn run_pass2_internal(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
@@ -7287,6 +7461,34 @@ fn run_pass2_internal(
     reference: &mut Reference,
     max_retained_bytes: usize,
     config: &Config,
+) -> Result<(Pass2Output, Pass2BatchStats), VardictError> {
+    run_pass2_internal_with_caps(
+        graph,
+        tumor_bam_spec,
+        normal_bam_spec,
+        is_somatic,
+        contigs,
+        bed_intervals,
+        existing_local_sv_positions,
+        reference,
+        max_retained_bytes,
+        config,
+        None,
+    )
+}
+
+fn run_pass2_internal_with_caps(
+    graph: &GlobalSvGraph,
+    tumor_bam_spec: &str,
+    normal_bam_spec: &str,
+    is_somatic: bool,
+    contigs: &ContigTable,
+    bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
+    reference: &mut Reference,
+    max_retained_bytes: usize,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<(Pass2Output, Pass2BatchStats), VardictError> {
     if config.no_sv || !config.sv_mode.is_graph_enabled() {
         return Ok((Pass2Output::default(), Pass2BatchStats::default()));
@@ -7302,7 +7504,33 @@ fn run_pass2_internal(
             .collect()
     };
 
-    let candidates = graph.finalize_clusters_with_mode(&normalized_bed, is_somatic);
+    let mut dropped_bnd_examples: BTreeSet<String> = BTreeSet::new();
+    let (candidates, dropped_bnd_clusters) =
+        graph.finalize_clusters_with_mode_and_caps(&normalized_bed, is_somatic, |tid, lo, hi| {
+            if sv_caps.is_some() {
+                if let Some((cname, _)) = contigs.get(&tid) {
+                    let loc = format!("{cname}:{}-{}", lo.0, hi.0);
+                    if dropped_bnd_examples.len() < crate::counters::MAX_SV_CAP_EXAMPLE_LOCI {
+                        dropped_bnd_examples.insert(loc);
+                    } else if dropped_bnd_examples
+                        .last()
+                        .is_some_and(|max_cur| loc < *max_cur)
+                    {
+                        dropped_bnd_examples.pop_last();
+                        dropped_bnd_examples.insert(loc);
+                    }
+                }
+            }
+        });
+    if dropped_bnd_clusters > 0 {
+        if let Some(tel) = sv_caps {
+            tel.record_loci(
+                SvCapCategory::Pass2ClustersCapped,
+                dropped_bnd_clusters,
+                dropped_bnd_examples.iter().map(String::as_str),
+            );
+        }
+    }
     let max_normal_tlen = graph.max_normal_tlen();
     let cluster_radius = if graph.tlen_hist().total_observations() == 0 {
         DEFAULT_FALLBACK_MAX_NORMAL_TLEN
@@ -7394,9 +7622,17 @@ fn run_pass2_internal(
                             config,
                         ))
             };
-            if trips_sink(chrom1, win1_start, win1_end) || trips_sink(chrom2, win2_start, win2_end)
-            {
+            let win1_sunk = trips_sink(chrom1, win1_start, win1_end);
+            if win1_sunk || trips_sink(chrom2, win2_start, win2_end) {
                 windows_sunk = windows_sunk.saturating_add(1);
+                if let Some(tel) = sv_caps {
+                    let loc = if win1_sunk {
+                        format!("{chrom1}:{}-{}", win1_start.0, win1_end.0)
+                    } else {
+                        format!("{chrom2}:{}-{}", win2_start.0, win2_end.0)
+                    };
+                    tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
+                }
                 continue;
             }
 
@@ -7417,7 +7653,7 @@ fn run_pass2_internal(
                 continue;
             };
 
-            let ev1 = stream_and_analyze_side_window(
+            let ev1 = stream_and_analyze_side_window_with_caps(
                 true,
                 cand,
                 chrom1,
@@ -7434,6 +7670,7 @@ fn run_pass2_internal(
                 MAX_PASS2_SCAN_READS,
                 max_retained_bytes,
                 config,
+                sv_caps,
             )?;
             windows_refined = windows_refined.saturating_add(1);
             let ev1_bytes = ev1.approx_bytes();
@@ -7450,6 +7687,7 @@ fn run_pass2_internal(
                     &mut windows_refined,
                     &mut deduped_events,
                     &mut polya_marks,
+                    sv_caps,
                 )?;
                 stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
             }
@@ -7469,6 +7707,7 @@ fn run_pass2_internal(
             &mut windows_refined,
             &mut deduped_events,
             &mut polya_marks,
+            sv_caps,
         )?;
         stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
     }
@@ -7507,6 +7746,7 @@ fn run_pass2_internal(
         config,
         &mut windows_sunk,
         &mut windows_refined,
+        sv_caps,
     )?;
 
     if !config.reference.is_empty() {
@@ -7538,7 +7778,30 @@ pub fn run_pass2_single(
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
-    run_pass2_internal(
+    run_pass2_single_with_caps(
+        graph,
+        bam_spec,
+        contigs,
+        bed_intervals,
+        existing_local_sv_positions,
+        reference,
+        config,
+        None,
+    )
+}
+
+/// Crate-internal counterpart to [`run_pass2_single`] recording Pass 2 cap telemetry.
+pub(crate) fn run_pass2_single_with_caps(
+    graph: &GlobalSvGraph,
+    bam_spec: &str,
+    contigs: &ContigTable,
+    bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
+    reference: &mut Reference,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+) -> Result<Pass2Output, VardictError> {
+    run_pass2_internal_with_caps(
         graph,
         bam_spec,
         "",
@@ -7549,6 +7812,7 @@ pub fn run_pass2_single(
         reference,
         MAX_PASS2_RETAINED_READ_BYTES,
         config,
+        sv_caps,
     )
     .map(|(out, _)| out)
 }
@@ -7569,7 +7833,32 @@ pub fn run_pass2_somatic(
     reference: &mut Reference,
     config: &Config,
 ) -> Result<Pass2Output, VardictError> {
-    run_pass2_internal(
+    run_pass2_somatic_with_caps(
+        graph,
+        tumor_bam_spec,
+        normal_bam_spec,
+        contigs,
+        bed_intervals,
+        existing_local_sv_positions,
+        reference,
+        config,
+        None,
+    )
+}
+
+/// Crate-internal counterpart to [`run_pass2_somatic`] recording Pass 2 cap telemetry.
+pub(crate) fn run_pass2_somatic_with_caps(
+    graph: &GlobalSvGraph,
+    tumor_bam_spec: &str,
+    normal_bam_spec: &str,
+    contigs: &ContigTable,
+    bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
+    existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
+    reference: &mut Reference,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+) -> Result<Pass2Output, VardictError> {
+    run_pass2_internal_with_caps(
         graph,
         tumor_bam_spec,
         normal_bam_spec,
@@ -7580,6 +7869,7 @@ pub fn run_pass2_somatic(
         reference,
         MAX_PASS2_RETAINED_READ_BYTES,
         config,
+        sv_caps,
     )
     .map(|(out, _)| out)
 }

@@ -2377,8 +2377,22 @@ impl GlobalSvGraph {
         bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
         allow_asym_anchor_mapq: bool,
     ) -> Vec<BndClusterCandidate> {
+        self.finalize_clusters_with_mode_and_caps(
+            bed_intervals,
+            allow_asym_anchor_mapq,
+            |_, _, _| {},
+        )
+        .0
+    }
+
+    pub(crate) fn finalize_clusters_with_mode_and_caps(
+        &self,
+        bed_intervals: &BTreeMap<u32, Vec<(u32, u32)>>,
+        allow_asym_anchor_mapq: bool,
+        mut on_capped_cluster: impl FnMut(u32, Pos1, Pos1),
+    ) -> (Vec<BndClusterCandidate>, u64) {
         if self.partitions.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let max_normal_tlen = self.max_normal_tlen();
         let radius = self.cluster_radius();
@@ -2652,6 +2666,7 @@ impl GlobalSvGraph {
             }
         }
 
+        let mut dropped_clusters = 0u64;
         if admitted.len() > MAX_PASS2_CLUSTERS {
             admitted.sort_by(|a, b| {
                 let a_in_bed = a.bp1_in_bed || a.bp2_in_bed;
@@ -2677,19 +2692,37 @@ impl GlobalSvGraph {
                         ))
                     })
             });
+            dropped_clusters = (admitted.len() - MAX_PASS2_CLUSTERS) as u64;
+            if let Some(tail) = admitted.get(MAX_PASS2_CLUSTERS..) {
+                for dropped in tail {
+                    let end = if dropped.tid1 == dropped.tid2 {
+                        dropped.bp1_est.max(dropped.bp2_est)
+                    } else {
+                        dropped.bp1_est
+                    };
+                    on_capped_cluster(dropped.tid1, dropped.bp1_est.min(end), end);
+                }
+            }
             admitted.truncate(MAX_PASS2_CLUSTERS);
         }
 
         admitted.sort_by_key(|c| (c.tid1, c.bp1_est, c.tid2, c.bp2_est, c.orient.orient_bits()));
-        admitted
+        (admitted, dropped_clusters)
     }
 
     /// Assembles candidate `SvMode::Full` bilateral and clip-anchored `<INS>` loci from retained
     /// [`OeaAnchorBucket`]s across contigs, capped deterministically at [`MAX_PASS2_CLUSTERS`].
     #[must_use]
     pub fn collect_oea_ins_loci(&self) -> Vec<OeaInsLocus> {
+        self.collect_oea_ins_loci_with_caps(|_, _, _| {}).0
+    }
+
+    pub(crate) fn collect_oea_ins_loci_with_caps(
+        &self,
+        mut on_capped_locus: impl FnMut(u32, Pos1, Pos1),
+    ) -> (Vec<OeaInsLocus>, u64) {
         if self.oea_anchors.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let radius = self.cluster_radius();
         let merge_gap_bins = (radius / OEA_ANCHOR_BIN_BP).max(2);
@@ -2727,6 +2760,7 @@ impl GlobalSvGraph {
             }
         }
 
+        let mut dropped_loci = 0u64;
         if loci.len() > MAX_PASS2_CLUSTERS {
             loci.sort_by(|a, b| {
                 b.is_bilateral
@@ -2736,10 +2770,18 @@ impl GlobalSvGraph {
                     .then_with(|| b.max_mapq.cmp(&a.max_mapq))
                     .then_with(|| (a.tid, a.pos_est).cmp(&(b.tid, b.pos_est)))
             });
+            dropped_loci = (loci.len() - MAX_PASS2_CLUSTERS) as u64;
+            if let Some(tail) = loci.get(MAX_PASS2_CLUSTERS..) {
+                for dropped in tail {
+                    let lo = dropped.window_start.min(dropped.pos_est);
+                    let hi = dropped.window_end.max(dropped.pos_est);
+                    on_capped_locus(dropped.tid, lo, hi);
+                }
+            }
             loci.truncate(MAX_PASS2_CLUSTERS);
         }
         loci.sort_by_key(|l| (l.tid, l.pos_est));
-        loci
+        (loci, dropped_loci)
     }
 }
 

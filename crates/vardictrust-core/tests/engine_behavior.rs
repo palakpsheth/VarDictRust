@@ -30191,3 +30191,386 @@ fn sv_local_long_read_poa_hifi_somatic_sv88_sv19_compound_het_all_alleles_normal
         "HiFi somatic Tiled == Untiled mismatch"
     );
 }
+
+#[test]
+fn sv_cap_transparency_child_entrypoint() {
+    let Ok(mode) = std::env::var("VDR_SV_CAP_CHILD_MODE") else {
+        return;
+    };
+    use vardictrust_core::config::{SvMode, WorkflowPreset, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+    let fa = std::env::var("VDR_SV_CAP_FA").expect("VDR_SV_CAP_FA");
+    let bam = std::env::var("VDR_SV_CAP_BAM").expect("VDR_SV_CAP_BAM");
+    let bed = std::env::var("VDR_SV_CAP_BED").expect("VDR_SV_CAP_BED");
+    let out_vcf = std::env::var("VDR_SV_CAP_OUT").expect("VDR_SV_CAP_OUT");
+    let stats_json = std::env::var("VDR_SV_CAP_STATS").expect("VDR_SV_CAP_STATS");
+    let threads: usize = std::env::var("VDR_SV_CAP_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    let mut cfg = match mode.as_str() {
+        "hifi_clean_poa_subsampled" => {
+            let mut c = Config::from_preset(WorkflowPreset::Hifi);
+            c.sv_mode = SvMode::Local;
+            c
+        }
+        "full_capped" | "full_clean" => Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Full,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        "sv_off_capped" => Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Off,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        "legacy_compat_off" => Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Legacy,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        "legacy_default" => Config {
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            sv_mode: SvMode::Legacy,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        other => panic!("unknown VDR_SV_CAP_CHILD_MODE: {other}"),
+    };
+
+    cfg.zero_based = true;
+    cfg.zero_based_defined = true;
+    cfg.col_chr = 0;
+    cfg.col_start = 1;
+    cfg.col_end = 2;
+    cfg.col_seg_start = 1;
+    cfg.col_seg_end = 2;
+    cfg.col_gene = Some(3);
+    cfg.column_for_chromosome = Some(0);
+    cfg.reference = fa;
+    cfg.bam = bam;
+    cfg.bed = Some(bed);
+    cfg.output_path = Some(out_vcf);
+    cfg.stats_json_path = Some(stats_json);
+    cfg.threads = threads;
+    cfg.verbose = false; // Must NOT be gated by `-v` / `verbose`!
+
+    vardictrust_core::run(&cfg).expect("child vardictrust_core::run");
+}
+
+#[test]
+fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
+    use sv_graph_e2e_fixtures::*;
+    use sv_long_read_poa_e2e_fixtures::*;
+
+    let dir = TempDir::new().unwrap();
+    let exe = std::env::current_exe().expect("test binary path");
+
+    // Build deterministic 2,000 bp reference contigs for `chr3`, `chr2`, `chr1`, `chr10` plus `chr11` (`HIFI_SV88_REF_501`).
+    let mut ref_2000 = Vec::with_capacity(2_000);
+    while ref_2000.len() < 2_000 {
+        let take = (2_000 - ref_2000.len()).min(HIFI_SV88_REF_501.len());
+        ref_2000.extend_from_slice(&HIFI_SV88_REF_501[..take]);
+    }
+    let contigs: &[(&'static str, &[u8])] = &[
+        ("chr3", &ref_2000),
+        ("chr2", &ref_2000),
+        ("chr1", &ref_2000),
+        ("chr10", &ref_2000),
+        ("chr11", HIFI_SV88_REF_501),
+    ];
+    let fa_path = dir.path().join("sv_cap_trans.fa");
+    write_fasta_with_fai(&fa_path, contigs);
+
+    // 1. Cap-triggering BAM (`capped.bam`):
+    //    - Across `chr3`, `chr2`, `chr1`, `chr10` (4 contigs > 3 example-locus limit):
+    //      520 `1,500 bp` soft-clipped SV-candidate reads (`10S1490M`, `MAPQ=60`) per window
+    //      (`~1.74 MiB > 1.5 MiB` `win_sv_budget` -> triggers `local_sv_reads_evicted` on all 4 contigs).
+    //    - On `chr1:100`: 25,005 `10M` `MAPQ=0` reads (filtered from pileup by `-Q 10` while
+    //      `observe_rejected_mapped_for_local_sv_sink` trips Tier 2 `sink_guard_local_windows` = 1).
+    let mut capped_specs: Vec<E2eReadSpec> = Vec::new();
+    let clip_prefix = b"ACGTACGTAC";
+    for &cname in &["chr3", "chr2", "chr1", "chr10"] {
+        for i in 0..520usize {
+            let pos1 = 10 + (i % 40) as u32;
+            let start0 = (pos1 - 1) as usize;
+            let mut seq = Vec::with_capacity(1_500);
+            seq.extend_from_slice(clip_prefix);
+            seq.extend_from_slice(&ref_2000[start0..start0 + 1_490]);
+            capped_specs.push(E2eReadSpec {
+                qname: Box::leak(format!("{cname}_sv_ev_{i}").into_boxed_str()),
+                flags: if i % 2 == 0 { 0 } else { 16 },
+                rname: Some(cname),
+                pos1: Some(pos1),
+                mapq: Some(60),
+                cigar: "10S1490M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq,
+                qual: vec![b'I'; 1_500],
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+    }
+    let sink_seq = ref_2000[99..109].to_vec();
+    let sink_qual = vec![b'I'; 10];
+    for i in 0..25_005usize {
+        capped_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("chr1_sink_{i}").into_boxed_str()),
+            flags: 0,
+            rname: Some("chr1"),
+            pos1: Some(100),
+            mapq: Some(0),
+            cigar: "10M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: sink_seq.clone(),
+            qual: sink_qual.clone(),
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    let capped_bam = dir.path().join("capped.bam");
+    write_multi_contig_bam(&capped_bam, contigs, capped_specs);
+
+    // Order BED `chr3`, `chr2`, `chr1`, `chr10` (non-lexicographical!) to verify deterministic
+    // 3-lexicographically-smallest locus selection (`chr10`, `chr1`, `chr2`).
+    let capped_bed = dir.path().join("capped.bed");
+    fs::write(
+        &capped_bed,
+        "chr3\t0\t1024\tG3\nchr2\t0\t1024\tG2\nchr1\t0\t1024\tG1\nchr10\t0\t1024\tG10\n",
+    )
+    .unwrap();
+
+    use std::path::Path;
+    use std::process::Command;
+
+    let run_child = |mode: &str, bam: &Path, bed: &Path, threads: usize, tag: &str| {
+        let out_vcf = dir.path().join(format!("{tag}.vcf"));
+        let stats_path = dir.path().join(format!("{tag}.stats.json"));
+        let out = Command::new(&exe)
+            .args([
+                "sv_cap_transparency_child_entrypoint",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("VDR_SV_CAP_CHILD_MODE", mode)
+            .env("VDR_SV_CAP_FA", &fa_path)
+            .env("VDR_SV_CAP_BAM", bam)
+            .env("VDR_SV_CAP_BED", bed)
+            .env("VDR_SV_CAP_OUT", &out_vcf)
+            .env("VDR_SV_CAP_STATS", &stats_path)
+            .env("VDR_SV_CAP_THREADS", threads.to_string())
+            .output()
+            .expect("spawn child test binary");
+        assert!(
+            out.status.success(),
+            "child {tag} ({mode}) failed ({}):\nstderr:\n{}\nstdout:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+        let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+        let stats = fs::read_to_string(&stats_path).expect("read stats json");
+        (stderr, stats)
+    };
+
+    // A. Cap-triggered `--sv=full` at `-th 1` and `-th 4`: unconditional deterministic stderr + JSON!
+    let (stderr_th1, stats_th1) = run_child("full_capped", &capped_bam, &capped_bed, 1, "cap_th1");
+    let (stderr_th4, stats_th4) = run_child("full_capped", &capped_bam, &capped_bed, 4, "cap_th4");
+    assert_eq!(
+        stderr_th1, stderr_th4,
+        "--sv cap stderr warning must be 100% identical between -th 1 and -th 4"
+    );
+    let warn_lines: Vec<&str> = stderr_th1.lines().collect();
+    assert_eq!(
+        warn_lines.len(),
+        3,
+        "expected header + 2 triggered cap bullets, got:\n{stderr_th1}"
+    );
+    assert_eq!(
+        warn_lines[0],
+        "vardictrust: warning: --sv resource cap(s) reached; SV sensitivity may be reduced in affected loci (use --stats-json <path> for full machine-readable counts):"
+    );
+    assert_eq!(
+        warn_lines[1],
+        "  - sink_guard_local_windows: 1 (tier2_min_raw_reads=25000/tier3_min_raw_reads=250000; e.g. chr1:1-1024)"
+    );
+    assert!(
+        warn_lines[2].starts_with("  - local_sv_reads_evicted: ")
+            && warn_lines[2].ends_with(
+                "(MAX_WINDOW_BYTES=2MiB/MAX_TILE_BYTES=16MiB; e.g. chr10:1-1024, chr1:1-1024, chr2:1-1024)"
+            ),
+        "unexpected local_sv_reads_evicted bullet:\n{}",
+        warn_lines[2]
+    );
+    assert!(
+        !stderr_th1.contains("chr3:1-1024"),
+        "4th lexicographical locus chr3:1-1024 must be capped out at 3 example loci:\n{stderr_th1}"
+    );
+
+    let extract_sv_caps_block = |s: &str| -> String {
+        let idx = s.find("\"sv_caps\":").expect("sv_caps in stats json");
+        s[idx..].to_string()
+    };
+    let sv_caps_th1 = extract_sv_caps_block(&stats_th1);
+    let sv_caps_th4 = extract_sv_caps_block(&stats_th4);
+    assert_eq!(
+        sv_caps_th1, sv_caps_th4,
+        "--stats-json sv_caps block must be byte-identical between -th 1 and -th 4"
+    );
+    assert!(sv_caps_th1.contains("\"any_triggered\": true,"));
+    assert!(sv_caps_th1.contains("\"sink_guard_local_windows\": 1,"));
+    assert!(!sv_caps_th1.contains("\"local_sv_reads_evicted\": 0,"));
+
+    // B. Clean `--sv` runs (`!any_triggered()`, even when informational `poa_clusters_subsampled > 0`):
+    //    ZERO stderr + `"any_triggered": false` in `--stats-json`!
+    let mut clean_poa_specs = Vec::new();
+    for rep in 0..5usize {
+        clean_poa_specs.extend(to_e2e_specs(
+            "chr11",
+            1,
+            HIFI_SV88_MUT,
+            &format!("sub24_{rep}"),
+        ));
+    }
+    clean_poa_specs.extend(to_e2e_specs("chr11", 1, &HIFI_SV88_WT[..4], "clean_wt"));
+    let clean_bam = dir.path().join("clean_hifi.bam");
+    write_multi_contig_bam(&clean_bam, contigs, clean_poa_specs);
+    let clean_bed = dir.path().join("clean_hifi.bed");
+    fs::write(
+        &clean_bed,
+        format!("chr11\t0\t{}\tSV88\n", HIFI_SV88_REF_501.len()),
+    )
+    .unwrap();
+
+    let (stderr_clean_poa, stats_clean_poa) = run_child(
+        "hifi_clean_poa_subsampled",
+        &clean_bam,
+        &clean_bed,
+        2,
+        "clean_poa",
+    );
+    assert!(
+        stderr_clean_poa.is_empty(),
+        "clean --preset hifi --sv=local run with >24 POA reads (informational subsampling only) MUST emit zero stderr, got:\n{stderr_clean_poa}"
+    );
+    assert!(stats_clean_poa.contains("\"sv_caps\": {"));
+    assert!(stats_clean_poa.contains("\"any_triggered\": false,"));
+    assert!(
+        stats_clean_poa.contains("\"poa_clusters_subsampled\": 1,"),
+        "expected poa_clusters_subsampled == 1 (30 > 24 reads) in stats json:\n{stats_clean_poa}"
+    );
+    assert!(stats_clean_poa.contains("\"example_loci\": {}"));
+
+    // Clean short-read `--sv=full` BAM with 180 1,500-bp WT reads (~576 KiB > 512 KiB
+    // `win_wt_budget` -> informational `local_wt_reads_downsampled > 0`) + 6 clean 60-bp DEL
+    // reads: ZERO stderr and `"any_triggered": false`!
+    let mut clean_sr_specs = Vec::with_capacity(186);
+    for i in 0..180usize {
+        let pos1 = 1 + ((i % 10) as u32) * 5;
+        let start0 = (pos1 - 1) as usize;
+        clean_sr_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("clean_sr_wt_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr1"),
+            pos1: Some(pos1),
+            mapq: Some(60),
+            cigar: "1500M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: ref_2000[start0..start0 + 1_500].to_vec(),
+            qual: vec![b'I'; 1_500],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    let mut del60_seq = Vec::with_capacity(150);
+    del60_seq.extend_from_slice(&ref_2000[150..195]);
+    del60_seq.extend_from_slice(&ref_2000[255..360]);
+    for i in 0..6usize {
+        clean_sr_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("clean_sr_del60_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr1"),
+            pos1: Some(151),
+            mapq: Some(60),
+            cigar: "45M60D105M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: del60_seq.clone(),
+            qual: vec![b'I'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    let clean_sr_bam = dir.path().join("clean_sr.bam");
+    write_multi_contig_bam(&clean_sr_bam, contigs, clean_sr_specs);
+    let clean_sr_bed = dir.path().join("clean_sr.bed");
+    fs::write(&clean_sr_bed, "chr1\t0\t1024\tCLEAN_SR\n").unwrap();
+
+    let (stderr_clean_full, stats_clean_full) =
+        run_child("full_clean", &clean_sr_bam, &clean_sr_bed, 2, "clean_full");
+    assert!(
+        stderr_clean_full.is_empty(),
+        "clean --sv=full run must emit zero stderr, got:\n{stderr_clean_full}"
+    );
+    assert!(stats_clean_full.contains("\"any_triggered\": false,"));
+    assert!(
+        !stats_clean_full.contains("\"local_wt_reads_downsampled\": 0,"),
+        "expected informational local_wt_reads_downsampled > 0 in stats json:\n{stats_clean_full}"
+    );
+    assert!(stats_clean_full.contains("\"example_loci\": {}"));
+
+    // C. Legacy (`--sv` omitted = `SvMode::Legacy`) and `--sv=off` invariance on the cap-heavy BAM:
+    //    ZERO stderr AND 100% byte-identical Legacy `--stats-json` schema (no `"sv_caps"` key)!
+    let normalize_timing_and_rss = |s: &str| -> String {
+        s.lines()
+            .map(|ln| {
+                if ln.trim_start().starts_with("\"elapsed_ms\":") {
+                    "  \"elapsed_ms\": 0,"
+                } else if ln.trim_start().starts_with("\"peak_rss_kb\":") {
+                    "  \"peak_rss_kb\": 0,"
+                } else {
+                    ln
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for (legacy_mode, tag) in [
+        ("legacy_default", "leg_def"),
+        ("legacy_compat_off", "leg_off"),
+        ("sv_off_capped", "sv_off"),
+    ] {
+        let (stderr_leg, stats_leg) = run_child(legacy_mode, &capped_bam, &capped_bed, 2, tag);
+        assert!(
+            stderr_leg.is_empty(),
+            "{legacy_mode} MUST emit zero stderr, got:\n{stderr_leg}"
+        );
+        assert!(
+            !stats_leg.contains("sv_caps"),
+            "{legacy_mode} --stats-json MUST NOT contain sv_caps:\n{stats_leg}"
+        );
+        let expected_legacy_json = "{\n  \"mode\": \"Simple\",\n  \"threads\": 2,\n  \"regions_count\": 4,\n  \"tiles_count\": 4,\n  \"elapsed_ms\": 0,\n  \"peak_rss_kb\": 0,\n  \"exceptions_caught\": 0\n}";
+        assert_eq!(
+            normalize_timing_and_rss(&stats_leg),
+            expected_legacy_json,
+            "{legacy_mode} --stats-json must remain 100% byte-identical to Legacy schema"
+        );
+    }
+}
