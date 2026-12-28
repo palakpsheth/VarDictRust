@@ -55,9 +55,9 @@ pub enum CompatTarget {
     V1_1,
     /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=56` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): enables switches `1..=57` and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=57`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=58`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -87,7 +87,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (57 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, and paired `pSTD` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (58 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, and `Issue #240` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -207,9 +207,11 @@ pub struct CompatProfile {
     /// Issue #220 (`var2vcf_paired.pl:168,179`): Honor [`Config::vcf_pstd_filter`]
     /// (`--no-pstd-filter`, `--preset hifi|ont`) for the paired tumor `FILTER=pSTD`.
     pub paired_pstd_respects_vcf_filter: bool,
+    /// Issue #240 (`VariationRealigner.java:346-374`, `StructuralVariantsProcessor.java:1977-2027`, `Switch 58`): Truncate soft-clip consensus sequences in `adjust_mnp` and `adj_snv` to the longest contiguous prefix `0..keep` supported by `>= 50%` of reads in the `Sclip` cluster (`sum(sclip.nt[k]) * 2 >= sclip.variation.cnt`) and require `keep >= 2` in `adj_snv`.
+    pub adjust_mnp_sclip_min_span_support: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 57 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 58 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -269,10 +271,11 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
     paired_pstd_respects_vcf_filter: false,
+    adjust_mnp_sclip_min_span_support: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=57` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=58` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -332,10 +335,11 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
     paired_pstd_respects_vcf_filter: false,
+    adjust_mnp_sclip_min_span_support: false,
 };
 
 /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
-/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=57` disabled.
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=58` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     sanitize_sample_info: true,
@@ -395,15 +399,74 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
     paired_pstd_respects_vcf_filter: false,
+    adjust_mnp_sclip_min_span_support: false,
 };
 
-/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) enabling switches `1..=57`.
+/// Immutable `v1.3` series compatibility profile (`--compat=v1.3`) permanently freezing switches
+/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58` disabled.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
-    ..COMPAT_OFF
+    sanitize_sample_info: true,
+    standard_dup_symbolic_alt: true,
+    shift3_3prime_alleles: true,
+    strict_region_bounds: true,
+    suppress_pileup_sentinels: true,
+    live_duprate: true,
+    preserve_mixed_sex_contigs: true,
+    cigar_homopolymer_merge: true,
+    eqx_cigar_read_length: true,
+    preserve_discordant_svs: true,
+    mark_dup_sv_inclusive_end: true,
+    sv_lazy_mate_pileup: true,
+    exact_binary_half_even: true,
+    reconcile_vd_dp: true,
+    coordinate_sorted_vars: true,
+    exact_35_overlap: true,
+    exact_cigar_dlen_match: true,
+    somatic_continue_after_bad_var: true,
+    adaptor_all_consensus_dirs: true,
+    canonical_sv_vcf_anchoring: true,
+    paired_somatic_amplicon: true,
+    cigar_strip_outer_hard_clips: true,
+    nonnegative_subtracted_means: true,
+    reconcile_strand_and_hq_sums: true,
+    reconcile_rd_vd_dp: true,
+    sanitize_iupac_alt_alleles: true,
+    sv_respect_min_len: true,
+    pileup_preserve_shifted_ref: true,
+    recompute_vartype_after_adj_complex: true,
+    strict_vcf_ad_number_r: true,
+    omit_nonsv_vcf_end: true,
+    canonical_vcf_gt: true,
+    sclip_majority_count_first: true,
+    mate_overlap_both_strands: true,
+    canonical_vcf_complex_left_align: true,
+    somatic_reconcile_split_alleles: true,
+    adj_snv_full_sclip_match: true,
+    indel_only_shift3: true,
+    somatic_loh_homozygous_alt: true,
+    mnp_exact_right_fold: true,
+    strict_unspanned_lgins_stitch: true,
+    consensus_bam_compat: true,
+    insertion_hicov_and_local_amp_dp: true,
+    mnp_cis_haplotype_phasing: true,
+    complex_indel_and_lgins_concordance: true,
+    spliced_overhang_and_homopolymer_filter: true,
+    somatic_multiallelic_loh_rescue: true,
+    continuous_pstd_qstd: true,
+    sv_downstream_vcf_interop: true,
+    tile_span_100k: true,
+    consensus_n_exempt_with_include_n: true,
+    complex_non_conflicting_ref_depth: true,
+    pileup_left_align_sort_and_seam: true,
+    cigar_rescue_anchored_dual_sclip: true,
+    cigar_mnv_no_plus5_qcliff: true,
+    somatic_is_noise_indel_strong: true,
+    paired_pstd_respects_vcf_filter: true,
+    adjust_mnp_sclip_min_span_support: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 57 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 58 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -463,6 +526,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: true,
     somatic_is_noise_indel_strong: true,
     paired_pstd_respects_vcf_filter: true,
+    adjust_mnp_sclip_min_span_support: true,
 };
 
 impl Default for CompatProfile {
@@ -472,8 +536,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=57`).
-pub const COMPAT_SWITCH_COUNT: usize = 57;
+/// Canonical count of [`CompatProfile`] switches (`1..=58`).
+pub const COMPAT_SWITCH_COUNT: usize = 58;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -498,13 +562,13 @@ impl CompatProfile {
         COMPAT_V1_2
     }
 
-    /// Return the version-pinned `v1.3` series compatibility profile (`1..=57` switches).
+    /// Return the immutable `v1.3` series compatibility profile (`1..=57` switches).
     #[inline]
     pub const fn v1_3() -> Self {
         COMPAT_V1_3
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=57` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=58` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -569,6 +633,7 @@ impl CompatProfile {
             cigar_mnv_no_plus5_qcliff: _,
             somatic_is_noise_indel_strong: _,
             paired_pstd_respects_vcf_filter: _,
+            adjust_mnp_sclip_min_span_support: _,
         } = COMPAT_OFF;
 
         [
@@ -913,6 +978,12 @@ impl CompatProfile {
                 name: "paired_pstd_respects_vcf_filter",
                 get: |p| p.paired_pstd_respects_vcf_filter,
                 set: |p, v| p.paired_pstd_respects_vcf_filter = v,
+            },
+            CompatSwitchSpec {
+                index: 57,
+                name: "adjust_mnp_sclip_min_span_support",
+                get: |p| p.adjust_mnp_sclip_min_span_support,
+                set: |p, v| p.adjust_mnp_sclip_min_span_support = v,
             },
         ]
     }
@@ -2880,9 +2951,10 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 57] = [
+        let vj_switches: [bool; 58] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2940,6 +3012,7 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -3003,9 +3076,10 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 57] = [
+        let off_switches: [bool; 58] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3063,6 +3137,7 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -3860,9 +3935,10 @@ mod tests {
                 cigar_mnv_no_plus5_qcliff,
                 somatic_is_noise_indel_strong,
                 paired_pstd_respects_vcf_filter,
+                adjust_mnp_sclip_min_span_support,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 57] = [
+            let preset_switches: [bool; 58] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -3920,10 +3996,11 @@ mod tests {
                 cigar_mnv_no_plus5_qcliff,
                 somatic_is_noise_indel_strong,
                 paired_pstd_respects_vcf_filter,
+                adjust_mnp_sclip_min_span_support,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 57 CompatProfile switches enabled for preset {preset}"
+                "expected all 58 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3995,7 +4072,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 57);
+        assert_eq!(COMPAT_SWITCH_COUNT, 58);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -4012,9 +4089,11 @@ mod tests {
         assert_eq!(specs[52].name, "pileup_left_align_sort_and_seam");
         assert_eq!(specs[53].name, "cigar_rescue_anchored_dual_sclip");
         assert_eq!(specs[54].name, "cigar_mnv_no_plus5_qcliff");
+        assert_eq!(specs[55].name, "somatic_is_noise_indel_strong");
+        assert_eq!(specs[56].name, "paired_pstd_respects_vcf_filter");
         assert_eq!(
             specs[COMPAT_SWITCH_COUNT - 1].name,
-            "paired_pstd_respects_vcf_filter"
+            "adjust_mnp_sclip_min_span_support"
         );
 
         let mut seen_names = std::collections::HashSet::new();
@@ -4055,7 +4134,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..57) and without_switch(0..57) + out-of-range None
+        // only_switch(0..58) and without_switch(0..58) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -4073,13 +4152,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..57 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..58 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..57 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..58 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -4387,7 +4466,7 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=57`)
+    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and immutable `v1.3` (`1..=57`)
     ///   compatibility profile contract validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.1`/`v1.3.0` cohorts.
     #[test]
     fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
@@ -4443,16 +4522,22 @@ mod tests {
 
         assert_eq!(COMPAT_V1_3.target, CompatTarget::V1_3);
         for (idx, spec) in switches.iter().enumerate() {
-            assert!(
+            let expected = idx < 57;
+            assert_eq!(
                 (spec.get)(&COMPAT_V1_3),
-                "COMPAT_V1_3 switch {} ({}) must be true",
+                expected,
+                "COMPAT_V1_3 switch {} ({}) expected {expected}",
                 idx + 1,
                 spec.name
             );
         }
+        assert_eq!(switches[56].name, "paired_pstd_respects_vcf_filter");
+        assert_eq!(switches[57].name, "adjust_mnp_sclip_min_span_support");
         const {
             assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
+            assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
             assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
+            assert!(COMPAT_OFF.adjust_mnp_sclip_min_span_support);
         }
 
         for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
@@ -4486,8 +4571,8 @@ mod tests {
     fn sv_mode_parse_and_validation_contract() {
         assert_eq!(SvMode::default(), SvMode::Legacy);
         assert_eq!(Config::default().sv_mode, SvMode::Legacy);
-        assert_eq!(COMPAT_SWITCH_COUNT, 57);
-        assert_eq!(CompatProfile::all_switches().len(), 57);
+        assert_eq!(COMPAT_SWITCH_COUNT, 58);
+        assert_eq!(CompatProfile::all_switches().len(), 58);
 
         for (raw, expected) in [
             ("local", SvMode::Local),

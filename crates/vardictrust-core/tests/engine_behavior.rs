@@ -11180,12 +11180,14 @@ mod vcf_all_alleles_and_compat_off {
     #[test]
     fn compat_all_switches_four_law_isolation_matrix() {
         use std::time::{Duration, Instant};
-        use vardictrust_core::config::{CompatProfile, VcfThreshold, COMPAT_SWITCH_COUNT};
+        use vardictrust_core::config::{
+            CompatProfile, VcfThreshold, COMPAT_SWITCH_COUNT, COMPAT_V1_3,
+        };
         use vardictrust_core::types::round_half_even_compat;
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 57);
+        assert_eq!(COMPAT_SWITCH_COUNT, 58);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -14112,8 +14114,466 @@ mod vcf_all_alleles_and_compat_off {
             (fa57, bam57_t, bam57_n)
         };
 
+        /// Real-data provenance:
+        /// - Staged clinical MPN amplicon CRAMs `/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/a1_cram/C06-D4_MPN_SRR15461539.cram`
+        ///   (`SRR15461539.{2157,4115,96984,340570}`, plus WT spanning pairs `SRR15461539.{87,123514}`)
+        ///   and `C06-D4_MPN_SRR15461538.cram` (`SRR15461538.{5357,173851}`) at *JAK2* V617F
+        ///   (`GRCh38` `chr9:5073601-5073900`, `offset = 5_073_600`, so `local 165..=180` ==
+        ///   `chr9:5073765-5073780 = TATGTGTCTGTGGAGA` and `local 170` == `chr9:5073770 G>T`).
+        fn build_switch58_mpn_fixtures(
+            dir: &std::path::Path,
+        ) -> (
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ) {
+            type RealCigRead58<'a> = (&'a str, u16, usize, &'a [(usize, Kind)], &'a [u8], &'a [u8]);
+            let ref58: &[u8] = b"AGGAGAAAGTGCATCTTTATTATGGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTCAGGATCACAGCTAGGTGTCAGTGTAAACTATAATTTAACAGG";
+            assert_eq!(ref58.len(), 300);
+            assert_eq!(&ref58[164..180], b"TATGTGTCTGTGGAGA");
+            let fa58 = write_multi_contig_fasta(dir, "m_w58", &[("chr9", ref58)]);
+
+            let mk_ascii_rec = |qname: &str,
+                                flag: u16,
+                                start_1: usize,
+                                cigar_ops: &[(usize, Kind)],
+                                seq: &[u8],
+                                qual_ascii: &[u8]|
+             -> RecordBuf {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qname,
+                    0,
+                    if (flag & 0x10) != 0 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    None,
+                )
+            };
+
+            let wt_reads: [RealCigRead58<'_>; 4] = [
+                (
+                    "SRR15461539.123514_r1",
+                    163,
+                    11,
+                    &[(151, Kind::Match)],
+                    b"GCATCTTTATTATGGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATG",
+                    b"CCCCCFFFFFFFGGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGGGGGHHHHHHHHHHHHHHHGHHHHHFHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHGHHGHHHHHHHG",
+                ),
+                (
+                    "SRR15461539.123514_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC",
+                    b"HGHHHHHHHHHHHHHHHHHHHHHGHHHHGHHHHHGHHHHHGHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHGHHHHFHGGGGGGGGGGFFFFFFFBBBBB",
+                ),
+                (
+                    "SRR15461539.87_r1",
+                    99,
+                    24,
+                    &[(148, Kind::Match)],
+                    b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGT",
+                    b"?ABBBBBFBBFFGGGGGGGGGGHGHHHHHGBFFFGEFHHCFFGFFHEAFGGHHHGHFFHHHHHGGGGGHFHHFFGFGHHGHHHB4D3FEBE122FBGBFGFBEEFC2/GGHDGGBGFFAGBGHHEFHHHGF2DGHGHHEFBGFGFHFG",
+                ),
+                (
+                    "SRR15461539.87_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC",
+                    b"HHFFGBFHGHFGFFHGHGCFGG>>11112EHFHGE1F/ACEF@12FHHF1BFFGHHGBG>C0FBFFFFFHHEFCGHHHHGHHHFHHHHFFHFGFA1121BEHGCGAEHFD1BGHHGB1B000B01111B333F3F3GFGFFB111B11111",
+                ),
+            ];
+
+            let r2157_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGAAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT".as_slice(),
+                b"BB@BBBBFABFFBGFGGGGGGGHGBFGBHHHHFFGFEGFHFGHFHFAGFFHEBGHHFHGHHGHGGGGEF3DD5D@@@EF4FE44B@B3BB3B334@44444@B3F3E/GFHGFHBFCDF/2FG?GBFGF/FFBGGF3B?B22F?FFGG".as_slice(),
+            );
+            let r2157_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"GBHFHHHHHHHFHHHHHHHFGHHHHHHGHGFGHFHHHHGGGHHHHFHGHGHHHHHHGHGFHFHHHHHHHHHGGGHFGHFHHFFGHHGFGGGGBHHHHHHGGHHFEHGHHHHHGFHGHGHHHGGGHHHHHFGGGGGGGGGFFFFFFFAAA3A".as_slice(),
+            );
+            let r4115_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT".as_slice(),
+                b"CCCCCCCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIHHHIIGGGGGHEHHHFEFHHFHHHHHGHGGGGFHHHFHHHHHHHHGGFEEHHHHHHHHHGHEFGHHHHHHHGHHBHFGGHFDC?FGGHHH".as_slice(),
+            );
+            let r4115_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHGGGHHHHHHHHHHHHHHHIIHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHGGGGGGGGGGFFFFFFFCCCCC".as_slice(),
+            );
+            let r5357_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGTAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT".as_slice(),
+                b"EEDECDEFECFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIHIIIGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHGHHHHHHGHHHHGHHGHHH".as_slice(),
+            );
+            let r5357_r2 = (
+                b"AAGTAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"HHFHHGHHHHHHHHHHHHGHHHHHGHGHGHHHHHHHHHHHGHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHGGGHHHHHHHGHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHGHHHHHGHHHHHHGGGGGGGGGGFFFFFFFDCDCC".as_slice(),
+            );
+            let r96984_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCCG".as_slice(),
+                b"BBBBBBCFBBFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIHHGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHGHHHHHHHHHHGHHHHHHHH2E".as_slice(),
+            );
+            let r96984_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHGF3HHHHHGGGHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHGHHHHHHGGGGGGGGGGFFFFFFFCCBBC".as_slice(),
+            );
+            let r340570_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCCG".as_slice(),
+                b"AAAAAA@BAACFGGGDGBDBAGGHHHFFHFBB1FHHHHGHCHHHHG0CGFEGHGFHEHGBHHHGGCE@>1DDFE@2FFB2B@FG21B1@FGF0>B2EFGHHHEF1>FEHFF1FGFFHFHHFDEBGFG/FF2FDGDH>DGH0B0GGBD>2FC".as_slice(),
+            );
+            let r340570_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCCGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"DHGDHHHF4GFHHHHHGHHHDGGHHHHFHGGHHHGHHHFGGFHHHFGHHGHHHGFF3GGCHGEGGGHHHFGEA1GBAEHGFHHGHHHBHGGCF2HGFHHGHHGFG2GF5FHHHHHFHEBBHEGHHFAHHGGEGGGGFGGFDDD@FFABBBA".as_slice(),
+            );
+            let r173851_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGCCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTT".as_slice(),
+                b"BBBBBBAFBAFFGGGGGGGGGGHHFHHHHHHHHFHHFGHHHFFHHEAHHHFHFHHHBHFHHHHGGGGGH3FD5333BFBDGGFFGB33332B?23444444433B32/BGHGH44?F?BE?FHBG4GHHGHB3B32??23BB2?3BGGF22".as_slice(),
+            );
+            let r173851_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"FHHGHGHHFHFFGHHFHGGHHHFFFHGF4B?BGGGEHHHG1HHFHHFGGHHHFFHEFHFFHFFGFHHBGEFFGGHBHHFEHHHHHHHHGGEFHHHGHHHEHHFHHHFHFGFHHGFBFFFCFHGHFFHHDFFGGGEDFGFBFFFFFFBBBBB".as_slice(),
+            );
+
+            // 1) Primary 4-Law matrix BAM (`bam58`): 3 majority `2S` ("TT") R1s + 2 minority
+            //    `5S` ("TTCCG") R1s + 5 V617F spanning R2s + 1 `GTCT>TTCC` MNP R2 + WT pairs.
+            let bam58 = dir.join("m_w58.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.2157_r1",
+                    163,
+                    24,
+                    &[(148, Kind::Match)],
+                    r2157_r1.0,
+                    r2157_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.2157_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r2157_r2.0,
+                    r2157_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.4115_r1",
+                    163,
+                    24,
+                    &[(148, Kind::Match)],
+                    r4115_r1.0,
+                    r4115_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.4115_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r4115_r2.0,
+                    r4115_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.5357_r1",
+                    99,
+                    24,
+                    &[(148, Kind::Match)],
+                    r5357_r1.0,
+                    r5357_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.5357_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r5357_r2.0,
+                    r5357_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.173851_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r173851_r2.0,
+                    r173851_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_r1",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (5, Kind::SoftClip)],
+                    r96984_r1.0,
+                    r96984_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r96984_r2.0,
+                    r96984_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_r1",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (5, Kind::SoftClip)],
+                    r340570_r1.0,
+                    r340570_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58, &[("chr9", ref58.len())], recs).expect("m_w58");
+            }
+
+            // 2) Negative control (a-3'): genuine 4-bp MNP (`2` spanning `340570_r2` reads) +
+            //    `sc3v` where `3/3` reads cover `0..4` (`"TTCC"`) and `1/3` read (`96984_r1`)
+            //    carries a minority tail base past `mnt_len = 4` (`keep = 4 >= mnt_len` -> STILL folds into MNP (`VD=5`) under `COMPAT_OFF`!).
+            let bam58_neg_mnp3 = dir.join("m_w58_neg_mnp3.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m1",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m2",
+                    99,
+                    109,
+                    &[(150, Kind::Match)],
+                    &r340570_r2.0[1..],
+                    &r340570_r2.1[1..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_4s_a",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (4, Kind::SoftClip)],
+                    &r96984_r1.0[..150],
+                    &r96984_r1.1[..150],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_4s_b",
+                    163,
+                    25,
+                    &[(145, Kind::Match), (4, Kind::SoftClip)],
+                    &r340570_r1.0[1..150],
+                    &r340570_r1.1[1..150],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_5s_tail",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (5, Kind::SoftClip)],
+                    r96984_r1.0,
+                    r96984_r1.1,
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_neg_mnp3, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_neg_mnp3");
+            }
+
+            // 3) `SOFTCLIPS5END` (`right_pos = 174`) both ways using verbatim `340570_r2` suffixes:
+            //    - `bam58_sc5_hijack`: `3 x 2S85M` ("CC") + `2 x 5S85M` ("TTTCC") + `1` spanning `340570_r2` -> hijacked in `COMPAT_V1_3` (`VD=6`), suppressed in `only_switch(57)` & `COMPAT_OFF`!
+            //    - `bam58_neg_mnp5`: `2` spanning `340570_r2` + `2 x 4S85M` ("TTCC") + `1 x 5S85M` ("TTTCC") -> `keep = 4` BEFORE reverse -> STILL folds into MNP (`VD=5`) under `COMPAT_OFF`!
+            let bam58_sc5_hijack = dir.join("m_w58_sc5_hijack.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_span",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                for k in 0..3usize {
+                    let fl = if k % 2 == 0 { 99 } else { 147 };
+                    recs.push(mk_ascii_rec(
+                        &format!("SRR15461539.340570_2s_{k}"),
+                        fl,
+                        174,
+                        &[(2, Kind::SoftClip), (85, Kind::Match)],
+                        &r340570_r2.0[64..],
+                        &r340570_r2.1[64..],
+                    ));
+                }
+                for k in 0..2usize {
+                    let fl = if k == 0 { 99 } else { 147 };
+                    recs.push(mk_ascii_rec(
+                        &format!("SRR15461539.340570_5s_{k}"),
+                        fl,
+                        174,
+                        &[(5, Kind::SoftClip), (85, Kind::Match)],
+                        &r340570_r2.0[61..],
+                        &r340570_r2.1[61..],
+                    ));
+                }
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_sc5_hijack, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_sc5_hijack");
+            }
+            let bam58_neg_mnp5 = dir.join("m_w58_neg_mnp5.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m1",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m2",
+                    99,
+                    109,
+                    &[(150, Kind::Match)],
+                    &r340570_r2.0[1..],
+                    &r340570_r2.1[1..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_4s_a",
+                    99,
+                    174,
+                    &[(4, Kind::SoftClip), (85, Kind::Match)],
+                    &r340570_r2.0[62..],
+                    &r340570_r2.1[62..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_4s_b",
+                    147,
+                    174,
+                    &[(4, Kind::SoftClip), (85, Kind::Match)],
+                    &r340570_r2.0[62..],
+                    &r340570_r2.1[62..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_5s_tail",
+                    99,
+                    174,
+                    &[(5, Kind::SoftClip), (85, Kind::Match)],
+                    &r340570_r2.0[61..],
+                    &r340570_r2.1[61..],
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_neg_mnp5, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_neg_mnp5");
+            }
+
+            // 4) Negative control (b): `1S` cluster (`6 x 146M1S "T"` from `2157`/`4115`/`5357` R1s)
+            //    + `2 x 3S` reads (`146M3S "TTC"` from `SRR15461538.173851` R1) + `2` spanning V617F R2s:
+            //    `keep = 1 < 2` -> STILL rejected under BOTH `only_switch(57)` (even with Switch 37 off!)
+            //    and `COMPAT_OFF` (`VD=2`), whereas `COMPAT_VARDICTJAVA_1_8_3` and `COMPAT_V1_3` rescue to `VD=10`.
+            let bam58_neg_1s = dir.join("m_w58_neg_1s.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.2157_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r2157_r2.0,
+                    r2157_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.5357_r2",
+                    99,
+                    109,
+                    &[(150, Kind::Match)],
+                    &r5357_r2.0[1..],
+                    &r5357_r2.1[1..],
+                ));
+                for (idx, (sq, ql, fl)) in [
+                    (r2157_r1.0, r2157_r1.1, 163u16),
+                    (r2157_r1.0, r2157_r1.1, 99u16),
+                    (r4115_r1.0, r4115_r1.1, 163u16),
+                    (r4115_r1.0, r4115_r1.1, 99u16),
+                    (r5357_r1.0, r5357_r1.1, 99u16),
+                    (r5357_r1.0, r5357_r1.1, 163u16),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let off = idx % 2;
+                    recs.push(mk_ascii_rec(
+                        &format!("mpn_1s_{idx}"),
+                        fl,
+                        24 + off,
+                        &[(146 - off, Kind::Match), (1, Kind::SoftClip)],
+                        &sq[off..147],
+                        &ql[off..147],
+                    ));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.173851_3s_a",
+                    163,
+                    24,
+                    &[(146, Kind::Match), (3, Kind::SoftClip)],
+                    &r173851_r1.0[..149],
+                    &r173851_r1.1[..149],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.173851_3s_b",
+                    99,
+                    25,
+                    &[(145, Kind::Match), (3, Kind::SoftClip)],
+                    &r173851_r1.0[1..149],
+                    &r173851_r1.1[1..149],
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_neg_1s, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_neg_1s");
+            }
+
+            (
+                fa58,
+                bam58,
+                bam58_neg_mnp3,
+                bam58_neg_mnp5,
+                bam58_sc5_hijack,
+                bam58_neg_1s,
+            )
+        }
+        let (fa58, bam58, bam58_neg_mnp3, bam58_neg_mnp5, bam58_sc5_hijack, bam58_neg_1s) =
+            build_switch58_mpn_fixtures(dir.path());
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 57 switches across the 4 laws!
+        // Exhaustively execute all 58 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -14746,6 +15206,18 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                57 => Config {
+                    reference: fa58.to_string_lossy().into_owned(),
+                    bam: bam58.to_string_lossy().into_owned(),
+                    sample: "S_W58".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr9:145-195".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -15094,6 +15566,17 @@ mod vcf_all_alleles_and_compat_off {
                                 .any(|f| f == "pSTD")
                         })
                     }
+                    57 => {
+                        // Switch 58 blocks minority 5S tail `"TTCCG"` from hijacking the
+                        // majority 2S `"TT"` *JAK2* V617F soft-clip cluster into `GTCT>TTCC`
+                        // and allows `adj_snv` to rescue all 5 `sc3v` reads into `chr9:170 G>T` (`VD=10`).
+                        !rows
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t"))
+                            && rows.iter().any(|r| {
+                                r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")
+                            })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -15243,6 +15726,95 @@ mod vcf_all_alleles_and_compat_off {
                     "{sw_label}: Law 4 without_switch({i}) must revert target behavior while {} other switches stay active, got:\nVAR:\n{var_loo}\nVCF:\n{vcf_loo}",
                     COMPAT_SWITCH_COUNT - 1
                 );
+            }
+
+            if i == 57 {
+                // Verify `COMPAT_V1_3` is permanently frozen at switches `1..=57`
+                // (`!COMPAT_V1_3.adjust_mnp_sclip_min_span_support`):
+                const {
+                    assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13)
+                        && extract_variants(&vcf_v13)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=6;")),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy MNP sclip hijack (VD=6), got:\n{vcf_v13}"
+                );
+
+                // Verify `SOFTCLIPS5END` (`right_pos = 174`) hijack suppression under `only_switch(57)`
+                // and `COMPAT_OFF` vs frozen `COMPAT_V1_3`:
+                let mk_w58_sub = |bam_path: &std::path::Path, prof: CompatProfile| -> Config {
+                    let mut c = base_cfg.clone();
+                    c.bam = bam_path.to_string_lossy().into_owned();
+                    c.compat = prof;
+                    c
+                };
+                let vcf_sc5_v13 =
+                    run_core_vcf(&mk_w58_sub(&bam58_sc5_hijack, COMPAT_V1_3)).expect("sc5 v1.3");
+                let vcf_sc5_only =
+                    run_core_vcf(&mk_w58_sub(&bam58_sc5_hijack, only_i)).expect("sc5 only_57");
+                let vcf_sc5_off =
+                    run_core_vcf(&mk_w58_sub(&bam58_sc5_hijack, COMPAT_OFF)).expect("sc5 off");
+                assert!(
+                    extract_variants(&vcf_sc5_v13)
+                        .iter()
+                        .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=6;")),
+                    "{sw_label}: SOFTCLIPS5END frozen COMPAT_V1_3 must hijack 2S+5S cluster into GTCT>TTCC:\n{vcf_sc5_v13}"
+                );
+                assert!(
+                    !extract_variants(&vcf_sc5_only)
+                        .iter()
+                        .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t"))
+                        && !extract_variants(&vcf_sc5_off)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t")),
+                    "{sw_label}: SOFTCLIPS5END must truncate BEFORE reverse and block minority 5S hijack:\nONLY:\n{vcf_sc5_only}\nOFF:\n{vcf_sc5_off}"
+                );
+
+                // Negative control (a): genuine MNP with minority tail past `mnt_len` STILL folds
+                // into MNP under `COMPAT_OFF` across both `SOFTCLIPS3END` and `SOFTCLIPS5END`:
+                for (lbl, neg_bam) in [
+                    ("SOFTCLIPS3END", bam58_neg_mnp3.as_path()),
+                    ("SOFTCLIPS5END", bam58_neg_mnp5.as_path()),
+                ] {
+                    let vcf_neg_mnp =
+                        run_core_vcf(&mk_w58_sub(neg_bam, COMPAT_OFF)).expect("neg_mnp COMPAT_OFF");
+                    assert!(
+                        extract_variants(&vcf_neg_mnp)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=5;")),
+                        "{sw_label} negative control (a) {lbl}: genuine MNP with minority tail past mnt_len must STILL fold into MNP (VD=5) under COMPAT_OFF:\n{vcf_neg_mnp}"
+                    );
+                }
+
+                // Negative control (b): `1S` cluster (`6 x 1S`) + `2 x 3S` reads STILL rejected
+                // under BOTH `only_switch(57)` (even with Switch 37 off!) and `COMPAT_OFF`:
+                let vcf_1s_v13 =
+                    run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_V1_3)).expect("1s v1.3");
+                let vcf_1s_only =
+                    run_core_vcf(&mk_w58_sub(&bam58_neg_1s, only_i)).expect("1s only_57");
+                let vcf_1s_off =
+                    run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_OFF)).expect("1s off");
+                assert!(
+                    extract_variants(&vcf_1s_v13)
+                        .iter()
+                        .any(|r| r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")),
+                    "{sw_label} negative control (b) baseline: frozen COMPAT_V1_3 rescues 6x1S+2x3S to VD=10:\n{vcf_1s_v13}"
+                );
+                for (lbl, vcf_s) in [
+                    ("only_switch(57)", &vcf_1s_only),
+                    ("COMPAT_OFF", &vcf_1s_off),
+                ] {
+                    assert!(
+                        extract_variants(vcf_s)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=2;")),
+                        "{sw_label} negative control (b) {lbl}: 1S cluster + 2x3S reads must STILL be rejected (VD=2), got:\n{vcf_s}"
+                    );
+                }
             }
         }
 
@@ -24886,8 +25458,9 @@ mod vcf_all_alleles_and_compat_off {
             );
         }
 
-        // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`) and `COMPAT_OFF` (`##VarDictRustCompat=off`)
-        // must produce identical variant rows AND exact `Tiled == Untiled` parity!
+        // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`, permanently frozen at `1..=57`) and
+        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=58`) must produce identical variant rows
+        // on this Switch 54/55 locus AND exact `Tiled == Untiled` parity!
         let vcf_v13_untiled = run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 0)).expect("v1.3 untiled");
         let vcf_v13_tiled =
             run_core_vcf(&mk_cfg(COMPAT_V1_3, Some(120), 0)).expect("v1.3 120bp tiled");
@@ -24902,7 +25475,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (1..=57) and COMPAT_OFF (1..=57) variant rows must match identically at the default vcf_pstd_filter"
+            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=58) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(
