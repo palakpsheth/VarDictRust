@@ -485,11 +485,259 @@ pub(crate) fn chan_remove_m2(
     }
 }
 
+/// Combine exact integer `(pos, qual)` moments (or fall back per channel to [`chan_combine_m2`])
+/// **before** `dst.cnt = dst.cnt.saturating_add(src.cnt)` and `dst.pmean += src.pmean;
+/// dst.qmean += src.qmean` (`Issue #230`, `Switch 48`).
+#[inline]
+pub(crate) fn combine_pos_qual_moments(dst: &mut Variation, src: &Variation) {
+    let next_cnt_opt = if dst.cnt >= 0 && src.cnt >= 0 {
+        dst.cnt
+            .checked_add(src.cnt)
+            .filter(|&c| c < i32::MAX || dst.cnt == 0 || src.cnt == 0)
+    } else {
+        None
+    };
+
+    let dst_p_ok = dst.is_p_exact_empty() || dst.is_p_exact_valid();
+    let src_p_ok = src.is_p_exact_empty() || src.is_p_exact_valid();
+    let p_combined = if let (true, true, Some(next_cnt)) = (dst_p_ok, src_p_ok, next_cnt_opt) {
+        if let (Some(next_sum), Some(next_sq)) = (
+            dst.p_sum_int.checked_add(src.p_sum_int),
+            dst.p_sq_u128().checked_add(src.p_sq_u128()),
+        ) {
+            let valid = if next_cnt == 0 {
+                next_sum == 0 && next_sq == 0
+            } else if next_cnt == 1 {
+                let s128 = u128::from(next_sum);
+                s128.checked_mul(s128) == Some(next_sq)
+            } else {
+                Variation::exact_m2_num_u128(next_cnt, next_sum, next_sq).is_some()
+            };
+            if valid {
+                dst.p_sum_int = next_sum;
+                dst.set_p_sq_u128(next_sq);
+                dst.p_exact_cnt = next_cnt as u32;
+                dst.p_m2 = Variation::exact_m2_f64(next_cnt, next_sum, next_sq);
+                dst.p_int_exact = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !p_combined {
+        let dst_pm2 = if dst.is_p_exact_valid() {
+            Variation::exact_m2_f64(dst.cnt, dst.p_sum_int, dst.p_sq_u128())
+        } else {
+            dst.p_m2
+        };
+        let src_pm2 = if src.is_p_exact_valid() {
+            Variation::exact_m2_f64(src.cnt, src.p_sum_int, src.p_sq_u128())
+        } else {
+            src.p_m2
+        };
+        dst.p_int_exact = false;
+        dst.p_m2 = chan_combine_m2(dst.cnt, dst.pmean, dst_pm2, src.cnt, src.pmean, src_pm2);
+    }
+
+    let dst_q_ok = dst.is_q_exact_empty() || dst.is_q_exact_valid();
+    let src_q_ok = src.is_q_exact_empty() || src.is_q_exact_valid();
+    let q_combined = if let (true, true, Some(next_cnt)) = (dst_q_ok, src_q_ok, next_cnt_opt) {
+        if let (Some(next_sum), Some(next_sq)) = (
+            dst.q_sum_int.checked_add(src.q_sum_int),
+            dst.q_sq_int.checked_add(src.q_sq_int),
+        ) {
+            let next_sq128 = u128::from(next_sq);
+            let valid = if next_cnt == 0 {
+                next_sum == 0 && next_sq == 0
+            } else if next_cnt == 1 {
+                let s128 = u128::from(next_sum);
+                s128.checked_mul(s128) == Some(next_sq128)
+            } else {
+                Variation::exact_m2_num_u128(next_cnt, next_sum, next_sq128).is_some()
+            };
+            if valid {
+                dst.q_sum_int = next_sum;
+                dst.q_sq_int = next_sq;
+                dst.q_exact_cnt = next_cnt as u32;
+                dst.q_m2 = Variation::exact_m2_f64(next_cnt, next_sum, next_sq128);
+                dst.q_int_exact = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !q_combined {
+        let dst_qm2 = if dst.is_q_exact_valid() {
+            Variation::exact_m2_f64(dst.cnt, dst.q_sum_int, u128::from(dst.q_sq_int))
+        } else {
+            dst.q_m2
+        };
+        let src_qm2 = if src.is_q_exact_valid() {
+            Variation::exact_m2_f64(src.cnt, src.q_sum_int, u128::from(src.q_sq_int))
+        } else {
+            src.q_m2
+        };
+        dst.q_int_exact = false;
+        dst.q_m2 = chan_combine_m2(dst.cnt, dst.qmean, dst_qm2, src.cnt, src.qmean, src_qm2);
+    }
+}
+
+/// Subtract `sub_var`'s exact integer `(pos, qual)` moments from `ref_var` leaving `next_ref_cnt`
+/// observations (or fall back per channel to [`chan_remove_m2`] whenever Cauchy-Schwarz or subset
+/// invariants fail) **before** `ref_var.cnt = next_ref_cnt` and `ref_var.pmean -= sub_var.pmean`
+/// (`Issue #230`, `Switch 48`).
+#[inline]
+pub(crate) fn remove_pos_qual_moments(
+    ref_var: &mut Variation,
+    sub_var: &Variation,
+    next_ref_cnt: i32,
+) {
+    let exact_cnt_match = ref_var.cnt >= 0
+        && sub_var.cnt >= 0
+        && ref_var.cnt >= sub_var.cnt
+        && next_ref_cnt == ref_var.cnt - sub_var.cnt;
+
+    let ref_p_ok = ref_var.is_p_exact_empty() || ref_var.is_p_exact_valid();
+    let sub_p_ok = sub_var.is_p_exact_empty() || sub_var.is_p_exact_valid();
+    let p_removed = if exact_cnt_match && ref_p_ok && sub_p_ok {
+        if let (Some(next_sum), Some(next_sq)) = (
+            ref_var.p_sum_int.checked_sub(sub_var.p_sum_int),
+            ref_var.p_sq_u128().checked_sub(sub_var.p_sq_u128()),
+        ) {
+            let valid = if next_ref_cnt == 0 {
+                next_sum == 0 && next_sq == 0
+            } else if next_ref_cnt == 1 {
+                let s128 = u128::from(next_sum);
+                s128.checked_mul(s128) == Some(next_sq)
+            } else {
+                Variation::exact_m2_num_u128(next_ref_cnt, next_sum, next_sq).is_some()
+            };
+            if valid {
+                ref_var.p_sum_int = next_sum;
+                ref_var.set_p_sq_u128(next_sq);
+                ref_var.p_exact_cnt = next_ref_cnt as u32;
+                ref_var.p_m2 = Variation::exact_m2_f64(next_ref_cnt, next_sum, next_sq);
+                ref_var.p_int_exact = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !p_removed {
+        let ref_pm2 = if ref_var.is_p_exact_valid() {
+            Variation::exact_m2_f64(ref_var.cnt, ref_var.p_sum_int, ref_var.p_sq_u128())
+        } else {
+            ref_var.p_m2
+        };
+        let sub_pm2_raw = if sub_var.is_p_exact_valid() {
+            Variation::exact_m2_f64(sub_var.cnt, sub_var.p_sum_int, sub_var.p_sq_u128())
+        } else {
+            sub_var.p_m2
+        };
+        let sub_pm2 = if sub_var.cnt > 1 && sub_pm2_raw.is_finite() {
+            sub_pm2_raw.max(0.0)
+        } else {
+            0.0
+        };
+        ref_var.p_int_exact = false;
+        ref_var.p_m2 = chan_remove_m2(
+            ref_var.cnt,
+            ref_var.pmean,
+            ref_pm2,
+            next_ref_cnt,
+            f64::from(sub_var.cnt),
+            sub_var.pmean,
+            sub_pm2,
+        );
+    }
+
+    let ref_q_ok = ref_var.is_q_exact_empty() || ref_var.is_q_exact_valid();
+    let sub_q_ok = sub_var.is_q_exact_empty() || sub_var.is_q_exact_valid();
+    let q_removed = if exact_cnt_match && ref_q_ok && sub_q_ok {
+        if let (Some(next_sum), Some(next_sq)) = (
+            ref_var.q_sum_int.checked_sub(sub_var.q_sum_int),
+            ref_var.q_sq_int.checked_sub(sub_var.q_sq_int),
+        ) {
+            let next_sq128 = u128::from(next_sq);
+            let valid = if next_ref_cnt == 0 {
+                next_sum == 0 && next_sq == 0
+            } else if next_ref_cnt == 1 {
+                let s128 = u128::from(next_sum);
+                s128.checked_mul(s128) == Some(next_sq128)
+            } else {
+                Variation::exact_m2_num_u128(next_ref_cnt, next_sum, next_sq128).is_some()
+            };
+            if valid {
+                ref_var.q_sum_int = next_sum;
+                ref_var.q_sq_int = next_sq;
+                ref_var.q_exact_cnt = next_ref_cnt as u32;
+                ref_var.q_m2 = Variation::exact_m2_f64(next_ref_cnt, next_sum, next_sq128);
+                ref_var.q_int_exact = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !q_removed {
+        let ref_qm2 = if ref_var.is_q_exact_valid() {
+            Variation::exact_m2_f64(ref_var.cnt, ref_var.q_sum_int, u128::from(ref_var.q_sq_int))
+        } else {
+            ref_var.q_m2
+        };
+        let sub_qm2_raw = if sub_var.is_q_exact_valid() {
+            Variation::exact_m2_f64(sub_var.cnt, sub_var.q_sum_int, u128::from(sub_var.q_sq_int))
+        } else {
+            sub_var.q_m2
+        };
+        let sub_qm2 = if sub_var.cnt > 1 && sub_qm2_raw.is_finite() {
+            sub_qm2_raw.max(0.0)
+        } else {
+            0.0
+        };
+        ref_var.q_int_exact = false;
+        ref_var.q_m2 = chan_remove_m2(
+            ref_var.cnt,
+            ref_var.qmean,
+            ref_qm2,
+            next_ref_cnt,
+            f64::from(sub_var.cnt),
+            sub_var.qmean,
+            sub_qm2,
+        );
+    }
+}
+
 /// Correct counts for negative values.
 ///
 /// Ports `VariationUtils.correctCnt`.
 pub fn correct_cnt(var_to_correct: &mut Variation) {
-    if var_to_correct.cnt < 0 {
+    let clamped_cnt = var_to_correct.cnt < 0;
+    let clamped_pmean = var_to_correct.pmean < 0.0;
+    let clamped_qmean = var_to_correct.qmean < 0.0;
+    if clamped_cnt || clamped_pmean || clamped_qmean {
+        var_to_correct.invalidate_exact_moments();
+    }
+    if clamped_cnt {
         var_to_correct.cnt = 0;
     }
     if var_to_correct.hicnt < 0 {
@@ -498,10 +746,10 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
     if var_to_correct.locnt < 0 {
         var_to_correct.locnt = 0;
     }
-    if var_to_correct.pmean < 0.0 {
+    if clamped_pmean {
         var_to_correct.pmean = 0.0;
     }
-    if var_to_correct.qmean < 0.0 {
+    if clamped_qmean {
         var_to_correct.qmean = 0.0;
     }
     if var_to_correct.mqmean < 0.0 {
@@ -513,6 +761,22 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
     if var_to_correct.get_dir(false) < 0 {
         var_to_correct.fwd = 0;
     }
+    if var_to_correct.cnt <= 0 {
+        var_to_correct.p_exact_cnt = 0;
+        var_to_correct.q_exact_cnt = 0;
+        var_to_correct.p_sum_int = 0;
+        var_to_correct.p_sq_int = [0, 0];
+        var_to_correct.q_sum_int = 0;
+        var_to_correct.q_sq_int = 0;
+        var_to_correct.p_int_exact = !clamped_cnt
+            && !clamped_pmean
+            && var_to_correct.pmean == 0.0
+            && var_to_correct.p_int_exact;
+        var_to_correct.q_int_exact = !clamped_cnt
+            && !clamped_qmean
+            && var_to_correct.qmean == 0.0
+            && var_to_correct.q_int_exact;
+    }
     if var_to_correct.cnt <= 1 || !var_to_correct.p_m2.is_finite() || var_to_correct.p_m2 < 0.0 {
         var_to_correct.p_m2 = 0.0;
     }
@@ -521,12 +785,11 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
     }
 }
 
-/// Merge `src` pileup/sub-interval accumulators into `dst`, combining Welford `(p_m2, q_m2)`
-/// via [`chan_combine_m2`] **before** `cnt.saturating_add`.
+/// Merge `src` pileup/sub-interval accumulators into `dst`, combining exact integer moments
+/// and Welford `(p_m2, q_m2)` via [`combine_pos_qual_moments`] **before** `cnt.saturating_add`.
 #[inline]
 pub(crate) fn merge_variation_accum(dst: &mut Variation, src: &Variation) {
-    dst.p_m2 = chan_combine_m2(dst.cnt, dst.pmean, dst.p_m2, src.cnt, src.pmean, src.p_m2);
-    dst.q_m2 = chan_combine_m2(dst.cnt, dst.qmean, dst.q_m2, src.cnt, src.qmean, src.q_m2);
+    combine_pos_qual_moments(dst, src);
     dst.cnt = dst.cnt.saturating_add(src.cnt);
     dst.fwd = dst.fwd.saturating_add(src.fwd);
     dst.rev = dst.rev.saturating_add(src.rev);
@@ -565,37 +828,8 @@ pub(crate) fn merge_variation_accum(dst: &mut Variation, src: &Variation) {
 /// [`correct_cnt`]. When `sub_nm` is `false` (`VariationRealigner.rmCnt`), `ref_var.nm` is preserved.
 pub(crate) fn sub_variation_from_ref(ref_var: &mut Variation, sub_var: &Variation, sub_nm: bool) {
     let old_ref_cnt = ref_var.cnt;
-    let old_ref_pmean = ref_var.pmean;
-    let old_ref_qmean = ref_var.qmean;
     let next_ref_cnt = old_ref_cnt.saturating_sub(sub_var.cnt);
-    let sub_pm2 = if sub_var.cnt > 1 && sub_var.p_m2.is_finite() {
-        sub_var.p_m2.max(0.0)
-    } else {
-        0.0
-    };
-    let sub_qm2 = if sub_var.cnt > 1 && sub_var.q_m2.is_finite() {
-        sub_var.q_m2.max(0.0)
-    } else {
-        0.0
-    };
-    ref_var.p_m2 = chan_remove_m2(
-        old_ref_cnt,
-        old_ref_pmean,
-        ref_var.p_m2,
-        next_ref_cnt,
-        f64::from(sub_var.cnt),
-        sub_var.pmean,
-        sub_pm2,
-    );
-    ref_var.q_m2 = chan_remove_m2(
-        old_ref_cnt,
-        old_ref_qmean,
-        ref_var.q_m2,
-        next_ref_cnt,
-        f64::from(sub_var.cnt),
-        sub_var.qmean,
-        sub_qm2,
-    );
+    remove_pos_qual_moments(ref_var, sub_var, next_ref_cnt);
     ref_var.cnt = next_ref_cnt;
     ref_var.hicnt = ref_var.hicnt.saturating_sub(sub_var.hicnt);
     ref_var.locnt = ref_var.locnt.saturating_sub(sub_var.locnt);
@@ -634,22 +868,7 @@ pub fn adj_cnt(
     variant: &Variation,
     reference_var: Option<&mut Variation>,
 ) {
-    var_to_add.p_m2 = chan_combine_m2(
-        var_to_add.cnt,
-        var_to_add.pmean,
-        var_to_add.p_m2,
-        variant.cnt,
-        variant.pmean,
-        variant.p_m2,
-    );
-    var_to_add.q_m2 = chan_combine_m2(
-        var_to_add.cnt,
-        var_to_add.qmean,
-        var_to_add.q_m2,
-        variant.cnt,
-        variant.qmean,
-        variant.q_m2,
-    );
+    combine_pos_qual_moments(var_to_add, variant);
     var_to_add.cnt = var_to_add.cnt.saturating_add(variant.cnt);
     var_to_add.extracnt = var_to_add.extracnt.saturating_add(variant.cnt);
     var_to_add.hicnt = var_to_add.hicnt.saturating_add(variant.hicnt);
@@ -692,6 +911,7 @@ pub fn adj_ref_factor(ref_var: &mut Variation, mut factor_f: f64) {
         return;
     }
 
+    ref_var.invalidate_exact_moments();
     let old_vars_count = ref_var.cnt;
     ref_var.cnt = ref_var
         .cnt
@@ -771,6 +991,7 @@ pub fn adj_ref_cnt(tv: &Variation, ref_var: &mut Variation, len: i32) {
         f = 1.0;
     }
 
+    ref_var.invalidate_exact_moments();
     let old_ref_cnt = ref_var.cnt;
     let old_ref_pmean = ref_var.pmean;
     let old_ref_qmean = ref_var.qmean;
@@ -2134,5 +2355,200 @@ pub(crate) mod tests {
         bad.q_m2 = f64::INFINITY;
         correct_cnt(&mut bad);
         assert_eq!((bad.p_m2, bad.q_m2), (0.0, 0.0));
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG008` PacBio Revio HiFi tumor CRAM
+    ///   (`P10/C15-D3_HG008_Revio_HiFi_T_106x.cram`, GRCh38 `chr1:30923 G>T`, `--preset hifi`):
+    ///   verbatim 16 ALT-supporting CCS read tuples (`15 x Q40 + 1 x Q35`, with
+    ///   `m84101_240226_232018_s3/230362263/ccs` at index `11`, `tp = 2115`, `Phred = 35`).
+    #[test]
+    fn issue230_switch48_combine_remove_roundtrip_nonsubset_and_scaling_invalidation() {
+        use crate::types::round_half_even_compat;
+        use crate::variations::ReadOrientation;
+
+        let hg008_tuples: [(bool, i32, f64, i32, f64); 16] = [
+            (false, 9_512, 40.0, 13, 183.0),
+            (false, 9_731, 40.0, 15, 194.0),
+            (true, 2_441, 40.0, 11, 158.0),
+            (true, 5_879, 40.0, 10, 175.0),
+            (true, 1_639, 40.0, 10, 165.0),
+            (false, 1_965, 40.0, 12, 160.0),
+            (false, 2_416, 40.0, 13, 161.0),
+            (false, 142, 40.0, 13, 153.0),
+            (false, 4_246, 40.0, 11, 164.0),
+            (true, 1_106, 40.0, 12, 157.0),
+            (true, 2_168, 40.0, 14, 161.0),
+            (true, 2_115, 35.0, 11, 161.0), // m84101_240226_232018_s3/230362263/ccs
+            (false, 1_405, 40.0, 10, 158.0),
+            (false, 3_856, 40.0, 10, 164.0),
+            (true, 3_084, 40.0, 10, 161.0),
+            (false, 182, 40.0, 12, 34.0),
+        ];
+
+        let mut full = Variation::new();
+        for &(rev, tp, bq, mq, nm) in &hg008_tuples {
+            add_cnt(
+                &mut full,
+                rev,
+                tp,
+                bq,
+                mq,
+                nm,
+                20.0,
+                ReadOrientation::Unpaired,
+            );
+        }
+        assert_eq!(round_half_even_compat(full.sample_qstd_sd(), 1, true), 1.2);
+
+        // 1. Every split k in 0..=16 merged in BOTH (left, right) and (right, left) orders via
+        //    merge_variation_accum and adj_cnt, plus sub_variation_from_ref exact round-trip.
+        for split_k in 0..=16usize {
+            let mut left = Variation::new();
+            for &(rev, tp, bq, mq, nm) in &hg008_tuples[..split_k] {
+                add_cnt(
+                    &mut left,
+                    rev,
+                    tp,
+                    bq,
+                    mq,
+                    nm,
+                    20.0,
+                    ReadOrientation::Unpaired,
+                );
+            }
+            let mut right = Variation::new();
+            for &(rev, tp, bq, mq, nm) in &hg008_tuples[split_k..] {
+                add_cnt(
+                    &mut right,
+                    rev,
+                    tp,
+                    bq,
+                    mq,
+                    nm,
+                    20.0,
+                    ReadOrientation::Unpaired,
+                );
+            }
+
+            let mut lr = left.clone();
+            merge_variation_accum(&mut lr, &right);
+            let mut rl = right.clone();
+            merge_variation_accum(&mut rl, &left);
+
+            assert!(lr.is_p_exact_valid() && lr.is_q_exact_valid());
+            assert!(rl.is_p_exact_valid() && rl.is_q_exact_valid());
+            assert_eq!(lr.p_sum_int, rl.p_sum_int);
+            assert_eq!(lr.p_sq_u128(), rl.p_sq_u128());
+            assert_eq!(lr.q_sum_int, 635);
+            assert_eq!(lr.q_sq_int, 25_225);
+            assert_eq!(
+                lr.sample_pstd_sd().to_bits(),
+                full.sample_pstd_sd().to_bits()
+            );
+            assert_eq!(
+                rl.sample_pstd_sd().to_bits(),
+                full.sample_pstd_sd().to_bits()
+            );
+            assert_eq!(round_half_even_compat(lr.sample_qstd_sd(), 1, true), 1.2);
+            assert_eq!(round_half_even_compat(rl.sample_qstd_sd(), 1, true), 1.2);
+
+            let mut adj_dst = left.clone();
+            let mut ref_rem = lr.clone();
+            adj_cnt(&mut adj_dst, &right, Some(&mut ref_rem));
+            assert!(adj_dst.is_p_exact_valid() && adj_dst.is_q_exact_valid());
+            assert_eq!(
+                round_half_even_compat(adj_dst.sample_qstd_sd(), 1, true),
+                1.2
+            );
+            assert_eq!(ref_rem.cnt, left.cnt);
+            assert_eq!(ref_rem.p_sum_int, left.p_sum_int);
+            assert_eq!(ref_rem.p_sq_u128(), left.p_sq_u128());
+            assert_eq!(ref_rem.q_sum_int, left.q_sum_int);
+            assert_eq!(ref_rem.q_sq_int, left.q_sq_int);
+            if left.cnt == 0 {
+                assert!(ref_rem.is_p_exact_empty() && ref_rem.is_q_exact_empty());
+            } else {
+                assert!(ref_rem.is_p_exact_valid() && ref_rem.is_q_exact_valid());
+                assert_eq!(
+                    ref_rem.sample_pstd_sd().to_bits(),
+                    left.sample_pstd_sd().to_bits()
+                );
+                assert_eq!(
+                    ref_rem.sample_qstd_sd().to_bits(),
+                    left.sample_qstd_sd().to_bits()
+                );
+            }
+        }
+
+        // 2. Non-subset subtraction ([10, 10, 10, 10, 40] - [5, 5, 5]):
+        //    next_cnt = 2, next_sum = 65, next_sq = 1925 -> 2 * 1925 = 3850 < 65^2 = 4225
+        //    violates Cauchy-Schwarz and must gracefully transition to Chan fallback.
+        let mut sup = Variation::new();
+        for v in [10_i32, 10, 10, 10, 40] {
+            add_cnt(
+                &mut sup,
+                false,
+                v,
+                f64::from(v),
+                60,
+                0.0,
+                20.0,
+                ReadOrientation::Unpaired,
+            );
+        }
+        let mut non_sub = Variation::new();
+        for v in [5_i32, 5, 5] {
+            add_cnt(
+                &mut non_sub,
+                false,
+                v,
+                f64::from(v),
+                60,
+                0.0,
+                20.0,
+                ReadOrientation::Unpaired,
+            );
+        }
+        assert!(sup.is_p_exact_valid() && non_sub.is_p_exact_valid());
+        sub_variation_from_ref(&mut sup, &non_sub, true);
+        assert_eq!(sup.cnt, 2);
+        assert!(
+            !sup.p_int_exact && !sup.q_int_exact,
+            "Cauchy-Schwarz violation must invalidate exact integer flags"
+        );
+        assert!(sup.p_m2.is_finite() && sup.p_m2 >= 0.0);
+        assert!(sup.sample_pstd_sd().is_finite() && sup.sample_qstd_sd().is_finite());
+
+        // 3. Scaling via adj_ref_factor and adj_ref_cnt invalidates exact flags while preserving scaled M2.
+        let mut scaled_factor = full.clone();
+        adj_ref_factor(&mut scaled_factor, 0.25);
+        assert!(!scaled_factor.p_int_exact && !scaled_factor.q_int_exact);
+        assert!(scaled_factor.sample_pstd_sd() > 0.0 && scaled_factor.sample_qstd_sd() > 0.0);
+
+        let mut scaled_cnt = full.clone();
+        let mut sub_two = Variation::new();
+        add_cnt(
+            &mut sub_two,
+            false,
+            100,
+            40.0,
+            60,
+            0.0,
+            20.0,
+            ReadOrientation::Unpaired,
+        );
+        add_cnt(
+            &mut sub_two,
+            true,
+            120,
+            40.0,
+            60,
+            0.0,
+            20.0,
+            ReadOrientation::Unpaired,
+        );
+        adj_ref_cnt(&sub_two, &mut scaled_cnt, 50);
+        assert!(!scaled_cnt.p_int_exact && !scaled_cnt.q_int_exact);
     }
 }

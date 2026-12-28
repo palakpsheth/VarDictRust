@@ -6378,6 +6378,7 @@ fn subtract_self_ref_at_bp_lo(
         if new_cnt == 0 {
             remove_empty = true;
         } else {
+            rv.invalidate_exact_moments();
             let ratio = f64::from(new_cnt) / f64::from(old_cnt);
             rv.cnt = new_cnt;
             rv.fwd = rv.fwd.saturating_sub(sub_fwd).max(0).min(new_cnt);
@@ -6569,6 +6570,7 @@ pub(crate) fn plant_sa_split_candidates(
                 if net_new_del_sa > 0 {
                     let mut scaled_var = cand.variation.clone();
                     if net_new_del_sa < sa_cnt && sa_cnt > 0 {
+                        scaled_var.invalidate_exact_moments();
                         let ratio = f64::from(net_new_del_sa) / f64::from(sa_cnt);
                         scaled_var.cnt = net_new_del_sa;
                         scaled_var.fwd = ((f64::from(scaled_var.fwd) * ratio).round() as i32)

@@ -214,20 +214,6 @@ struct CommonFieldFlags {
     is_ref_allele: bool,
 }
 
-#[inline]
-fn sample_sd_from_m2(m2: f64, cnt: i32) -> f64 {
-    if cnt <= 1 || !m2.is_finite() || m2 <= 0.0 {
-        0.0
-    } else {
-        let sd = (m2 / f64::from(cnt - 1)).max(0.0).sqrt();
-        if sd.is_finite() {
-            sd
-        } else {
-            0.0
-        }
-    }
-}
-
 /// Fill the fields shared by every create_variant/create_insertion record
 /// (ToVarsBuilder.java's common tvref initialization).
 #[allow(clippy::too_many_arguments)]
@@ -265,10 +251,10 @@ fn fill_common_fields(
     }
     tvref.mean_position = pmean;
     tvref.pstd = cnt.pstd;
-    tvref.pstd_sd = sample_sd_from_m2(cnt.p_m2, cnt.cnt);
+    tvref.pstd_sd = cnt.sample_pstd_sd();
     tvref.mean_quality = qmean;
     tvref.qstd = cnt.qstd;
-    tvref.qstd_sd = sample_sd_from_m2(cnt.q_m2, cnt.cnt);
+    tvref.qstd_sd = cnt.sample_qstd_sd();
     tvref.mean_mapping_quality = mqmean;
     tvref.hq_lq_ratio = hicnt as f64 / if locnt != 0 { locnt as f64 } else { 0.5 };
     tvref.shift3 = 0;
@@ -501,7 +487,15 @@ fn merge_variation_into_ref(
     dst: &mut crate::variations::Variation,
     src: &crate::variations::Variation,
 ) {
-    if dst.cnt == 0 && dst.extracnt == 0 && dst.fwd == 0 && dst.rev == 0 {
+    if dst.cnt == 0
+        && dst.extracnt == 0
+        && dst.fwd == 0
+        && dst.rev == 0
+        && dst.pmean == 0.0
+        && dst.qmean == 0.0
+        && dst.mqmean == 0.0
+        && dst.nm == 0.0
+    {
         *dst = src.clone();
         if dst.cnt <= 1 || !dst.p_m2.is_finite() || dst.p_m2 < 0.0 {
             dst.p_m2 = 0.0;
@@ -515,12 +509,7 @@ fn merge_variation_into_ref(
         dst.pstd = dst.pstd || src.pstd || dst.pp != src.pp;
         dst.qstd = dst.qstd || src.qstd || dst.pq != src.pq;
     }
-    dst.p_m2 = crate::variations::util::chan_combine_m2(
-        dst.cnt, dst.pmean, dst.p_m2, src.cnt, src.pmean, src.p_m2,
-    );
-    dst.q_m2 = crate::variations::util::chan_combine_m2(
-        dst.cnt, dst.qmean, dst.q_m2, src.cnt, src.qmean, src.q_m2,
-    );
+    crate::variations::util::combine_pos_qual_moments(dst, src);
     dst.cnt = dst.cnt.saturating_add(src.cnt);
     dst.fwd = dst.fwd.saturating_add(src.fwd);
     dst.rev = dst.rev.saturating_add(src.rev);

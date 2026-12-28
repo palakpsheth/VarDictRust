@@ -472,6 +472,10 @@ pub struct Variation {
     /// `sv` or `realign` on the current tile (preserving it across unowned `merge_planted`
     /// mate-window pileups while filtering incidental mate-window SNVs/indels).
     pub tile_planted: bool,
+    /// True while read-position exact integer accumulators (`p_exact_cnt`, `p_sum_int`, `p_sq_int`) remain valid.
+    pub p_int_exact: bool,
+    /// True while base-quality exact integer accumulators (`q_exact_cnt`, `q_sum_int`, `q_sq_int`) remain valid.
+    pub q_int_exact: bool,
     /// Count of overlapping FR reverse-mate observations under -u agreeing with this allele.
     pub overlap_agreed_pairs: u32,
     /// Count of `F1R2` (forward R1 / reverse R2) read-pair observations supporting this allele.
@@ -480,6 +484,19 @@ pub struct Variation {
     pub f2r1: u32,
     /// Count of double-strand-confirmed duplex consensus (`aD >= 1 && bD >= 1`) observations.
     pub duplex_cnt: u32,
+    /// Exact integer observation count for `p_sum_int` / `p_sq_int` (`Issue #230`, `Switch 48`).
+    pub p_exact_cnt: u32,
+    /// Exact integer observation count for `q_sum_int` / `q_sq_int` (`Issue #230`, `Switch 48`).
+    pub q_exact_cnt: u32,
+    /// Exact integer sum of read positions ($\sum p_i$) while `p_int_exact` holds (`Issue #230`).
+    pub p_sum_int: u64,
+    /// Exact integer sum of squared read positions ($\sum p_i^2$) stored as `(lo, hi)` `u64` words
+    /// so `align_of::<Variation>() == 8` is preserved (`Issue #230`).
+    pub p_sq_int: [u64; 2],
+    /// Exact integer sum of base qualities ($\sum q_i$) while `q_int_exact` holds (`Issue #230`).
+    pub q_sum_int: u64,
+    /// Exact integer sum of squared base qualities ($\sum q_i^2$) while `q_int_exact` holds (`Issue #230`).
+    pub q_sq_int: u64,
     /// Welford sum of squared read-position deviations ($\sum (p_i - \bar{p})^2$) for `Switch 48`.
     pub p_m2: f64,
     /// Welford sum of squared base-quality deviations ($\sum (q_i - \bar{q})^2$) for `Switch 48`.
@@ -497,6 +514,9 @@ pub struct Variation {
 }
 
 impl Variation {
+    pub(crate) const MAX_EXACT_POS_INT: u64 = u32::MAX as u64;
+    pub(crate) const MAX_EXACT_QUAL_INT: u64 = 1024;
+
     /// Create a new zeroed Variation.
     pub fn new() -> Self {
         Self {
@@ -516,10 +536,18 @@ impl Variation {
             extracnt: 0,
             pre_anchored_dup: false,
             tile_planted: false,
+            p_int_exact: true,
+            q_int_exact: true,
             overlap_agreed_pairs: 0,
             f1r2: 0,
             f2r1: 0,
             duplex_cnt: 0,
+            p_exact_cnt: 0,
+            q_exact_cnt: 0,
+            p_sum_int: 0,
+            p_sq_int: [0, 0],
+            q_sum_int: 0,
+            q_sq_int: 0,
             p_m2: 0.0,
             q_m2: 0.0,
             hp1: 0,
@@ -530,62 +558,444 @@ impl Variation {
         }
     }
 
-    /// Accumulate one `(pos, qual)` observation into running sums `(pmean, qmean)` and
-    /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been incremented
-    /// by `1` (replaces direct `self.pmean += pos; self.qmean += qual;` at variation sites).
+    /// Reconstruct `u128` $\sum p_i^2$ from 8-byte-aligned `(lo, hi)` `u64` words.
+    #[inline]
+    pub(crate) const fn p_sq_u128(&self) -> u128 {
+        let [lo, hi] = self.p_sq_int;
+        (lo as u128) | ((hi as u128) << 64)
+    }
+
+    /// Store `u128` $\sum p_i^2$ into 8-byte-aligned `(lo, hi)` `u64` words.
+    #[inline]
+    pub(crate) fn set_p_sq_u128(&mut self, v: u128) {
+        self.p_sq_int = [v as u64, (v >> 64) as u64];
+    }
+
+    /// Convert `x` to an exact integer in `0..=max_val` iff `x` is finite, within range,
+    /// and has zero fractional part.
+    #[inline]
+    pub(crate) fn exact_nonneg_int(x: f64, max_val: u64) -> Option<u64> {
+        if x.is_finite() && (0.0..=(max_val as f64)).contains(&x) && x.fract() == 0.0 {
+            Some(x as u64)
+        } else {
+            None
+        }
+    }
+
+    /// True iff read-position exact integer accumulators represent a clean empty (`cnt == 0`) state.
+    #[inline]
+    pub(crate) fn is_p_exact_empty(&self) -> bool {
+        self.p_int_exact
+            && self.cnt == 0
+            && self.p_exact_cnt == 0
+            && self.p_sum_int == 0
+            && self.p_sq_int == [0, 0]
+            && self.pmean == 0.0
+    }
+
+    /// True iff base-quality exact integer accumulators represent a clean empty (`cnt == 0`) state.
+    #[inline]
+    pub(crate) fn is_q_exact_empty(&self) -> bool {
+        self.q_int_exact
+            && self.cnt == 0
+            && self.q_exact_cnt == 0
+            && self.q_sum_int == 0
+            && self.q_sq_int == 0
+            && self.qmean == 0.0
+    }
+
+    /// Self-guard verifying that `p_sum_int` / `p_sq_int` are synchronized with `(cnt, pmean)`.
+    #[inline]
+    pub(crate) fn is_p_exact_valid(&self) -> bool {
+        self.p_int_exact
+            && self.cnt > 0
+            && u32::try_from(self.cnt).ok() == Some(self.p_exact_cnt)
+            && (self.p_sum_int as f64 - self.pmean).abs() <= 1e-6
+    }
+
+    /// Self-guard verifying that `q_sum_int` / `q_sq_int` are synchronized with `(cnt, qmean)`.
+    #[inline]
+    pub(crate) fn is_q_exact_valid(&self) -> bool {
+        self.q_int_exact
+            && self.cnt > 0
+            && u32::try_from(self.cnt).ok() == Some(self.q_exact_cnt)
+            && (self.q_sum_int as f64 - self.qmean).abs() <= 1e-6
+    }
+
+    /// Exact numerator $N \sum x_i^2 - (\sum x_i)^2$ in `u128` when `cnt > 1` and Cauchy-Schwarz holds.
+    #[inline]
+    pub(crate) fn exact_m2_num_u128(cnt: i32, sum: u64, sq: u128) -> Option<u128> {
+        if cnt <= 1 {
+            return None;
+        }
+        let n = u128::from(cnt as u64);
+        let sum128 = u128::from(sum);
+        n.checked_mul(sq)?.checked_sub(sum128.checked_mul(sum128)?)
+    }
+
+    /// Exact $M_2 = (N \sum x_i^2 - (\sum x_i)^2) / N$ in `f64` (`0.0` when `cnt <= 1`).
+    #[inline]
+    pub(crate) fn exact_m2_f64(cnt: i32, sum: u64, sq: u128) -> f64 {
+        if cnt <= 1 {
+            0.0
+        } else {
+            Self::exact_m2_num_u128(cnt, sum, sq).map_or(0.0, |num| (num as f64) / f64::from(cnt))
+        }
+    }
+
+    /// Materialize any valid exact integer moments into `(p_m2, q_m2)` and mark
+    /// `(p_int_exact, q_int_exact) = (false, false)` before fractional scaling or clamping.
+    #[inline]
+    pub(crate) fn invalidate_exact_moments(&mut self) {
+        if self.is_p_exact_valid() {
+            self.p_m2 = Self::exact_m2_f64(self.cnt, self.p_sum_int, self.p_sq_u128());
+        }
+        if self.is_q_exact_valid() {
+            self.q_m2 = Self::exact_m2_f64(self.cnt, self.q_sum_int, u128::from(self.q_sq_int));
+        }
+        self.p_int_exact = false;
+        self.q_int_exact = false;
+    }
+
+    /// Sample standard deviation $\sqrt{M_2 / (N - 1)}$ from floating-point Welford/Chan `M_2`.
+    #[inline]
+    pub(crate) fn sample_sd_from_m2(m2: f64, cnt: i32) -> f64 {
+        if cnt <= 1 || !m2.is_finite() || m2 <= 0.0 {
+            0.0
+        } else {
+            let sd = (m2 / f64::from(cnt - 1)).max(0.0).sqrt();
+            if sd.is_finite() {
+                sd
+            } else {
+                0.0
+            }
+        }
+    }
+
+    /// Order-independent sample standard deviation of read positions (`Switch 48` `PSTD`),
+    /// using single-division `u128` exact moments when valid and falling back to `p_m2`.
+    #[inline]
+    pub(crate) fn sample_pstd_sd(&self) -> f64 {
+        if self.cnt > 1 && self.is_p_exact_valid() {
+            let n = self.cnt as u64;
+            if let (Some(num), Some(denom)) = (
+                Self::exact_m2_num_u128(self.cnt, self.p_sum_int, self.p_sq_u128()),
+                u128::from(n).checked_mul(u128::from(n - 1)),
+            ) {
+                let sd = ((num as f64) / (denom as f64)).sqrt();
+                return if sd.is_finite() { sd } else { 0.0 };
+            }
+        }
+        Self::sample_sd_from_m2(self.p_m2, self.cnt)
+    }
+
+    /// Order-independent sample standard deviation of base qualities (`Switch 48` `QSTD`),
+    /// using single-division `u128` exact moments when valid and falling back to `q_m2`.
+    #[inline]
+    pub(crate) fn sample_qstd_sd(&self) -> f64 {
+        if self.cnt > 1 && self.is_q_exact_valid() {
+            let n = self.cnt as u64;
+            if let (Some(num), Some(denom)) = (
+                Self::exact_m2_num_u128(self.cnt, self.q_sum_int, u128::from(self.q_sq_int)),
+                u128::from(n).checked_mul(u128::from(n - 1)),
+            ) {
+                let sd = ((num as f64) / (denom as f64)).sqrt();
+                return if sd.is_finite() { sd } else { 0.0 };
+            }
+        }
+        Self::sample_sd_from_m2(self.q_m2, self.cnt)
+    }
+
+    /// Accumulate one `(pos, qual)` observation into running sums `(pmean, qmean)`, exact
+    /// commutative integer moments, and Welford sum-of-squares `(p_m2, q_m2)` **after**
+    /// `self.cnt` has already been incremented by `1` (replaces direct `self.pmean += pos;
+    /// self.qmean += qual;` at variation sites).
     #[inline]
     pub(crate) fn push_pos_qual(&mut self, pos: f64, qual: f64) {
-        let new_pmean = self.pmean + pos;
-        let new_qmean = self.qmean + qual;
-        if self.cnt > 1 {
-            let n = f64::from(self.cnt);
-            let prev_n = n - 1.0;
-            let dp = (pos - (self.pmean / prev_n)) * (pos - (new_pmean / n));
-            if dp > 0.0 && dp.is_finite() {
-                self.p_m2 += dp;
-            }
-            let dq = (qual - (self.qmean / prev_n)) * (qual - (new_qmean / n));
-            if dq > 0.0 && dq.is_finite() {
-                self.q_m2 += dq;
-            }
-        } else {
+        if self.cnt <= 0 {
+            self.p_int_exact = false;
+            self.q_int_exact = false;
             self.p_m2 = 0.0;
             self.q_m2 = 0.0;
+            self.pmean += pos;
+            self.qmean += qual;
+            return;
+        }
+        if self.cnt == i32::MAX {
+            let prev_cnt = i32::MAX - 1;
+            if self.p_int_exact
+                && self.p_exact_cnt == (prev_cnt as u32)
+                && (self.p_sum_int as f64 - self.pmean).abs() <= 1e-6
+            {
+                self.p_m2 = Self::exact_m2_f64(prev_cnt, self.p_sum_int, self.p_sq_u128());
+            }
+            if self.q_int_exact
+                && self.q_exact_cnt == (prev_cnt as u32)
+                && (self.q_sum_int as f64 - self.qmean).abs() <= 1e-6
+            {
+                self.q_m2 = Self::exact_m2_f64(prev_cnt, self.q_sum_int, u128::from(self.q_sq_int));
+            }
+            self.invalidate_exact_moments();
+        }
+
+        let prev_cnt = self.cnt - 1;
+        let prior_p_exact = if prev_cnt == 0 {
+            self.p_int_exact
+                && self.p_exact_cnt == 0
+                && self.p_sum_int == 0
+                && self.p_sq_int == [0, 0]
+                && self.pmean == 0.0
+        } else {
+            self.p_int_exact
+                && self.p_exact_cnt == (prev_cnt as u32)
+                && (self.p_sum_int as f64 - self.pmean).abs() <= 1e-6
+        };
+        let prior_q_exact = if prev_cnt == 0 {
+            self.q_int_exact
+                && self.q_exact_cnt == 0
+                && self.q_sum_int == 0
+                && self.q_sq_int == 0
+                && self.qmean == 0.0
+        } else {
+            self.q_int_exact
+                && self.q_exact_cnt == (prev_cnt as u32)
+                && (self.q_sum_int as f64 - self.qmean).abs() <= 1e-6
+        };
+
+        let p_advanced = if prior_p_exact && self.cnt < i32::MAX {
+            if let Some(p_u64) = Self::exact_nonneg_int(pos, Self::MAX_EXACT_POS_INT) {
+                let p_u128 = u128::from(p_u64);
+                if let (Some(next_sum), Some(next_sq)) = (
+                    self.p_sum_int.checked_add(p_u64),
+                    self.p_sq_u128().checked_add(p_u128 * p_u128),
+                ) {
+                    if self.cnt == 1
+                        || Self::exact_m2_num_u128(self.cnt, next_sum, next_sq).is_some()
+                    {
+                        self.p_sum_int = next_sum;
+                        self.set_p_sq_u128(next_sq);
+                        self.p_exact_cnt = self.cnt as u32;
+                        self.p_m2 = Self::exact_m2_f64(self.cnt, next_sum, next_sq);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let q_advanced = if prior_q_exact && self.cnt < i32::MAX {
+            if let Some(q_u64) = Self::exact_nonneg_int(qual, Self::MAX_EXACT_QUAL_INT) {
+                if let (Some(next_sum), Some(next_sq)) = (
+                    self.q_sum_int.checked_add(q_u64),
+                    self.q_sq_int.checked_add(q_u64 * q_u64),
+                ) {
+                    let next_sq128 = u128::from(next_sq);
+                    if self.cnt == 1
+                        || Self::exact_m2_num_u128(self.cnt, next_sum, next_sq128).is_some()
+                    {
+                        self.q_sum_int = next_sum;
+                        self.q_sq_int = next_sq;
+                        self.q_exact_cnt = self.cnt as u32;
+                        self.q_m2 = Self::exact_m2_f64(self.cnt, next_sum, next_sq128);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let new_pmean = self.pmean + pos;
+        let new_qmean = self.qmean + qual;
+        if !p_advanced {
+            if prior_p_exact {
+                self.p_m2 = Self::exact_m2_f64(prev_cnt, self.p_sum_int, self.p_sq_u128());
+            }
+            self.p_int_exact = false;
+            if self.cnt > 1 {
+                let n = f64::from(self.cnt);
+                let prev_n = n - 1.0;
+                let dp = (pos - (self.pmean / prev_n)) * (pos - (new_pmean / n));
+                if dp > 0.0 && dp.is_finite() {
+                    self.p_m2 += dp;
+                }
+            } else {
+                self.p_m2 = 0.0;
+            }
+        }
+        if !q_advanced {
+            if prior_q_exact {
+                self.q_m2 = Self::exact_m2_f64(prev_cnt, self.q_sum_int, u128::from(self.q_sq_int));
+            }
+            self.q_int_exact = false;
+            if self.cnt > 1 {
+                let n = f64::from(self.cnt);
+                let prev_n = n - 1.0;
+                let dq = (qual - (self.qmean / prev_n)) * (qual - (new_qmean / n));
+                if dq > 0.0 && dq.is_finite() {
+                    self.q_m2 += dq;
+                }
+            } else {
+                self.q_m2 = 0.0;
+            }
         }
         self.pmean = new_pmean;
         self.qmean = new_qmean;
     }
 
-    /// Remove one `(pos, qual)` observation from running sums `(pmean, qmean)` and
-    /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been decremented
-    /// from `old_cnt` by `1` (exact inverse of [`Self::push_pos_qual`]).
+    /// Remove one `(pos, qual)` observation from running sums `(pmean, qmean)`, exact integer
+    /// moments, and Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been
+    /// decremented from `old_cnt` by `1` (exact inverse of [`Self::push_pos_qual`]).
     #[inline]
     fn pop_pos_qual(&mut self, pos: f64, qual: f64, old_cnt: i32) {
         let old_pmean = self.pmean;
         let old_qmean = self.qmean;
         let new_pmean = old_pmean - pos;
         let new_qmean = old_qmean - qual;
-        if self.cnt > 1 && old_cnt > 2 {
-            let n_old = f64::from(old_cnt);
-            let n_new = f64::from(self.cnt);
-            let dp = (pos - (old_pmean / n_old)) * (pos - (new_pmean / n_new));
-            if dp.is_finite() {
-                self.p_m2 = (self.p_m2 - dp).max(0.0);
-            }
-            if !self.p_m2.is_finite() {
-                self.p_m2 = 0.0;
-            }
-            let dq = (qual - (old_qmean / n_old)) * (qual - (new_qmean / n_new));
-            if dq.is_finite() {
-                self.q_m2 = (self.q_m2 - dq).max(0.0);
-            }
-            if !self.q_m2.is_finite() {
-                self.q_m2 = 0.0;
+        if self.cnt <= 0 {
+            self.p_sum_int = 0;
+            self.p_sq_int = [0, 0];
+            self.p_exact_cnt = 0;
+            self.p_m2 = 0.0;
+            self.p_int_exact = true;
+            self.q_sum_int = 0;
+            self.q_sq_int = 0;
+            self.q_exact_cnt = 0;
+            self.q_m2 = 0.0;
+            self.q_int_exact = true;
+            self.pmean = new_pmean;
+            self.qmean = new_qmean;
+            return;
+        }
+
+        let prior_p_exact = self.p_int_exact
+            && old_cnt > 0
+            && old_cnt - 1 == self.cnt
+            && u32::try_from(old_cnt).ok() == Some(self.p_exact_cnt)
+            && (self.p_sum_int as f64 - old_pmean).abs() <= 1e-6;
+        let prior_q_exact = self.q_int_exact
+            && old_cnt > 0
+            && old_cnt - 1 == self.cnt
+            && u32::try_from(old_cnt).ok() == Some(self.q_exact_cnt)
+            && (self.q_sum_int as f64 - old_qmean).abs() <= 1e-6;
+
+        let p_downdated = if prior_p_exact {
+            if let Some(p_u64) = Self::exact_nonneg_int(pos, Self::MAX_EXACT_POS_INT) {
+                let p_u128 = u128::from(p_u64);
+                if let (Some(next_sum), Some(next_sq)) = (
+                    self.p_sum_int.checked_sub(p_u64),
+                    self.p_sq_u128().checked_sub(p_u128 * p_u128),
+                ) {
+                    let valid = if self.cnt == 1 {
+                        let s128 = u128::from(next_sum);
+                        s128.checked_mul(s128) == Some(next_sq)
+                    } else {
+                        Self::exact_m2_num_u128(self.cnt, next_sum, next_sq).is_some()
+                    };
+                    if valid {
+                        self.p_sum_int = next_sum;
+                        self.set_p_sq_u128(next_sq);
+                        self.p_exact_cnt = self.cnt as u32;
+                        self.p_m2 = Self::exact_m2_f64(self.cnt, next_sum, next_sq);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
             }
         } else {
-            self.p_m2 = 0.0;
-            self.q_m2 = 0.0;
+            false
+        };
+
+        let q_downdated = if prior_q_exact {
+            if let Some(q_u64) = Self::exact_nonneg_int(qual, Self::MAX_EXACT_QUAL_INT) {
+                if let (Some(next_sum), Some(next_sq)) = (
+                    self.q_sum_int.checked_sub(q_u64),
+                    self.q_sq_int.checked_sub(q_u64 * q_u64),
+                ) {
+                    let next_sq128 = u128::from(next_sq);
+                    let valid = if self.cnt == 1 {
+                        let s128 = u128::from(next_sum);
+                        s128.checked_mul(s128) == Some(next_sq128)
+                    } else {
+                        Self::exact_m2_num_u128(self.cnt, next_sum, next_sq128).is_some()
+                    };
+                    if valid {
+                        self.q_sum_int = next_sum;
+                        self.q_sq_int = next_sq;
+                        self.q_exact_cnt = self.cnt as u32;
+                        self.q_m2 = Self::exact_m2_f64(self.cnt, next_sum, next_sq128);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !p_downdated {
+            if prior_p_exact {
+                self.p_m2 = Self::exact_m2_f64(old_cnt, self.p_sum_int, self.p_sq_u128());
+            }
+            self.p_int_exact = false;
+            if self.cnt > 1 && old_cnt > 2 {
+                let n_old = f64::from(old_cnt);
+                let n_new = f64::from(self.cnt);
+                let dp = (pos - (old_pmean / n_old)) * (pos - (new_pmean / n_new));
+                if dp.is_finite() {
+                    self.p_m2 = (self.p_m2 - dp).max(0.0);
+                }
+                if !self.p_m2.is_finite() {
+                    self.p_m2 = 0.0;
+                }
+            } else {
+                self.p_m2 = 0.0;
+            }
         }
+
+        if !q_downdated {
+            if prior_q_exact {
+                self.q_m2 = Self::exact_m2_f64(old_cnt, self.q_sum_int, u128::from(self.q_sq_int));
+            }
+            self.q_int_exact = false;
+            if self.cnt > 1 && old_cnt > 2 {
+                let n_old = f64::from(old_cnt);
+                let n_new = f64::from(self.cnt);
+                let dq = (qual - (old_qmean / n_old)) * (qual - (new_qmean / n_new));
+                if dq.is_finite() {
+                    self.q_m2 = (self.q_m2 - dq).max(0.0);
+                }
+                if !self.q_m2.is_finite() {
+                    self.q_m2 = 0.0;
+                }
+            } else {
+                self.q_m2 = 0.0;
+            }
+        }
+
         self.pmean = new_pmean;
         self.qmean = new_qmean;
     }
@@ -713,11 +1123,22 @@ impl Variation {
             self.duplex_cnt = 0;
             self.p_m2 = 0.0;
             self.q_m2 = 0.0;
+            self.p_exact_cnt = 0;
+            self.q_exact_cnt = 0;
+            self.p_sum_int = 0;
+            self.p_sq_int = [0, 0];
+            self.q_sum_int = 0;
+            self.q_sq_int = 0;
+            self.p_int_exact = true;
+            self.q_int_exact = true;
             self.hp1 = 0;
             self.hp2 = 0;
             self.ps = PhaseSetCounts::new();
             self.meth_prob_sum = 0;
             self.meth_cnt = 0;
+        } else {
+            self.p_int_exact = false;
+            self.q_int_exact = false;
         }
     }
 }
@@ -2552,7 +2973,7 @@ pub enum VariationEntries {
     #[default]
     Empty,
     One(InlineKey, Variation),
-    Many(Box<IndexMap<String, Variation, FxBuildHasher>>),
+    Many(IndexMap<String, Variation, FxBuildHasher>),
 }
 
 #[derive(Debug)]
@@ -2732,7 +3153,7 @@ impl IntoIterator for VariationEntries {
         match self {
             Self::Empty => VariationIntoIter::Empty,
             Self::One(ik, v) => VariationIntoIter::One(Some((ik, v))),
-            Self::Many(map) => VariationIntoIter::Many((*map).into_iter()),
+            Self::Many(map) => VariationIntoIter::Many(map.into_iter()),
         }
     }
 }
@@ -2798,15 +3219,12 @@ impl VariationEntries {
                 if let Some(ik) = InlineKey::try_from_str(key) {
                     *self = Self::One(ik, Variation::new());
                 } else {
-                    *self = Self::Many(Box::default());
+                    *self = Self::Many(IndexMap::default());
                 }
             }
             Self::One(ik, _) if ik.as_bytes() != key.as_bytes() => {
                 if let Self::One(prev_ik, prev_v) = std::mem::take(self) {
-                    let mut map = Box::new(IndexMap::with_capacity_and_hasher(
-                        2,
-                        FxBuildHasher::default(),
-                    ));
+                    let mut map = IndexMap::with_capacity_and_hasher(2, FxBuildHasher::default());
                     map.insert(prev_ik.as_str().to_owned(), prev_v);
                     *self = Self::Many(map);
                 }
@@ -2831,7 +3249,7 @@ impl VariationEntries {
     #[inline(never)]
     fn ensure_many_mut(&mut self) -> &mut IndexMap<String, Variation, FxBuildHasher> {
         if !matches!(self, Self::Many(_)) {
-            let mut map: Box<IndexMap<String, Variation, FxBuildHasher>> = Box::default();
+            let mut map: IndexMap<String, Variation, FxBuildHasher> = IndexMap::default();
             if let Self::One(ik, prev_v) = std::mem::take(self) {
                 map.insert(ik.as_str().to_owned(), prev_v);
             }
@@ -2849,7 +3267,7 @@ impl VariationEntries {
                 if let Some(ik) = InlineKey::try_from_str(&key) {
                     *self = Self::One(ik, val);
                 } else {
-                    let mut map: Box<IndexMap<String, Variation, FxBuildHasher>> = Box::default();
+                    let mut map: IndexMap<String, Variation, FxBuildHasher> = IndexMap::default();
                     map.insert(key, val);
                     *self = Self::Many(map);
                 }
@@ -2860,10 +3278,7 @@ impl VariationEntries {
             }
             Self::One(_, _) => {
                 if let Self::One(prev_ik, prev_v) = std::mem::take(self) {
-                    let mut map = Box::new(IndexMap::with_capacity_and_hasher(
-                        2,
-                        FxBuildHasher::default(),
-                    ));
+                    let mut map = IndexMap::with_capacity_and_hasher(2, FxBuildHasher::default());
                     map.insert(prev_ik.as_str().to_owned(), prev_v);
                     map.insert(key, val);
                     *self = Self::Many(map);
@@ -3461,10 +3876,18 @@ mod tests {
             extracnt: 3,
             pre_anchored_dup: true,
             tile_planted: true,
+            p_int_exact: true,
+            q_int_exact: true,
             overlap_agreed_pairs: 6,
             f1r2: 4,
             f2r1: 3,
             duplex_cnt: 2,
+            p_exact_cnt: 9,
+            q_exact_cnt: 9,
+            p_sum_int: 140,
+            p_sq_int: [2228, 0],
+            q_sum_int: 315,
+            q_sq_int: 11038,
             p_m2: 50.0,
             q_m2: 12.5,
             hp1: 5,
@@ -3496,9 +3919,13 @@ mod tests {
         assert_eq!(vj_var.pp, 18);
         assert_eq!(vj_var.pq, 36.0);
         assert!(vj_var.pre_anchored_dup);
+        assert!(!vj_var.p_int_exact);
+        assert!(!vj_var.q_int_exact);
 
         let mut compat_var = populated;
         compat_var.reset_counts_compat(true);
+        assert!(compat_var.is_p_exact_empty());
+        assert!(compat_var.is_q_exact_empty());
         assert_eq!(compat_var.cnt, 0);
         assert_eq!(compat_var.fwd, 0);
         assert_eq!(compat_var.rev, 0);
@@ -4693,5 +5120,283 @@ mod debug_tests {
                 "low-MAPQ structural indel must still fail out_mapq under --sv={sv_mode}"
             );
         }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG008` PacBio Revio HiFi tumor CRAM
+    ///   (`P10/C15-D3_HG008_Revio_HiFi_T_106x.cram`, GRCh38 `chr1:30923 G>T`, `--preset hifi`):
+    ///   verbatim 16 ALT-supporting CCS reads (`15 x Q40 + 1 x Q35`, with
+    ///   `m84101_240226_232018_s3/230362263/ccs` at index `11`, `tp = 2115`, `Phred = 35`),
+    ///   whose exact sample quality SD is $\sqrt{375 / 240} = 1.25$ (an exact halfway tie at
+    ///   1 decimal place that rounds to `1.2` under banker's rounding, whereas order-dependent
+    ///   IEEE-754 Welford division at index `11` drifted 1 ULP to `1.2500000000000004 -> 1.3`).
+    #[test]
+    fn issue230_switch48_exact_integer_moments_hg008_chr1_30923_permutations_and_invariants() {
+        use crate::types::round_half_even_compat;
+
+        assert_eq!(
+            std::mem::align_of::<Variation>(),
+            8,
+            "Variation alignment must remain 8 bytes (no 16-byte u128 padding)"
+        );
+        assert_eq!(
+            std::mem::size_of::<Variation>(),
+            208,
+            "Variation size must remain compact at 208 bytes (8-byte aligned)"
+        );
+
+        // Verbatim 16 ALT-supporting reads at chr1:30923 G>T from C15-D3_HG008_Revio_HiFi_T_106x.cram:
+        // (qname, is_reverse, mapq, tp, phred, adjusted_nm)
+        let hg008_reads: [(&str, bool, i32, i32, f64, f64); 16] = [
+            (
+                "m84101_240226_212100_s2/164299262/ccs",
+                false,
+                13,
+                9_512,
+                40.0,
+                183.0,
+            ),
+            (
+                "m84101_240226_232018_s3/81203273/ccs",
+                false,
+                15,
+                9_731,
+                40.0,
+                194.0,
+            ),
+            (
+                "m84101_240226_232018_s3/92538648/ccs",
+                true,
+                11,
+                2_441,
+                40.0,
+                158.0,
+            ),
+            (
+                "m84101_240226_232018_s3/206113920/ccs",
+                true,
+                10,
+                5_879,
+                40.0,
+                175.0,
+            ),
+            (
+                "m84101_240226_232018_s3/121050150/ccs",
+                true,
+                10,
+                1_639,
+                40.0,
+                165.0,
+            ),
+            (
+                "m84101_240226_212100_s2/132843674/ccs",
+                false,
+                12,
+                1_965,
+                40.0,
+                160.0,
+            ),
+            (
+                "m84101_240226_232018_s3/60098119/ccs",
+                false,
+                13,
+                2_416,
+                40.0,
+                161.0,
+            ),
+            (
+                "m84101_240226_232018_s3/43587070/ccs",
+                false,
+                13,
+                142,
+                40.0,
+                153.0,
+            ),
+            (
+                "m84101_240226_232018_s3/124850809/ccs",
+                false,
+                11,
+                4_246,
+                40.0,
+                164.0,
+            ),
+            (
+                "m84101_240226_232018_s3/103284950/ccs",
+                true,
+                12,
+                1_106,
+                40.0,
+                157.0,
+            ),
+            (
+                "m84101_240226_232018_s3/181012677/ccs",
+                true,
+                14,
+                2_168,
+                40.0,
+                161.0,
+            ),
+            (
+                "m84101_240226_232018_s3/230362263/ccs",
+                true,
+                11,
+                2_115,
+                35.0,
+                161.0,
+            ),
+            (
+                "m84101_240226_212100_s2/160433762/ccs",
+                false,
+                10,
+                1_405,
+                40.0,
+                158.0,
+            ),
+            (
+                "m84101_240226_232018_s3/65538886/ccs",
+                false,
+                10,
+                3_856,
+                40.0,
+                164.0,
+            ),
+            (
+                "m84101_240226_232018_s3/235607661/ccs",
+                true,
+                10,
+                3_084,
+                40.0,
+                161.0,
+            ),
+            (
+                "m84101_240226_212100_s2/229837042/ccs",
+                false,
+                12,
+                182,
+                40.0,
+                34.0,
+            ),
+        ];
+        assert_eq!(hg008_reads[11].0, "m84101_240226_232018_s3/230362263/ccs");
+        assert_eq!(hg008_reads[11].4, 35.0);
+
+        let q35_read = hg008_reads[11];
+        let q40_reads: Vec<_> = hg008_reads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| (i != 11).then_some(r))
+            .collect();
+        assert_eq!(q40_reads.len(), 15);
+
+        // 1. All 16 insertion slots for the sole Q35 read must yield exact 1.25 -> 1.2 and bit-identical PSTD SD.
+        let mut ref_pstd_bits = None;
+        for slot in 0..16usize {
+            let mut ordered = Vec::with_capacity(16);
+            ordered.extend_from_slice(&q40_reads[..slot]);
+            ordered.push(q35_read);
+            ordered.extend_from_slice(&q40_reads[slot..]);
+
+            let mut var = Variation::new();
+            for &(_, rev, mq, tp, bq, nm) in &ordered {
+                var.add_cnt(rev, tp, bq, mq, nm, 20.0);
+            }
+            assert!(var.is_p_exact_valid() && var.is_q_exact_valid());
+            assert_eq!(var.q_sum_int, 635);
+            assert_eq!(var.q_sq_int, 25_225);
+            let qsd = var.sample_qstd_sd();
+            assert_eq!(qsd, 1.25, "slot {slot} must produce exact 1.25, got {qsd}");
+            assert_eq!(
+                round_half_even_compat(qsd, 1, true),
+                1.2,
+                "slot {slot} half-even rounding must stay 1.2"
+            );
+            let psd_bits = var.sample_pstd_sd().to_bits();
+            if let Some(exp_bits) = ref_pstd_bits {
+                assert_eq!(psd_bits, exp_bits, "PSTD SD bits differed at slot {slot}");
+            } else {
+                ref_pstd_bits = Some(psd_bits);
+            }
+        }
+
+        // 2. Single-read pop_pos_qual (sub_cnt) round-trip down to 1 and 0, plus non-subset fallback.
+        let mut pop_var = Variation::new();
+        for &(_, rev, mq, tp, bq, nm) in &hg008_reads {
+            pop_var.add_cnt(rev, tp, bq, mq, nm, 20.0);
+        }
+        pop_var.sub_cnt(
+            q35_read.1, q35_read.3, q35_read.4, q35_read.2, q35_read.5, 20.0,
+        );
+        assert_eq!(pop_var.cnt, 15);
+        assert!(pop_var.is_p_exact_valid() && pop_var.is_q_exact_valid());
+        assert_eq!(pop_var.sample_qstd_sd(), 0.0);
+        for &(_, rev, mq, tp, bq, nm) in &q40_reads {
+            pop_var.sub_cnt(rev, tp, bq, mq, nm, 20.0);
+        }
+        assert!(pop_var.is_p_exact_empty() && pop_var.is_q_exact_empty());
+
+        // 3. cnt = 50_000 (exceeds 46_341 i32::MAX sqrt threshold) and ONT-UL pos >= 5_000_000 (u128 p_sq_int).
+        let mut deep_ul = Variation::new();
+        for _ in 0..25_000 {
+            deep_ul.add_cnt(false, 5_000_000, 35.0, 60, 0.0, 20.0);
+            deep_ul.add_cnt(true, 5_000_200, 40.0, 60, 0.0, 20.0);
+        }
+        assert_eq!(deep_ul.cnt, 50_000);
+        assert!(deep_ul.is_p_exact_valid() && deep_ul.is_q_exact_valid());
+        let want_ul_psd = (500_000_000.0_f64 / 49_999.0_f64).sqrt();
+        let want_ul_qsd = (312_500.0_f64 / 49_999.0_f64).sqrt();
+        assert!((deep_ul.sample_pstd_sd() - want_ul_psd).abs() < 1e-12);
+        assert!((deep_ul.sample_qstd_sd() - want_ul_qsd).abs() < 1e-12);
+
+        // Exercise high u64 word of p_sq_int ([lo, hi] where hi > 0: 50_000 * 25_000_000^2 > u64::MAX).
+        let mut hi_word_ul = Variation::new();
+        for _ in 0..25_000 {
+            hi_word_ul.add_cnt(false, 25_000_000, 35.0, 60, 0.0, 20.0);
+            hi_word_ul.add_cnt(true, 25_000_200, 40.0, 60, 0.0, 20.0);
+        }
+        assert!(hi_word_ul.p_sq_u128() > u128::from(u64::MAX));
+        assert_ne!(hi_word_ul.p_sq_int[1], 0);
+        assert!((hi_word_ul.sample_pstd_sd() - want_ul_psd).abs() < 1e-12);
+
+        // 4. Fractional tmpq = 119.0 / 3.0 transition keeps p_int_exact == true while transitioning q_int_exact -> false.
+        let mut frac_var = Variation::new();
+        let init_obs = [(2_441_i32, 40.0_f64), (5_879, 35.0), (1_639, 40.0)];
+        for &(tp, bq) in &init_obs {
+            frac_var.cnt += 1;
+            frac_var.push_pos_qual(f64::from(tp), bq);
+        }
+        assert!(frac_var.is_p_exact_valid() && frac_var.is_q_exact_valid());
+        let frac_q = 119.0 / 3.0;
+        frac_var.cnt += 1;
+        frac_var.push_pos_qual(1_965.0, frac_q);
+        assert!(
+            frac_var.is_p_exact_valid(),
+            "integer read_pos must remain exact after fractional tmpq"
+        );
+        assert!(
+            !frac_var.q_int_exact && !frac_var.is_q_exact_valid(),
+            "fractional tmpq must transition q_int_exact -> false"
+        );
+        let all_qs = [40.0, 35.0, 40.0, frac_q];
+        let q_bar = all_qs.iter().sum::<f64>() / 4.0;
+        let want_qm2: f64 = all_qs.iter().map(|&q| (q - q_bar).powi(2)).sum();
+        assert!((frac_var.q_m2 - want_qm2).abs() < 1e-11);
+        assert!((frac_var.sample_qstd_sd() - (want_qm2 / 3.0).sqrt()).abs() < 1e-12);
+
+        // 5. reset_counts_compat(false) invalidates exact flags; reset_counts_compat(true) restores clean empty exactness.
+        let mut rst_false = Variation::new();
+        rst_false.add_cnt(false, 2_441, 40.0, 11, 158.0, 20.0);
+        rst_false.add_cnt(true, 2_115, 35.0, 11, 161.0, 20.0);
+        rst_false.reset_counts_compat(false);
+        assert_eq!(rst_false.cnt, 0);
+        assert!(!rst_false.p_int_exact && !rst_false.q_int_exact);
+        rst_false.add_cnt(false, 1_405, 40.0, 10, 158.0, 20.0);
+        assert!(!rst_false.p_int_exact && !rst_false.q_int_exact);
+
+        let mut rst_true = rst_false;
+        rst_true.reset_counts_compat(true);
+        assert!(rst_true.is_p_exact_empty() && rst_true.is_q_exact_empty());
+        rst_true.add_cnt(false, 2_441, 40.0, 11, 158.0, 20.0);
+        rst_true.add_cnt(true, 2_115, 35.0, 11, 161.0, 20.0);
+        assert!(rst_true.is_p_exact_valid() && rst_true.is_q_exact_valid());
     }
 }

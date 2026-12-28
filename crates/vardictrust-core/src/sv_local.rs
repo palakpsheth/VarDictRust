@@ -4948,6 +4948,7 @@ fn scale_variation(src: &Variation, target_cnt: i32) -> Variation {
     if target_cnt == old_cnt || target_cnt <= 0 || old_cnt <= 0 {
         return scaled;
     }
+    scaled.invalidate_exact_moments();
     let ratio = f64::from(target_cnt) / f64::from(old_cnt);
     scaled.cnt = target_cnt;
     scaled.fwd = ((f64::from(scaled.fwd) * ratio).round() as i32).clamp(0, target_cnt);
@@ -5228,6 +5229,7 @@ fn subtract_self_ref_at_pos(
         if new_cnt == 0 {
             remove_empty = true;
         } else {
+            rv.invalidate_exact_moments();
             let ratio = f64::from(new_cnt) / f64::from(old_cnt);
             rv.cnt = new_cnt;
             rv.fwd = rv.fwd.saturating_sub(sub_fwd).clamp(0, new_cnt);
