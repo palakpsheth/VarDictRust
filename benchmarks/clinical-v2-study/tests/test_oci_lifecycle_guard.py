@@ -537,7 +537,7 @@ def test_teardown_halt_flag_supervisor_lock_detach_409_recovery_dual_comp_and_8x
                     }
                 return {"data": []}
             if args[:3] == ["compute", "instance", "terminate"]:
-                assert "--wait-for-state" in args and "TERMINATED" in args
+                assert "--wait-for-state" in args and "SUCCEEDED" in args
                 assert "--preserve-boot-volume" in args and "false" in args and "--force" in args
                 sup_lock = oci_tmp_dir / "logs" / "oci_phase1_supervisor.lock"
                 assert sup_lock.is_file()
@@ -568,6 +568,7 @@ def test_teardown_halt_flag_supervisor_lock_detach_409_recovery_dual_comp_and_8x
                     }
                 return {"data": []}
             if args[:3] == ["compute", "volume-attachment", "detach"]:
+                assert "--wait-for-state" in args and "SUCCEEDED" in args
                 att_id = args[args.index("--volume-attachment-id") + 1]
                 detached_atts.append(att_id)
                 events.append(f"detach:{att_id}")

@@ -855,7 +855,7 @@ def run_day27_paid_teardown(
                             "false",
                             "--force",
                             "--wait-for-state",
-                            "TERMINATED",
+                            "SUCCEEDED",
                         ]
                     )
                     failed_ocids.discard(inst_id)
@@ -899,7 +899,7 @@ def run_day27_paid_teardown(
                                 att_id,
                                 "--force",
                                 "--wait-for-state",
-                                "DETACHED",
+                                "SUCCEEDED",
                             ]
                         )
                     except Exception as exc:  # noqa: BLE001
