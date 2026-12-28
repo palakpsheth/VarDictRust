@@ -14575,4 +14575,302 @@ mod tests {
             "--pass-only constructor must force is_hotspot() == false when config.hotspot == None"
         );
     }
+
+    #[test]
+    fn issue_233_compat_v1_3_hotspot_orientation_bias_exemption_and_default_untouched() {
+        use crate::config::{OrientationBiasConfig, COMPAT_V1_3};
+        use crate::hotspot::HotspotConfig;
+        use crate::orientation::{
+            evaluate_learned_obp, SampleOrientationAggregator, DEFAULT_LEARNED_MAX_FDR,
+        };
+
+        let make_snv = |pos: i32,
+                        ref_a: &str,
+                        alt_a: &str,
+                        dp: i32,
+                        vd: i32,
+                        rf1: i32,
+                        rf2: i32,
+                        af1: i32,
+                        af2: i32,
+                        is_hotspot: bool| {
+            let mut v = Variant::new();
+            v.description = alt_a.to_string();
+            v.var_type = "SNV".to_string();
+            v.start_pos = pos;
+            v.end_pos = pos;
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = alt_a.to_string();
+            v.total_pos_cov = dp;
+            v.pos_coverage = vd;
+            v.hicnt = vd;
+            v.hicov = dp;
+            let ref_tot = dp.saturating_sub(vd);
+            v.ref_fwd_cov = ref_tot / 2;
+            v.ref_rev_cov = ref_tot - v.ref_fwd_cov;
+            v.fwd = vd / 2;
+            v.rev = vd - v.fwd;
+            v.bias = "2;2".to_string();
+            v.frequency = (vd as f64) / (dp.max(1) as f64);
+            v.hi_freq = v.frequency;
+            v.mean_position = 35.0;
+            v.pstd = true;
+            v.mean_quality = 38.0;
+            v.qstd = true;
+            v.mean_mapping_quality = 60.0;
+            v.hq_lq_ratio = 10.0;
+            v.nm = 1.0;
+            v.ref_f1r2 = rf1;
+            v.ref_f2r1 = rf2;
+            v.f1r2 = af1;
+            v.f2r1 = af2;
+            v.is_hotspot = is_hotspot;
+            v
+        };
+
+        let make_sv = |v: &Variant, pos: i32, ref_a: &str| {
+            let mut n = Variant::new();
+            n.start_pos = pos;
+            n.end_pos = pos;
+            n.ref_allele = ref_a.to_string();
+            n.var_allele = ref_a.to_string();
+            n.total_pos_cov = 200;
+            n.pos_coverage = 0;
+            n.ref_fwd_cov = 100;
+            n.ref_rev_cov = 100;
+            n.ref_f1r2 = 100;
+            n.ref_f2r1 = 100;
+            crate::postprocess::somatic::SomaticVariant {
+                variant1: v.clone(),
+                variant2: Some(n),
+                status: "StrongSomatic".to_string(),
+                sv1: String::new(),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            }
+        };
+
+        let mut agg = SampleOrientationAggregator::new();
+        for _ in 0..40 {
+            agg.observe_snv(b'G', b'A', 1000, 1000, 0, 5, false);
+            agg.observe_snv(b'T', b'C', 1000, 1000, 5, 0, false);
+        }
+        let priors = agg.fit();
+
+        let fixed_ob =
+            crate::config::parse_orientation_bias_spec("0.10:0.20:0.01").expect("valid fixed spec");
+        let make_cfg = |ob: Option<OrientationBiasConfig>, hotspot: bool, paired: bool| Config {
+            sample: if paired {
+                "S_T|S_N".to_string()
+            } else {
+                "S_T".to_string()
+            },
+            bam: if paired {
+                "t.bam|n.bam".to_string()
+            } else {
+                "t.bam".to_string()
+            },
+            freq: 0.001,
+            af_threshold: 0.001,
+            compat: COMPAT_V1_3,
+            orientation_bias: ob,
+            hotspot: hotspot.then(HotspotConfig::builtin),
+            ..Config::default()
+        };
+
+        let reg = Region {
+            chr: "chr3".to_string(),
+            start: crate::types::Pos1(179_218_200),
+            end: crate::types::Pos1(179_218_400),
+            gene: "PIK3CA".to_string(),
+            amplicon: None,
+        };
+        let mut scratch = String::new();
+
+        // (a) Active `--hotspot` + `--orientation-bias` (Fixed & Learned, Single & Paired)
+        //     under `COMPAT_V1_3`:
+        //     - Exempts non-extreme ref-normalized hotspots (`min(af1,af2) >= 2`, `SOB < 0.80`,
+        //       exact u128 `sym_OR < 7/2`): PIK3CA E545K (`OR=2.75`) and exact sub-boundary
+        //       (`rf1=10000, rf2=10001, af1=10, af2=35`, `sym_OR = 350000/100010 < 7/2`).
+        //     - Still fires `OrientationBias` on exact `sym_OR == 7/2` (`rf1=10000, rf2=10000,
+        //       af1=10, af2=35`), ref-skewed FP (`OR=7.10`), and extreme unilateral FFPE (`SOB=1.0`).
+        let exempt_cases = [
+            make_snv(
+                179_218_303,
+                "G",
+                "A",
+                29_854,
+                55,
+                13_774,
+                13_587,
+                14,
+                38,
+                true,
+            ),
+            make_snv(
+                179_218_304,
+                "G",
+                "A",
+                20_046,
+                45,
+                10_000,
+                10_001,
+                10,
+                35,
+                true,
+            ),
+        ];
+        let fire_cases = [
+            // Exact u128 sym_OR == 7/2 boundary (must fire, NOT exempt)
+            make_snv(
+                179_218_305,
+                "G",
+                "A",
+                20_045,
+                45,
+                10_000,
+                10_000,
+                10,
+                35,
+                true,
+            ),
+            // Ref-skewed non-truth FP (OR=7.10)
+            make_snv(179_218_306, "T", "C", 6_604, 14, 2_245, 4_345, 11, 3, true),
+            // Extreme unilateral FFPE artifact (af1=0, SOB=1.0)
+            make_snv(179_218_307, "G", "A", 124, 5, 107, 12, 0, 5, true),
+        ];
+
+        let cfg_s_fix_hs = make_cfg(Some(fixed_ob), true, false);
+        let cfg_s_fix_nohs = make_cfg(Some(fixed_ob), false, false);
+        let cfg_p_fix_hs = make_cfg(Some(fixed_ob), true, true);
+        let cfg_s_learn_hs = make_cfg(Some(OrientationBiasConfig::learned()), true, false);
+        let cfg_s_learn_nohs = make_cfg(Some(OrientationBiasConfig::learned()), false, false);
+        let cfg_p_learn_hs = make_cfg(Some(OrientationBiasConfig::learned()), true, true);
+
+        for v in &exempt_cases {
+            let sv = make_sv(v, v.start_pos, &v.ref_allele);
+            assert!(
+                evaluate_learned_obp(
+                    &priors,
+                    &v.ref_allele,
+                    &v.var_allele,
+                    v.ref_f1r2 as u32,
+                    v.ref_f2r1 as u32,
+                    v.f1r2 as u32,
+                    v.f2r1 as u32,
+                    false,
+                    DEFAULT_LEARNED_MAX_FDR,
+                    true,
+                )
+                .1,
+                "precondition: raw learned OB must fire before exemption at pos {}",
+                v.start_pos
+            );
+            // Fixed (Single & Paired)
+            assert!(evaluate_orientation_bias(v, &cfg_s_fix_nohs).fires);
+            assert!(!evaluate_orientation_bias(v, &cfg_s_fix_hs).fires);
+            assert!(!orientation_bias_fires(v, &cfg_s_fix_hs));
+            let SingleVcfEvent::Record(s_fix) =
+                build_single_vcf_event(&mut scratch, v, &reg, &cfg_s_fix_hs, None)
+            else {
+                panic!("expected Record for COMPAT_V1_3 Single+Fixed+--hotspot");
+            };
+            assert_eq!(s_fix.filter_str(), "PASS");
+            assert!(s_fix.as_str().contains(";OBP="));
+            assert!(s_fix.as_str().contains(";SOB="));
+            let p_fix = format_paired_vcf_record(&sv, "chr3", &cfg_p_fix_hs);
+            assert_eq!(p_fix.filter_str(), "PASS");
+
+            // Learned (Single & Paired)
+            let SingleVcfEvent::Record(mut s_learn) =
+                build_single_vcf_event(&mut scratch, v, &reg, &cfg_s_learn_hs, None)
+            else {
+                panic!("expected Record for COMPAT_V1_3 Single+Learned+--hotspot");
+            };
+            s_learn.patch_learned_orientation_bias(&priors, DEFAULT_LEARNED_MAX_FDR, true);
+            assert_eq!(s_learn.filter_str(), "PASS");
+
+            let SingleVcfEvent::Record(mut s_learn_nohs) =
+                build_single_vcf_event(&mut scratch, v, &reg, &cfg_s_learn_nohs, None)
+            else {
+                panic!("expected Record for COMPAT_V1_3 Single+Learned without --hotspot");
+            };
+            s_learn_nohs.patch_learned_orientation_bias(&priors, DEFAULT_LEARNED_MAX_FDR, true);
+            assert_eq!(s_learn_nohs.filter_str(), "OrientationBias");
+
+            let mut p_learn = format_paired_vcf_record(&sv, "chr3", &cfg_p_learn_hs);
+            p_learn.patch_learned_orientation_bias(&priors, DEFAULT_LEARNED_MAX_FDR, true);
+            assert_eq!(p_learn.filter_str(), "PASS");
+        }
+
+        for v in &fire_cases {
+            let sv = make_sv(v, v.start_pos, &v.ref_allele);
+            // Fixed (Single & Paired) still fire
+            assert!(evaluate_orientation_bias(v, &cfg_s_fix_hs).fires);
+            assert!(orientation_bias_fires(v, &cfg_s_fix_hs));
+            let SingleVcfEvent::Record(s_fix) =
+                build_single_vcf_event(&mut scratch, v, &reg, &cfg_s_fix_hs, None)
+            else {
+                panic!("expected Record for COMPAT_V1_3 fire case");
+            };
+            assert_eq!(s_fix.filter_str(), "OrientationBias");
+            let p_fix = format_paired_vcf_record(&sv, "chr3", &cfg_p_fix_hs);
+            assert_eq!(p_fix.filter_str(), "OrientationBias");
+
+            // Learned (Single & Paired) still fire
+            let SingleVcfEvent::Record(mut s_learn) =
+                build_single_vcf_event(&mut scratch, v, &reg, &cfg_s_learn_hs, None)
+            else {
+                panic!("expected Record for COMPAT_V1_3 Learned fire case");
+            };
+            s_learn.patch_learned_orientation_bias(&priors, DEFAULT_LEARNED_MAX_FDR, true);
+            assert_eq!(s_learn.filter_str(), "OrientationBias");
+            let mut p_learn = format_paired_vcf_record(&sv, "chr3", &cfg_p_learn_hs);
+            p_learn.patch_learned_orientation_bias(&priors, DEFAULT_LEARNED_MAX_FDR, true);
+            assert_eq!(p_learn.filter_str(), "OrientationBias");
+        }
+
+        // (b) Default `COMPAT_V1_3` without `--hotspot` and without `--orientation-bias`
+        //     is completely untouched (no OBP/SOB/F1R2/F2R1/HOTSPOT/OrientationBias emitted,
+        //     and `v.is_hotspot` has zero effect on emitted Single or Paired VCF lines).
+        let cfg_s_default = make_cfg(None, false, false);
+        let cfg_p_default = make_cfg(None, false, true);
+        for v_hs in exempt_cases.iter().chain(fire_cases.iter()) {
+            let mut v_plain = v_hs.clone();
+            v_plain.is_hotspot = false;
+            assert!(!evaluate_orientation_bias(v_hs, &cfg_s_default).fires);
+            assert!(!orientation_bias_fires(v_hs, &cfg_s_default));
+
+            let SingleVcfEvent::Record(s_with_flag) =
+                build_single_vcf_event(&mut scratch, v_hs, &reg, &cfg_s_default, None)
+            else {
+                panic!("expected Record for default COMPAT_V1_3 single");
+            };
+            let SingleVcfEvent::Record(s_without_flag) =
+                build_single_vcf_event(&mut scratch, &v_plain, &reg, &cfg_s_default, None)
+            else {
+                panic!("expected Record for default COMPAT_V1_3 single plain");
+            };
+            assert_eq!(s_with_flag.filter_str(), "PASS");
+            assert!(!s_with_flag.is_hotspot());
+            assert_eq!(s_with_flag.as_str(), s_without_flag.as_str());
+            assert!(!s_with_flag.as_str().contains("OBP="));
+            assert!(!s_with_flag.as_str().contains("SOB="));
+            assert!(!s_with_flag.as_str().contains("HOTSPOT"));
+            assert!(!s_with_flag.as_str().contains("F1R2"));
+
+            let sv_hs = make_sv(v_hs, v_hs.start_pos, &v_hs.ref_allele);
+            let sv_plain = make_sv(&v_plain, v_plain.start_pos, &v_plain.ref_allele);
+            let p_with_flag = format_paired_vcf_record(&sv_hs, "chr3", &cfg_p_default);
+            let p_without_flag = format_paired_vcf_record(&sv_plain, "chr3", &cfg_p_default);
+            assert_eq!(p_with_flag.filter_str(), "PASS");
+            assert!(!p_with_flag.is_hotspot);
+            assert_eq!(p_with_flag.as_str(), p_without_flag.as_str());
+            assert!(!p_with_flag.as_str().contains("OBP="));
+            assert!(!p_with_flag.as_str().contains("HOTSPOT"));
+        }
+    }
 }

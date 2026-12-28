@@ -487,15 +487,7 @@ fn merge_variation_into_ref(
     dst: &mut crate::variations::Variation,
     src: &crate::variations::Variation,
 ) {
-    if dst.cnt == 0
-        && dst.extracnt == 0
-        && dst.fwd == 0
-        && dst.rev == 0
-        && dst.pmean == 0.0
-        && dst.qmean == 0.0
-        && dst.mqmean == 0.0
-        && dst.nm == 0.0
-    {
+    if dst.cnt == 0 && dst.extracnt == 0 && dst.fwd == 0 && dst.rev == 0 {
         *dst = src.clone();
         if dst.cnt <= 1 || !dst.p_m2.is_finite() || dst.p_m2 < 0.0 {
             dst.p_m2 = 0.0;
@@ -10196,5 +10188,66 @@ mod tests {
             ref_t.q_m2,
             all_five.q_m2
         );
+    }
+
+    #[test]
+    fn merge_variation_into_ref_zero_count_dst_discards_residual_means() {
+        let mut src = Variation::new();
+        for &(is_rev, tp, q, mq, nm) in &[
+            (false, 10, 30.0, 60, 0.0),
+            (true, 20, 34.0, 60, 1.0),
+            (false, 30, 36.0, 60, 1.0),
+            (true, 40, 40.0, 60, 2.0),
+        ] {
+            src.add_cnt(is_rev, tp, q, mq, nm, 22.5);
+        }
+
+        let mut dst = Variation::new();
+        assert_eq!((dst.cnt, dst.extracnt, dst.fwd, dst.rev), (0, 0, 0, 0));
+        dst.pmean = 5.0;
+        dst.qmean = 12.5;
+        dst.mqmean = 30.0;
+        dst.nm = 2.0;
+        dst.p_m2 = 9.0;
+        dst.q_m2 = 4.0;
+
+        merge_variation_into_ref(&mut dst, &src);
+
+        assert_eq!(dst.cnt, src.cnt);
+        assert_eq!(dst.fwd, src.fwd);
+        assert_eq!(dst.rev, src.rev);
+        assert_eq!(dst.extracnt, src.extracnt);
+        assert_eq!(dst.pmean, src.pmean);
+        assert_eq!(dst.qmean, src.qmean);
+        assert_eq!(dst.mqmean, src.mqmean);
+        assert_eq!(dst.nm, src.nm);
+        assert_eq!(dst.p_m2, src.p_m2);
+        assert_eq!(dst.q_m2, src.q_m2);
+        assert_eq!(dst.sample_pstd_sd(), src.sample_pstd_sd());
+        assert_eq!(dst.sample_qstd_sd(), src.sample_qstd_sd());
+
+        // Single-read src into a zero-count dst with residual means also clears residual means
+        // and clamps m2 to 0.0 without leaking dst's stale sums.
+        let mut src_one = Variation::new();
+        src_one.add_cnt(false, 25, 37.0, 60, 1.0, 22.5);
+        src_one.p_m2 = -1.0;
+        src_one.q_m2 = f64::NAN;
+        let mut dst_one = Variation::new();
+        dst_one.pmean = 7.0;
+        dst_one.qmean = 11.0;
+        dst_one.mqmean = 20.0;
+        dst_one.nm = 3.0;
+
+        merge_variation_into_ref(&mut dst_one, &src_one);
+
+        assert_eq!(dst_one.cnt, 1);
+        assert_eq!(dst_one.pmean, src_one.pmean);
+        assert_eq!(dst_one.qmean, src_one.qmean);
+        assert_eq!(dst_one.mqmean, src_one.mqmean);
+        assert_eq!(dst_one.nm, src_one.nm);
+        assert_eq!(dst_one.p_m2, 0.0);
+        assert_eq!(dst_one.q_m2, 0.0);
+        assert_eq!(dst_one.sample_pstd_sd(), 0.0);
+        assert_eq!(dst_one.sample_qstd_sd(), 0.0);
     }
 }
