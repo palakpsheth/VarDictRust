@@ -1,7 +1,7 @@
-//! Cleanroom pure safe Rust banded affine Partial-Order Alignment (`POA`) and bounded
-//! long-read structural-variant collector (`--preset hifi|ont --sv=local|graph|full`).
+//! Banded affine Partial-Order Alignment (`POA`) and bounded long-read SV collector.
 //!
-//! Reconstructs multi-kilobase insertion and deletion breakpoint consensus sequences from
+//! Powers `--preset hifi|ont --sv=local|graph|full` by reconstructing multi-kilobase insertion and
+//! deletion breakpoint consensus sequences from
 //! noisy long reads (`PacBio HiFi` and `Oxford Nanopore R10.4.1`) via a bounded, quality-weighted
 //! directed acyclic graph (`SPOA`-inspired banded Gotoh affine alignment + cut-flow heaviest-bundle
 //! consensus; Vaser et al. 2017, Lee et al. 2002) coupled with an `O(|cigar|)` gap-coalescing
@@ -37,6 +37,7 @@ use crate::bam::SamRecord;
 use crate::sv_collect::{hash_qname, SampleColor, DEFAULT_RESERVOIR_SEED};
 use crate::sv_kmer::QualSlice;
 use crate::types::{Pos1, VardictError};
+use crate::variations::PhaseSetCounts;
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, VecDeque};
@@ -128,23 +129,47 @@ pub const DEFAULT_CLUSTER_MIN_LEN_RATIO: f64 = 0.70;
 /// Default Phred base quality (`20`) threshold used for `high_qual_count` (`hicnt`) tracking.
 pub const DEFAULT_CLUSTER_HIGH_QUAL: u8 = 20;
 
+/// Default maximum banded POA dynamic-programming cells per alignment (`8,388,608` cells = `96 MiB`
+/// across `h`/`e`/`f`, comfortably accommodating `len_diff + 64` bands up to `3,596 bp` VNTRs).
+pub const DEFAULT_POA_MAX_DP_CELLS: usize = 8_388_608;
+
+/// Hard ceiling on banded POA dynamic-programming cells per alignment (`16,777_216` cells).
+pub const HARD_MAX_POA_DP_CELLS: usize = 16_777_216;
+
+/// Unreachable Gotoh DP sentinel (`i32::MIN / 2`) leaving saturation headroom against underflow.
 const POA_NEG_INF: i32 = i32::MIN / 2;
+/// Default Phred base quality (`Q30`) assumed when a SAM record carries missing `QUAL = *`.
 const MISSING_QUAL_DEFAULT_PHRED_U8: u8 = 30;
+/// Fixed-point (`* 1,000`) Phred quality (`30,000`) assumed when `QUAL = *`.
 const MISSING_QUAL_DEFAULT_X1000: u32 = 30_000;
+/// Minimum CIGAR indel length (`4 bp`) starting or extending a coalesced SV component directly;
+/// shorter `1..=3 bp` indels accumulate in `pending_*_micro` and merge only across bridged gaps.
 const MIN_COALESCE_COMPONENT_BP: u32 = 4;
+/// Minimum deletion size (`200 bp`) eligible for proportional scar bridging (`gap <= min(len/8, 64)`).
 const LARGE_DEL_COALESCE_MIN_BP: u32 = 200;
+/// Proportional scar-bridging divisor (`len / 8`) for `>= 200 bp` fragmented long-read deletions.
 const LARGE_DEL_COALESCE_GAP_DIV: u32 = 8;
+/// Hard ceiling (`64 bp`) on intervening alignment scars bridged between `>= 200 bp` deletions.
 const MAX_LARGE_DEL_COALESCE_GAP_BP: u32 = 64;
+/// Maximum internal query scar bases (`100 bp`) permitted inside a coalesced deletion component.
 const MAX_COALESCED_DEL_INTERNAL_QSPAN_BP: usize = 100;
+/// SAM flag mask (`0x4 | 0x100 | 0x200 | 0x400`) rejecting unmapped, secondary, QC-fail, and PCR-dup reads.
 const REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200 | 0x0400;
 
+/// Accounted per-cluster struct + heap base footprint (`256 B`) inside [`LongReadSvCollector`].
 const CLUSTER_BASE_OVERHEAD_BYTES: usize = 256;
+/// Accounted `BTreeMap<u64, DedupObsMeta>` node footprint (`48 B`) per distinct molecule in a cluster.
 const DEDUP_QNAME_ENTRY_BYTES: usize = 48;
+/// Accounted `BTreeMap<PoaReservoirKey, RetainedPoaEntry>` node + slice header footprint (`96 B`).
 const POA_RESERVOIR_ENTRY_OVERHEAD_BYTES: usize = 96;
+/// Accounted `BTreeMap<SpanReservoirKey, LongReadSpan>` node footprint (`48 B`) per retained 1-D span.
 const SPAN_RESERVOIR_ENTRY_BYTES: usize = 48;
+/// Fixed-point multiplier (`4,096`) prioritizing column net base support `(weight - del_weight)` over tie-break edge weight.
 const CONSENSUS_NODE_GAIN_SCALE: i64 = 4_096;
 
+/// `SplitMix64` domain separator for deterministic 24-read per-cluster POA reservoir keys.
 const DOMAIN_POA_RESERVOIR: u64 = 0x9e37_79b9_7f4a_7c15;
+/// `SplitMix64` domain separator for deterministic 8,192-span per-tile depth reservoir keys.
 const DOMAIN_SPAN_RESERVOIR: u64 = 0xd1b5_4a32_d192_ed03;
 
 #[inline]
@@ -235,6 +260,9 @@ pub struct PoaConfig {
     pub max_window_bp: usize,
     /// Hard ceiling on total vertices in one POA DAG (`1..=MAX_POA_DAG_NODES`, default: `12,000`).
     pub max_dag_nodes: usize,
+    /// Hard ceiling on banded DP matrix cells per read alignment
+    /// (`1..=HARD_MAX_POA_DP_CELLS`, default: [`DEFAULT_POA_MAX_DP_CELLS`] = `8,388,608`).
+    pub max_dp_cells: usize,
     /// Base DP band half-width (`MIN_POA_BAND_WIDTH..=MAX_POA_BAND_WIDTH`, default: `128`).
     pub band_width: usize,
     /// Positive reward per nucleotide match (`1..=MAX_POA_SCORE_PARAM`, default: `2`).
@@ -254,6 +282,7 @@ pub const DEFAULT_POA_CONFIG: PoaConfig = PoaConfig {
     max_reads: MAX_POA_CLUSTER_READS,
     max_window_bp: MAX_POA_WINDOW_BP,
     max_dag_nodes: MAX_POA_DAG_NODES,
+    max_dp_cells: DEFAULT_POA_MAX_DP_CELLS,
     band_width: DEFAULT_POA_BAND_WIDTH,
     match_score: DEFAULT_POA_MATCH_SCORE,
     mismatch_penalty: DEFAULT_POA_MISMATCH_PENALTY,
@@ -291,6 +320,12 @@ impl PoaConfig {
             return Err(VardictError::Parse(format!(
                 "PoaConfig::max_dag_nodes must be in 1..={MAX_POA_DAG_NODES} (got {})",
                 self.max_dag_nodes
+            )));
+        }
+        if self.max_dp_cells == 0 || self.max_dp_cells > HARD_MAX_POA_DP_CELLS {
+            return Err(VardictError::Parse(format!(
+                "PoaConfig::max_dp_cells must be in 1..={HARD_MAX_POA_DP_CELLS} (got {})",
+                self.max_dp_cells
             )));
         }
         if self.band_width < MIN_POA_BAND_WIDTH || self.band_width > MAX_POA_BAND_WIDTH {
@@ -388,6 +423,17 @@ impl<'a> PoaRead<'a> {
     }
 }
 
+/// Per-read integration outcome inside [`run_poa_consensus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PoaIntegrateOutcome {
+    /// Read aligned and integrated into the POA DAG.
+    Integrated,
+    /// Skipped gracefully because integration or DP cells exceeded `max_dag_nodes` / `max_dp_cells`.
+    CappedByNodes,
+    /// Skipped gracefully because the banded DP sink or traceback was unreachable.
+    BandUnreachable,
+}
+
 /// Consensus sequence and graph telemetry produced by [`run_poa_consensus`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoaConsensus {
@@ -399,14 +445,26 @@ pub struct PoaConsensus {
     pub base_read_counts: Vec<u32>,
     /// Number of reads integrated into the POA DAG (`1..=MAX_POA_CLUSTER_READS`).
     pub reads_integrated: usize,
-    /// Number of candidate reads skipped gracefully due to `max_dag_nodes`.
+    /// Number of candidate reads skipped gracefully due to `max_dag_nodes` or `max_dp_cells`.
     pub reads_capped_by_nodes: usize,
+    /// Number of candidate reads skipped gracefully because the DP band/traceback was unreachable.
+    pub reads_band_skipped: usize,
     /// Total vertices allocated in the POA DAG (`<= config.max_dag_nodes <= MAX_POA_DAG_NODES`).
     pub dag_nodes: usize,
     /// Total directed edges in the POA DAG.
     pub dag_edges: usize,
     /// Sum of quality weights across all consensus bases on the winning heaviest-bundle path.
     pub total_weight: u64,
+}
+
+impl PoaConsensus {
+    /// Total candidate reads skipped across node/DP-cell caps and band unreachability (`0` silent drops).
+    #[inline]
+    #[must_use]
+    pub const fn total_reads_dropped(&self) -> usize {
+        self.reads_capped_by_nodes
+            .saturating_add(self.reads_band_skipped)
+    }
 }
 
 /// Paired left-junction and right-junction read slices for insertions exceeding
@@ -433,9 +491,10 @@ impl<'a> SplitJunctionRead<'a> {
         }
     }
 
-    /// Slices a full un-truncated window read (`[left_flank + insertion + right_flank]`) into
-    /// paired `left` (`<= flank_bp + inner_bp`) and `right` (`<= inner_bp + flank_bp`) junction
-    /// windows without losing the 3' right flanking anchor.
+    /// Slices a full window read into paired `left` and `right` junction slices.
+    ///
+    /// Preserves both flanking anchors (`<= flank_bp + inner_bp` per side) without losing the
+    /// 3' right flanking anchor when `left_flank == right_flank == flank_bp`.
     #[must_use]
     pub fn from_full_window(
         read: PoaRead<'a>,
@@ -443,15 +502,43 @@ impl<'a> SplitJunctionRead<'a> {
         flank_bp: usize,
         inner_bp: usize,
     ) -> Option<Self> {
-        if read.seq.is_empty() {
+        let flank_u16 = u16::try_from(flank_bp.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+        Self::from_explicit_window(read, ins_len, flank_u16, flank_u16, inner_bp)
+    }
+
+    /// Slices an [`LongReadPoaPayload::Explicit`] window using its actual captured
+    /// `(left_flank_bp, right_flank_bp)` offsets plus `inner_bp` of 5'/3' insertion sequence.
+    ///
+    /// Prevents partial-flank reads in mixed `Explicit` + `SplitJunction` clusters from shifting
+    /// the breakpoint diagonal or splicing interior insertion bases into junction consensus.
+    #[must_use]
+    pub fn from_explicit_window(
+        read: PoaRead<'a>,
+        ins_len: u32,
+        left_flank_bp: u16,
+        right_flank_bp: u16,
+        inner_bp: usize,
+    ) -> Option<Self> {
+        let total_len = read.seq.len();
+        if total_len == 0 {
             return None;
         }
-        let side_cap = flank_bp
-            .saturating_add(inner_bp)
-            .clamp(1, MAX_POA_WINDOW_BP);
-        let total_len = read.seq.len();
-        let left_hi = side_cap.min(total_len);
-        let right_lo = total_len.saturating_sub(side_cap);
+        let lf = usize::from(left_flank_bp).min(total_len);
+        let rf = usize::from(right_flank_bp).min(total_len.saturating_sub(lf));
+        let ins_end_in_win = total_len.saturating_sub(rf);
+
+        let left_side_cap = lf.saturating_add(inner_bp).clamp(1, MAX_POA_WINDOW_BP);
+        let mut left_hi = left_side_cap.min(ins_end_in_win).min(total_len);
+        if left_hi == 0 {
+            left_hi = left_side_cap.min(total_len);
+        }
+
+        let right_side_cap = rf.saturating_add(inner_bp).clamp(1, MAX_POA_WINDOW_BP);
+        let mut right_lo = total_len.saturating_sub(right_side_cap).max(lf);
+        if right_lo >= total_len {
+            right_lo = total_len.saturating_sub(right_side_cap.min(total_len));
+        }
+
         let left_seq = read.seq.get(..left_hi)?;
         let right_seq = read.seq.get(right_lo..total_len)?;
         Some(Self {
@@ -701,8 +788,17 @@ enum NodePlan {
     },
 }
 
-#[derive(Default)]
-struct PoaDpScratch {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BandedDpOutcome {
+    SinkRow(usize),
+    ExceededMaxDpCells,
+    SinkUnreachable,
+}
+
+/// Reusable dynamic-programming scratch buffers for [`run_poa_consensus_with_scratch`] and
+/// [`run_split_junction_poa_with_scratch`].
+#[derive(Clone, Debug, Default)]
+pub struct PoaDpScratch {
     topo: Vec<usize>,
     topo_rank: Vec<usize>,
     in_deg: Vec<usize>,
@@ -723,6 +819,13 @@ struct PoaDpScratch {
 }
 
 impl PoaDpScratch {
+    /// Creates an empty reusable POA DP scratch workspace.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     #[inline]
     fn cell_index(&self, row: usize, col: usize) -> Option<usize> {
         let lo = *self.col_lo.get(row)?;
@@ -953,7 +1056,7 @@ impl PoaGraph {
         let mut best = topo_rank.get(start_u).copied().unwrap_or(usize::MAX);
         let mut cur = self.nodes.get(start_u).map_or(start_u, |n| n.aligned_ring);
         let mut guard = 0usize;
-        while cur != start_u && guard < 8 {
+        while cur != start_u && guard < MAX_POA_CLUSTER_READS {
             if let Some(&r) = topo_rank.get(cur) {
                 if r < best {
                     best = r;
@@ -976,7 +1079,7 @@ impl PoaGraph {
     ) -> Option<(usize, usize)> {
         let mut cur = self.nodes.get(start_u).map_or(start_u, |n| n.aligned_ring);
         let mut guard = 0usize;
-        while cur != start_u && guard < 8 {
+        while cur != start_u && guard < MAX_POA_CLUSTER_READS {
             if let Some(node) = self.nodes.get(cur) {
                 if node.base == target_base {
                     let rk = topo_rank.get(cur).copied().unwrap_or(usize::MAX);
@@ -1000,7 +1103,7 @@ impl PoaGraph {
         eff_band: usize,
         config: &PoaConfig,
         scratch: &mut PoaDpScratch,
-    ) -> Option<usize> {
+    ) -> BandedDpOutcome {
         let v_count = self.nodes.len();
         let rows = v_count.saturating_add(1);
         scratch.row_offsets.clear();
@@ -1015,6 +1118,9 @@ impl PoaGraph {
             *slot = root_hi;
         }
         let mut total_cells = root_hi.saturating_add(1);
+        if total_cells > config.max_dp_cells {
+            return BandedDpOutcome::ExceededMaxDpCells;
+        }
 
         let graph_span_f64 = (graph_span.max(1)) as f64;
         let read_len_f64 = read_len as f64;
@@ -1034,7 +1140,14 @@ impl PoaGraph {
             if let Some(hi_slot) = scratch.col_hi.get_mut(row) {
                 *hi_slot = hi;
             }
-            total_cells = total_cells.checked_add(hi.saturating_sub(lo).saturating_add(1))?;
+            let Some(next_total) = total_cells.checked_add(hi.saturating_sub(lo).saturating_add(1))
+            else {
+                return BandedDpOutcome::ExceededMaxDpCells;
+            };
+            if next_total > config.max_dp_cells {
+                return BandedDpOutcome::ExceededMaxDpCells;
+            }
+            total_cells = next_total;
         }
 
         scratch.h.clear();
@@ -1241,7 +1354,10 @@ impl PoaGraph {
                 best_sink_row = Some(row);
             }
         }
-        best_sink_row
+        match best_sink_row {
+            Some(row) => BandedDpOutcome::SinkRow(row),
+            None => BandedDpOutcome::SinkUnreachable,
+        }
     }
 
     fn traceback_alignment(
@@ -1378,22 +1494,19 @@ impl PoaGraph {
         true
     }
 
-    /// Aligns `read` to `self` and atomically integrates it if `node_count + new_nodes <= max_dag_nodes`.
-    ///
-    /// Returns `Ok(true)` if integrated, `Ok(false)` if gracefully skipped due to `max_dag_nodes`
-    /// (or unreachable band on extreme synthetic length mismatch).
+    /// Aligns `read` to `self` and atomically integrates it within `max_dag_nodes` and `max_dp_cells`.
     fn align_and_integrate_read(
         &mut self,
         read: &PoaRead<'_>,
         config: &PoaConfig,
         scratch: &mut PoaDpScratch,
-    ) -> bool {
+    ) -> PoaIntegrateOutcome {
         let Some(graph_span) = self.compute_kahn_topo_and_coords(scratch) else {
-            return false;
+            return PoaIntegrateOutcome::BandUnreachable;
         };
         let read_len = read.seq.len();
         if read_len == 0 {
-            return false;
+            return PoaIntegrateOutcome::BandUnreachable;
         }
 
         scratch.q_codes.clear();
@@ -1402,22 +1515,47 @@ impl PoaGraph {
             .extend(read.seq.iter().map(|&b| encode_poa_base(b).1));
 
         let len_diff = read_len.abs_diff(graph_span);
-        let eff_band = config
+        let needed_for_diff = len_diff.saturating_add(MIN_POA_BAND_WIDTH);
+        let max_allowed_band = MAX_POA_BAND_WIDTH.max(needed_for_diff);
+        let rows = self.nodes.len().saturating_add(1).max(1);
+        let max_band_by_cells =
+            if rows.saturating_mul(read_len.saturating_add(1)) <= config.max_dp_cells {
+                max_allowed_band
+            } else {
+                (config.max_dp_cells / rows).saturating_sub(1) / 2
+            };
+        let desired_band = config
             .band_width
-            .max(len_diff.saturating_add(MIN_POA_BAND_WIDTH))
+            .max(needed_for_diff)
             .max(read_len / 16)
-            .clamp(MIN_POA_BAND_WIDTH, MAX_POA_BAND_WIDTH);
+            .clamp(MIN_POA_BAND_WIDTH, max_allowed_band);
+        let eff_band = if max_band_by_cells >= MIN_POA_BAND_WIDTH {
+            desired_band.min(max_band_by_cells)
+        } else {
+            MIN_POA_BAND_WIDTH
+        };
 
-        let mut sink_opt = self.run_banded_dp_pass(read_len, graph_span, eff_band, config, scratch);
-        if sink_opt.is_none() && eff_band < MAX_POA_BAND_WIDTH {
-            sink_opt =
-                self.run_banded_dp_pass(read_len, graph_span, MAX_POA_BAND_WIDTH, config, scratch);
+        let mut dp_out = self.run_banded_dp_pass(read_len, graph_span, eff_band, config, scratch);
+        if matches!(dp_out, BandedDpOutcome::ExceededMaxDpCells) && eff_band > MIN_POA_BAND_WIDTH {
+            dp_out = self.run_banded_dp_pass(
+                read_len,
+                graph_span,
+                MIN_POA_BAND_WIDTH.max(max_band_by_cells),
+                config,
+                scratch,
+            );
         }
-        let Some(best_sink_row) = sink_opt else {
-            return false;
+        if matches!(dp_out, BandedDpOutcome::SinkUnreachable) && eff_band < max_allowed_band {
+            dp_out =
+                self.run_banded_dp_pass(read_len, graph_span, max_allowed_band, config, scratch);
+        }
+        let best_sink_row = match dp_out {
+            BandedDpOutcome::SinkRow(row) => row,
+            BandedDpOutcome::ExceededMaxDpCells => return PoaIntegrateOutcome::CappedByNodes,
+            BandedDpOutcome::SinkUnreachable => return PoaIntegrateOutcome::BandUnreachable,
         };
         if !self.traceback_alignment(best_sink_row, read_len, config, scratch) {
-            return false;
+            return PoaIntegrateOutcome::BandUnreachable;
         }
 
         // Precompute suffix minimum ring topological rank for cycle-free mismatch-ring reuse.
@@ -1470,7 +1608,7 @@ impl PoaGraph {
         }
 
         if self.nodes.len().saturating_add(new_nodes_needed) > config.max_dag_nodes {
-            return false;
+            return PoaIntegrateOutcome::CappedByNodes;
         }
 
         let mut prev_node_and_w: Option<(usize, u32)> = None;
@@ -1512,7 +1650,7 @@ impl PoaGraph {
             prev_node_and_w = Some((u, bw));
         }
 
-        true
+        PoaIntegrateOutcome::Integrated
     }
 
     /// Extracts the cut-flow column-majority heaviest-bundle consensus path (`SPOA` / Lee 2003).
@@ -1520,6 +1658,7 @@ impl PoaGraph {
         &self,
         reads_integrated: usize,
         reads_capped_by_nodes: usize,
+        reads_band_skipped: usize,
         scratch: &mut PoaDpScratch,
     ) -> Option<PoaConsensus> {
         self.compute_kahn_topo_and_coords(scratch)?;
@@ -1578,7 +1717,7 @@ impl PoaGraph {
             let mut sibling_w = 0i64;
             let mut cur = node.aligned_ring;
             let mut guard = 0usize;
-            while cur != u && guard < 8 {
+            while cur != u && guard < MAX_POA_CLUSTER_READS {
                 if let Some(sib) = self.nodes.get(cur) {
                     sibling_w = sibling_w.saturating_add(i64::from(sib.weight));
                     cur = sib.aligned_ring;
@@ -1720,6 +1859,7 @@ impl PoaGraph {
             base_read_counts,
             reads_integrated,
             reads_capped_by_nodes,
+            reads_band_skipped,
             dag_nodes: v_count,
             dag_edges: self.edge_count(),
             total_weight,
@@ -1732,7 +1872,7 @@ impl PoaGraph {
 /// Candidate reads are canonically ordered by `(abs_diff(len, median), Reverse(mean_q), qname_hash)`
 /// before selecting up to `config.max_reads` (`<= 24`), guaranteeing 100% arrival-order-independent
 /// consensus generation. Any read whose integration would push the DAG past `config.max_dag_nodes`
-/// (`<= 12,000`) is skipped gracefully without aborting consensus extraction.
+/// (`<= 12,000`) or `config.max_dp_cells` is skipped gracefully without aborting consensus extraction.
 ///
 /// # Errors
 /// Returns [`VardictError::Parse`] if `config.validate()` fails or if any input read exceeds
@@ -1741,6 +1881,19 @@ impl PoaGraph {
 pub fn run_poa_consensus(
     reads: &[PoaRead<'_>],
     config: &PoaConfig,
+) -> Result<Option<PoaConsensus>, VardictError> {
+    let mut scratch = PoaDpScratch::new();
+    run_poa_consensus_with_scratch(reads, config, &mut scratch)
+}
+
+/// Runs [`run_poa_consensus`] reusing an existing [`PoaDpScratch`] workspace across calls.
+///
+/// # Errors
+/// Propagates [`VardictError::Parse`] if `config.validate()` fails or any read exceeds `config.max_window_bp`.
+pub fn run_poa_consensus_with_scratch(
+    reads: &[PoaRead<'_>],
+    config: &PoaConfig,
+    scratch: &mut PoaDpScratch,
 ) -> Result<Option<PoaConsensus>, VardictError> {
     config.validate()?;
     for (idx, r) in reads.iter().enumerate() {
@@ -1779,29 +1932,36 @@ pub fn run_poa_consensus(
 
     let mut reads_integrated = 1usize;
     let mut reads_capped_by_nodes = backbone_pos;
-    let mut scratch = PoaDpScratch::default();
+    let mut reads_band_skipped = 0usize;
 
     for (idx, read) in ordered.iter().enumerate() {
         if idx <= backbone_pos {
             continue;
         }
-        if graph.align_and_integrate_read(read, config, &mut scratch) {
-            reads_integrated += 1;
-        } else {
-            reads_capped_by_nodes += 1;
+        match graph.align_and_integrate_read(read, config, scratch) {
+            PoaIntegrateOutcome::Integrated => {
+                reads_integrated += 1;
+            }
+            PoaIntegrateOutcome::CappedByNodes => {
+                reads_capped_by_nodes += 1;
+            }
+            PoaIntegrateOutcome::BandUnreachable => {
+                reads_band_skipped += 1;
+            }
         }
     }
 
     Ok(graph.extract_heaviest_bundle_consensus(
         reads_integrated,
         reads_capped_by_nodes,
-        &mut scratch,
+        reads_band_skipped,
+        scratch,
     ))
 }
 
-/// Runs paired left-junction and right-junction POA consensus for insertions exceeding
-/// [`MAX_EXPLICIT_POA_INS_BP`] (`3,596 bp`), preserving both `250 bp` reference flanks without
-/// prefix truncation.
+/// Runs paired left-junction and right-junction POA consensus for insertions above `3,596 bp`.
+///
+/// Preserves both `250 bp` reference flanks without prefix truncation.
 ///
 /// # Errors
 /// Propagates [`VardictError::Parse`] if `config.validate()` fails or any junction slice exceeds
@@ -1809,6 +1969,20 @@ pub fn run_poa_consensus(
 pub fn run_split_junction_poa(
     reads: &[SplitJunctionRead<'_>],
     config: &PoaConfig,
+) -> Result<Option<SplitJunctionConsensus>, VardictError> {
+    let mut scratch = PoaDpScratch::new();
+    run_split_junction_poa_with_scratch(reads, config, &mut scratch)
+}
+
+/// Runs [`run_split_junction_poa`] reusing a single [`PoaDpScratch`] across both breakpoint halves.
+///
+/// # Errors
+/// Propagates [`VardictError::Parse`] if `config.validate()` fails or any junction slice exceeds
+/// `config.max_window_bp`.
+pub fn run_split_junction_poa_with_scratch(
+    reads: &[SplitJunctionRead<'_>],
+    config: &PoaConfig,
+    scratch: &mut PoaDpScratch,
 ) -> Result<Option<SplitJunctionConsensus>, VardictError> {
     config.validate()?;
     for (idx, r) in reads.iter().enumerate() {
@@ -1874,10 +2048,10 @@ pub fn run_split_junction_poa(
     let left_reads: Vec<PoaRead<'_>> = selected.iter().map(|r| r.left).collect();
     let right_reads: Vec<PoaRead<'_>> = selected.iter().map(|r| r.right).collect();
 
-    let Some(left) = run_poa_consensus(&left_reads, config)? else {
+    let Some(left) = run_poa_consensus_with_scratch(&left_reads, config, scratch)? else {
         return Ok(None);
     };
-    let Some(right) = run_poa_consensus(&right_reads, config)? else {
+    let Some(right) = run_poa_consensus_with_scratch(&right_reads, config, scratch)? else {
         return Ok(None);
     };
 
@@ -1987,6 +2161,10 @@ pub struct LongReadSvObs {
     pub left_flank_bp: u16,
     /// Number of downstream query flank bases captured after the SV (`<= 250`).
     pub right_flank_bp: u16,
+    /// Optional `HP:i` haplotype tag (`1` or `2`; `0` when absent).
+    pub hp: u8,
+    /// Optional `PS:i` phase-set identifier (`0` when absent).
+    pub ps: u32,
     /// 1-based genomic coordinate of the first base of the extracted POA window.
     pub ref_window_start: Pos1,
     /// 1-based genomic coordinate of the last base of the extracted POA window.
@@ -2060,13 +2238,28 @@ pub fn summarize_locus_spans(
     locus_end: Pos1,
     min_flank_bp: u32,
 ) -> LocusSpanSummary {
+    summarize_locus_spans_with_totals(spans.iter(), locus_start, locus_end, min_flank_bp).0
+}
+
+fn summarize_locus_spans_with_totals<'a>(
+    spans: impl IntoIterator<Item = &'a LongReadSpan>,
+    locus_start: Pos1,
+    locus_end: Pos1,
+    min_flank_bp: u32,
+) -> (LocusSpanSummary, u64, u64) {
     let eff_start = locus_start.min(locus_end);
     let eff_end = locus_start.max(locus_end);
     let req_left = eff_start.0.saturating_sub(min_flank_bp).max(1);
     let req_right = eff_end.0.saturating_add(min_flank_bp);
 
     let mut out = LocusSpanSummary::default();
+    let mut retained_t = 0u64;
+    let mut retained_n = 0u64;
     for sp in spans {
+        match sp.color {
+            SampleColor::Tumor => retained_t = retained_t.saturating_add(1),
+            SampleColor::Normal => retained_n = retained_n.saturating_add(1),
+        }
         if sp.end < eff_start || sp.start > eff_end {
             continue;
         }
@@ -2090,7 +2283,7 @@ pub fn summarize_locus_spans(
             }
         }
     }
-    out
+    (out, retained_t, retained_n)
 }
 
 /// Zero-copy borrowed long-read view accepted by [`LongReadSvCollector::observe_long_read`]
@@ -2279,9 +2472,10 @@ fn map_query_window_to_ref_bounds(
     (Pos1(s), Pos1(e))
 }
 
-/// Extracts `>= min_sv_bp` (`30 bp`) CIGAR insertions and deletions from `read` in `O(|cigar|)`,
-/// coalescing fragmented same-kind indels across `<= max_coalesce_gap_bp` (`15 bp`) gaps and
-/// slicing bounded POA windows (`<= 500 bp` DEL, `<= 4,096 bp` INS `<= 3,596`, or split-junction
+/// Extracts `>= min_sv_bp` CIGAR insertions and deletions from `read` in `O(|cigar|)`.
+///
+/// Coalesces fragmented same-kind indels across `<= max_coalesce_gap_bp` (`15 bp`) gaps and
+/// slices bounded POA windows (`<= 500 bp` DEL, `<= 4,096 bp` INS `<= 3,596`, or split-junction
 /// `(left <= 500, right <= 500, ins_len)` for INS `> 3,596`).
 #[must_use]
 pub fn extract_long_read_sv_obs(
@@ -2289,6 +2483,17 @@ pub fn extract_long_read_sv_obs(
     min_sv_bp: u32,
     max_coalesce_gap_bp: u32,
     flank_bp: usize,
+) -> Vec<LongReadSvObs> {
+    extract_long_read_sv_obs_phased(read, min_sv_bp, max_coalesce_gap_bp, flank_bp, 0, 0)
+}
+
+fn extract_long_read_sv_obs_phased(
+    read: &BorrowedLongRead<'_>,
+    min_sv_bp: u32,
+    max_coalesce_gap_bp: u32,
+    flank_bp: usize,
+    hp: u8,
+    ps: u32,
 ) -> Vec<LongReadSvObs> {
     if read.seq.is_empty()
         || read.seq == b"*"
@@ -2324,26 +2529,30 @@ pub fn extract_long_read_sv_obs(
                 q_cur = q_cur.saturating_add(len_usize);
                 ref_cur = ref_cur.saturating_add(op_len);
                 if let Some(cur) = active.as_ref() {
-                    let q_gap = u32::try_from(q_cur.saturating_sub(cur.q_end)).unwrap_or(u32::MAX);
-                    let (eff_ref_gap, hold_gap) = if cur.kind == LongReadSvKind::Deletion
+                    let raw_q_gap =
+                        u32::try_from(q_cur.saturating_sub(cur.q_end)).unwrap_or(u32::MAX);
+                    let eff_q_gap = if cur.kind == LongReadSvKind::Insertion {
+                        raw_q_gap.saturating_sub(pending_ins_micro)
+                    } else {
+                        raw_q_gap
+                    };
+                    let raw_ref_gap = ref_cur.saturating_sub(cur.ref_end_excl);
+                    let eff_ref_gap = if cur.kind == LongReadSvKind::Deletion {
+                        raw_ref_gap.saturating_sub(pending_del_micro)
+                    } else {
+                        raw_ref_gap
+                    };
+                    let hold_gap = if cur.kind == LongReadSvKind::Deletion
                         && cur.net_len() >= LARGE_DEL_COALESCE_MIN_BP
                     {
-                        (
-                            ref_cur
-                                .saturating_sub(cur.ref_end_excl)
-                                .saturating_sub(pending_del_micro),
-                            max_coalesce_gap_bp.max(
-                                (cur.net_len() / LARGE_DEL_COALESCE_GAP_DIV)
-                                    .min(MAX_LARGE_DEL_COALESCE_GAP_BP),
-                            ),
+                        max_coalesce_gap_bp.max(
+                            (cur.net_len() / LARGE_DEL_COALESCE_GAP_DIV)
+                                .min(MAX_LARGE_DEL_COALESCE_GAP_BP),
                         )
                     } else {
-                        (
-                            ref_cur.saturating_sub(cur.ref_end_excl),
-                            max_coalesce_gap_bp,
-                        )
+                        max_coalesce_gap_bp
                     };
-                    if eff_ref_gap > hold_gap || q_gap > hold_gap {
+                    if eff_ref_gap > hold_gap || eff_q_gap > hold_gap {
                         flush_active(&mut active, &mut coalesced);
                         pending_ins_micro = 0;
                         pending_del_micro = 0;
@@ -2560,6 +2769,8 @@ pub fn extract_long_read_sv_obs(
                     min_dist_from_read_end,
                     left_flank_bp,
                     right_flank_bp,
+                    hp,
+                    ps,
                     ref_window_start,
                     ref_window_end,
                     payload: LongReadPoaPayload::Explicit {
@@ -2624,6 +2835,8 @@ pub fn extract_long_read_sv_obs(
                         min_dist_from_read_end,
                         left_flank_bp,
                         right_flank_bp,
+                        hp,
+                        ps,
                         ref_window_start,
                         ref_window_end,
                         payload: LongReadPoaPayload::Explicit {
@@ -2709,6 +2922,8 @@ pub fn extract_long_read_sv_obs(
                         min_dist_from_read_end,
                         left_flank_bp,
                         right_flank_bp,
+                        hp,
+                        ps,
                         ref_window_start,
                         ref_window_end,
                         payload: LongReadPoaPayload::SplitJunction {
@@ -2751,6 +2966,12 @@ pub struct ClusterSampleStats {
     pub mean_qual_x1000_sum: u64,
     /// Exact integer sum of `min_dist_from_read_end` across distinct supporting reads (`PMEAN`).
     pub dist_from_end_sum: u64,
+    /// Distinct supporting molecules carrying `HP:i:1`.
+    pub hp1: u32,
+    /// Distinct supporting molecules carrying `HP:i:2`.
+    pub hp2: u32,
+    /// Bounded 3-slot `PS:i` phase-set summary across distinct supporting molecules.
+    pub ps: PhaseSetCounts,
 }
 
 impl ClusterSampleStats {
@@ -2793,6 +3014,8 @@ struct DedupObsMeta {
     is_rev: bool,
     is_high_qual: bool,
     mapq: u8,
+    recorded_hp: u8,
+    recorded_ps: bool,
     mean_qual_x1000: u32,
     min_dist_from_read_end: u32,
 }
@@ -2848,6 +3071,8 @@ impl PoaReservoirKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RetainedPoaEntry {
     color: SampleColor,
+    left_flank_bp: u16,
+    right_flank_bp: u16,
     qname_hash: u64,
     sv_len: u32,
     payload: LongReadPoaPayload,
@@ -2968,6 +3193,28 @@ impl LongReadCluster {
             .saturating_sub(u64::from(meta.min_dist_from_read_end));
     }
 
+    #[inline]
+    fn record_phasing_once(
+        stats: &mut ClusterSampleStats,
+        recorded_hp: &mut u8,
+        recorded_ps: &mut bool,
+        hp: u8,
+        ps: u32,
+    ) {
+        if *recorded_hp == 0 && (hp == 1 || hp == 2) {
+            *recorded_hp = hp;
+            if hp == 1 {
+                stats.hp1 = stats.hp1.saturating_add(1);
+            } else {
+                stats.hp2 = stats.hp2.saturating_add(1);
+            }
+        }
+        if !*recorded_ps && ps > 0 {
+            *recorded_ps = true;
+            stats.ps.observe(ps);
+        }
+    }
+
     fn update_centroid(&mut self, obs: &LongReadSvObs) {
         self.obs_count = self.obs_count.saturating_add(1);
         self.pos_sum = self.pos_sum.saturating_add(u64::from(obs.pos.0));
@@ -3003,6 +3250,42 @@ impl LongReadCluster {
             .saturating_add(self.normal_stats.read_count)
     }
 
+    /// Deduplicated `(hp1, hp2, ps)` phasing tags observed across Tumor reads in this cluster.
+    #[inline]
+    #[must_use]
+    pub const fn tumor_phasing(&self) -> (u32, u32, PhaseSetCounts) {
+        (
+            self.tumor_stats.hp1,
+            self.tumor_stats.hp2,
+            self.tumor_stats.ps,
+        )
+    }
+
+    /// Deduplicated `(hp1, hp2, ps)` phasing tags observed across Normal reads in this cluster.
+    #[inline]
+    #[must_use]
+    pub const fn normal_phasing(&self) -> (u32, u32, PhaseSetCounts) {
+        (
+            self.normal_stats.hp1,
+            self.normal_stats.hp2,
+            self.normal_stats.ps,
+        )
+    }
+
+    /// Deterministically ordered distinct `qname_hash` keys supporting this cluster in Tumor.
+    #[inline]
+    #[must_use]
+    pub fn tumor_qname_hashes(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.tumor_seen.keys().copied()
+    }
+
+    /// Deterministically ordered distinct `qname_hash` keys supporting this cluster in Normal.
+    #[inline]
+    #[must_use]
+    pub fn normal_qname_hashes(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.normal_seen.keys().copied()
+    }
+
     /// Number of retained POA sequence payloads in this cluster (`<= MAX_POA_CLUSTER_READS = 24`).
     #[inline]
     #[must_use]
@@ -3032,6 +3315,19 @@ impl LongReadCluster {
     pub fn run_consensus(
         &self,
         config: &PoaConfig,
+    ) -> Result<Option<ClusterConsensus>, VardictError> {
+        let mut scratch = PoaDpScratch::new();
+        self.run_consensus_with_scratch(config, &mut scratch)
+    }
+
+    /// Reconstructs the allele consensus reusing an existing [`PoaDpScratch`] workspace.
+    ///
+    /// # Errors
+    /// Propagates [`VardictError::Parse`] if `config.validate()` fails.
+    pub fn run_consensus_with_scratch(
+        &self,
+        config: &PoaConfig,
+        scratch: &mut PoaDpScratch,
     ) -> Result<Option<ClusterConsensus>, VardictError> {
         config.validate()?;
         if self.poa_reads.is_empty() {
@@ -3065,10 +3361,11 @@ impl LongReadCluster {
                     }
                     LongReadPoaPayload::Explicit { seq, qual_raw } => {
                         let full = PoaRead::new(seq, QualSlice::Raw(qual_raw), entry.qname_hash);
-                        if let Some(sj) = SplitJunctionRead::from_full_window(
+                        if let Some(sj) = SplitJunctionRead::from_explicit_window(
                             full,
                             entry.sv_len,
-                            DEFAULT_POA_FLANK_BP,
+                            entry.left_flank_bp,
+                            entry.right_flank_bp,
                             SPLIT_JUNCTION_INNER_BP,
                         ) {
                             split_reads.push(sj);
@@ -3076,7 +3373,10 @@ impl LongReadCluster {
                     }
                 }
             }
-            Ok(run_split_junction_poa(&split_reads, config)?.map(ClusterConsensus::SplitJunction))
+            Ok(
+                run_split_junction_poa_with_scratch(&split_reads, config, scratch)?
+                    .map(ClusterConsensus::SplitJunction),
+            )
         } else {
             let mut poa_reads: Vec<PoaRead<'_>> = Vec::with_capacity(self.poa_reads.len());
             for entry in self.poa_reads.values() {
@@ -3090,7 +3390,8 @@ impl LongReadCluster {
                     }
                 }
             }
-            Ok(run_poa_consensus(&poa_reads, config)?.map(ClusterConsensus::Explicit))
+            Ok(run_poa_consensus_with_scratch(&poa_reads, config, scratch)?
+                .map(ClusterConsensus::Explicit))
         }
     }
 }
@@ -3148,9 +3449,10 @@ fn canonical_cluster_sort_key(c: &LongReadCluster) -> (Pos1, Pos1, LongReadSvKin
     )
 }
 
-/// Clusters a batch of [`LongReadSvObs`] records by `(kind, pos_tol_bp, len_ratio >= min_len_ratio)`
-/// in a 100% arrival-order-independent canonical pass, tracking full deduplicated Tumor/Normal
-/// support counts while downsampling retained POA sequences to `<= 24` per cluster.
+/// Clusters a batch of [`LongReadSvObs`] records in canonical arrival-order-independent order.
+///
+/// Groups alleles by `(kind, pos_tol_bp, len_ratio >= min_len_ratio)` while tracking full
+/// deduplicated Tumor/Normal support counts and downsampling retained POA sequences to `<= 24` per cluster.
 ///
 /// # Errors
 /// Returns [`VardictError::Parse`] if `min_len_ratio` is not in `(0.0, 1.0]`.
@@ -3207,10 +3509,12 @@ pub fn cluster_long_read_sv_obs(
         let Some(cl) = clusters.get_mut(c_idx) else {
             continue;
         };
-        let meta = DedupObsMeta {
+        let mut meta = DedupObsMeta {
             is_rev: obs.is_rev,
             is_high_qual: obs.mean_qual_x1000 >= high_q_x1000,
             mapq: obs.mapq,
+            recorded_hp: 0,
+            recorded_ps: false,
             mean_qual_x1000: obs.mean_qual_x1000,
             min_dist_from_read_end: obs.min_dist_from_read_end,
         };
@@ -3224,14 +3528,35 @@ pub fn cluster_long_read_sv_obs(
         match seen_map.entry(obs.qname_hash) {
             std::collections::btree_map::Entry::Vacant(vac) => {
                 LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                LongReadCluster::record_phasing_once(
+                    stats_ref,
+                    &mut meta.recorded_hp,
+                    &mut meta.recorded_ps,
+                    obs.hp,
+                    obs.ps,
+                );
                 vac.insert(meta);
                 is_first_for_qname = true;
             }
             std::collections::btree_map::Entry::Occupied(mut occ) => {
+                let mut cur_hp = occ.get().recorded_hp;
+                let mut cur_ps = occ.get().recorded_ps;
+                LongReadCluster::record_phasing_once(
+                    stats_ref,
+                    &mut cur_hp,
+                    &mut cur_ps,
+                    obs.hp,
+                    obs.ps,
+                );
                 if meta.rank_key() > occ.get().rank_key() {
                     LongReadCluster::sub_meta_from_stats(stats_ref, occ.get());
                     LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                    meta.recorded_hp = cur_hp;
+                    meta.recorded_ps = cur_ps;
                     occ.insert(meta);
+                } else {
+                    occ.get_mut().recorded_hp = cur_hp;
+                    occ.get_mut().recorded_ps = cur_ps;
                 }
             }
         }
@@ -3260,6 +3585,8 @@ pub fn cluster_long_read_sv_obs(
                     key,
                     RetainedPoaEntry {
                         color: obs.color,
+                        left_flank_bp: obs.left_flank_bp,
+                        right_flank_bp: obs.right_flank_bp,
                         qname_hash: obs.qname_hash,
                         sv_len: obs.sv_len,
                         payload: obs.payload.clone(),
@@ -3274,6 +3601,8 @@ pub fn cluster_long_read_sv_obs(
                     key,
                     RetainedPoaEntry {
                         color: obs.color,
+                        left_flank_bp: obs.left_flank_bp,
+                        right_flank_bp: obs.right_flank_bp,
                         qname_hash: obs.qname_hash,
                         sv_len: obs.sv_len,
                         payload: obs.payload.clone(),
@@ -3294,6 +3623,8 @@ pub fn cluster_long_read_sv_obs(
                     key,
                     RetainedPoaEntry {
                         color: obs.color,
+                        left_flank_bp: obs.left_flank_bp,
+                        right_flank_bp: obs.right_flank_bp,
                         qname_hash: obs.qname_hash,
                         sv_len: obs.sv_len,
                         payload: obs.payload.clone(),
@@ -3498,9 +3829,11 @@ impl SpanReservoirKey {
     }
 }
 
-/// Bounded per-tile long-read SV collector with `O(|cigar|)` gap-coalescing extraction,
-/// per-allele `<= 24`-read POA downsampling, full deduplicated Tumor/Normal statistics, and
-/// a lightweight `<= 8,192`-entry 1-D read-span depth reservoir (`<= 16 MiB` total tile memory).
+/// Bounded per-tile long-read SV collector (`<= 16 MiB` total tile memory).
+///
+/// Combines `O(|cigar|)` gap-coalescing extraction, per-allele `<= 24`-read POA downsampling,
+/// full deduplicated Tumor/Normal statistics (including `HP`/`PS` phasing), and a `<= 8,192`-entry
+/// 1-D read-span depth reservoir.
 #[derive(Clone, Debug)]
 pub struct LongReadSvCollector {
     chr: String,
@@ -3520,11 +3853,12 @@ impl LongReadSvCollector {
     /// Returns [`VardictError::Parse`] if `chr` is empty, `tile_start.0 == 0`,
     /// `tile_start > tile_end`, `tile_end.0 > i32::MAX as u32`, or `config.validate()` fails.
     pub fn new(
-        chr: &str,
+        chr: impl Into<String>,
         tile_start: Pos1,
         tile_end: Pos1,
         config: LongReadCollectorConfig,
     ) -> Result<Self, VardictError> {
+        let chr = chr.into();
         if chr.is_empty() {
             return Err(VardictError::Parse(
                 "LongReadSvCollector::new: chr must not be empty".to_string(),
@@ -3538,7 +3872,7 @@ impl LongReadSvCollector {
         }
         config.validate()?;
         Ok(Self {
-            chr: chr.to_string(),
+            chr,
             tile_start,
             tile_end,
             config,
@@ -3629,6 +3963,33 @@ impl LongReadSvCollector {
         out
     }
 
+    /// Returns a zero-allocation slice of active SV allele clusters in arrival order.
+    #[inline]
+    #[must_use]
+    pub fn clusters_slice(&self) -> &[LongReadCluster] {
+        &self.clusters
+    }
+
+    /// Returns references to all active SV allele clusters sorted in canonical coordinate/allele
+    /// order without cloning cluster maps or POA sequence buffers.
+    #[must_use]
+    pub fn sorted_cluster_refs(&self) -> Vec<&LongReadCluster> {
+        let mut out: Vec<&LongReadCluster> = self.clusters.iter().collect();
+        out.sort_by_key(|c| canonical_cluster_sort_key(c));
+        out
+    }
+
+    /// Counts active SV allele clusters whose total deduplicated read count exceeds
+    /// [`MAX_POA_CLUSTER_READS`] (`24`) without cloning cluster state.
+    #[inline]
+    #[must_use]
+    pub fn subsampled_cluster_count(&self) -> usize {
+        self.clusters
+            .iter()
+            .filter(|c| (c.total_read_count() as usize) > MAX_POA_CLUSTER_READS)
+            .count()
+    }
+
     /// Returns all active SV allele clusters sorted in canonical coordinate/allele order.
     #[must_use]
     pub fn clusters(&self) -> Vec<LongReadCluster> {
@@ -3637,8 +3998,9 @@ impl LongReadSvCollector {
         out
     }
 
-    /// Summarizes 1-D Tumor/Normal primary read depth across `[locus_start, locus_end]`,
-    /// scaling deterministically by `(spans_seen / spans_retained)` per sample whenever the
+    /// Summarizes 1-D Tumor/Normal primary read depth across `[locus_start, locus_end]`.
+    ///
+    /// Scales deterministically by `(spans_seen / spans_retained)` per sample whenever the
     /// `<= 8,192`-span reservoir downsampled an ultra-deep tile.
     #[must_use]
     pub fn summarize_locus(
@@ -3647,14 +4009,12 @@ impl LongReadSvCollector {
         locus_end: Pos1,
         min_flank_bp: u32,
     ) -> LocusSpanSummary {
-        let spans: Vec<LongReadSpan> = self.read_spans.values().copied().collect();
-        let mut summary = summarize_locus_spans(&spans, locus_start, locus_end, min_flank_bp);
-
-        let retained_t = spans
-            .iter()
-            .filter(|s| s.color == SampleColor::Tumor)
-            .count() as u64;
-        let retained_n = (spans.len() as u64).saturating_sub(retained_t);
+        let (mut summary, retained_t, retained_n) = summarize_locus_spans_with_totals(
+            self.read_spans.values(),
+            locus_start,
+            locus_end,
+            min_flank_bp,
+        );
 
         Self::scale_sample_span_counts(
             &mut summary.tumor,
@@ -3693,18 +4053,69 @@ impl LongReadSvCollector {
             / retained;
     }
 
-    /// Attempts to free up to `needed_bytes` by evicting the lowest-priority POA payload from the
-    /// cluster currently holding the largest POA reservoir (`len > 2`), preserving at least `2`
-    /// consensus reads per active cluster.
+    /// Attempts to free up to `needed_bytes` by evicting lowest-priority POA payloads from
+    /// clusters holding `> 2` POA reads, pre-checking total reclaimable bytes before mutating
+    /// any donor so failed insertions never drain healthy clusters.
     fn try_reclaim_poa_bytes(&mut self, needed_bytes: usize) -> bool {
+        self.try_reclaim_poa_bytes_for(needed_bytes, None)
+    }
+
+    fn try_reclaim_poa_bytes_for(
+        &mut self,
+        needed_bytes: usize,
+        target_guard: Option<(usize, PoaReservoirKey)>,
+    ) -> bool {
+        if needed_bytes > self.config.max_tile_bytes {
+            return false;
+        }
+        let total_needed = self.used_tile_bytes.saturating_add(needed_bytes);
+        if total_needed <= self.config.max_tile_bytes {
+            return true;
+        }
+        let deficit = total_needed - self.config.max_tile_bytes;
+        let mut reclaimable = 0usize;
+        for (idx, cl) in self.clusters.iter().enumerate() {
+            if cl.poa_reads.len() <= 2 {
+                continue;
+            }
+            for (k, entry) in cl.poa_reads.iter().skip(2) {
+                if let Some((t_idx, incoming_k)) = target_guard {
+                    if idx == t_idx && *k <= incoming_k {
+                        continue;
+                    }
+                }
+                reclaimable = reclaimable.saturating_add(entry.payload.byte_footprint());
+                if reclaimable >= deficit {
+                    break;
+                }
+            }
+            if reclaimable >= deficit {
+                break;
+            }
+        }
+        if reclaimable < deficit {
+            return false;
+        }
+
         while self.used_tile_bytes.saturating_add(needed_bytes) > self.config.max_tile_bytes {
             let mut donor_idx: Option<usize> = None;
             let mut donor_max_len = 2usize;
             for (idx, cl) in self.clusters.iter().enumerate() {
-                if cl.poa_reads.len() > donor_max_len {
-                    donor_max_len = cl.poa_reads.len();
-                    donor_idx = Some(idx);
+                if cl.poa_reads.len() <= donor_max_len {
+                    continue;
                 }
+                if let Some((t_idx, incoming_k)) = target_guard {
+                    if idx == t_idx
+                        && cl
+                            .poa_reads
+                            .last_key_value()
+                            .is_none_or(|(lk, _)| incoming_k >= *lk)
+                    {
+                        continue;
+                    }
+                }
+                donor_max_len = cl.poa_reads.len();
+                donor_idx = Some(idx);
             }
             let Some(d_idx) = donor_idx else {
                 return false;
@@ -3796,10 +4207,12 @@ impl LongReadSvCollector {
         };
 
         let high_q_x1000 = u32::from(self.config.high_qual_threshold).saturating_mul(1_000);
-        let meta = DedupObsMeta {
+        let mut meta = DedupObsMeta {
             is_rev: obs.is_rev,
             is_high_qual: obs.mean_qual_x1000 >= high_q_x1000,
             mapq: obs.mapq,
+            recorded_hp: 0,
+            recorded_ps: false,
             mean_qual_x1000: obs.mean_qual_x1000,
             min_dist_from_read_end: obs.min_dist_from_read_end,
         };
@@ -3823,16 +4236,37 @@ impl LongReadSvCollector {
             match seen_map.entry(obs.qname_hash) {
                 std::collections::btree_map::Entry::Vacant(vac) => {
                     LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                    LongReadCluster::record_phasing_once(
+                        stats_ref,
+                        &mut meta.recorded_hp,
+                        &mut meta.recorded_ps,
+                        obs.hp,
+                        obs.ps,
+                    );
                     vac.insert(meta);
                     self.used_tile_bytes =
                         self.used_tile_bytes.saturating_add(DEDUP_QNAME_ENTRY_BYTES);
                     cl.update_centroid(&obs);
                 }
                 std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    let mut cur_hp = occ.get().recorded_hp;
+                    let mut cur_ps = occ.get().recorded_ps;
+                    LongReadCluster::record_phasing_once(
+                        stats_ref,
+                        &mut cur_hp,
+                        &mut cur_ps,
+                        obs.hp,
+                        obs.ps,
+                    );
                     if meta.rank_key() > occ.get().rank_key() {
                         LongReadCluster::sub_meta_from_stats(stats_ref, occ.get());
                         LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                        meta.recorded_hp = cur_hp;
+                        meta.recorded_ps = cur_ps;
                         occ.insert(meta);
+                    } else {
+                        occ.get_mut().recorded_hp = cur_hp;
+                        occ.get_mut().recorded_ps = cur_ps;
                     }
                 }
             }
@@ -3843,59 +4277,42 @@ impl LongReadSvCollector {
         let key = PoaReservoirKey::compute(self.config.reservoir_seed, &obs, min_full_flank);
         let new_bytes = obs.payload.byte_footprint();
 
-        let (existing_dup, poa_len, replace_freed) = match self.clusters.get(c_idx) {
+        let (existing_dup_k, poa_len, qualifies_tail_replace) = match self.clusters.get(c_idx) {
             Some(cl) => {
                 let dup = cl
                     .poa_reads
                     .iter()
                     .find(|(_, e)| e.color == obs.color && e.qname_hash == obs.qname_hash)
-                    .map(|(k, e)| (*k, e.payload.byte_footprint()));
-                let freed = if cl.poa_reads.len() >= MAX_POA_CLUSTER_READS {
-                    cl.poa_reads
+                    .map(|(k, _)| *k);
+                let tail_replace = cl.poa_reads.len() >= MAX_POA_CLUSTER_READS
+                    && cl
+                        .poa_reads
                         .last_key_value()
-                        .filter(|(lk, _)| key < **lk)
-                        .map(|(_, ev)| ev.payload.byte_footprint())
-                } else {
-                    None
-                };
-                (dup, cl.poa_reads.len(), freed)
+                        .is_some_and(|(lk, _)| key < *lk);
+                (dup, cl.poa_reads.len(), tail_replace)
             }
             None => return,
         };
 
-        if let Some((old_k, old_bytes)) = existing_dup {
-            if key < old_k {
-                let net_extra = new_bytes.saturating_sub(old_bytes);
-                if net_extra == 0 || self.try_reclaim_poa_bytes(net_extra) {
-                    if let Some(cl) = self.clusters.get_mut(c_idx) {
-                        if let Some(removed) = cl.poa_reads.remove(&old_k) {
-                            let freed = removed.payload.byte_footprint();
-                            cl.poa_bytes = cl.poa_bytes.saturating_sub(freed);
-                            self.used_tile_bytes = self.used_tile_bytes.saturating_sub(freed);
-                        }
-                        if self.used_tile_bytes.saturating_add(new_bytes)
-                            <= self.config.max_tile_bytes
-                        {
-                            cl.poa_reads.insert(
-                                key,
-                                RetainedPoaEntry {
-                                    color: obs.color,
-                                    qname_hash: obs.qname_hash,
-                                    sv_len: obs.sv_len,
-                                    payload: obs.payload,
-                                },
-                            );
-                            cl.poa_bytes = cl.poa_bytes.saturating_add(new_bytes);
-                            self.used_tile_bytes = self.used_tile_bytes.saturating_add(new_bytes);
-                        }
-                    }
-                }
+        if let Some(old_k) = existing_dup_k {
+            if key >= old_k {
+                return;
             }
-            return;
-        }
-
-        if poa_len < MAX_POA_CLUSTER_READS {
-            if !self.try_reclaim_poa_bytes(new_bytes) {
+            let displaced = self.clusters.get_mut(c_idx).and_then(|cl| {
+                let removed = cl.poa_reads.remove(&old_k)?;
+                let freed = removed.payload.byte_footprint();
+                cl.poa_bytes = cl.poa_bytes.saturating_sub(freed);
+                self.used_tile_bytes = self.used_tile_bytes.saturating_sub(freed);
+                Some((old_k, removed, freed))
+            });
+            if !self.try_reclaim_poa_bytes_for(new_bytes, Some((c_idx, key))) {
+                if let (Some(cl), Some((rk, rentry, rbytes))) =
+                    (self.clusters.get_mut(c_idx), displaced)
+                {
+                    cl.poa_reads.insert(rk, rentry);
+                    cl.poa_bytes = cl.poa_bytes.saturating_add(rbytes);
+                    self.used_tile_bytes = self.used_tile_bytes.saturating_add(rbytes);
+                }
                 self.stats.byte_cap_evictions_or_skips =
                     self.stats.byte_cap_evictions_or_skips.saturating_add(1);
                 return;
@@ -3905,6 +4322,8 @@ impl LongReadSvCollector {
                     key,
                     RetainedPoaEntry {
                         color: obs.color,
+                        left_flank_bp: obs.left_flank_bp,
+                        right_flank_bp: obs.right_flank_bp,
                         qname_hash: obs.qname_hash,
                         sv_len: obs.sv_len,
                         payload: obs.payload,
@@ -3913,39 +4332,64 @@ impl LongReadSvCollector {
                 cl.poa_bytes = cl.poa_bytes.saturating_add(new_bytes);
                 self.used_tile_bytes = self.used_tile_bytes.saturating_add(new_bytes);
             }
-        } else if let Some(freed_if_popped) = replace_freed {
-            let net_extra = new_bytes.saturating_sub(freed_if_popped);
-            if net_extra > 0 && !self.try_reclaim_poa_bytes(net_extra) {
+            return;
+        }
+
+        if poa_len < MAX_POA_CLUSTER_READS {
+            if !self.try_reclaim_poa_bytes_for(new_bytes, Some((c_idx, key))) {
                 self.stats.byte_cap_evictions_or_skips =
                     self.stats.byte_cap_evictions_or_skips.saturating_add(1);
                 return;
             }
             if let Some(cl) = self.clusters.get_mut(c_idx) {
-                if cl
-                    .poa_reads
-                    .last_key_value()
-                    .is_some_and(|(lk, _)| key < *lk)
+                cl.poa_reads.insert(
+                    key,
+                    RetainedPoaEntry {
+                        color: obs.color,
+                        left_flank_bp: obs.left_flank_bp,
+                        right_flank_bp: obs.right_flank_bp,
+                        qname_hash: obs.qname_hash,
+                        sv_len: obs.sv_len,
+                        payload: obs.payload,
+                    },
+                );
+                cl.poa_bytes = cl.poa_bytes.saturating_add(new_bytes);
+                self.used_tile_bytes = self.used_tile_bytes.saturating_add(new_bytes);
+            }
+        } else if qualifies_tail_replace {
+            let displaced = self.clusters.get_mut(c_idx).and_then(|cl| {
+                let (ev_k, ev_entry) = cl.poa_reads.pop_last()?;
+                let freed = ev_entry.payload.byte_footprint();
+                cl.poa_bytes = cl.poa_bytes.saturating_sub(freed);
+                self.used_tile_bytes = self.used_tile_bytes.saturating_sub(freed);
+                Some((ev_k, ev_entry, freed))
+            });
+            if !self.try_reclaim_poa_bytes_for(new_bytes, Some((c_idx, key))) {
+                if let (Some(cl), Some((rk, rentry, rbytes))) =
+                    (self.clusters.get_mut(c_idx), displaced)
                 {
-                    if let Some((_, evicted)) = cl.poa_reads.pop_last() {
-                        let actual_freed = evicted.payload.byte_footprint();
-                        cl.poa_bytes = cl.poa_bytes.saturating_sub(actual_freed);
-                        self.used_tile_bytes = self.used_tile_bytes.saturating_sub(actual_freed);
-                    }
-                    if self.used_tile_bytes.saturating_add(new_bytes) <= self.config.max_tile_bytes
-                    {
-                        cl.poa_reads.insert(
-                            key,
-                            RetainedPoaEntry {
-                                color: obs.color,
-                                qname_hash: obs.qname_hash,
-                                sv_len: obs.sv_len,
-                                payload: obs.payload,
-                            },
-                        );
-                        cl.poa_bytes = cl.poa_bytes.saturating_add(new_bytes);
-                        self.used_tile_bytes = self.used_tile_bytes.saturating_add(new_bytes);
-                    }
+                    cl.poa_reads.insert(rk, rentry);
+                    cl.poa_bytes = cl.poa_bytes.saturating_add(rbytes);
+                    self.used_tile_bytes = self.used_tile_bytes.saturating_add(rbytes);
                 }
+                self.stats.byte_cap_evictions_or_skips =
+                    self.stats.byte_cap_evictions_or_skips.saturating_add(1);
+                return;
+            }
+            if let Some(cl) = self.clusters.get_mut(c_idx) {
+                cl.poa_reads.insert(
+                    key,
+                    RetainedPoaEntry {
+                        color: obs.color,
+                        left_flank_bp: obs.left_flank_bp,
+                        right_flank_bp: obs.right_flank_bp,
+                        qname_hash: obs.qname_hash,
+                        sv_len: obs.sv_len,
+                        payload: obs.payload,
+                    },
+                );
+                cl.poa_bytes = cl.poa_bytes.saturating_add(new_bytes);
+                self.used_tile_bytes = self.used_tile_bytes.saturating_add(new_bytes);
             }
         }
     }
@@ -3980,22 +4424,41 @@ impl LongReadSvCollector {
         } else {
             record.mapping_quality.unwrap_or(255)
         };
-        self.observe_long_read(BorrowedLongRead {
-            qname: &record.name,
-            flags: record.flags,
-            pos,
-            mapq,
-            cigar: &record.cigar,
-            seq: &record.sequence,
-            qual,
-            color,
-        })
+        let hp = match record.hp {
+            Some(1) => 1u8,
+            Some(2) => 2u8,
+            _ => 0u8,
+        };
+        let ps = record.ps.unwrap_or(0);
+        self.observe_long_read_inner(
+            BorrowedLongRead {
+                qname: &record.name,
+                flags: record.flags,
+                pos,
+                mapq,
+                cigar: &record.cigar,
+                seq: &record.sequence,
+                qual,
+                color,
+            },
+            hp,
+            ps,
+        )
     }
 
     /// Observes a borrowed long read, recording its 1-D primary alignment span in `read_spans`
     /// and clustering any inline `>= min_sv_bp` coalesced CIGAR insertions/deletions overlapping
     /// `[tile_start, tile_end]` (with `cluster_pos_tol_bp` seam margin).
     pub fn observe_long_read(&mut self, read: BorrowedLongRead<'_>) -> LongReadObserveOutcome {
+        self.observe_long_read_inner(read, 0, 0)
+    }
+
+    fn observe_long_read_inner(
+        &mut self,
+        read: BorrowedLongRead<'_>,
+        hp: u8,
+        ps: u32,
+    ) -> LongReadObserveOutcome {
         self.stats.records_observed = self.stats.records_observed.saturating_add(1);
 
         if (read.flags & REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK) != 0 {
@@ -4048,11 +4511,13 @@ impl LongReadSvCollector {
             );
         }
 
-        let obs_list = extract_long_read_sv_obs(
+        let obs_list = extract_long_read_sv_obs_phased(
             &read,
             self.config.min_sv_bp,
             self.config.max_coalesce_gap_bp,
             self.config.flank_bp,
+            hp,
+            ps,
         );
 
         let capture_lo = self
@@ -5918,5 +6383,275 @@ mod tests {
         assert_eq!(tiny_span_col.span_count(), 2);
         assert_eq!(tiny_span_col.stats().span_cap_evictions_or_skips, 3);
         assert_eq!(tiny_span_col.stats().total_tile_cap_evictions(), 3);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GIAB HG002 ONT_INS200` (`chr21:15014933`, `064ffe14-995d-4989-a25b-64ed7abd0d5a`),
+    /// `ONT_DEL189`, and `GIAB HG008 PacBio HiFi HIFI_SV88` / `SV_150` sequences verifying Wave D1 fixes:
+    /// 1. `extract_long_read_sv_obs` `CigarKind::Match` flush check subtracts `pending_ins_micro` /
+    ///    `pending_del_micro` so `20I 8M 2I 7M 20I` and `20D 8M 2D 7M 20D` (`15 bp` match gap) coalesce;
+    /// 2. Mixed `Explicit` (`<= 3,596 bp`) + `SplitJunction` (`> 3,596 bp`) cluster with partial
+    ///    `left_flank_bp = 30` slices `Explicit` reads at `actual_flank + 250 bp` without interior spill;
+    /// 3. Single 24-read cluster at `used_tile_bytes == max_tile_bytes` restores displaced victim and
+    ///    increments `byte_cap_evictions_or_skips` on failed larger replacement (without draining unrelated donors);
+    /// 4. Localized 3' VNTR copy difference (`len_diff = 1,000 > MAX_POA_BAND_WIDTH = 512`) integrates
+    ///    via widened `eff_band <= len_diff + 64` within `PoaConfig::max_dp_cells`, while `max_dp_cells`
+    ///    overflow gracefully increments `reads_capped_by_nodes`.
+    #[test]
+    fn wave_d2_micro_gap_mixed_flank_self_evict_restore_and_wide_band_dp_cap() {
+        let rw0 = &ONT_INS200.reads[0];
+
+        // 1. `20I 8M 2I 7M 20I` (`42 bp` net INS across `15 bp` match gap) and `20D 8M 2D 7M 20D` (`42 bp` DEL):
+        let cig_frag_ins = parse_cigar_str("100M20I8M2I7M20I100M"); // q_len = 100+20+8+2+7+20+100 = 257
+        let obs_frag_ins = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: rw0.qname.as_bytes(),
+                flags: 0,
+                pos: Pos1(15_014_800),
+                mapq: 60,
+                cigar: &cig_frag_ins,
+                seq: &rw0.seq_window[..257],
+                qual: QualSlice::Phred33(&rw0.qual_window[..257]),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(obs_frag_ins.len(), 1, "20I+8M+2I+7M+20I must coalesce");
+        assert_eq!(obs_frag_ins[0].kind, LongReadSvKind::Insertion);
+        assert_eq!(obs_frag_ins[0].sv_len, 42);
+
+        let cig_frag_del = parse_cigar_str("100M20D8M2D7M20D100M"); // q_len = 100+8+7+100 = 215
+        let obs_frag_del = extract_long_read_sv_obs(
+            &BorrowedLongRead {
+                qname: rw0.qname.as_bytes(),
+                flags: 0,
+                pos: Pos1(15_014_800),
+                mapq: 60,
+                cigar: &cig_frag_del,
+                seq: &rw0.seq_window[..215],
+                qual: QualSlice::Phred33(&rw0.qual_window[..215]),
+                color: SampleColor::Tumor,
+            },
+            MIN_LONG_READ_SV_BP,
+            MAX_CIGAR_COALESCE_GAP_BP,
+            DEFAULT_POA_FLANK_BP,
+        );
+        assert_eq!(obs_frag_del.len(), 1, "20D+8M+2D+7M+20D must coalesce");
+        assert_eq!(obs_frag_del[0].kind, LongReadSvKind::Deletion);
+        assert_eq!(obs_frag_del[0].sv_len, 42);
+
+        // 2. Mixed `SplitJunction` (`3,700 bp`) + partial-flank `Explicit` (`3,500 bp`, `left_flank_bp = 30`):
+        let base_block = rw0.seq_window; // 701 bp real ONT sequence
+        let mut real_5k = Vec::with_capacity(4_907);
+        for _ in 0..7 {
+            real_5k.extend_from_slice(base_block);
+        }
+        let left_flank_250 = &real_5k[0..250];
+        let ins_3700 = &real_5k[250..3_950];
+        let right_flank_250 = &real_5k[3_950..4_200];
+
+        let mut seq_3700 = Vec::with_capacity(4_200);
+        seq_3700.extend_from_slice(left_flank_250);
+        seq_3700.extend_from_slice(ins_3700);
+        seq_3700.extend_from_slice(right_flank_250);
+        let cig_3700 = parse_cigar_str("250M3700I250M");
+
+        // Partial 30-bp left flank (`left_flank_250[220..250]`) + `3,500 bp` prefix/suffix of `ins_3700`:
+        let mut seq_3500_partial = Vec::with_capacity(3_780);
+        seq_3500_partial.extend_from_slice(&left_flank_250[220..250]);
+        seq_3500_partial.extend_from_slice(&ins_3700[..1_750]);
+        seq_3500_partial.extend_from_slice(&ins_3700[3_700 - 1_750..]);
+        seq_3500_partial.extend_from_slice(right_flank_250);
+        let cig_3500_partial = parse_cigar_str("30M3500I250M");
+
+        let mut mixed_col = LongReadSvCollector::new(
+            String::from("chr21"),
+            Pos1(15_000_000),
+            Pos1(15_050_000),
+            DEFAULT_LONG_READ_COLLECTOR_CONFIG,
+        )
+        .unwrap();
+        let _ = mixed_col.observe_long_read(BorrowedLongRead {
+            qname: b"sj_3700_a",
+            flags: 0,
+            pos: Pos1(15_014_684),
+            mapq: 60,
+            cigar: &cig_3700,
+            seq: &seq_3700,
+            qual: QualSlice::Raw(&[]),
+            color: SampleColor::Tumor,
+        });
+        for qn in [b"exp_3500_p1".as_slice(), b"exp_3500_p2".as_slice()] {
+            let _ = mixed_col.observe_long_read(BorrowedLongRead {
+                qname: qn,
+                flags: 0,
+                pos: Pos1(15_014_904),
+                mapq: 60,
+                cigar: &cig_3500_partial,
+                seq: &seq_3500_partial,
+                qual: QualSlice::Raw(&[]),
+                color: SampleColor::Tumor,
+            });
+        }
+        assert_eq!(mixed_col.cluster_count(), 1);
+        let mixed_cl = &mixed_col.clusters_slice()[0];
+        assert!(mixed_cl.uses_split_junction());
+        let mut reuse_scratch = PoaDpScratch::new();
+        let sj_cons = match mixed_cl
+            .run_consensus_with_scratch(&DEFAULT_POA_CONFIG, &mut reuse_scratch)
+            .unwrap()
+            .unwrap()
+        {
+            ClusterConsensus::SplitJunction(sj) => sj,
+            other => panic!("expected SplitJunction consensus, got {other:?}"),
+        };
+        assert_eq!(sj_cons.left.reads_integrated, 3);
+        assert_eq!(sj_cons.left.total_reads_dropped(), 0);
+        assert!(
+            sj_cons.left.seq.ends_with(&ins_3700[..250]),
+            "left junction consensus must end with exact 250bp 5' insertion prefix without interior bases"
+        );
+
+        // 3. Single 24-read cluster at exact `max_tile_bytes` + oversized higher-priority replacement:
+        let rw_del = &ONT_DEL189.reads[0];
+        let cig_del_part = parse_cigar_str("100M189D100M"); // 200 bp (`left_flank = 100 < 125` -> rank 1)
+        let part_b = POA_RESERVOIR_ENTRY_OVERHEAD_BYTES + 200 + 200;
+        let tight_24_bytes = CLUSTER_BASE_OVERHEAD_BYTES
+            + 25 * DEDUP_QNAME_ENTRY_BYTES
+            + 24 * part_b
+            + 25 * SPAN_RESERVOIR_ENTRY_BYTES
+            + 50; // < +200 B delta needed for `110M189D190M` unless a 2nd read is popped!
+        let mut cap24_col = LongReadSvCollector::new(
+            "chr21",
+            Pos1(1),
+            Pos1(100_000),
+            LongReadCollectorConfig {
+                max_tile_bytes: tight_24_bytes,
+                ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
+            },
+        )
+        .unwrap();
+        for i in 0..24u32 {
+            let qn = format!("part24_{i}");
+            let _ = cap24_col.observe_long_read(BorrowedLongRead {
+                qname: qn.as_bytes(),
+                flags: 0,
+                pos: Pos1(20_000),
+                mapq: 60,
+                cigar: &cig_del_part,
+                seq: &rw_del.seq_window[..200],
+                qual: QualSlice::Phred33(&rw_del.qual_window[..200]),
+                color: SampleColor::Tumor,
+            });
+        }
+        assert_eq!(cap24_col.clusters_slice()[0].retained_poa_read_count(), 24);
+        assert_eq!(cap24_col.subsampled_cluster_count(), 0);
+
+        // Now find a partial-flank read `between_23_and_24` whose `PoaReservoirKey` sits strictly
+        // BETWEEN the 23rd and 24th retained keys (`k_23 < key < k_24`) and carries a larger `300 bp`
+        // (`110M189D190M`, `left_flank = 110 < 125` so still `partial_flank_rank == 1`, `+200 B > 50 B`!).
+        // Because `k_23 < key`, `c_idx` MUST NOT evict `k_23` to fit `key`; it must restore `k_24`
+        // (keeping all 24 reads intact) and increment `byte_cap_evictions_or_skips`!
+        let keys_before: Vec<PoaReservoirKey> = cap24_col.clusters_slice()[0]
+            .poa_reads
+            .keys()
+            .copied()
+            .collect();
+        let (k23, k24) = (keys_before[22], keys_before[23]);
+        let cig_del_110_190 = parse_cigar_str("110M189D190M"); // 300 bp (+200 B > 50 B headroom)
+        let mut mid_qn = Vec::new();
+        for probe in 0..100_000u32 {
+            let cand_qn = format!("mid_probe_{probe}");
+            let dummy_obs = extract_long_read_sv_obs(
+                &BorrowedLongRead {
+                    qname: cand_qn.as_bytes(),
+                    flags: 0,
+                    pos: Pos1(19_990),
+                    mapq: 60,
+                    cigar: &cig_del_110_190,
+                    seq: &rw_del.seq_window[..300],
+                    qual: QualSlice::Phred33(&rw_del.qual_window[..300]),
+                    color: SampleColor::Tumor,
+                },
+                MIN_LONG_READ_SV_BP,
+                MAX_CIGAR_COALESCE_GAP_BP,
+                DEFAULT_POA_FLANK_BP,
+            );
+            let ck = PoaReservoirKey::compute(DEFAULT_RESERVOIR_SEED, &dummy_obs[0], 125);
+            if ck > k23 && ck < k24 {
+                mid_qn = cand_qn.into_bytes();
+                break;
+            }
+        }
+        assert!(!mid_qn.is_empty(), "found probe with k23 < ck < k24");
+        let _ = cap24_col.observe_long_read(BorrowedLongRead {
+            qname: &mid_qn,
+            flags: 0,
+            pos: Pos1(19_990),
+            mapq: 60,
+            cigar: &cig_del_110_190,
+            seq: &rw_del.seq_window[..300],
+            qual: QualSlice::Phred33(&rw_del.qual_window[..300]),
+            color: SampleColor::Tumor,
+        });
+        assert_eq!(cap24_col.subsampled_cluster_count(), 1);
+        assert_eq!(
+            cap24_col.clusters_slice()[0].retained_poa_read_count(),
+            24,
+            "failed replacement must restore k24 rather than leaving cluster at 23 reads"
+        );
+        assert_eq!(cap24_col.stats().byte_cap_evictions_or_skips, 1);
+        assert_eq!(
+            cap24_col.used_tile_bytes(),
+            cap24_col.recompute_tile_bytes()
+        );
+
+        // 4. Localized 3' VNTR copy difference (`4,000 bp` backbone vs `3,000 bp` read, `len_diff = 1,000 > 512`):
+        let vntr_4000 = &real_5k[..4_000];
+        let mut vntr_3000 = Vec::with_capacity(3_000);
+        vntr_3000.extend_from_slice(&vntr_4000[..2_750]);
+        vntr_3000.extend_from_slice(&vntr_4000[3_750..4_000]);
+        let wide_reads = [
+            PoaRead::new(vntr_4000, QualSlice::Raw(&[]), 11),
+            PoaRead::new(vntr_4000, QualSlice::Raw(&[]), 12),
+            PoaRead::new(&vntr_3000, QualSlice::Raw(&[]), 13),
+        ];
+        let wide_cons =
+            run_poa_consensus_with_scratch(&wide_reads, &DEFAULT_POA_CONFIG, &mut reuse_scratch)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            wide_cons.reads_integrated, 3,
+            "localized 3' 1,000bp VNTR diff must integrate via widened eff_band <= len_diff + 64"
+        );
+        assert_eq!(wide_cons.total_reads_dropped(), 0);
+
+        // Tight `max_dp_cells` cap gracefully counts skipped reads in `reads_capped_by_nodes` and validates bounds.
+        assert!(PoaConfig {
+            max_dp_cells: 0,
+            ..DEFAULT_POA_CONFIG
+        }
+        .validate()
+        .is_err());
+        assert!(PoaConfig {
+            max_dp_cells: HARD_MAX_POA_DP_CELLS + 1,
+            ..DEFAULT_POA_CONFIG
+        }
+        .validate()
+        .is_err());
+        let tiny_dp_cfg = PoaConfig {
+            max_dp_cells: 100_000, // 4,000 rows * 129 cols = 516,000 > 100,000 -> CappedByNodes!
+            ..DEFAULT_POA_CONFIG
+        };
+        let dp_capped_cons =
+            run_poa_consensus_with_scratch(&wide_reads, &tiny_dp_cfg, &mut reuse_scratch)
+                .unwrap()
+                .unwrap();
+        assert_eq!(dp_capped_cons.reads_integrated, 1);
+        assert_eq!(dp_capped_cons.reads_capped_by_nodes, 2);
+        assert_eq!(dp_capped_cons.reads_band_skipped, 0);
+        assert_eq!(dp_capped_cons.total_reads_dropped(), 2);
     }
 }

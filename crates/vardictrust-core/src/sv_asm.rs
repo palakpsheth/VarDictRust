@@ -717,6 +717,7 @@ struct SearchState {
     active_nonref_unitig: Option<u32>,
     backjump_driver: Option<u32>,
     backjump_count: u8,
+    unspanned_hp_mask: u8,
 }
 
 impl SearchState {
@@ -751,6 +752,7 @@ impl SearchState {
             active_nonref_unitig: None,
             backjump_driver: None,
             backjump_count: 0,
+            unspanned_hp_mask: 0,
         }
     }
 
@@ -1948,22 +1950,71 @@ fn thread_reads_onto_unitigs_dedup(
         |ucounts: &[(u32, usize)],
          unitigs: &[Unitig],
          out_map: &mut BTreeMap<(u32, u32), usize>| {
-            for tri in ucounts.windows(3) {
-                if let [(prev_u, _), (mid_u, mid_cnt), (next_u, _)] = *tri {
-                    if prev_u != mid_u && next_u != mid_u {
-                        let is_self_loop = usize::try_from(mid_u)
-                            .ok()
-                            .and_then(|idx| unitigs.get(idx))
-                            .is_some_and(|u| u.homopolymer_self_loop_base.is_some());
-                        if is_self_loop {
-                            let capped = mid_cnt.min(max_self_loop_extra).max(1);
-                            out_map
-                                .entry((prev_u, mid_u))
-                                .and_modify(|cur| *cur = (*cur).max(capped))
-                                .or_insert(capped);
-                        }
-                    }
+            let unitig_info = |uid: u32| -> Option<(bool, usize)> {
+                let idx = usize::try_from(uid).ok()?;
+                let u = unitigs.get(idx)?;
+                Some((u.homopolymer_self_loop_base.is_some(), u.suffix.len()))
+            };
+            for (idx, &(mid_u, mid_cnt)) in ucounts.iter().enumerate() {
+                if idx == 0
+                    || idx + 1 >= ucounts.len()
+                    || !unitig_info(mid_u).is_some_and(|(hp, _)| hp)
+                {
+                    continue;
                 }
+                let Some(&(prev_u, _)) = ucounts.get(idx - 1) else {
+                    continue;
+                };
+                let Some(&(next_u, _)) = ucounts.get(idx + 1) else {
+                    continue;
+                };
+                if prev_u == mid_u || next_u == mid_u {
+                    continue;
+                }
+                let mut left_non_hp_steps = 0usize;
+                for &(lu, lcnt) in ucounts.get(..idx).unwrap_or(&[]).iter().rev() {
+                    if unitig_info(lu).is_some_and(|(hp, _)| hp) {
+                        break;
+                    }
+                    left_non_hp_steps = left_non_hp_steps.saturating_add(lcnt);
+                }
+                let mut right_non_hp_steps = 0usize;
+                for &(ru, rcnt) in ucounts.get(idx + 1..).unwrap_or(&[]) {
+                    if unitig_info(ru).is_some_and(|(hp, _)| hp) {
+                        break;
+                    }
+                    right_non_hp_steps = right_non_hp_steps.saturating_add(rcnt);
+                }
+                if left_non_hp_steps < MIN_HOMOPOLYMER_GLITCH_FLANK_BP
+                    || right_non_hp_steps < MIN_HOMOPOLYMER_GLITCH_FLANK_BP
+                {
+                    continue;
+                }
+                // Walk back across `< MIN_HOMOPOLYMER_GLITCH_FLANK_BP` shared homopolymer-collar
+                // unitigs (e.g. a 1-bp `TA^(k-2) -> A^(k-1)` merge shared by `...CT+A^25` and
+                // `...AT+A^86`) so distinct upstream tracts never alias the same entry key.
+                let mut anchor_u = prev_u;
+                let mut collar_bp = unitig_info(prev_u).map_or(0, |(_, len)| len);
+                let mut back_idx = idx - 1;
+                while collar_bp < MIN_HOMOPOLYMER_GLITCH_FLANK_BP && back_idx > 0 {
+                    let Some(&(cand_u, _)) = ucounts.get(back_idx - 1) else {
+                        break;
+                    };
+                    let Some((is_hp, u_len)) = unitig_info(cand_u) else {
+                        break;
+                    };
+                    if is_hp {
+                        break;
+                    }
+                    anchor_u = cand_u;
+                    collar_bp = collar_bp.saturating_add(u_len);
+                    back_idx -= 1;
+                }
+                let capped = mid_cnt.min(max_self_loop_extra).max(1);
+                out_map
+                    .entry((anchor_u, mid_u))
+                    .and_modify(|cur| *cur = (*cur).max(capped))
+                    .or_insert(capped);
             }
         };
 
@@ -2228,29 +2279,69 @@ fn try_expand_unitig(
         .flatten();
 
     let cur_visits = lookup_unitig_visit(&state.unitig_visits, unitig.id);
+    let mut next_unspanned_hp_mask = state.unspanned_hp_mask;
     let (repeat_count, next_unitig_visits, is_homopolymer_self_loop) = if let Some(b_code) =
         unitig.homopolymer_self_loop_base
     {
         if state.last_unitig == Some(unitig.id) || cur_visits >= ctx.max_visits_u8 {
             return;
         }
+        let entry_anchor_u = {
+            let mut anchor_opt = state.last_unitig;
+            if let Some(step0_idx) = state.path_tail {
+                if let Some(step0) = path_arena.get(step0_idx) {
+                    if let Some(u0) = ctx.compacted.unitigs.get(step0.unitig_id) {
+                        if u0.homopolymer_self_loop_base.is_none() {
+                            let mut anchor = u0.id;
+                            let mut collar_bp = u0.suffix.len().saturating_mul(step0.repeat_count);
+                            let mut p_opt = step0.parent;
+                            while collar_bp < MIN_HOMOPOLYMER_GLITCH_FLANK_BP {
+                                let Some(p_idx) = p_opt else {
+                                    break;
+                                };
+                                let Some(p_step) = path_arena.get(p_idx) else {
+                                    break;
+                                };
+                                let Some(p_u) = ctx.compacted.unitigs.get(p_step.unitig_id) else {
+                                    break;
+                                };
+                                if p_u.homopolymer_self_loop_base.is_some() {
+                                    break;
+                                }
+                                anchor = p_u.id;
+                                collar_bp = collar_bp.saturating_add(
+                                    p_u.suffix.len().saturating_mul(p_step.repeat_count),
+                                );
+                                p_opt = p_step.parent;
+                            }
+                            anchor_opt = Some(anchor);
+                        }
+                    }
+                }
+            }
+            anchor_opt
+        };
         let rep = if ctx.max_visits_u8 <= 1 {
             1usize
-        } else if cur_visits >= 1 {
-            state
-                .last_unitig
-                .and_then(|prev_u| ctx.links.spanned_self_loop_steps.get(&(prev_u, unitig.id)))
-                .copied()
-                .unwrap_or(1)
+        } else if let Some(&spanned) = entry_anchor_u
+            .and_then(|anc_u| ctx.links.spanned_self_loop_steps.get(&(anc_u, unitig.id)))
+        {
+            spanned
         } else {
-            let max_run = ctx
-                .links
-                .max_homopolymer_runs
-                .get(usize::from(b_code))
-                .copied()
-                .unwrap_or(0)
-                .min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP);
-            max_run.saturating_sub(ctx.node_k).max(1)
+            let bit = 1u8.checked_shl(u32::from(b_code)).unwrap_or(0);
+            if bit != 0 && (state.unspanned_hp_mask & bit) == 0 {
+                next_unspanned_hp_mask |= bit;
+                let max_run = ctx
+                    .links
+                    .max_homopolymer_runs
+                    .get(usize::from(b_code))
+                    .copied()
+                    .unwrap_or(0)
+                    .min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP);
+                max_run.saturating_sub(ctx.node_k).max(1)
+            } else {
+                1usize
+            }
         };
         (
             rep,
@@ -2606,6 +2697,7 @@ fn try_expand_unitig(
         active_nonref_unitig: next_active_nr,
         backjump_driver: next_backjump_driver,
         backjump_count: next_backjump_count,
+        unspanned_hp_mask: next_unspanned_hp_mask,
     });
 }
 
@@ -4887,6 +4979,10 @@ mod tests {
         }
     }
 
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` *FLT3* (`chr13:28033853-28034320`), *CALR*
+    /// (`chr19:12943650-12943938`), and `GIAB HG002` `m0_sink_dup.json` reference slices paired
+    /// with clinical `C08-D3` AML *FLT3*-ITD cohorts (`SRR15006484`, `SRR15006504`, `SRR15006376`).
     #[test]
     fn sv_asm_window_caps_report_kmers_paths_and_search_truncation() {
         let reads_69: Vec<AsmRead<'_>> = SRR15006504_69BP_READS
@@ -5048,6 +5144,9 @@ mod tests {
         assert!(!trunc_caps.candidate_paths_capped);
     }
 
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` *FLT3* (`chr13:28033853-28034320`) and `C08-D3 SRR15006376`
+    /// multi-allelic *FLT3*-ITD subclone reads (`+75 bp`, `+126 bp`, `+213 bp`).
     #[test]
     fn srr15006376_multi_k_merged_pool_preserves_126bp_subclone_under_snp_crowding() {
         use crate::sv_align::{align_anchored_contig_to_ref, DEFAULT_SV_ALIGN_CONFIG};
@@ -5123,6 +5222,9 @@ mod tests {
         }
     }
 
+    /// Real-data provenance:
+    /// Verbatim `GRCh38_GIABv3` `chr21:45483890-45484290` (`401 bp`) reference window and
+    /// `GIAB HG002 C01-D1` AVITI `80x` `2x150` reads spanning the `chr21:45484022..45484141` VNTR.
     #[test]
     fn hg002_c01_d1_chr21_45484022_vntr_x_junction_blocks_unthreaded_118bp_collapse() {
         use crate::sv_align::{align_anchored_contig_to_ref, DEFAULT_SV_ALIGN_CONFIG};
@@ -5283,5 +5385,175 @@ mod tests {
         )
         .expect("score true -85D");
         assert!(sup.passes_margin_gate);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr7:125899550-125899760` (`211 bp`) and `GIAB HG008 C03-D1`
+    /// `SV_169` (`+129 bp` compound poly-T/poly-A insertion: unspanned `49 bp` tract + `22 bp`
+    /// spacer + spanned `25 bp` tract) in both forward (`T^49 -> T^25`) and reverse-complement
+    /// (`A^25 -> A^49`, spanned tract first, unspanned tract second) genomic orientations.
+    #[test]
+    fn hg008_sv169_homopolymer_self_loop_repeat_count_is_order_symmetric() {
+        use crate::sv_align::{align_anchored_contig_to_ref, DEFAULT_SV_ALIGN_CONFIG};
+
+        const SV169_REF_START1: Pos1 = Pos1(125_899_550);
+        const SV169_REF_211: &[u8] = b"ATATGCTATGTTGTGAAATACATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATAAGTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTACAAACAAAAAAATCAGTTGTAC";
+        const SV169_READS: &[(&[u8], &[u8])] = &[
+            (
+                b"AATATGCTATGTTGTGAAATACATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,F:FFFFFFF",
+            ),
+            (
+                b"ATATGCTATGTTGTGAAATACATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF::FFFFFFFFFFFFFFFF:FFFFFFFF:F:FFFFFFF,FFFFFFFFFFFFFFFFFF,F:FF,F:FF::,:F:FFFFF:F:,FFFF,:F,FFFF:,FFFF:,F,::F,F:F",
+            ),
+            (
+                b"CATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTGTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTGTGTTTGTTTTTTTTTTTT",
+                b",FF:FFFF:FFFF:F,FFFFF:::FFFFFF:FFFFFF,FF::,F,FFFFFFFFF:FFFFF,F:FFFFFFFFFFFFF,FFF:,FF,F:,FFF:F,F,FF,:F:FFFFFF:FFFF:F:FF,FFF:::FF,,F::,F,F,F,FFFF,,F:F,:,",
+            ),
+            (
+                b"ATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTATTGTTATTTGTTTTTTTTTTGTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF::FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF,FFFFFFFFFF:F,:F,FF,FF:,FF:F,FFFFF,,FF:FFFFF::FFF,FF::FFFFFFFFFFF",
+            ),
+            (
+                b"ATCACTCTATCATTTTCAGAATTTGACAAGAGAAAACCAATGAGAAATAAGAAATAGTATAGAGGATTAATATTCCAATGAATTTTTTTTTTTTTTTTTTTTTTTTTTTATTATTGTTTGTTTTATTTTTGTTTTTTTTTTTTTTTTTTTT",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFF,FF,FF,F::,,FF:,FFFFF,FFFFF:FFFFFFFFFF:FFF",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTATTCTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTC",
+                b"FFFFFFFFFFFF:FFFFFFFFFF,FFFF:FFFFFFFFFFFFFFFFFF,FF,FF,FFF,FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTATTCTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTAC",
+                b"::F,F,,FFF,,FFFFF:FFF::F,,FF,:FF:FFFF,FFF,F,F:FF,FFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTATTCTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAAATGATACATATTTATAATTATAAATCCTTTGAACAGATAACATATTCTTTTTTTAGATTCATGAAGACTTTAAAAAAAAAAAAATCAGTTT",
+                b"F:FFF:FFFFFFFFFF:FFFFFFFFF:FFFFFFFFFFFFFFFFF:FFFFFF:,FFFFFF:,,,::,:::FFF::FF,::,F:FFF,,,,F,,F::,:::F:F,,:F,FFFF:F:,,::,,F:,,:,,,FFFF,:FF,FFFFFFF,,:,F,,",
+            ),
+            (
+                b"CTTCTTTGTTTTATTTTTCTTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTTTAAATCCAATGAAAATATAACATATTCTTTTTTTAGTTGCATGAAGAATTTAAAAACAAAAAAATCAGTTGTACATA",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,,:FFF:F:,F,,:F:F,FFFF,,F:F:,:FF::,:,,::,,,,,::FF,F,:FF,FFFFFFF,,,:F,FF,::,F,FF:F,FFF,FF:FFF:,F,,FF,,:,,,,",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTATTTTTGTTTTTTTTTTTATTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTT",
+                b"::FFF,FF:F:FFFFF:F:FFF:FFFFFFFFFFFFFFFFF,F:,,F:,FF,FFFF,,:FFF,,F:F:FFFFFFFF::FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFF:F",
+            ),
+            (
+                b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTATTCTTTTTTTTATTTTTATTTTTTTTTTTTTTTTTTTTTTTTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAA",
+                b"F,FFFFF::FF,,FFF:FFFFFFFFFFFF,,F,,F,:FFFFFF,,:F:F:,,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F::FFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTACAAACAAAAAAATCAGTTGTAC",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+            (
+                b"TTTTAGAAATTAACTGATACATATTTATAATTATAAATCCTATGAACAGATAACATATTCTTTTTTTAGATGCATGAAGACTTTACAAACAAAAAAATCAGTTGTAC",
+                b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ),
+        ];
+
+        let fwd_reads: Vec<AsmRead<'_>> = SV169_READS
+            .iter()
+            .map(|&(s, q)| AsmRead::tumor(s, QualSlice::Phred33(q)))
+            .collect();
+        let fwd_contigs = assemble_local_contigs_at_k(
+            SV169_REF_211,
+            SV169_REF_START1,
+            &fwd_reads,
+            21,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("forward SV_169 at k=21");
+        let fwd_best = fwd_contigs
+            .iter()
+            .filter_map(|c| {
+                align_anchored_contig_to_ref(
+                    SV169_REF_211,
+                    SV169_REF_START1,
+                    &c.seq,
+                    c.ref_anchor_left,
+                    c.ref_anchor_right,
+                    &DEFAULT_SV_ALIGN_CONFIG,
+                )
+            })
+            .max_by_key(|ev| ev.sv_len)
+            .expect("forward SV_169 event");
+
+        // Mirror-strand orientation (`A^25` spanned tract visited BEFORE `A^49` unspanned tract):
+        let mut rc_ref = SV169_REF_211.to_vec();
+        reverse_complement(&mut rc_ref);
+        let rc_read_bufs: Vec<(Vec<u8>, Vec<u8>)> = SV169_READS
+            .iter()
+            .map(|&(s, q)| {
+                let mut rs = s.to_vec();
+                reverse_complement(&mut rs);
+                let mut rq = q.to_vec();
+                rq.reverse();
+                (rs, rq)
+            })
+            .collect();
+        let rc_reads: Vec<AsmRead<'_>> = rc_read_bufs
+            .iter()
+            .map(|(s, q)| AsmRead::tumor(s, QualSlice::Phred33(q)))
+            .collect();
+        let rc_contigs = assemble_local_contigs_at_k(
+            &rc_ref,
+            SV169_REF_START1,
+            &rc_reads,
+            21,
+            &DEFAULT_SV_ASSEMBLER_CONFIG,
+        )
+        .expect("reverse-complement SV_169 at k=21");
+        let rc_best = rc_contigs
+            .iter()
+            .filter_map(|c| {
+                align_anchored_contig_to_ref(
+                    &rc_ref,
+                    SV169_REF_START1,
+                    &c.seq,
+                    c.ref_anchor_left,
+                    c.ref_anchor_right,
+                    &DEFAULT_SV_ALIGN_CONFIG,
+                )
+            })
+            .max_by_key(|ev| ev.sv_len)
+            .expect("reverse-complement SV_169 event");
+
+        let rc_best_contig = rc_contigs
+            .iter()
+            .max_by_key(|c| c.seq.len())
+            .expect("rc best contig");
+        assert_eq!(
+            rc_best.sv_len,
+            fwd_best.sv_len,
+            "spanned-first (A^25 -> A^49) and unspanned-first (T^49 -> T^25) must assemble identical sv_len; rc_seq={}",
+            String::from_utf8_lossy(&rc_best_contig.seq)
+        );
+        let rc_spacer = b"GAAAAATAAAACAAAGAAGAAT";
+        let sp_pos = rc_best_contig
+            .seq
+            .windows(rc_spacer.len())
+            .position(|w| w == rc_spacer)
+            .expect("RC 22-bp spacer present in assembled contig");
+        let poly_a_before = rc_best_contig.seq[..sp_pos]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'A')
+            .count();
+        let poly_a_after = rc_best_contig.seq[sp_pos + rc_spacer.len()..]
+            .iter()
+            .take_while(|&&b| b == b'A')
+            .count();
+        // Note: `SV169_REF_211` already carries 1 flanking reference `'T'` (`'A'` on RC) on each side,
+        // so `25` inserted `'A'`s + `1` reference `'A'` = `26` `'A'`s before the spacer!
+        assert_eq!(
+            poly_a_before, 26,
+            "spanned 5' poly-A tract must stay 25 inserted + 1 ref = 26 bp"
+        );
+        assert!(
+            poly_a_after >= 48,
+            "unspanned 3' poly-A tract must expand to ~50 bp instead of collapsing to 21 bp, got {poly_a_after}"
+        );
     }
 }
