@@ -3209,7 +3209,11 @@ def run_chunked_sra_bwa_cram(
     plan = thread_plan if thread_plan is not None else solve_recipe_thread_plan(4, 12)
     sup = supervisor or ProcessGroupSupervisor()
     samtools = _resolve_tool("samtools", env)
-    bwa = _resolve_tool("bwa", env)
+    bwa_mem2_sel = _resolve_bwa_mem2_for_chunked(align_index, env)
+    if bwa_mem2_sel is not None:
+        aligner_bin, effective_align_index = bwa_mem2_sel
+    else:
+        aligner_bin, effective_align_index = _resolve_tool("bwa", env), align_index
     search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH")
     pigz_found = shutil.which("pigz", path=search_path)
     decomp_cmd = (
@@ -3450,8 +3454,8 @@ def run_chunked_sra_bwa_cram(
         chunk_shell = (
             f"set -euo pipefail; "
             f"{decomp_cmd} {shlex.quote(str(chunk_fq))} | "
-            f"{shlex.quote(bwa)} mem -t {plan.align_threads} -p {bwa_c_flag}{bwa_k_flag}-Y -R {shlex.quote(rg_str)} "
-            f"{shlex.quote(str(align_index))} - | "
+            f"{shlex.quote(aligner_bin)} mem -t {plan.align_threads} -p {bwa_c_flag}{bwa_k_flag}-Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(str(effective_align_index))} - | "
             f"{shlex.quote(samtools)} sort -@ {plan.sort_threads} -m {plan.sort_mem_mib}M "
             f"-T {shlex.quote(str(chunk_sort_tmp))} -O cram,version=3.1,use_tok=0 "
             f"--reference {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(chunk_cram_tmp))} -"
@@ -4566,6 +4570,7 @@ def _resolve_dest_path(dest_rel: str, prestage_dir: pathlib.Path) -> pathlib.Pat
 
 
 BWA_INDEX_EXTS = (".amb", ".ann", ".bwt", ".pac", ".sa")
+BWA_MEM2_INDEX_EXTS = (".0123", ".amb", ".ann", ".bwt.2bit.64", ".pac")
 APPEND_DECOYS_SIDECARS = (".fai", *BWA_INDEX_EXTS)
 MAX_REGION_DECOY_BYTES = 50 * 1024 * 1024
 MAX_DECOY_MEMBER_BYTES = 100 * 1024 * 1024
@@ -4577,6 +4582,30 @@ def _has_complete_bwa_index(prefix: pathlib.Path) -> bool:
         pathlib.Path(str(prefix) + ext).exists() and pathlib.Path(str(prefix) + ext).stat().st_size > 0
         for ext in BWA_INDEX_EXTS
     )
+
+
+def _has_complete_bwa_mem2_index(prefix: pathlib.Path) -> bool:
+    return all(
+        pathlib.Path(str(prefix) + ext).exists() and pathlib.Path(str(prefix) + ext).stat().st_size > 0
+        for ext in BWA_MEM2_INDEX_EXTS
+    )
+
+
+def _resolve_bwa_mem2_for_chunked(
+    align_index: pathlib.Path,
+    env: Mapping[str, str] | None,
+) -> tuple[str, pathlib.Path] | None:
+    cfg_env = env if env is not None else os.environ
+    if cfg_env.get("VARDICTRUST_DISABLE_BWA_MEM2", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    search_path = cfg_env.get("PATH", "")
+    bwa_mem2_bin = shutil.which("bwa-mem2", path=search_path)
+    if bwa_mem2_bin is None:
+        return None
+    for cand in (align_index.parent / "bwamem2" / align_index.name, align_index):
+        if _has_complete_bwa_mem2_index(cand):
+            return bwa_mem2_bin, cand
+    return None
 
 
 def ensure_bwa_index(

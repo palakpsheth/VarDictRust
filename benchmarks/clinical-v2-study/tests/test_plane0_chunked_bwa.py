@@ -1664,6 +1664,146 @@ class TestPlane0ChunkedBwa(unittest.TestCase):
         self.assertFalse(stamp_p.exists())
         self.assertEqual(len(vdb_log.read_text(encoding="utf-8").splitlines()), 3)
 
+    def test_14_bwa_mem2_chunked_fast_path_detection_disable_and_fallback(self):
+        real_bwa = shutil.which(BWA_BIN) or BWA_BIN
+        # Pre-split real paired FASTQ chunk bytes once for fast Phase B checks
+        fq_bytes = self._build_err_pair_fastq_bytes()
+
+        for mode in ("fast_path", "missing_sidecar", "empty_sidecar", "disabled_env"):
+            with self.subTest(mode=mode):
+                sandbox = self.mod.StudySandboxEnv(self.td_path / f"bm2_{mode}_cache")
+                shim_bin = self.td_path / f"bm2_{mode}_shims"
+                shim_bin.mkdir(parents=True, exist_ok=True)
+                bm2_log = self.td_path / f"bm2_{mode}_bm2.log"
+                bwa_log = self.td_path / f"bm2_{mode}_bwa.log"
+
+                ref_dir = self.td_path / f"bm2_{mode}_ref"
+                ref_dir.mkdir(parents=True, exist_ok=True)
+                ref_fa = ref_dir / "hs37d5.fa"
+                if not ref_fa.exists():
+                    for ext in ("", ".fai", ".amb", ".ann", ".bwt", ".pac", ".sa"):
+                        src = pathlib.Path(str(self.local_ref) + ext)
+                        dst = pathlib.Path(str(ref_fa) + ext)
+                        shutil.copy2(src, dst)
+
+                bm2_dir = ref_dir / "bwamem2"
+                bm2_dir.mkdir(parents=True, exist_ok=True)
+                bm2_prefix = bm2_dir / ref_fa.name
+                for ext in self.mod.BWA_MEM2_INDEX_EXTS:
+                    pathlib.Path(str(bm2_prefix) + ext).write_bytes(b"ok")
+                if mode == "missing_sidecar":
+                    pathlib.Path(str(bm2_prefix) + ".bwt.2bit.64").unlink()
+                elif mode == "empty_sidecar":
+                    pathlib.Path(str(bm2_prefix) + ".0123").write_bytes(b"")
+
+                if mode == "fast_path":
+                    bm2_shim = shim_bin / "bwa-mem2"
+                    bm2_shim.write_text(
+                        f"#!{sys.executable}\n"
+                        "import json, os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        f"with open({str(bm2_log)!r}, 'a', encoding='utf-8') as lf:\n"
+                        "    lf.write(json.dumps(args) + '\\n')\n"
+                        f"idx = args.index({str(bm2_prefix)!r})\n"
+                        f"args[idx] = {str(ref_fa)!r}\n"
+                        f"os.execv({real_bwa!r}, [{real_bwa!r}, *args])\n",
+                        encoding="utf-8",
+                    )
+                    bm2_shim.chmod(0o755)
+                    bwa_forbid = shim_bin / "bwa"
+                    bwa_forbid.write_text(
+                        f"#!{sys.executable}\n"
+                        "import sys\n"
+                        "sys.stderr.write('FORBIDDEN: classic bwa must not run on bwa-mem2 fast path\\n')\n"
+                        "sys.exit(99)\n",
+                        encoding="utf-8",
+                    )
+                    bwa_forbid.chmod(0o755)
+                else:
+                    bm2_forbid = shim_bin / "bwa-mem2"
+                    bm2_forbid.write_text(
+                        f"#!{sys.executable}\n"
+                        "import sys\n"
+                        "sys.stderr.write('FORBIDDEN: bwa-mem2 must not run in fallback/disabled mode\\n')\n"
+                        "sys.exit(99)\n",
+                        encoding="utf-8",
+                    )
+                    bm2_forbid.chmod(0o755)
+                    bwa_shim = shim_bin / "bwa"
+                    bwa_shim.write_text(
+                        f"#!{sys.executable}\n"
+                        "import json, os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        f"with open({str(bwa_log)!r}, 'a', encoding='utf-8') as lf:\n"
+                        "    lf.write(json.dumps(args) + '\\n')\n"
+                        f"os.execv({real_bwa!r}, [{real_bwa!r}, *args])\n",
+                        encoding="utf-8",
+                    )
+                    bwa_shim.chmod(0o755)
+
+                sandbox.env["PATH"] = f"{shim_bin}{os.pathsep}{sandbox.env['PATH']}"
+                if mode == "disabled_env":
+                    sandbox.env["VARDICTRUST_DISABLE_BWA_MEM2"] = "1"
+                else:
+                    sandbox.env.pop("VARDICTRUST_DISABLE_BWA_MEM2", None)
+
+                resume_dir = sandbox.tmp_dir / f"resume_bm2_{mode}"
+                chunks_dir = resume_dir / "chunks"
+                chunks_dir.mkdir(parents=True, exist_ok=True)
+                chunk_fq = chunks_dir / "chunk_000.fq.gz"
+                with gzip.open(chunk_fq, "wb") as gz:
+                    gz.write(fq_bytes)
+                (chunks_dir / ".split_done").write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "chunk_count": 1,
+                            "pair_count": self.total_real_pairs,
+                            "total_pairs": self.total_real_pairs,
+                            "chunks": ["chunk_000"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_cram = sandbox.prestage_dir / "pods" / "P6" / f"bm2_{mode}.cram"
+                out_cram.parent.mkdir(parents=True, exist_ok=True)
+
+                ok, msg, sz = self.mod.run_chunked_sra_bwa_cram(
+                    sra_path=None,
+                    resume_dir=resume_dir,
+                    ref_fasta=ref_fa,
+                    align_index=ref_fa,
+                    out_cram=out_cram,
+                    sample_name="COLO829",
+                    library_id="ERR4093259",
+                    preserve_rx_tags=False,
+                    env=sandbox.env,
+                    supervisor=self.mod.ProcessGroupSupervisor(),
+                    thread_plan=self.mod.solve_recipe_thread_plan(16, 64),
+                    ignore_blackout=True,
+                )
+                self.assertTrue(ok, msg)
+                self.assertGreater(sz, 0)
+                self.assertTrue(out_cram.is_file())
+                self.assertTrue(pathlib.Path(f"{out_cram}.crai").is_file())
+
+                if mode == "fast_path":
+                    self.assertTrue(bm2_log.is_file())
+                    calls = [json.loads(ln) for ln in bm2_log.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(len(calls), 1, calls)
+                    self.assertEqual(calls[0][0], "mem")
+                    self.assertIn(str(bm2_prefix), calls[0])
+                    self.assertEqual(calls[0][-1], "-")
+                    self.assertFalse(bwa_log.exists())
+                else:
+                    self.assertTrue(bwa_log.is_file())
+                    calls = [json.loads(ln) for ln in bwa_log.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(len(calls), 1, calls)
+                    self.assertEqual(calls[0][0], "mem")
+                    self.assertIn(str(ref_fa), calls[0])
+                    self.assertEqual(calls[0][-1], "-")
+                    self.assertFalse(bm2_log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
