@@ -7387,20 +7387,18 @@ fn collapse_templated_mei_shadow_bnds(
             let mut cluster_hi = first_p.target_pos.0;
             let mut first_precise_pos = (!first_p.imprecise).then_some(first_p.target_pos.0);
             while let Some(&next_p) = projs.get(end_i) {
-                let total_span = next_p.target_pos.0.saturating_sub(first_p.target_pos.0);
-                let within_window = total_span <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
-                    && if !next_p.imprecise {
-                        match first_precise_pos {
-                            Some(p0) => {
-                                next_p.target_pos.0.saturating_sub(p0) <= MAX_MEI_FOCAL_TSD_BP
-                            }
-                            None => true,
+                let within_window = if !next_p.imprecise {
+                    match first_precise_pos {
+                        Some(p0) => next_p.target_pos.0.saturating_sub(p0) <= MAX_MEI_FOCAL_TSD_BP,
+                        None => {
+                            next_p.target_pos.0.saturating_sub(first_p.target_pos.0)
+                                <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
                         }
-                    } else {
-                        let ref_anchor = first_precise_pos.unwrap_or(first_p.target_pos.0);
-                        next_p.target_pos.0.saturating_sub(ref_anchor)
-                            <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
-                    };
+                    }
+                } else {
+                    let ref_anchor = first_precise_pos.unwrap_or(first_p.target_pos.0);
+                    next_p.target_pos.0.saturating_sub(ref_anchor) <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                };
                 if within_window {
                     if !next_p.imprecise && first_precise_pos.is_none() {
                         first_precise_pos = Some(next_p.target_pos.0);
@@ -7561,22 +7559,22 @@ fn collapse_templated_mei_shadow_bnds(
                         )
                     })
                     .unwrap_or(0);
-                let best_right = active
-                    .iter()
-                    .filter(|p| p.clip_is_right)
-                    .max_by_key(|p| p.vd)
-                    .copied();
-                let best_left = active
-                    .iter()
-                    .filter(|p| !p.clip_is_right)
-                    .max_by_key(|p| p.vd)
-                    .copied();
                 let anchor_proj = active
                     .iter()
                     .min_by_key(|p| (p.imprecise, p.target_pos.0, std::cmp::Reverse(p.vd)))
                     .copied();
 
                 if let Some(ap) = anchor_proj {
+                    let best_right = active
+                        .iter()
+                        .filter(|p| p.clip_is_right && pair_within_focal_tol(p, &ap))
+                        .max_by_key(|p| p.vd)
+                        .copied();
+                    let best_left = active
+                        .iter()
+                        .filter(|p| !p.clip_is_right && pair_within_focal_tol(p, &ap))
+                        .max_by_key(|p| p.vd)
+                        .copied();
                     if let Some(anchor_ev) = events.get(ap.ev_idx) {
                         let anchor_side = if ap.target_is_bp1 {
                             &anchor_ev.bp1
@@ -16905,5 +16903,746 @@ mod tests {
             "rejected 1-arm Tumor SA reads must drop has_sr and must not resurrect via cand.tumor_sr"
         );
         assert_eq!(ev.bp1.vd, 3);
+    }
+
+    /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_99` `chr12:7,380,776` `216 bp` `INS:ME`
+    /// against verbatim `GRCh38_GIABv3.fasta` `chr12:7,380,750`=`T`, `chr12:7,380,776`=`G`,
+    /// `chr12:7,380,830`=`T`, and `chr22:28,670,110..28,670,285`=`A..T` `175 bp` inward donor span):
+    /// Verifies `collapse_templated_mei_shadow_bnds` anchors focal windowing on `first_precise_pos`
+    /// rather than an upstream `IMPRECISE` flank shadow (`P - 26` + `P + 54` = `80 bp > 64 bp` total,
+    /// each `<= 64 bp` from `P`), recovering `VD=22 (14,8), SPLITREAD=6, SPANPAIR=16, SVLEN=175`,
+    /// scoping `best_right`/`best_left` strictly to `pair_within_focal_tol(p, &ap)`, and rejecting
+    /// unpaired `84 bp` `IMPRECISE`-`IMPRECISE` shadows.
+    #[test]
+    fn m_tsd_recovers_sv99_across_upstream_imprecise_shadow_and_rejects_84bp_imprecise_pairs() {
+        let cfg = Config {
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mk_side = |tid: u32,
+                       chr: &str,
+                       pos: u32,
+                       ref_base: u8,
+                       orient: BndOrientation,
+                       dp: u32,
+                       ref_fwd: u32,
+                       ref_rev: u32,
+                       alt_fwd: u32,
+                       alt_rev: u32,
+                       sr: u32,
+                       sp: u32,
+                       mq: f64,
+                       ndp: u32,
+                       nref_fwd: u32,
+                       nref_rev: u32| PendingBndSide {
+            tid,
+            chrom: chr.to_string(),
+            pos: Pos1(pos),
+            ref_base,
+            alt: String::from_utf8(vec![ref_base]).expect("ASCII base"),
+            orient,
+            offtarget_mate: false,
+            dp,
+            vd: alt_fwd + alt_rev,
+            ref_fwd,
+            ref_rev,
+            alt_fwd,
+            alt_rev,
+            mean_qual: 33.0,
+            mean_mapq: mq,
+            sr,
+            sp,
+            normal_dp: ndp,
+            normal_vd: 0,
+            normal_ref_fwd: nref_fwd,
+            normal_ref_rev: nref_rev,
+            normal_alt_fwd: 0,
+            normal_alt_rev: 0,
+            normal_mean_qual: 0.0,
+            normal_mean_mapq: 0.0,
+            normal_sr: 0,
+            normal_sp: 0,
+            qual: 147.0,
+        };
+
+        let mut events = vec![
+            // 1. `C03-D1 SV_99` (`chr12`, `tid = 11`):
+            // (a) Upstream `IMPRECISE` flank shadow at `P - 26 = 7,380,750` (`GRCh38` base `T`, `VD = 4`, low-MQ partner):
+            PendingBndEvent {
+                bp1: mk_side(
+                    11,
+                    "chr12",
+                    7_380_750,
+                    b'T',
+                    BndOrientation::PlusMinus,
+                    118,
+                    46,
+                    55,
+                    4,
+                    0,
+                    0,
+                    4,
+                    57.0,
+                    185,
+                    85,
+                    100,
+                ),
+                bp2: mk_side(
+                    22,
+                    "chrX",
+                    95_810_797,
+                    b'G',
+                    BndOrientation::MinusPlus,
+                    60,
+                    28,
+                    28,
+                    4,
+                    0,
+                    0,
+                    4,
+                    2.0,
+                    60,
+                    30,
+                    30,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 4,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // (b) `PRECISE` `R`-clip anchor at `P = 7,380,776` (`GRCh38` base `G`, `VD = 14 (14,0)`, `SR = 6`, `SP = 8`, `DP = 120`)
+            //     -> inward `chr22:28,670,110` (`GRCh38` base `A`, `MinusPlus` = L-clipped `d_lo`):
+            PendingBndEvent {
+                bp1: mk_side(
+                    11,
+                    "chr12",
+                    7_380_776,
+                    b'G',
+                    BndOrientation::PlusMinus,
+                    120,
+                    47,
+                    56,
+                    14,
+                    0,
+                    6,
+                    8,
+                    57.0,
+                    185,
+                    85,
+                    100,
+                ),
+                bp2: mk_side(
+                    21,
+                    "chr22",
+                    28_670_110,
+                    b'A',
+                    BndOrientation::MinusPlus,
+                    90,
+                    38,
+                    38,
+                    14,
+                    0,
+                    6,
+                    8,
+                    4.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 8,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // (c) Downstream `IMPRECISE` `L`-clip partner at `P + 54 = 7,380,830` (`GRCh38` base `T`, `VD = 8 (0,8)`, `SR = 0`, `SP = 8`)
+            //     -> inward `chr22:28,670,285` (`GRCh38` base `T`, `PlusMinus` = R-clipped `d_hi`, `175 bp` span):
+            PendingBndEvent {
+                bp1: mk_side(
+                    11,
+                    "chr12",
+                    7_380_830,
+                    b'T',
+                    BndOrientation::MinusPlus,
+                    158,
+                    82,
+                    68,
+                    0,
+                    8,
+                    0,
+                    8,
+                    60.0,
+                    203,
+                    103,
+                    100,
+                ),
+                bp2: mk_side(
+                    21,
+                    "chr22",
+                    28_670_285,
+                    b'T',
+                    BndOrientation::PlusMinus,
+                    90,
+                    41,
+                    41,
+                    0,
+                    8,
+                    0,
+                    8,
+                    4.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 8,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // 2. NEGATIVE CONTROL A: Standalone `84 bp` `IMPRECISE`-`IMPRECISE` pair on `chr18`
+            //    (`28,482,500` and `28,482,584`, inward `175 bp` `chr22` span, `84 > 64 bp`) -> MUST NOT collapse!
+            PendingBndEvent {
+                bp1: mk_side(
+                    17,
+                    "chr18",
+                    28_482_500,
+                    b'G',
+                    BndOrientation::PlusMinus,
+                    100,
+                    45,
+                    45,
+                    10,
+                    0,
+                    0,
+                    10,
+                    58.0,
+                    100,
+                    50,
+                    50,
+                ),
+                bp2: mk_side(
+                    21,
+                    "chr22",
+                    28_670_115,
+                    b'A',
+                    BndOrientation::MinusPlus,
+                    90,
+                    40,
+                    40,
+                    10,
+                    0,
+                    0,
+                    10,
+                    35.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 10,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    17,
+                    "chr18",
+                    28_482_584,
+                    b'C',
+                    BndOrientation::MinusPlus,
+                    100,
+                    46,
+                    46,
+                    0,
+                    8,
+                    0,
+                    8,
+                    58.0,
+                    100,
+                    50,
+                    50,
+                ),
+                bp2: mk_side(
+                    21,
+                    "chr22",
+                    28_670_290,
+                    b'T',
+                    BndOrientation::PlusMinus,
+                    90,
+                    41,
+                    41,
+                    0,
+                    8,
+                    0,
+                    8,
+                    35.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 8,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // 3. NEGATIVE CONTROL B: `84 bp` `IMPRECISE`-`IMPRECISE` pair on `chr20` (`10,000,000` and `10,000,084`)
+            //    bridged into the same window by an unrelated middle `PRECISE` BND at `10,000,030` (`chr6`) -> MUST NOT collapse!
+            PendingBndEvent {
+                bp1: mk_side(
+                    19,
+                    "chr20",
+                    10_000_000,
+                    b'T',
+                    BndOrientation::PlusMinus,
+                    100,
+                    45,
+                    45,
+                    9,
+                    0,
+                    0,
+                    9,
+                    59.0,
+                    100,
+                    50,
+                    50,
+                ),
+                bp2: mk_side(
+                    21,
+                    "chr22",
+                    28_670_120,
+                    b'G',
+                    BndOrientation::MinusPlus,
+                    90,
+                    40,
+                    40,
+                    9,
+                    0,
+                    0,
+                    9,
+                    35.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 9,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    5,
+                    "chr6",
+                    31_000_100,
+                    b'C',
+                    BndOrientation::MinusPlus,
+                    100,
+                    44,
+                    44,
+                    12,
+                    0,
+                    12,
+                    0,
+                    60.0,
+                    100,
+                    50,
+                    50,
+                ),
+                bp2: mk_side(
+                    19,
+                    "chr20",
+                    10_000_030,
+                    b'G',
+                    BndOrientation::PlusMinus,
+                    100,
+                    44,
+                    44,
+                    12,
+                    0,
+                    12,
+                    0,
+                    60.0,
+                    100,
+                    50,
+                    50,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 0,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    19,
+                    "chr20",
+                    10_000_084,
+                    b'A',
+                    BndOrientation::MinusPlus,
+                    100,
+                    45,
+                    45,
+                    0,
+                    9,
+                    0,
+                    9,
+                    59.0,
+                    100,
+                    50,
+                    50,
+                ),
+                bp2: mk_side(
+                    21,
+                    "chr22",
+                    28_670_295,
+                    b'A',
+                    BndOrientation::PlusMinus,
+                    90,
+                    40,
+                    40,
+                    0,
+                    9,
+                    0,
+                    9,
+                    35.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 9,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // 4. `best_right`/`best_left` `pair_within_focal_tol(p, &ap)` guard (`chr14`, `tid = 13`):
+            //    `chr1:90,100,000 <-> chr14:58,754,053` (`PRECISE`) is collapsed on `chr1` (`tid = 0`, via 3-arm M-FAN)
+            //    before `chr14` runs; on `chr14`, `58,754,053` bridges `58,754,000` (`IMPRECISE` `L`-clip `VD=50`)
+            //    with the true `M-TSD` pair `58,754,068` (`PRECISE` `R`-clip `VD=11`) + `58,754,078` (`PRECISE` `L`-clip `VD=13`).
+            //    `58,754,000` is `68 bp > 64 bp` from `ap = 58,754,068` and MUST NOT inflate `best_left`!
+            PendingBndEvent {
+                bp1: mk_side(
+                    0,
+                    "chr1",
+                    90_100_000,
+                    b'A',
+                    BndOrientation::PlusMinus,
+                    90,
+                    38,
+                    38,
+                    14,
+                    0,
+                    14,
+                    0,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                bp2: mk_side(
+                    13,
+                    "chr14",
+                    58_754_053,
+                    b'G',
+                    BndOrientation::MinusPlus,
+                    90,
+                    38,
+                    38,
+                    14,
+                    0,
+                    14,
+                    0,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 0,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    0,
+                    "chr1",
+                    90_100_006,
+                    b'T',
+                    BndOrientation::MinusPlus,
+                    90,
+                    38,
+                    38,
+                    0,
+                    12,
+                    12,
+                    0,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                bp2: mk_side(
+                    1,
+                    "chr2",
+                    50_000_100,
+                    b'C',
+                    BndOrientation::PlusMinus,
+                    90,
+                    38,
+                    38,
+                    0,
+                    12,
+                    12,
+                    0,
+                    5.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 0,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    0,
+                    "chr1",
+                    90_100_010,
+                    b'G',
+                    BndOrientation::MinusPlus,
+                    90,
+                    38,
+                    38,
+                    0,
+                    10,
+                    10,
+                    0,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                bp2: mk_side(
+                    2,
+                    "chr3",
+                    60_000_100,
+                    b'A',
+                    BndOrientation::PlusMinus,
+                    90,
+                    38,
+                    38,
+                    0,
+                    10,
+                    10,
+                    0,
+                    5.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 0,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    4,
+                    "chr5",
+                    120_200_000,
+                    b'C',
+                    BndOrientation::PlusMinus,
+                    100,
+                    25,
+                    25,
+                    0,
+                    50,
+                    0,
+                    50,
+                    40.0,
+                    90,
+                    45,
+                    45,
+                ),
+                bp2: mk_side(
+                    13,
+                    "chr14",
+                    58_754_000,
+                    b'T',
+                    BndOrientation::MinusPlus,
+                    100,
+                    25,
+                    25,
+                    0,
+                    50,
+                    0,
+                    50,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: true,
+                tumor_dp_mols: 50,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    13,
+                    "chr14",
+                    58_754_068,
+                    b'C',
+                    BndOrientation::PlusMinus,
+                    90,
+                    35,
+                    35,
+                    11,
+                    0,
+                    11,
+                    0,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                bp2: mk_side(
+                    15,
+                    "chr16",
+                    10_000_100,
+                    b'A',
+                    BndOrientation::MinusPlus,
+                    90,
+                    35,
+                    35,
+                    11,
+                    0,
+                    11,
+                    0,
+                    5.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 0,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            PendingBndEvent {
+                bp1: mk_side(
+                    13,
+                    "chr14",
+                    58_754_078,
+                    b'A',
+                    BndOrientation::MinusPlus,
+                    90,
+                    35,
+                    35,
+                    0,
+                    13,
+                    13,
+                    0,
+                    60.0,
+                    90,
+                    45,
+                    45,
+                ),
+                bp2: mk_side(
+                    15,
+                    "chr16",
+                    10_000_275,
+                    b'T',
+                    BndOrientation::PlusMinus,
+                    90,
+                    35,
+                    35,
+                    0,
+                    13,
+                    13,
+                    0,
+                    5.0,
+                    90,
+                    45,
+                    45,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 0,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+        ];
+
+        let mut polya_marks = BTreeSet::new();
+        polya_marks.insert(SomaticPolyATsdMark {
+            tid: 0,
+            pos: Pos1(90_100_010),
+            clip_is_right: false,
+        });
+
+        let empty_graph = GlobalSvGraph::new();
+        let mei_ins = collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut events,
+            &polya_marks,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &cfg,
+        );
+
+        // `SV_99` on `chr12:7,380,776` MUST recover full `VD=22 (14,8), SR=6, SP=16, SVLEN=175, DP=172`:
+        let sv99 = mei_ins
+            .iter()
+            .find(|i| i.chrom == "chr12")
+            .expect("SV_99 chr12:7380776 M-TSD <INS>");
+        assert_eq!(sv99.pos, Pos1(7_380_776));
+        assert_eq!(sv99.ref_allele, b"G");
+        assert_eq!(sv99.alt_allele, b"<INS>");
+        assert_eq!(sv99.vd, 22);
+        assert_eq!((sv99.alt_fwd, sv99.alt_rev), (14, 8));
+        assert_eq!(sv99.sr, 6);
+        assert_eq!(sv99.sp, 16);
+        assert_eq!(sv99.sv_len, 175);
+        assert_eq!(sv99.dp, 172);
+        assert_eq!(sv99.normal_dp, 203);
+        assert_eq!(sv99.status, "StrongSomatic");
+        assert_eq!(sv99.filter, "PASS");
+        assert!(
+            events
+                .iter()
+                .all(|e| e.bp1.chrom != "chr12" && e.bp2.chrom != "chr12"),
+            "all 3 SV_99 shadow BNDs (P-26, P, P+54) must be suppressed"
+        );
+
+        // `chr14:58,754,068` MUST aggregate only `11 + 13 = 24` (excluding `68 bp`-distant `58,754,000` `VD=50`):
+        let chr14_ins = mei_ins
+            .iter()
+            .find(|i| i.chrom == "chr14")
+            .expect("chr14:58754068 M-TSD <INS>");
+        assert_eq!(chr14_ins.pos, Pos1(58_754_068));
+        assert_eq!(chr14_ins.vd, 24);
+        assert_eq!(chr14_ins.sv_len, 175);
+
+        // Neither `chr18` nor `chr20` `84 bp` `IMPRECISE`-`IMPRECISE` shadows may collapse into `<INS>`:
+        assert!(
+            mei_ins
+                .iter()
+                .all(|i| i.chrom != "chr18" && i.chrom != "chr20"),
+            "unpaired 84 bp IMPRECISE-IMPRECISE shadows must never collapse into <INS>"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.bp1.chrom == "chr18").count(),
+            2,
+            "both standalone 84 bp IMPRECISE BNDs on chr18 must survive"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.bp1.chrom == "chr20" || e.bp2.chrom == "chr20")
+                .count(),
+            3,
+            "all 3 chr20 BNDs (84 bp IMPRECISE pair + unrelated middle PRECISE BND) must survive"
+        );
     }
 }

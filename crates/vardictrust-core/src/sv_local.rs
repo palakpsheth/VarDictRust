@@ -5602,13 +5602,12 @@ fn plant_into_variation_data_ext(
 
     // Fix A3 (`rca-hg002-fn` `45987834`, `43057766`): When a higher-VD unrelated non-SV
     // variant (e.g. SNV/MNV/short indel) already occupies `plant_pos`:
-    // - under single-sample `!config.vcf_all_alleles`, `var2vcf` drops `< 50 bp` non-symbolic
-    //   secondary alleles at the same coordinate while `calc_hicov` sums all map entries, so skip
-    //   planting `< 50 bp` non-symbolic alleles (`return false`) to keep `DP`, `RD`, `REFBIAS`,
-    //   `HICOV`, `GT`, and `SPLITREAD` 100% untouched;
-    // - `>= 50 bp` explicit SVs and symbolic SVs (`LR-A2` orthogonal `var2vcf` sub-buckets),
-    //   `--vcf-all-alleles`, and somatic mode plant the secondary SV entry without mutating
-    //   `ref_coverage`, `REF`, or position-level `sv.splits` of the winning co-located SNV.
+    // - under single-sample `!config.vcf_all_alleles`, `AutoInlineScan` / short-read local
+    //   planting (and `LongReadPoaPinned` `< 50 bp` non-symbolic alleles) skips planting
+    //   (`return false`) to keep `DP`, `RD`, `REFBIAS`, `HICOV`, `GT`, and `SPLITREAD` untouched;
+    // - `LongReadPoaPinned` `>= 50 bp` explicit SVs and symbolic SVs (`LR-A2` orthogonal `var2vcf`
+    //   sub-buckets), `--vcf-all-alleles`, and somatic mode plant the secondary SV entry without
+    //   mutating `ref_coverage`, `REF`, or position-level `sv.splits` of the winning co-located SNV.
     let shadowed_by_higher_vd_non_sv = has_higher_vd_co_located_non_sv_at(
         var_data,
         plant_pos,
@@ -5617,10 +5616,12 @@ fn plant_into_variation_data_ext(
         &plant_desc,
         alt_cnt,
     );
+    let poa_orthogonal_sv = mode == PlantMode::LongReadPoaPinned
+        && plant_desc_has_orthogonal_sv_bucket(plant_is_ins, &plant_desc);
     if shadowed_by_higher_vd_non_sv
         && !config.vcf_all_alleles
         && !opts.is_somatic
-        && !plant_desc_has_orthogonal_sv_bucket(plant_is_ins, &plant_desc)
+        && !poa_orthogonal_sv
     {
         return false;
     }
@@ -14407,9 +14408,10 @@ mod tests {
     ///    inline calls (`Tiled == Untiled`);
     /// 3. Somatic sub-`lofreq` normal-enriched SV with partial inline Tumor call (`0 < inline_cnt < local_cnt`)
     ///    plants Normal veto instead of leaving Tumor un-vetoed (`StrongSomatic` FP guard);
-    /// 4. Fix A3 preserves co-located `>= 50 bp` and symbolic single-sample SVs alongside a higher-VD
-    ///    SNV (and respects `PlantOptions::is_somatic` even when `config.bam` is unset), while still
-    ///    dropping `< 50 bp` non-symbolic alleles;
+    /// 4. Fix A3 drops shadowed single-sample `!vcf_all_alleles` `AutoInlineScan` alleles while
+    ///    `LongReadPoaPinned` preserves co-located `>= 50 bp` and `<INS>` orthogonal-bucket SVs
+    ///    alongside a higher-VD SNV (dropping `< 50 bp` shadowed alleles), and respects
+    ///    `PlantOptions::is_somatic` even when `config.bam` is unset;
     /// 5. `PlantPosTracker::ref_adj_applied` applies `adj_ref_factor` once per coordinate across
     ///    multi-allelic tandem dups; `find_poa_locus_matches_in_var_data` matches `Complex`
     ///    net-insertions in `non_insertion_variants`; compound nearby POA clusters deduplicate
@@ -14680,7 +14682,7 @@ mod tests {
             "sub-lofreq normal-enriched SV MUST plant Normal veto when partial inline Tumor exists"
         );
 
-        // --- 4. Fix A3 preserves `>= 50 bp` and symbolic single-sample SVs & `PlantOptions::is_somatic` ---
+        // --- 4. Fix A3: `AutoInlineScan` drops when shadowed; `LongReadPoaPinned` preserves `>= 50 bp`/`<INS>` & drops `< 50 bp`; `PlantOptions::is_somatic` ---
         let snv_pos = 45_506_746i32;
         let off_snv = (45_506_746 - CHR21_4550_START1.0) as usize;
         let ref_b = CHR21_4550_REF[off_snv];
@@ -14694,6 +14696,34 @@ mod tests {
             edit_distance: 60,
         };
         let del60_spec = resolve_plant_spec(&del60_ev, &mut ref_21, "chr21", 46_709_983, &cfg)
+            .unwrap()
+            .unwrap();
+        let sym_ins_ev = AlignedSvEvent {
+            pos: Pos1(del60_spec.target_pos as u32),
+            ref_allele: vec![
+                CHR21_4550_REF[(del60_spec.target_pos as u32 - CHR21_4550_START1.0) as usize],
+            ],
+            alt_allele: b"<INS>".to_vec(),
+            kind: SvEventKind::Insertion,
+            sv_len: 120,
+            score: 120,
+            edit_distance: 120,
+        };
+        let sym_ins_spec = resolve_plant_spec(&sym_ins_ev, &mut ref_21, "chr21", 46_709_983, &cfg)
+            .unwrap()
+            .unwrap();
+        let ref_key_buf = [ref_b];
+        let ref_key = std::str::from_utf8(&ref_key_buf).unwrap();
+        let del44_ev = AlignedSvEvent {
+            pos: Pos1(snv_pos as u32),
+            ref_allele: CHR21_4550_REF[off_snv..off_snv + 45].to_vec(),
+            alt_allele: vec![ref_b],
+            kind: SvEventKind::Deletion,
+            sv_len: -44,
+            score: 100,
+            edit_distance: 44,
+        };
+        let del44_spec = resolve_plant_spec(&del44_ev, &mut ref_21, "chr21", 46_709_983, &cfg)
             .unwrap()
             .unwrap();
         let seed_snv_at = |pos_i32: i32| -> VariationData {
@@ -14716,10 +14746,10 @@ mod tests {
                 .add_cnt(i % 2 == 1, 30, 38.0, 60, 0.0, cfg.base_qual);
             alt15_accum.mapped_alt_cnt += 1;
         }
-        // Single-sample `!vcf_all_alleles`: `-60` (`>= 50 bp` orthogonal LR-A2 bucket) MUST plant without mutating `ref_coverage`/`REF`:
-        let mut a3_60_vd = seed_snv_at(del60_spec.target_pos);
-        assert!(plant_into_variation_data_ext(
-            &mut a3_60_vd,
+        // (a) `AutoInlineScan` single-sample `!vcf_all_alleles`: returns `false` when shadowed (even for `>= 50 bp` / `<INS>`):
+        let mut a3_auto_60_vd = seed_snv_at(del60_spec.target_pos);
+        assert!(!plant_into_variation_data_ext(
+            &mut a3_auto_60_vd,
             &del60_ev,
             &del60_spec,
             &alt15_accum,
@@ -14732,9 +14762,55 @@ mod tests {
             46_709_983,
             &cfg,
         ));
-        assert_eq!(a3_60_vd.ref_coverage.get(&del60_spec.target_pos), Some(&34));
+        assert!(
+            !a3_auto_60_vd
+                .non_insertion_variants
+                .get(&del60_spec.target_pos)
+                .unwrap()
+                .map
+                .contains_key(&del60_spec.desc_key),
+            "AutoInlineScan single-sample !vcf_all_alleles must drop shadowed alleles"
+        );
+        let mut a3_auto_ins_vd = seed_snv_at(sym_ins_spec.target_pos);
+        assert!(!plant_into_variation_data_ext(
+            &mut a3_auto_ins_vd,
+            &sym_ins_ev,
+            &sym_ins_spec,
+            &alt15_accum,
+            1,
+            None,
+            PlantOptions::from_mode(PlantMode::AutoInlineScan),
+            None,
+            &ref_21,
+            "chr21",
+            46_709_983,
+            &cfg,
+        ));
+
+        // (b) `LongReadPoaPinned` single-sample `!vcf_all_alleles`: preserves `>= 50 bp` (`-60`) and
+        //     `<INS>` (`+<ins120>`) orthogonal-bucket SVs without mutating `ref_coverage`/`REF`,
+        //     while dropping `< 50 bp` (`-44`) shadowed alleles:
+        let mut a3_poa_60_vd = seed_snv_at(del60_spec.target_pos);
+        assert!(plant_into_variation_data_ext(
+            &mut a3_poa_60_vd,
+            &del60_ev,
+            &del60_spec,
+            &alt15_accum,
+            1,
+            None,
+            PlantOptions::from_mode(PlantMode::LongReadPoaPinned),
+            None,
+            &ref_21,
+            "chr21",
+            46_709_983,
+            &cfg,
+        ));
         assert_eq!(
-            a3_60_vd
+            a3_poa_60_vd.ref_coverage.get(&del60_spec.target_pos),
+            Some(&34)
+        );
+        assert_eq!(
+            a3_poa_60_vd
                 .non_insertion_variants
                 .get(&del60_spec.target_pos)
                 .unwrap()
@@ -14745,21 +14821,63 @@ mod tests {
             15
         );
 
-        // Somatic `< 50 bp` (`-44`) with `config.bam == ""` (no `|`!) and `opts.is_somatic = true` MUST also plant:
-        let ref_key_buf = [ref_b];
-        let ref_key = std::str::from_utf8(&ref_key_buf).unwrap();
-        let del44_ev = AlignedSvEvent {
-            pos: Pos1(snv_pos as u32),
-            ref_allele: CHR21_4550_REF[off_snv..off_snv + 45].to_vec(),
-            alt_allele: vec![ref_b],
-            kind: SvEventKind::Deletion,
-            sv_len: -44,
-            score: 100,
-            edit_distance: 44,
-        };
-        let del44_spec = resolve_plant_spec(&del44_ev, &mut ref_21, "chr21", 46_709_983, &cfg)
-            .unwrap()
-            .unwrap();
+        let mut a3_poa_ins_vd = seed_snv_at(sym_ins_spec.target_pos);
+        assert!(plant_into_variation_data_ext(
+            &mut a3_poa_ins_vd,
+            &sym_ins_ev,
+            &sym_ins_spec,
+            &alt15_accum,
+            1,
+            None,
+            PlantOptions::from_mode(PlantMode::LongReadPoaPinned),
+            None,
+            &ref_21,
+            "chr21",
+            46_709_983,
+            &cfg,
+        ));
+        assert_eq!(
+            a3_poa_ins_vd.ref_coverage.get(&sym_ins_spec.target_pos),
+            Some(&34)
+        );
+        assert_eq!(
+            a3_poa_ins_vd
+                .insertion_variants
+                .get(&sym_ins_spec.target_pos)
+                .unwrap()
+                .map
+                .get(&sym_ins_spec.desc_key)
+                .unwrap()
+                .cnt,
+            15
+        );
+
+        let mut a3_poa_44_vd = seed_snv_at(del44_spec.target_pos);
+        assert!(!plant_into_variation_data_ext(
+            &mut a3_poa_44_vd,
+            &del44_ev,
+            &del44_spec,
+            &alt15_accum,
+            1,
+            None,
+            PlantOptions::from_mode(PlantMode::LongReadPoaPinned),
+            None,
+            &ref_21,
+            "chr21",
+            46_709_983,
+            &cfg,
+        ));
+        assert!(
+            !a3_poa_44_vd
+                .non_insertion_variants
+                .get(&del44_spec.target_pos)
+                .unwrap()
+                .map
+                .contains_key(&del44_spec.desc_key),
+            "LongReadPoaPinned single-sample !vcf_all_alleles must still drop < 50 bp shadowed alleles"
+        );
+
+        // (c) Somatic `< 50 bp` (`-44`) with `config.bam == ""` (no `|`!) and `opts.is_somatic = true` MUST also plant:
         let mut a3_som_vd = seed_snv_at(del44_spec.target_pos);
         assert!(cfg.bam.is_empty());
         assert!(plant_into_variation_data_ext(
