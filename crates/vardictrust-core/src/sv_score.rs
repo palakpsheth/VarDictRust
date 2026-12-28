@@ -3821,6 +3821,8 @@ fn verify_mapped_alt_breakpoint(
         AltBreakpointMode::NetDeletionComplex { lo, hi, .. } => {
             let trimmed_len = trim_active_span(active_read, None).map_or(0, |(t, _)| t.len());
             let var_alt_len = hi.saturating_sub(lo);
+            let need_both_on_read = var_alt_len < MIN_COMPLEX_NET_DEL_BOTH_ENDS_BP
+                && trimmed_len >= var_alt_len.saturating_add(MIN_ALT_BREAKPOINT_FLANK_BP * 2);
             let ok_lo = crosses_sv_cutpoint(
                 alt_upper,
                 alt_index,
@@ -3830,6 +3832,9 @@ fn verify_mapped_alt_breakpoint(
                 scoring,
                 cut_scratch,
             );
+            if need_both_on_read && !ok_lo {
+                return (false, false, false);
+            }
             let ok_hi = crosses_sv_cutpoint(
                 alt_upper,
                 alt_index,
@@ -3839,9 +3844,7 @@ fn verify_mapped_alt_breakpoint(
                 scoring,
                 cut_scratch,
             );
-            let pass_read = if var_alt_len < MIN_COMPLEX_NET_DEL_BOTH_ENDS_BP
-                && trimmed_len >= var_alt_len.saturating_add(MIN_ALT_BREAKPOINT_FLANK_BP * 2)
-            {
+            let pass_read = if need_both_on_read {
                 ok_lo && ok_hi
             } else {
                 ok_lo || ok_hi
