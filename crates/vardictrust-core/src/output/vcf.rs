@@ -2462,7 +2462,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
                 .genotype
                 .as_deref()
                 .and_then(parse_genotype_inv_len_str);
-            let omit_unknown_ins_svlen = variant.var_allele == "<INS>"
+            let omit_unknown_ins_svlen = config.sv_mode.is_new_engine()
+                && variant.var_allele == "<INS>"
                 && inv_hint.is_none()
                 && variant.end_pos <= variant.start_pos;
             let svlen = if config.compat.canonical_sv_vcf_anchoring || variant.var_allele == "<INS>"
@@ -2501,7 +2502,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
                 .genotype
                 .as_deref()
                 .and_then(parse_genotype_inv_len_str);
-            let omit_unknown_ins_svlen = variant.var_allele == "<INS>"
+            let omit_unknown_ins_svlen = config.sv_mode.is_new_engine()
+                && variant.var_allele == "<INS>"
                 && inv_hint.is_none()
                 && variant.end_pos <= variant.start_pos;
             let svlen = compute_canonical_svlen(
@@ -4801,8 +4803,10 @@ pub fn format_paired_vcf_record(
                             .as_deref()
                             .and_then(parse_genotype_inv_len_str)
                     });
-                let omit_unknown_ins_svlen =
-                    v1_var_allele == "<INS>" && inv_hint.is_none() && v1.end_pos <= v1.start_pos;
+                let omit_unknown_ins_svlen = config.sv_mode.is_new_engine()
+                    && v1_var_allele == "<INS>"
+                    && inv_hint.is_none()
+                    && v1.end_pos <= v1.start_pos;
                 let svlen =
                     compute_canonical_svlen(v1.start_pos, v1.end_pos, v1_var_allele, inv_hint);
                 if !config.vcf_no_end_explicit {

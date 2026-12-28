@@ -406,7 +406,8 @@ pub enum SvCapCategory {
     LocalScoredEventsCappedWindows = 7,
     /// Local SV windows whose reference slice was clamped to `MAX_ASM_WINDOW_REF_SPAN_BP = 3,072`.
     LocalWindowSpanClampedWindows = 8,
-    /// Long-read POA consensus reads skipped to honor `MAX_POA_DAG_NODES = 12,000`.
+    /// Long-read POA consensus reads skipped to honor `MAX_POA_DAG_NODES = 12,000`,
+    /// `max_dp_cells`, or bounded DP band limits.
     PoaReadsCappedByNodes = 9,
     /// Long-read tile collector evictions/skips across `MAX_LONG_READ_TILE_BYTES = 16 MiB`,
     /// `MAX_LONG_READ_CLUSTERS = 1,024`, and `MAX_LONG_READ_TILE_SPANS = 8,192`.
@@ -418,7 +419,8 @@ pub enum SvCapCategory {
     GraphDroppedOeaAnchors = 12,
     /// Pass 2 BND/OEA candidate clusters truncated at `MAX_PASS2_CLUSTERS = 8,192`.
     Pass2ClustersCapped = 13,
-    /// Pass 2 windows whose BAM/CRAM stream hit `MAX_PASS2_SCAN_READS = 16,384`.
+    /// Pass 2 windows whose BAM/CRAM stream hit `MAX_PASS2_SCAN_READS = 16,384` (or EOF
+    /// unplaced-unmapped `UnplacedScanBudget`).
     Pass2ScanTruncatedWindows = 14,
     /// Pass 2 windows where SV junction/OEA reads or fragments hit `MAX_PASS2_WINDOW_READS = 256`
     /// or `MAX_PASS2_FRAGS_PER_SIDE = 4,096`.
@@ -513,6 +515,13 @@ impl SvCapCategory {
     #[must_use]
     pub const fn index(self) -> usize {
         self as usize
+    }
+}
+
+impl std::fmt::Display for SvCapCategory {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -892,6 +901,7 @@ mod tests {
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);
             assert!(!cat.name().is_empty());
+            assert_eq!(cat.to_string(), cat.name());
             assert!(cat.cap_limit_label().contains('='));
         }
 

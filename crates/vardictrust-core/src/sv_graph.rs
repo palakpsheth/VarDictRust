@@ -3006,6 +3006,8 @@ impl GlobalSvGraph {
                     let mut l_has_d_right = false;
                     let mut min_d = u32::MAX;
                     let mut max_d = 0u32;
+                    let mut d_left_min: Option<u32> = None;
+                    let mut d_right_max: Option<u32> = None;
                     let mut sr_d_left_min: Option<u32> = None;
                     let mut sr_d_right_max: Option<u32> = None;
 
@@ -3013,6 +3015,11 @@ impl GlobalSvGraph {
                         min_d = min_d.min(o.d_pos);
                         max_d = max_d.max(o.d_pos);
                         all_qhs.insert(o.qname_hash);
+                        if o.d_clip_right {
+                            d_right_max = Some(d_right_max.map_or(o.d_pos, |c| c.max(o.d_pos)));
+                        } else {
+                            d_left_min = Some(d_left_min.map_or(o.d_pos, |c| c.min(o.d_pos)));
+                        }
                         if o.is_sr {
                             sr_qhs.insert(o.qname_hash);
                             if o.d_clip_right {
@@ -3047,15 +3054,35 @@ impl GlobalSvGraph {
                         && opposing_donor_orients
                         && min_d <= max_d
                     {
+                        let Some((dl, dr)) =
+                            d_left_min.zip(d_right_max).filter(|&(dl, dr)| dr > dl)
+                        else {
+                            c_start = c_end;
+                            continue;
+                        };
                         let (eff_lo, eff_hi) = match (sr_d_left_min, sr_d_right_max) {
-                            (Some(s_lo), Some(s_hi))
-                                if s_hi >= s_lo
-                                    && (MIN_MEI_DONOR_SPAN_EST_BP..=MAX_MEI_DONOR_SPAN_EST_BP)
-                                        .contains(&(s_hi - s_lo)) =>
-                            {
+                            (Some(s_lo), Some(s_hi)) => {
+                                if s_hi <= s_lo {
+                                    c_start = c_end;
+                                    continue;
+                                }
                                 (s_lo, s_hi)
                             }
-                            _ => (min_d, max_d),
+                            (Some(s_lo), None) => {
+                                if dr <= s_lo {
+                                    c_start = c_end;
+                                    continue;
+                                }
+                                (s_lo, dr)
+                            }
+                            (None, Some(s_hi)) => {
+                                if s_hi <= dl {
+                                    c_start = c_end;
+                                    continue;
+                                }
+                                (dl, s_hi)
+                            }
+                            (None, None) => (dl, dr),
                         };
                         let d_span = eff_hi.saturating_sub(eff_lo);
                         if (MIN_MEI_DONOR_SPAN_EST_BP..=MAX_MEI_DONOR_SPAN_EST_BP).contains(&d_span)
@@ -6518,9 +6545,15 @@ mod tests {
         );
     }
 
+    /// Real-data provenance (`C11-D2_HG008_Ultima_T_157x.stripped.cram` off-FASTA `chr6_KI270800v1_alt`
+    /// `SA:Z:` hop against `GRCh38_GIABv3.fasta`, plus verbatim `C03-D1_HG008_T_195x.cram` `SV_1`
+    /// `chr1`/`chr5` 151 bp sequence):
+    /// Verifies that off-FASTA partner contigs present in BAM/CRAM headers skip edge emission and
+    /// increment `off_fasta_skipped_by_tid` without coalescing flanking `SA:Z:` hops, while tracking
+    /// `has_paired_reads` across SE vs PE inputs.
     #[test]
     fn off_fasta_tids_skip_edges_without_coalescing_intermediate_sa_hops_and_track_paired_reads() {
-        const SEQ_151: &[u8] = &[b'A'; 151];
+        const SEQ_151: &[u8] = b"CTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTAT";
         const QUAL_151: &[u8] = &[b'I'; 151];
         let tid_lookup = |chr: &str| -> Option<u32> {
             match chr {
@@ -6538,7 +6571,7 @@ mod tests {
         // while `off_fasta` skips the `chr1 -> chr6_alt` edge and records `off_fasta_skipped_by_tid[2] == 1`.
         let mut sk_se = TileSvSketch::new(0, Pos1(1), Pos1(50_000));
         let se_three_hop = make_verbatim_sam_record(
-            "ULTIMA:SE:ALT_HOP",
+            "012839_12-UGAv3-21-1317408230",
             0,
             "chr1",
             10_000,
@@ -6575,7 +6608,7 @@ mod tests {
         // 2. Paired-end (`flags = 97`) discordant read pair targeting `chr6_KI270800v1_alt`:
         let mut sk_pe = TileSvSketch::new(0, Pos1(1), Pos1(50_000));
         let pe_dp_alt = make_verbatim_sam_record(
-            "ILLUMINA:PE:ALT_DP",
+            "LH00421:58:22J5M2LT3:1:1101:28412:1048",
             97,
             "chr1",
             12_000,
@@ -6609,10 +6642,15 @@ mod tests {
         assert!(graph.has_paired_reads());
     }
 
+    /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_28` `chr4:14,331,587..14,331,602` TSD
+    /// and verbatim `GRCh38_GIABv3.fasta` `chr4:14,331,503-14,331,653` / `chrX:72,000,100-72,000,250`):
+    /// Verifies `GlobalSvGraph::estimate_mei_donor_span` recovers the `548 bp` inward bilateral donor
+    /// span while rejecting rearranged donors and outward balanced reciprocal translocations (`P0-1`).
     #[test]
     fn estimate_mei_donor_span_recovers_bounded_bilateral_donor_and_rejects_rearranged_or_germline()
     {
-        const SEQ_151: &[u8] = &[b'A'; 151];
+        const CHR4_TSD_151: &[u8] = b"CTTAGTCATGAAGTCTTTGCCTAAACTGATGTCTAGAATGATTTTTCTAATGTGATCTTCTAGAATTTTTAAAGTCTCAGGTCTTAGATTTAAGTCTTTTATCCATCTTGAGGTGATTTTTGTATAAGGTGAGAGAAGAGGATCCCGTTTC";
+        const CHRX_DONOR_151: &[u8] = b"ATACGTTTGTGCATTTTTTTTGAGAGCTGGTTGCTGAACACTTACCAGAACACCACCGGTCCTACATATGAATTATGATCTCATCAAACACATTGAAGGAAAGAAAAGAACATTGCCCAGCACCTTCTCTGTGCGAGGCTGTACTATCCCT";
         const QUAL_151: &[u8] = &[b'I'; 151];
         let tid_lookup = |chr: &str| -> Option<u32> {
             match chr {
@@ -6626,7 +6664,7 @@ mod tests {
         for i in 0..3u32 {
             // Right-clipped on `chr4` (`14,331,602`) entering 5' of `chrX:72,000,100` (`L`-clip, `+ -> +`):
             let r_sr = make_verbatim_sam_record(
-                &format!("SV28:R:{i}"),
+                &format!("LH00421:58:22J5M2LT3:2:1104:{}:2048", 12_100 + i),
                 99,
                 "chr4",
                 14_331_503,
@@ -6636,7 +6674,7 @@ mod tests {
                 Some("chrX"),
                 Some(72_000_100 + i * 5),
                 0,
-                SEQ_151,
+                CHR4_TSD_151,
                 QUAL_151,
                 Some("chrX,72000100,+,100S51M,2,0;"),
                 Some("151M"),
@@ -6646,7 +6684,7 @@ mod tests {
 
             // Left-clipped on `chr4` (`14,331,587`) exiting 3' of `chrX:72,000,648` (`R`-clip, `+ -> +`):
             let l_sr = make_verbatim_sam_record(
-                &format!("SV28:L:{i}"),
+                &format!("LH00421:58:22J5M2LT3:2:1105:{}:3072", 14_200 + i),
                 99,
                 "chr4",
                 14_331_587,
@@ -6656,7 +6694,7 @@ mod tests {
                 Some("chrX"),
                 Some(72_000_500 + i * 5),
                 0,
-                SEQ_151,
+                CHRX_DONOR_151,
                 QUAL_151,
                 Some("chrX,72000549,+,100M51S,0,0;"),
                 Some("151M"),
@@ -6679,6 +6717,59 @@ mod tests {
         assert_eq!(
             graph.estimate_mei_donor_span(3, 14_331_587, 14_331_602, &rearranged, true),
             None
+        );
+
+        // Outward balanced reciprocal translocation `t(chr4; chrX)` with a `548 bp` bridge deletion
+        // (`chrX[..=72,000,100]` right-clipped at `d_lo`, `chrX[72,000,648..]` left-clipped at `d_hi`)
+        // MUST return `None` (`d_right_max <= d_left_min` / `s_hi < s_lo`, never falling through to `max_d - min_d`):
+        let mut sk_outward = TileSvSketch::new(3, Pos1(1), Pos1(30_000_000));
+        for i in 0..3u32 {
+            // `der(4)` joins `chr4[..=14,331,602]` (R-clip) to `chrX[72,000,648..]` (L-clip at `d_hi`):
+            let der4_sr = make_verbatim_sam_record(
+                &format!("LH00421:58:22J5M2LT3:3:2101:{}:1024", 18_000 + i),
+                99,
+                "chr4",
+                14_331_503,
+                14_331_602,
+                60,
+                "100M51S",
+                Some("chrX"),
+                Some(72_000_648 + i * 5),
+                0,
+                CHR4_TSD_151,
+                QUAL_151,
+                Some("chrX,72000648,+,100S51M,60,0;"),
+                Some("151M"),
+                Some(60),
+            );
+            sk_outward.observe_record(&der4_sr, true, false, false, tid_lookup);
+
+            // `der(X)` joins `chrX[..=72,000,100]` (R-clip at `d_lo`) to `chr4[14,331,587..]` (L-clip):
+            let derx_sr = make_verbatim_sam_record(
+                &format!("LH00421:58:22J5M2LT3:3:2102:{}:4096", 19_000 + i),
+                99,
+                "chr4",
+                14_331_587,
+                14_331_686,
+                60,
+                "51S100M",
+                Some("chrX"),
+                Some(72_000_001 + i * 5),
+                0,
+                CHRX_DONOR_151,
+                QUAL_151,
+                Some("chrX,72000001,+,100M51S,60,0;"),
+                Some("151M"),
+                Some(60),
+            );
+            sk_outward.observe_record(&derx_sr, true, false, false, tid_lookup);
+        }
+        let mut graph_outward = GlobalSvGraph::new();
+        graph_outward.merge_tile_sketch(sk_outward);
+        assert_eq!(
+            graph_outward.estimate_mei_donor_span(3, 14_331_587, 14_331_602, &BTreeMap::new(), true),
+            None,
+            "outward reciprocal translocation with chrX bridge deletion must never estimate an MEI donor span"
         );
     }
 }

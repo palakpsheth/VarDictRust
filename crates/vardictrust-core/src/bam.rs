@@ -10288,24 +10288,41 @@ pub(crate) fn query_unplaced_unmapped_bounded(
     budget: &UnplacedScanBudget,
     config: &crate::config::Config,
 ) -> Result<Vec<UnplacedOeaRead>, crate::types::VardictError> {
-    if needed_qname_hashes.is_empty()
-        || budget.max_records_visited == 0
+    let (retained, _) =
+        query_unplaced_unmapped_bounded_with_status(bam_spec, needed_qname_hashes, budget, config)?;
+    Ok(retained)
+}
+
+/// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
+/// across all `:`-separated sub-BAMs/CRAMs in `bam_spec`, returning `(retained_reads, budget_exhausted)`.
+pub(crate) fn query_unplaced_unmapped_bounded_with_status(
+    bam_spec: &str,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
+) -> Result<(Vec<UnplacedOeaRead>, bool), crate::types::VardictError> {
+    if needed_qname_hashes.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    if budget.max_records_visited == 0
         || budget.max_retained_reads == 0
         || budget.max_retained_bytes == 0
         || budget.max_read_len == 0
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
 
     let mut records_visited = 0usize;
     let mut retained_bytes = 0usize;
     let mut dedup_seen: rustc_hash::FxHashSet<(u64, u16)> = rustc_hash::FxHashSet::default();
     let mut retained: Vec<UnplacedOeaRead> = Vec::new();
+    let mut any_budget_exhausted = false;
 
     for raw_sub_path in split_colon_bam_paths(bam_spec) {
         if records_visited >= budget.max_records_visited
             || retained.len() >= budget.max_retained_reads
         {
+            any_budget_exhausted = true;
             break;
         }
         let path = Path::new(raw_sub_path);
@@ -10332,11 +10349,12 @@ pub(crate) fn query_unplaced_unmapped_bounded(
             )?
         };
         if budget_exhausted {
+            any_budget_exhausted = true;
             break;
         }
     }
 
-    Ok(retained)
+    Ok((retained, any_budget_exhausted))
 }
 
 // Helper to reproduce getMateReferenceName(record) from VarDict
@@ -22126,13 +22144,22 @@ pub(crate) mod tests {
             max_records_visited: 5,
             ..def_budget
         };
-        let v5_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_visited_5, &cfg)
-                .unwrap();
-        let v5_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_visited_5, &cfg)
-                .unwrap();
+        let (v5_bc, v5_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_visited_5,
+            &cfg,
+        )
+        .unwrap();
+        let (v5_cb, v5_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_visited_5,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(v5_bc.len(), 4);
+        assert!(v5_bc_trunc && v5_cb_trunc);
         assert_eq!(v5_bc, v5_cb);
 
         // 3. `max_retained_reads = 3`: caps retained output at 3 reads across all specs:
@@ -22140,11 +22167,22 @@ pub(crate) mod tests {
             max_retained_reads: 3,
             ..def_budget
         };
-        let r3_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_reads_3, &cfg).unwrap();
-        let r3_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_reads_3, &cfg).unwrap();
+        let (r3_bc, r3_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_reads_3,
+            &cfg,
+        )
+        .unwrap();
+        let (r3_cb, r3_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_reads_3,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(r3_bc.len(), 3);
+        assert!(r3_bc_trunc && r3_cb_trunc);
         assert_eq!(r3_bc, r3_cb);
 
         // 4. `max_retained_bytes = 2 * one_150bp_read_bytes + 10`: retains strictly 2 reads:
@@ -22153,24 +22191,46 @@ pub(crate) mod tests {
             max_retained_bytes: one_150bp_bytes * 2 + 10,
             ..def_budget
         };
-        let by2_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_bytes_2, &cfg).unwrap();
-        let by2_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_bytes_2, &cfg).unwrap();
+        let (by2_bc, by2_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_bytes_2,
+            &cfg,
+        )
+        .unwrap();
+        let (by2_cb, by2_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_bytes_2,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(by2_bc.len(), 2);
+        assert!(by2_bc_trunc && by2_cb_trunc);
         assert_eq!(by2_bc, by2_cb);
 
-        // 5. `max_read_len = 120`: filters out all 150-bp reads and retains ONLY the 100-bp read:
+        // 5. `max_read_len = 120`: filters out all 150-bp reads and retains ONLY the 100-bp read (`budget_exhausted == false`):
         let b_len_120 = UnplacedScanBudget {
             max_read_len: 120,
             ..def_budget
         };
-        let l120_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_len_120, &cfg).unwrap();
-        let l120_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_len_120, &cfg).unwrap();
+        let (l120_bc, l120_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_len_120,
+            &cfg,
+        )
+        .unwrap();
+        let (l120_cb, l120_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_len_120,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(l120_bc.len(), 1);
         assert_eq!(l120_bc[0].seq.len(), 100);
+        assert!(!l120_bc_trunc && !l120_cb_trunc);
         assert_eq!(l120_bc, l120_cb);
 
         // 6. Zero budgets return empty without opening files:

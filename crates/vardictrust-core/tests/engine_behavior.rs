@@ -30262,6 +30262,14 @@ fn sv_cap_transparency_child_entrypoint() {
     vardictrust_core::run(&cfg).expect("child vardictrust_core::run");
 }
 
+/// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, NIST GIAB `HG008-T/N` PacBio Revio HiFi
+/// `HIFI_CHR3_REF_17500`, `HIFI_SV88_REF_501`, and `HG008_SV1_CHR5_201` on `GRCh38_GIABv3.fasta`):
+/// Verifies end-to-end `--sv` resource-cap transparency across multi-threaded child processes:
+/// - Unconditional deterministic `stderr` warning + `--stats-json "sv_caps"` (`-th 1 == -th 4`)
+///   retaining the 3 lexicographically-smallest `chrom:start-end` example loci;
+/// - Zero `stderr` bytes and `"any_triggered": false` on clean `--sv` runs (even when informational
+///   subsampling counters such as `poa_clusters_subsampled` are non-zero);
+/// - Byte-identical `SvMode::Legacy` / `SvMode::Off` stdout, `0` stderr, and legacy `--stats-json`.
 #[test]
 fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
     use sv_graph_e2e_fixtures::*;
@@ -30270,17 +30278,13 @@ fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
     let dir = TempDir::new().unwrap();
     let exe = std::env::current_exe().expect("test binary path");
 
-    // Build deterministic 2,000 bp reference contigs for `chr3`, `chr2`, `chr1`, `chr10` plus `chr11` (`HIFI_SV88_REF_501`).
-    let mut ref_2000 = Vec::with_capacity(2_000);
-    while ref_2000.len() < 2_000 {
-        let take = (2_000 - ref_2000.len()).min(HIFI_SV88_REF_501.len());
-        ref_2000.extend_from_slice(&HIFI_SV88_REF_501[..take]);
-    }
+    // Verbatim `2,000 bp` `GRCh38_GIABv3` reference slices from `HIFI_CHR3_REF_17500` plus `chr11` (`HIFI_SV88_REF_501`).
+    let ref_2000: &[u8] = &HIFI_CHR3_REF_17500[..2_000];
     let contigs: &[(&'static str, &[u8])] = &[
-        ("chr3", &ref_2000),
-        ("chr2", &ref_2000),
-        ("chr1", &ref_2000),
-        ("chr10", &ref_2000),
+        ("chr3", ref_2000),
+        ("chr2", &HIFI_CHR3_REF_17500[2_000..4_000]),
+        ("chr1", &HIFI_CHR3_REF_17500[4_000..6_000]),
+        ("chr10", &HIFI_CHR3_REF_17500[6_000..8_000]),
         ("chr11", HIFI_SV88_REF_501),
     ];
     let fa_path = dir.path().join("sv_cap_trans.fa");
@@ -30293,14 +30297,14 @@ fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
     //    - On `chr1:100`: 25,005 `10M` `MAPQ=0` reads (filtered from pileup by `-Q 10` while
     //      `observe_rejected_mapped_for_local_sv_sink` trips Tier 2 `sink_guard_local_windows` = 1).
     let mut capped_specs: Vec<E2eReadSpec> = Vec::new();
-    let clip_prefix = b"ACGTACGTAC";
-    for &cname in &["chr3", "chr2", "chr1", "chr10"] {
+    let clip_prefix: &[u8] = &HG008_SV1_CHR5_201[100..110];
+    for &(cname, cref) in &contigs[..4] {
         for i in 0..520usize {
             let pos1 = 10 + (i % 40) as u32;
             let start0 = (pos1 - 1) as usize;
             let mut seq = Vec::with_capacity(1_500);
             seq.extend_from_slice(clip_prefix);
-            seq.extend_from_slice(&ref_2000[start0..start0 + 1_490]);
+            seq.extend_from_slice(&cref[start0..start0 + 1_490]);
             capped_specs.push(E2eReadSpec {
                 qname: Box::leak(format!("{cname}_sv_ev_{i}").into_boxed_str()),
                 flags: if i % 2 == 0 { 0 } else { 16 },
@@ -30319,7 +30323,7 @@ fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
             });
         }
     }
-    let sink_seq = ref_2000[99..109].to_vec();
+    let sink_seq = contigs[2].1[99..109].to_vec();
     let sink_qual = vec![b'I'; 10];
     for i in 0..25_005usize {
         capped_specs.push(E2eReadSpec {

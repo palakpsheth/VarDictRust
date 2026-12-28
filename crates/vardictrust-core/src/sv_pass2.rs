@@ -31,7 +31,8 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use crate::bam::{
     cram_slice_density_in_window, is_placed_oea_flags, mate_reference_is_equal,
     pin_cram_contig_for_spec, query_region_iter_with_prefilter, query_unplaced_unmapped_bounded,
-    split_colon_bam_paths, BamPreFilter, SamRecord, UnplacedOeaRead, UnplacedScanBudget,
+    query_unplaced_unmapped_bounded_with_status, split_colon_bam_paths, BamPreFilter, SamRecord,
+    UnplacedOeaRead, UnplacedScanBudget,
 };
 use crate::config::{
     validate_vcf_nonneg_float_token, validate_vcf_nonneg_i32_token, validate_vcf_pval_token,
@@ -85,8 +86,9 @@ pub const PASS2_MIN_SCORE_MARGIN: i32 = 12;
 /// `IMPRECISE` `BND` emission and bilateral unbridged OEA `<INS>` rescue.
 pub const MIN_IMPRECISE_DP_SUPPORT: u32 = 4;
 
-/// Minimum deduplicated Tumor discordant-pair count (`5`) required for DP-only (`!precise_verified`)
-/// `IMPRECISE` `BND` emission when either breakend has single-strand variant support
+/// Minimum deduplicated Tumor discordant pairs (`5`) for single-strand DP-only `IMPRECISE` `BND`s.
+///
+/// Required when `!precise_verified` and either breakend has single-strand variant support
 /// (`alt_fwd == 0 || alt_rev == 0`), rejecting `VD <= 4` (`tumor_sp <= 4`) unmarked PCR and
 /// optical duplicate chimeras (`C08-D3 SRR15006427`, `HG008 4D` / `4A` / `all36 VRBND_6/14/25`).
 pub const MIN_SINGLE_STRAND_IMPRECISE_DP_SUPPORT: u32 = 5;
@@ -448,32 +450,62 @@ const SHORT_TAIL_EXACT_BP: usize = 12;
 const MAX_SA_SEGMENTS: usize = 8;
 const MAX_SA_QUERY_OVERLAP_BP: i64 = 64;
 const MAX_SA_QUERY_INSERT_GAP_BP: i64 = 512;
+/// Reference flank (`300 bp`) extracted on each side of a candidate `BND` breakpoint for SW verification.
 const BND_HAP_FLANK_BP: usize = 300;
+/// Half-window (`488 bp`) around `q_bp` retained when slicing `> 976 bp` long reads (`C15-D3` HiFi).
 const BND_RETAINED_READ_HALF_WINDOW_BP: usize = 488;
+/// Maximum sliced junction-read length (`976 bp <= sv_score::MAX_READ_LEN`) passed to Pass 2 SW scoring.
 const BND_RETAINED_READ_MAX_LEN_BP: usize = BND_RETAINED_READ_HALF_WINDOW_BP * 2;
+/// Minimum non-low-complexity aligned bases (`12 bp`) required on both `arm1` and `arm2` beyond `ins_side1`.
 const MIN_TWO_ARM_ALIGNED_BP: usize = 12;
+/// Breakend reference arm window (`64 bp`) inspected for homopolymer/dinucleotide sink rejection (`chr2:32916277`).
 const LOW_COMPLEXITY_ARM_CHECK_BP: usize = 64;
+/// Maximum internal `SA:Z:` donor-hop span (`2,000 bp`) classified as a transduced mobile-element hop (`SV_80`).
 const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
+/// Maximum target-site duplication return distance (`50 bp`) for 3-hop `chrA -> chrD -> chrA` MEI `SA:Z:` chains.
 const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
+/// Maximum precise target-site duplication separation (`25 bp`) when collapsing bilateral MEI shadow `BND`s.
 const MAX_MEI_FOCAL_TSD_BP: u32 = 25;
+/// Maximum target separation (`64 bp`) when an `IMPRECISE` `BND` participates in focal MEI TSD clustering.
 const MAX_MEI_IMPRECISE_FOCAL_TSD_BP: u32 = 64;
+/// Minimum donor span (`100 bp`, below SINE/Alu monomers) required for `M-TSD` templated MEI collapse.
 const MIN_MEI_DONOR_SPAN_BP: u32 = 100;
+/// Maximum donor span (`10,000 bp`, above full-length L1Hs + 3' transduction) allowed for `M-TSD` MEI collapse.
 const MAX_MEI_DONOR_SPAN_BP: u32 = 10_000;
+/// Guard padding (`250 bp`) around intra-contig rearrangement `BND`s blocking false MEI collapse on chromoplexy shards.
 const MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP: u32 = 250;
+/// Maximum intra-contig `BND` span (`50,000 bp`) indexed as a local chromoplexy shard (`SV_26/27` vs `166.6 Mb` `SV_28`).
 const MAX_LOCAL_REARRANGED_SHARD_SPAN_BP: u32 = 50_000;
+/// Anchor coordinate tolerance (`5 bp`) for suppressing `sp == 0` multi-chr repeat shadows beside a `sp > 0` `BND`.
 const DP_SHADOW_ANCHOR_RADIUS_BP: u32 = 5;
+/// Anchor coordinate tolerance (`25 bp`) for suppressing subordinate `min_MQ < 10` paralogous repeat shadows.
 const SUBORDINATE_SHADOW_ANCHOR_RADIUS_BP: u32 = 25;
+/// Minimum discordant-pair Tumor fragments (`3`) required when `min(mq1, mq2) < 10.0` on paired-end libraries.
 const MIN_PE_LOW_MQ_TUMOR_DP_MOLS: u32 = 3;
+/// Partner mean-MAPQ threshold (`10.0`) below which multi-mapping repeat-partner shadow rules apply.
 const LOW_PARTNER_MAPQ_THRESHOLD: f64 = 10.0;
+/// Minimum partner mean-MAPQ (`1.5`) required for a somatic `BND` to dominate lower-MAPQ (`0.0`) repeat shadows.
 const MIN_DOMINANT_SOMATIC_PARTNER_MAPQ: f64 = 1.5;
+/// Maximum downstream mate-overhang search span (`500 bp`) for DP-only soft-clip tail breakpoint resolution (`SV_203`).
 const MAX_DP_ONLY_TAIL_OVERHANG_BP: i32 = 500;
+/// Minimum aligned clip-tail length (`25 bp`) required for wide (`<= 500 bp`) DP-overhang mate resolution.
 const MIN_DP_ONLY_TAIL_ALIGN_BP: usize = 25;
+/// Maximum read length (`4,096 bp`) eligible for short-insert paired-end 3' adapter read-through filtering.
 const MAX_SHORT_INSERT_READ_LEN_BP: usize = 4_096;
+/// Minimum internal CIGAR `I`/`D` length (`15 bp`) exempting SV-bearing reads from short-insert adapter filtering.
 const SHORT_INSERT_MIN_INTERNAL_INDEL_BP: u32 = 15;
+/// Minimum pre-adapter genomic clip prefix (`25 bp`) preserved by 3' distal adapter trimming (`sanitize_consensus_tail_for_adapters`).
 const MIN_PRE_ADAPTER_GENOMIC_TAIL_BP: usize = 25;
+/// Sentinel contig TID (`u32::MAX`) keeping off-FASTA intermediate `SA:Z:` hops separate without bridging neighbors.
 const UNMATCHED_SA_TID_SENTINEL: u32 = u32::MAX;
+/// SAM flag bit (`0x0040`) marking Read 1 in paired-end sequencing.
 const SAM_FLAG_READ1: u16 = 0x0040;
+/// SAM flag bit (`0x0080`) marking Read 2 in paired-end sequencing.
 const SAM_FLAG_READ2: u16 = 0x0080;
+/// Lower 2 bits (`0b0011`) of `SideFragObs::read_dir_mask` storing directional diversity (`R1`/`R2` or SE `+`/`-`).
+const DIR_MASK_BITS: u8 = 0b0011;
+/// Marker bit (`0b0100`) on `SideFragObs::read_dir_mask` indicating true paired-end `R1` xor `R2` encoding.
+const DIR_MASK_PE_R12: u8 = 0b0100;
 
 /// Multi-platform `>= 16 bp` universal sequencing adapter cores (checked forward + revcomp
 /// exclusively against BND `consensus_tail` and `ins_side1`, never against raw reads).
@@ -2281,8 +2313,8 @@ fn stream_bnd_side_sample(
             if (sa_is_sr || dp_hit) && !rec.name.is_empty() {
                 let has_r1 = (rec.flags & SAM_FLAG_READ1) != 0;
                 let has_r2 = (rec.flags & SAM_FLAG_READ2) != 0;
-                let read_dir_mask = if has_r1 || has_r2 {
-                    u8::from(has_r1) | (u8::from(has_r2) << 1)
+                let read_dir_mask = if has_r1 != has_r2 {
+                    DIR_MASK_PE_R12 | u8::from(has_r1) | (u8::from(has_r2) << 1)
                 } else if rec_is_rev {
                     0b10
                 } else {
@@ -3407,18 +3439,33 @@ struct BndDpOrigin {
     q_right: u16,
 }
 
+/// Reusable rolling Gotoh DP scratch buffers for [`read_crosses_both_bnd_arms`], eliminating
+/// 9 per-read `Vec` allocations inside Pass 2 breakend verification loops (`M-MEM-REUSE`).
+#[derive(Default)]
+struct BndCrossScratch {
+    active_q: Vec<u8>,
+    prev_h: Vec<i32>,
+    curr_h: Vec<i32>,
+    prev_orig: Vec<BndDpOrigin>,
+    curr_orig: Vec<BndDpOrigin>,
+    f1: Vec<i32>,
+    f1_orig: Vec<BndDpOrigin>,
+    f2: Vec<i32>,
+    f2_orig: Vec<BndDpOrigin>,
+}
+
 /// Verifies via two-piece convex-affine local SW origin/junction tracking + single-arm truncation
 /// margins that an `Alt`-classified read genuinely aligns `>= 12 bp` of non-low-complexity bases
 /// across BOTH `arm1` and `arm2` beyond `ins_side1` (eliminating `ins_side1`-only adapter/poly-A
 /// promotion and single-arm homopolymer sink hits).
 fn read_crosses_both_bnd_arms(
-    ref_hap: &[u8],
     alt_hap: &[u8],
     left_arm_len: usize,
     ins_len: usize,
     sr: &ScoreRead<'_>,
     full_alt_score: i32,
     score_cfg: &SvScoreConfig,
+    scratch: &mut BndCrossScratch,
 ) -> bool {
     let right_start = left_arm_len.saturating_add(ins_len);
     if left_arm_len < MIN_TWO_ARM_ALIGNED_BP
@@ -3428,19 +3475,17 @@ fn read_crosses_both_bnd_arms(
         return false;
     }
 
-    // 1. Score-margin check against single-arm + `ins_side1` truncations (`[L | I]` and `[I | R]`):
+    // 1. Score-margin check against single-arm + `ins_side1` truncations (`[L | I]` vs `[I | R]`
+    //    in one symmetric pair evaluation without re-scoring `ref_hap`):
     let (Some(li_hap), Some(ir_hap)) = (alt_hap.get(..right_start), alt_hap.get(left_arm_len..))
     else {
         return false;
     };
-    let Some(li_res) = score_single_read(ref_hap, li_hap, sr, score_cfg) else {
+    let Some(arm_res) = score_single_read(li_hap, ir_hap, sr, score_cfg) else {
         return false;
     };
-    let Some(ir_res) = score_single_read(ref_hap, ir_hap, sr, score_cfg) else {
-        return false;
-    };
-    if full_alt_score.saturating_sub(li_res.alt_score) < PASS2_MIN_SCORE_MARGIN
-        || full_alt_score.saturating_sub(ir_res.alt_score) < PASS2_MIN_SCORE_MARGIN
+    if full_alt_score.saturating_sub(arm_res.ref_score) < PASS2_MIN_SCORE_MARGIN
+        || full_alt_score.saturating_sub(arm_res.alt_score) < PASS2_MIN_SCORE_MARGIN
     {
         return false;
     }
@@ -3451,7 +3496,20 @@ fn read_crosses_both_bnd_arms(
     let (Ok(_), Ok(_)) = (u16::try_from(h), u16::try_from(m)) else {
         return false;
     };
-    let mut active_q = Vec::with_capacity(m);
+    let BndCrossScratch {
+        active_q,
+        prev_h,
+        curr_h,
+        prev_orig,
+        curr_orig,
+        f1,
+        f1_orig,
+        f2,
+        f2_orig,
+    } = scratch;
+
+    active_q.clear();
+    active_q.reserve(m);
     let qual_bytes: Option<(&[u8], bool)> = match sr.qual {
         QualSlice::Raw(q) if !q.is_empty() => Some((q, false)),
         QualSlice::Phred33(q) if !q.is_empty() => Some((q, true)),
@@ -3483,10 +3541,14 @@ fn read_crosses_both_bnd_arms(
     let neg_inf = i32::MIN / 4;
 
     let cols = m.saturating_add(1);
-    let mut prev_h = vec![0i32; cols];
-    let mut curr_h = vec![0i32; cols];
-    let mut prev_orig = vec![BndDpOrigin::default(); cols];
-    let mut curr_orig = vec![BndDpOrigin::default(); cols];
+    prev_h.clear();
+    prev_h.resize(cols, 0);
+    curr_h.clear();
+    curr_h.resize(cols, 0);
+    prev_orig.clear();
+    prev_orig.resize(cols, BndDpOrigin::default());
+    curr_orig.clear();
+    curr_orig.resize(cols, BndDpOrigin::default());
     for (j, slot) in prev_orig.iter_mut().enumerate() {
         let ju = u16::try_from(j).unwrap_or(0);
         *slot = BndDpOrigin {
@@ -3496,10 +3558,14 @@ fn read_crosses_both_bnd_arms(
             q_right: ju,
         };
     }
-    let mut f1 = vec![neg_inf; cols];
-    let mut f1_orig = vec![BndDpOrigin::default(); cols];
-    let mut f2 = vec![neg_inf; cols];
-    let mut f2_orig = vec![BndDpOrigin::default(); cols];
+    f1.clear();
+    f1.resize(cols, neg_inf);
+    f1_orig.clear();
+    f1_orig.resize(cols, BndDpOrigin::default());
+    f2.clear();
+    f2.resize(cols, neg_inf);
+    f2_orig.clear();
+    f2_orig.resize(cols, BndDpOrigin::default());
 
     let mut best_crossing: Option<(i32, usize, usize, BndDpOrigin)> = None;
     let mut best_any_score = 0i32;
@@ -3649,8 +3715,8 @@ fn read_crosses_both_bnd_arms(
             }
         }
 
-        std::mem::swap(&mut prev_h, &mut curr_h);
-        std::mem::swap(&mut prev_orig, &mut curr_orig);
+        std::mem::swap(prev_h, curr_h);
+        std::mem::swap(prev_orig, curr_orig);
     }
 
     let Some((cross_sc, end_h, end_q, orig)) = best_crossing else {
@@ -3931,8 +3997,8 @@ pub(crate) fn is_same_parent_alt_haplotype_pair(chrom1: &str, chrom2: &str) -> b
     p1 == Some(chrom2) || p2 == Some(chrom1) || matches!((p1, p2), (Some(a), Some(b)) if a == b)
 }
 
-/// Returns `true` when `name` is an alternate, fix, decoy, random, unplaced (`chrUn_`), or `HLA-`
-/// contig (`_alt` / `_decoy` / `_random` / `_fix` / `chrUn_` / `HLA-`).
+/// Returns `true` when `name` is an alternate, fix, decoy, random, unplaced (`chrUn_` / `Un_`), or
+/// `HLA-` contig (`_alt` / `_decoy` / `_random` / `_fix` / `chrUn_` / `Un_` / `HLA-`).
 #[inline]
 #[must_use]
 pub(crate) fn is_alt_or_decoy_contig(name: &str) -> bool {
@@ -3941,6 +4007,7 @@ pub(crate) fn is_alt_or_decoy_contig(name: &str) -> bool {
         || name.ends_with("_random")
         || name.ends_with("_fix")
         || name.starts_with("chrUn_")
+        || name.starts_with("Un_")
         || name.starts_with("HLA-")
 }
 
@@ -4252,12 +4319,15 @@ impl PairFragSummary {
     fn observe_side1(&mut self, obs: &SideFragObs) {
         self.has_sr |= obs.has_sr;
         self.has_dp |= obs.has_dp;
-        self.dir1 |= obs.read_dir_mask;
-        if (obs.read_dir_mask & 0b01) != 0 {
-            self.dir2 |= 0b10;
-        }
-        if (obs.read_dir_mask & 0b10) != 0 {
-            self.dir2 |= 0b01;
+        let dir = obs.read_dir_mask & DIR_MASK_BITS;
+        self.dir1 |= dir;
+        if obs.has_dp && !obs.has_sr && (obs.read_dir_mask & DIR_MASK_PE_R12) != 0 {
+            if (dir & 0b01) != 0 {
+                self.dir2 |= 0b10;
+            }
+            if (dir & 0b10) != 0 {
+                self.dir2 |= 0b01;
+            }
         }
         if self.rev1.is_none() {
             self.rev1 = Some(obs.is_rev);
@@ -4275,12 +4345,15 @@ impl PairFragSummary {
     fn observe_side2(&mut self, obs: &SideFragObs) {
         self.has_sr |= obs.has_sr;
         self.has_dp |= obs.has_dp;
-        self.dir2 |= obs.read_dir_mask;
-        if (obs.read_dir_mask & 0b01) != 0 {
-            self.dir1 |= 0b10;
-        }
-        if (obs.read_dir_mask & 0b10) != 0 {
-            self.dir1 |= 0b01;
+        let dir = obs.read_dir_mask & DIR_MASK_BITS;
+        self.dir2 |= dir;
+        if obs.has_dp && !obs.has_sr && (obs.read_dir_mask & DIR_MASK_PE_R12) != 0 {
+            if (dir & 0b01) != 0 {
+                self.dir1 |= 0b10;
+            }
+            if (dir & 0b10) != 0 {
+                self.dir1 |= 0b01;
+            }
         }
         if self.rev2.is_none() {
             self.rev2 = Some(obs.is_rev);
@@ -4540,6 +4613,7 @@ fn evaluate_and_build_bnd_event_with_marks(
     }
 
     let mut precise_verified = false;
+    let mut rejected_unverified_tumor_sr = 0u32;
     let hap_sup1;
     let hap_sup2;
 
@@ -4579,7 +4653,10 @@ fn evaluate_and_build_bnd_event_with_marks(
 
             // Record every individual read passing `alt_score - ref_score >= 12` AND aligning
             // `>= 12 bp` of non-low-complexity bases across BOTH `arm1` and `arm2` beyond `ins_side1`.
+            let mut bnd_cross_scratch = BndCrossScratch::default();
             let mut verified_tumor_sr_mols: BTreeSet<u64> = BTreeSet::new();
+            let mut rejected_tumor_sr_mols: BTreeSet<u64> = BTreeSet::new();
+            let mut verified_normal_sr_mols: BTreeSet<u64> = BTreeSet::new();
             let mut v1_margins = Vec::new();
             let mut v1_mq_sum = 0u64;
             let mut v1_fwd = 0u32;
@@ -4596,13 +4673,13 @@ fn evaluate_and_build_bnd_event_with_marks(
                 };
                 if sc.class == ReadSupportClass::Alt
                     && read_crosses_both_bnd_arms(
-                        &haps.ref1_hap,
                         &haps.alt_hap_side1,
                         haps.side1_left_arm_len,
                         haps.ins_len,
                         sr,
                         sc.alt_score,
                         &score_cfg,
+                        &mut bnd_cross_scratch,
                     )
                 {
                     let q_val = mean_read_phred(&r.qual_ascii);
@@ -4617,24 +4694,35 @@ fn evaluate_and_build_bnd_event_with_marks(
                         }
                         let entry = tumor_pair_frags.entry(r.qname_hash).or_default();
                         entry.has_sr = true;
-                        entry.dir1 |= if r.is_rev { 0b10 } else { 0b01 };
+                        if let Some(obs) = side1.tumor_frags.get(&r.qname_hash) {
+                            entry.dir1 |= obs.read_dir_mask & DIR_MASK_BITS;
+                        }
                         entry.rev1 = Some(r.is_rev);
                         entry.mq1 = Some(entry.mq1.map_or(r.mapq, |c| c.max(r.mapq)));
                         entry.qual1 = Some(entry.qual1.map_or(q_val, |c| c.max(q_val)));
                     } else {
+                        verified_normal_sr_mols.insert(r.qname_hash);
                         v1_norm = v1_norm.saturating_add(1);
                         let entry = normal_pair_frags.entry(r.qname_hash).or_default();
                         entry.has_sr = true;
+                        if let Some(obs) = side1.normal_frags.get(&r.qname_hash) {
+                            entry.dir1 |= obs.read_dir_mask & DIR_MASK_BITS;
+                        }
                         entry.rev1 = Some(r.is_rev);
                         entry.mq1 = Some(entry.mq1.map_or(r.mapq, |c| c.max(r.mapq)));
                         entry.qual1 = Some(entry.qual1.map_or(q_val, |c| c.max(q_val)));
                     }
-                } else if !r.is_tumor {
-                    // Do not retain unverified Pass-1/SA Normal SR flags that failed 2-arm crossing.
-                    if let Some(entry) = normal_pair_frags.get_mut(&r.qname_hash) {
-                        if !entry.has_dp && sc.class != ReadSupportClass::Alt {
-                            // keep SA exact match only if it wasn't a rejected 1-arm `ins_side1` hit
-                        } else if sc.class == ReadSupportClass::Alt {
+                } else if sc.class == ReadSupportClass::Alt {
+                    // Drop unverified Pass-1/SA SR flags that failed 2-arm crossing unless another arm verified the molecule.
+                    if r.is_tumor {
+                        rejected_tumor_sr_mols.insert(r.qname_hash);
+                        if !verified_tumor_sr_mols.contains(&r.qname_hash) {
+                            if let Some(entry) = tumor_pair_frags.get_mut(&r.qname_hash) {
+                                entry.has_sr = false;
+                            }
+                        }
+                    } else if !verified_normal_sr_mols.contains(&r.qname_hash) {
+                        if let Some(entry) = normal_pair_frags.get_mut(&r.qname_hash) {
                             entry.has_sr = false;
                         }
                     }
@@ -4666,13 +4754,13 @@ fn evaluate_and_build_bnd_event_with_marks(
                 };
                 if sc.class == ReadSupportClass::Alt
                     && read_crosses_both_bnd_arms(
-                        &haps.ref2_hap,
                         &haps.alt_hap_side2,
                         haps.side2_left_arm_len,
                         haps.ins_len,
                         sr,
                         sc.alt_score,
                         &score_cfg,
+                        &mut bnd_cross_scratch,
                     )
                 {
                     let q_val = mean_read_phred(&r.qual_ascii);
@@ -4687,26 +4775,45 @@ fn evaluate_and_build_bnd_event_with_marks(
                         }
                         let entry = tumor_pair_frags.entry(r.qname_hash).or_default();
                         entry.has_sr = true;
-                        entry.dir2 |= if r.is_rev { 0b10 } else { 0b01 };
+                        if let Some(obs) = side2.tumor_frags.get(&r.qname_hash) {
+                            entry.dir2 |= obs.read_dir_mask & DIR_MASK_BITS;
+                        }
                         entry.rev2 = Some(r.is_rev);
                         entry.mq2 = Some(entry.mq2.map_or(r.mapq, |c| c.max(r.mapq)));
                         entry.qual2 = Some(entry.qual2.map_or(q_val, |c| c.max(q_val)));
                     } else {
+                        verified_normal_sr_mols.insert(r.qname_hash);
                         v2_norm = v2_norm.saturating_add(1);
                         let entry = normal_pair_frags.entry(r.qname_hash).or_default();
                         entry.has_sr = true;
+                        if let Some(obs) = side2.normal_frags.get(&r.qname_hash) {
+                            entry.dir2 |= obs.read_dir_mask & DIR_MASK_BITS;
+                        }
                         entry.rev2 = Some(r.is_rev);
                         entry.mq2 = Some(entry.mq2.map_or(r.mapq, |c| c.max(r.mapq)));
                         entry.qual2 = Some(entry.qual2.map_or(q_val, |c| c.max(q_val)));
                     }
-                } else if !r.is_tumor {
-                    if let Some(entry) = normal_pair_frags.get_mut(&r.qname_hash) {
-                        if sc.class == ReadSupportClass::Alt {
+                } else if sc.class == ReadSupportClass::Alt {
+                    if r.is_tumor {
+                        rejected_tumor_sr_mols.insert(r.qname_hash);
+                        if !verified_tumor_sr_mols.contains(&r.qname_hash) {
+                            if let Some(entry) = tumor_pair_frags.get_mut(&r.qname_hash) {
+                                entry.has_sr = false;
+                            }
+                        }
+                    } else if !verified_normal_sr_mols.contains(&r.qname_hash) {
+                        if let Some(entry) = normal_pair_frags.get_mut(&r.qname_hash) {
                             entry.has_sr = false;
                         }
                     }
                 }
             }
+            rejected_unverified_tumor_sr = u32::try_from(
+                rejected_tumor_sr_mols
+                    .difference(&verified_tumor_sr_mols)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
             hap_sup2 = recompute_verified_haplotype_support(
                 &mut v2_margins,
                 v2_mq_sum,
@@ -4947,11 +5054,12 @@ fn evaluate_and_build_bnd_event_with_marks(
             );
         }
     } else {
+        let eff_cand_tumor_sr = cand.tumor_sr.saturating_sub(rejected_unverified_tumor_sr);
         let pass2_total = tumor_sr.saturating_add(tumor_sp);
-        let pass1_total = cand.tumor_sr.saturating_add(cand.tumor_dp);
+        let pass1_total = eff_cand_tumor_sr.saturating_add(cand.tumor_dp);
         if pass2_total < pass1_total {
             let missing = pass1_total - pass2_total;
-            let extra_sr = cand.tumor_sr.saturating_sub(tumor_sr).min(missing);
+            let extra_sr = eff_cand_tumor_sr.saturating_sub(tumor_sr).min(missing);
             let extra_sp = missing - extra_sr;
             tumor_sr = tumor_sr.saturating_add(extra_sr);
             tumor_sp = tumor_sp.saturating_add(extra_sp);
@@ -6176,20 +6284,55 @@ fn rescue_eof_unplaced_oea_insertions(
     let budget = UnplacedScanBudget::default();
     let tumor_unplaced_map = if needed_hashes.is_empty() {
         BTreeMap::new()
+    } else if let Some(tel) = sv_caps {
+        let (tumor_unplaced, tumor_eof_truncated) = query_unplaced_unmapped_bounded_with_status(
+            tumor_bam_spec,
+            needed_hashes,
+            &budget,
+            config,
+        )?;
+        if tumor_eof_truncated {
+            tel.record(
+                SvCapCategory::Pass2ScanTruncatedWindows,
+                1,
+                Some("tumor:unplaced_eof"),
+            );
+        }
+        index_unplaced_by_qname(tumor_unplaced)
     } else {
         let tumor_unplaced =
             query_unplaced_unmapped_bounded(tumor_bam_spec, needed_hashes, &budget, config)?;
         index_unplaced_by_qname(tumor_unplaced)
     };
 
-    let normal_unplaced_map =
-        if !needed_hashes.is_empty() && is_somatic && !normal_bam_spec.is_empty() {
+    let normal_unplaced_map = if !needed_hashes.is_empty()
+        && is_somatic
+        && !normal_bam_spec.is_empty()
+    {
+        if let Some(tel) = sv_caps {
+            let (normal_unplaced, normal_eof_truncated) =
+                query_unplaced_unmapped_bounded_with_status(
+                    normal_bam_spec,
+                    needed_hashes,
+                    &budget,
+                    config,
+                )?;
+            if normal_eof_truncated {
+                tel.record(
+                    SvCapCategory::Pass2ScanTruncatedWindows,
+                    1,
+                    Some("normal:unplaced_eof"),
+                );
+            }
+            index_unplaced_by_qname(normal_unplaced)
+        } else {
             let normal_unplaced =
                 query_unplaced_unmapped_bounded(normal_bam_spec, needed_hashes, &budget, config)?;
             index_unplaced_by_qname(normal_unplaced)
-        } else {
-            BTreeMap::new()
-        };
+        }
+    } else {
+        BTreeMap::new()
+    };
 
     let asm_cfg: SvAssemblerConfig = DEFAULT_SV_ASSEMBLER_CONFIG;
     let score_cfg = SvScoreConfig {
@@ -6670,7 +6813,7 @@ fn rescue_eof_unplaced_oea_insertions(
                         .mq
                         .filter(|&m| m != u8::MAX)
                         .or_else(|| tumor_anchor_mq_by_qh.get(&qh).copied())
-                        .unwrap_or(locus.max_mapq);
+                        .unwrap_or(0);
                     if anchor_mq < 20
                         || !is_verified_novel_oea_seq(
                             &rec.sequence,
@@ -6726,11 +6869,13 @@ fn rescue_eof_unplaced_oea_insertions(
                         if !seen_n_novel.insert((qh, rec.flags & 0x00C0)) {
                             continue;
                         }
-                        let anchor_mq = rec
+                        let Some(anchor_mq) = rec
                             .mq
                             .filter(|&m| m != u8::MAX)
                             .or_else(|| normal_anchor_mq_by_qh.get(&qh).copied())
-                            .unwrap_or(60);
+                        else {
+                            continue;
+                        };
                         if !is_verified_novel_oea_seq(
                             &rec.sequence,
                             &rec.quality_scores,
@@ -6929,6 +7074,7 @@ struct TargetBndProj {
     clip_is_right: bool,
     donor_tid: u32,
     donor_pos: Pos1,
+    donor_clip_is_right: bool,
     vd: u32,
     imprecise: bool,
 }
@@ -7207,6 +7353,7 @@ fn collapse_templated_mei_shadow_bnds(
                     clip_is_right: ev.bp1.orient.bp1_clip_is_right(),
                     donor_tid: ev.bp2.tid,
                     donor_pos: ev.bp2.pos,
+                    donor_clip_is_right: ev.bp2.orient.bp1_clip_is_right(),
                     vd: ev.bp1.vd,
                     imprecise: ev.imprecise,
                 });
@@ -7222,6 +7369,7 @@ fn collapse_templated_mei_shadow_bnds(
                     clip_is_right: ev.bp2.orient.bp1_clip_is_right(),
                     donor_tid: ev.bp1.tid,
                     donor_pos: ev.bp1.pos,
+                    donor_clip_is_right: ev.bp1.orient.bp1_clip_is_right(),
                     vd: ev.bp2.vd,
                     imprecise: ev.imprecise,
                 });
@@ -7239,18 +7387,20 @@ fn collapse_templated_mei_shadow_bnds(
             let mut cluster_hi = first_p.target_pos.0;
             let mut first_precise_pos = (!first_p.imprecise).then_some(first_p.target_pos.0);
             while let Some(&next_p) = projs.get(end_i) {
-                let within_window = if !next_p.imprecise {
-                    match first_precise_pos {
-                        Some(p0) => next_p.target_pos.0.saturating_sub(p0) <= MAX_MEI_FOCAL_TSD_BP,
-                        None => {
-                            next_p.target_pos.0.saturating_sub(first_p.target_pos.0)
-                                <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                let total_span = next_p.target_pos.0.saturating_sub(first_p.target_pos.0);
+                let within_window = total_span <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                    && if !next_p.imprecise {
+                        match first_precise_pos {
+                            Some(p0) => {
+                                next_p.target_pos.0.saturating_sub(p0) <= MAX_MEI_FOCAL_TSD_BP
+                            }
+                            None => true,
                         }
-                    }
-                } else {
-                    let ref_anchor = first_precise_pos.unwrap_or(first_p.target_pos.0);
-                    next_p.target_pos.0.saturating_sub(ref_anchor) <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
-                };
+                    } else {
+                        let ref_anchor = first_precise_pos.unwrap_or(first_p.target_pos.0);
+                        next_p.target_pos.0.saturating_sub(ref_anchor)
+                            <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                    };
                 if within_window {
                     if !next_p.imprecise && first_precise_pos.is_none() {
                         first_precise_pos = Some(next_p.target_pos.0);
@@ -7305,17 +7455,41 @@ fn collapse_templated_mei_shadow_bnds(
             let has_right = active.iter().any(|p| p.clip_is_right);
             let has_left = active.iter().any(|p| !p.clip_is_right);
 
-            // Rule M-TSD: opposing `L` + `R` within <= 25 bp on `chrT`, same donor `chrD` with
-            // `100 <= |d1 - d2| <= 10,000` and no intra-`chrD` rearrangement BND in `[d_lo - 250, d_hi + 250]`.
+            let pair_within_focal_tol = |a: &TargetBndProj, b: &TargetBndProj| -> bool {
+                let tol = if !a.imprecise && !b.imprecise {
+                    MAX_MEI_FOCAL_TSD_BP
+                } else {
+                    MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                };
+                a.target_pos.0.abs_diff(b.target_pos.0) <= tol
+            };
+
+            // Rule M-TSD: opposing `L` + `R` within pairwise focal TSD tolerance on `chrT`, same
+            // donor `chrD` with `100 <= |d1 - d2| <= 10,000`, inward donor clip geometry
+            // (`!d_lo.donor_clip_is_right && d_hi.donor_clip_is_right`, preserving outward
+            // reciprocal translocations with a `chrD` bridge deletion), and no intra-`chrD`
+            // rearrangement BND in `[d_lo - 250, d_hi + 250]`.
             let mut m_tsd_svlen: Option<i32> = None;
             if has_right && has_left {
                 for pr in active.iter().filter(|p| p.clip_is_right) {
                     for pl in active.iter().filter(|p| !p.clip_is_right) {
-                        if pr.ev_idx == pl.ev_idx || pr.donor_tid != pl.donor_tid {
+                        if pr.ev_idx == pl.ev_idx
+                            || pr.donor_tid != pl.donor_tid
+                            || pr.donor_pos == pl.donor_pos
+                            || !pair_within_focal_tol(pr, pl)
+                        {
                             continue;
                         }
-                        let d_lo = pr.donor_pos.0.min(pl.donor_pos.0);
-                        let d_hi = pr.donor_pos.0.max(pl.donor_pos.0);
+                        let (d_lo_proj, d_hi_proj) = if pr.donor_pos.0 < pl.donor_pos.0 {
+                            (pr, pl)
+                        } else {
+                            (pl, pr)
+                        };
+                        if d_lo_proj.donor_clip_is_right || !d_hi_proj.donor_clip_is_right {
+                            continue;
+                        }
+                        let d_lo = d_lo_proj.donor_pos.0;
+                        let d_hi = d_hi_proj.donor_pos.0;
                         let d_span = d_hi.saturating_sub(d_lo);
                         if !(MIN_MEI_DONOR_SPAN_BP..=MAX_MEI_DONOR_SPAN_BP).contains(&d_span) {
                             continue;
@@ -7337,13 +7511,24 @@ fn collapse_templated_mei_shadow_bnds(
                 }
             }
 
-            // Rule M-FAN: >= 3 distinct inter-chr PASS BNDs within <= 25 bp with both `L` and `R` clips.
-            let distinct_ev_cnt = active
-                .iter()
-                .map(|p| p.ev_idx)
-                .collect::<BTreeSet<usize>>()
-                .len();
-            let m_fan = has_right && has_left && distinct_ev_cnt >= 3;
+            // Rule M-FAN: >= 3 distinct inter-chr PASS BNDs within pairwise focal TSD tolerance with both `L` and `R` clips.
+            let m_fan = has_right
+                && has_left
+                && active.iter().filter(|p| p.clip_is_right).any(|pr| {
+                    active.iter().filter(|p| !p.clip_is_right).any(|pl| {
+                        pr.ev_idx != pl.ev_idx
+                            && pair_within_focal_tol(pr, pl)
+                            && active
+                                .iter()
+                                .filter(|q| {
+                                    pair_within_focal_tol(q, pr) && pair_within_focal_tol(q, pl)
+                                })
+                                .map(|q| q.ev_idx)
+                                .collect::<BTreeSet<usize>>()
+                                .len()
+                                >= 3
+                    })
+                });
 
             // Rule M-POLYA: somatic 1-sided BND + opposing local somatic poly-A/T TSD clip cluster within <= 25 bp.
             let m_polya = is_somatic
@@ -7834,8 +8019,7 @@ fn run_pass2_internal_with_caps(
     }
 
     let fasta_contigs: Option<BTreeSet<String>> = if !config.reference.is_empty() {
-        let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)
-            .map_err(VardictError::Io)?;
+        let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)?;
         (!fai_contigs.is_empty()).then(|| fai_contigs.into_iter().map(|(n, _)| n).collect())
     } else {
         None
@@ -14772,7 +14956,9 @@ mod tests {
         assert_eq!(ev_ss5.bp1.alt_rev, 5);
     }
 
-    /// Fix 1 (`C15-D3_HG008_Revio_HiFi_T_106x.cram`):
+    /// Real-data provenance (`C15-D3_HG008_Revio_HiFi_T_106x.cram` `HG008 SV_1`
+    /// `chr1:23,272,628 G]chr5:52,747,359]`, verbatim `GRCh38_GIABv3.fasta`
+    /// `chr1:23,263,629-23,282,627` & `chr5:52,737,360-52,757,358`):
     /// Verifies `19 kbp` PacBio Revio HiFi split reads (`> sv_score::MAX_READ_LEN = 8,192`) and
     /// `19 kbp` unclipped Tier-2 spanning WT reads on `HG008 SV_1` (`chr1 <-> chr5`, `++`) are
     /// sliced to `<= 976 bp` (`±488 bp` around `q_bp`) with `clip_on_expected_side >= 256`,
@@ -14781,31 +14967,19 @@ mod tests {
     /// suppressed in both `sv_graph` and `match_record_sa_to_cluster`.
     #[test]
     fn fix1_hifi_19kb_long_read_slicing_and_3hop_mei_shadow_suppression() {
+        // Verbatim `GRCh38_GIABv3.fasta` slices centered on `HG008 SV_1` (`chr1:23,272,628` & `chr5:52,747,359`):
+        const SV1_CHR1_1201: &[u8] = b"TCCCAGGTTCAACTGATTCTCCTGCCTCAGCCTCCCAAGTAGCTGGGACTACAGGCGTATGCCACCACGCCTGGCTAATTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTTAGCCAGGATGGTCTCGCTCTCCGGACCTCGTGATCCGCCCCTCTCAGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCCACTGCGCCCAGTCTTGATTTCCTTTCTTTTGGGCATATACCTAGCAGTGAGACTGCTGGATCATATGGTAGCTGTATTTTTAGTTTTTTGAAGAACCTCCAAACTGTTCTTCATAGTGGTCGTACTAATTTATATTTCCACCAAGAGTGCGTGAGGTTTCCCTTTCTCCACATCCTCACCAGCACAAGTTATTCCCTGTCTTTTGGATAAAAGCCATTTTAACTGGGGTGAGATGATATCTCCTAGTAGTTTTGATTTGCATTTCTCTGATGGTCAGTGATGTTGAGCACCTTTTCGTGTATCTGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGATAATTTATGACAGCAGCAATAGGAAATTAATACACCCCTTGTGATAAAAAAAATCTTGAAAAATGATGTTTCTGATCACAAAATAAGGCTGGTCTTATTAGGTCTGACCTGATTATATACATAGGTGCAACAAGAACATTAATTTATCACACAGACCTTAAAAATTTGCTGGAAATGGGCCAGGCACGGTGGCTCACGCCTGTAATCCCAGCATTTTCGGAGGCTGAGGCAGGTGAATCACCTGACGTCAGAAGACCAACCTGGCCAACGTGGCAAAACCCTGTCTCTATATAAATACAAAAATTAGCCAGGCGTGGTGGCAGGTGCCTGTAATCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATTTCTTGGACCTGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCACCACCACACTCCAGCATGGGCGACACAGTCAGACCCCATCTCAAAAAAAAAAAAAAAAAAAGATGGTGGCCAGACGCTGTGGCTCAAGCCT";
+        const SV1_CHR5_1201: &[u8] = b"AAAGTCACCCTGCAAAGAAGTTATTTTATTTCACAATAGTTCAACATAGTTGCAGTGCTCCTAGTTTGGAATTTATATCAGAACCAGTGTTCGAGGAGTGACTCTCATCCTACAAAGTACTTAAATAGGCCAGAAGTGTCACATTACTTTGCTTTCTTTAAATTTAATTAAATCTAACAGAATACTTACCAACATGGGCTTGTATGACAACCAATATTAGTTATTTCTGGAGGGTTCTTTCACAGTATTCTCTAATACTAATACTGACCACAAGAACATGTAGATCTTGGAAATGTTATATAGGAAAAATATGCACAGGAATCTTCGCAAAGAGTGGGATTATAAATACTCAAAACCCACTCACCACATATGTGCTGTGAAACAACCCCTCCTTCTGCTGTCAGAGAACAAACTAAAAGCTCTCCTAAGACAAAAGAACCAAAAGAGCCTGGATACTCTTTAGAAACTGGAAAGGAAAAGATAACCTTAGAACTAAGCATGCGTTAATATTTCAATACATTTTCACTATACCAATTTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAATGACCTTTAAAAGATACCACAAACATGAGAACATTCCTAAGTCCATGCCAGGATTTCTGAATCCAATTCTGATACGAGAAGTTTAAGAAATTTCTTGACCAATAGAGGTGTCATTCATCATTGAATTTAAGTCTCAAGAGTGATTTTGTGAAATGATGGTTGTTGATTAAAGAAAAAGTTGCTTTAAAGTACTGGATGTTGTCATGAATTACTTATGAATGACTTGAATCTTTTTGATTATAAATAAAATTCATTTTCCTATCTCCTGACTTCTACCAGGAACTTCCTTTTCCTTTCACCATTTTTTTCGATCAACCCCTCAATGCCTGCCCCTCTCCTACTACTACTTCTAGATATCAGGTCTGATGATAGCAACCATTCCCAGAACAGGCAGCAGCAGGTTCTGAAGTTGGAGATGTGGACCATGGTAAAGAGAAAATAGCACAAGAGAAACTACAAAACATCGTTGAAAGTAATTAAAGACGACCTAAAAAATAGAAATAATTCTTTGTTAATGGATTGGAAGACTTTATTTTACTAAGATGGCAATATTCCCCAAATTGATCTACAAAATCAATGCAATCCTTATCAAAATTCCAAC";
+        const SV1_CHR1_UP_8399: &[u8] = b"ACAGTAGAGGGAGTTGGGATGGATTGTTCAGCTCTTTGCATTACAAATGTATCCTGGGTGACAGAGAGGGTGTCCTGCAGTTGCTCCCATGCTCCCTGACTCTCTTCTCTCTTCTCATTGTTGTCTCTCTTTAGGCCAGCCCTGTCCAATGCAAAGGCGAGCCCTGGTTCCATGGGTGAGGAAGGGATCTCTGGGTGCTTCCAGGCTGAACCTCTAGTCTGGTAAACATCTGAAAGCAAACACTCCTCTCCCATGAGAATTGGTCTCCTGGAGAGCATGCCTTTCTGAGTGACAAGTTAGTATTCTTCTGTTACCCTGATTTGTATCCTATTTGCTGTTAGATAGCTCTGGTCTTATTATGCAAAAGGTGCCTTTCCCCCGTCTTGCCCTGAATTGTATTACAAAGCTTCCTCAAATTAGGAAACATTAAAAGGTGCCCAGCTCAGCCCAAGCTTCTCCCCTCATCTTGGAGGAGGAAAGGGGAGCTGTTTCAGTTTATGCTGCCATATAAAGGGCTGTTGTTTGTTTAAGTTGCTGTATTCCATCCCTGGCACTGTCTCCAAGCATGATACTATGACGAAGCTTGTTTTTGTTTTGTTTTGTTTTGTTTTTTACAGCTCTTTTCTCTTTTCCTTCCTTCCTTCCTTTTTTTTTTTTTTTTTAACGAGGTCTTGCTTCATTGCTCAGGCTGGAGTGCAGTGGCATGATTATGGCAGCCTCAACCTCCAGGATCAAGTGGTCCTCCTACCTCAGCCTCCCAAGTAGCTGGGACCACAGACATAGGCTACCACGCCCAATTAATTGAAAAAATTTTTTTCAGCCTGGCCAACATGGTGAAACCCCATCTCTACCAAAAAGCACAAAAATTAGCCAGGCATGGTGGCAAGTGCCTGTAGTCCAAGTTACTCAGGAGGCTGAGGCAGGAGAATCGCTTGAACCTGGGAGGCAAAAGTTGCAGTGAGCTGAGATCACGCCACTGCCCTCCAGCCTAGGCGACAGACTGAGACCCTGTCTCAAAAAAATAAATAAAAATTTTATTTATTTATTTATTTATTTATTTTTTGTAGAGATTGGATCTCACTATGTTGTTCAGGCTGGTCTCGAATTCCTGGGCTCAAGCTATCCTCCTGCTTTGGCTTCTCAAAGTGTTAGGATTATAGGCGTGAGCCTCCGGGCCTGGCCTGATGAAGCTTCTTATTTAATTTTTGCTGCACTTAGGATGAATGAAGTGTGGAACCCTGAAAGACTGATTTAGGGAAAATCTATACACCCTGCCCCTAGCAGGTGTCTCTCTGCAGGTGATGGCTGAGGAATGCCGAAAACATGAAAGCCATGCCCTCCTTCCCCTCAAGGGGAGCTTGCAGATGAATTAGGGAAGGAGAGCTTGTGACAGATTTGGTAACACCTCTCTGACTTCTACCAACAGGTGCAAATTAACCTAATTCCCAAGCCACTATCAAAGTAACATCAAGGTGAAAATAATATACTTGGCCTAGGTGGTGAAGTGGTAGCAGTGATACTTCCTTGATCTGCACGTTTGGACTTGCCCATGTGGGGAGTTATCCAAATTATCCAAAAAAACTGAATCTTAACCCATCTTAACCCATTCTTTAAGACAATTTTCTTGATTTTTAATTAATTTTTTTTTAGATGGGGTCTTGCTCTGTTGCCCAAGCTGGGGTGCAGTGGCACAATCTCCGCTCACTGCAGGCTCCGCCTCCTGGGTTCAAGTGATTCTCCTGCCTCAGCCTCCTGAGTAGCTGGGATTACAGGTGCACATCACCACGCCTGGCTAATTTTTGTATTTTTAGTAGAGATGGGGTTTCACCATGTTAGCCAGGCTGGTCTCGAACTCTTGACTTCAAGTGATCCACCTGCTTTGGCCTCTCAAATGCTGGGATTACAAAGCATGAGCCACCACACCCAGCCCAATTTTTATTTTAGATGGAAGTCTTTCTTAAAAGGTTCATGTGCCGCAGCTCTACTGGAAAAGGAAGACGCTGAGTATGCAGTGAAAATCTCTAGACTTTCATCCTGTAAGCTAAGAATCAAAAGTCCCAAATTAAAATCCTAATTTTGCTCTCAAGACAATGCAATTGTTGAGTCCAGGAGTTCTGAGCTGTAGCATACTATGCCAGAATCCTCAGATGGGTTTCGCTATGTTGGCCAGGTTGGTCTCAAACTCCTGGCCTCAAGCAATCTGCCTGCCTCGGTCTCCCAAAGTGCTGGGATTATAGGCATGAGCCACCGCACCCGGCCTGTTGTTTTTGAGACAGGGTCTTGTTCTGTTGCCCAGGCTGGCGTGCAGTGGCACTATCATGGCTCACTGTAGCCTCAGCCCCCTGGGCTCAAGTGATTCTCCTGCCTCAGCCTCTTCAGTAGAAATTTTTTTTTAATTTTAATTTTTTTTGGTCTTGCTCTGTTGCTCAGGCTGGAGTGCAGTGGCGCAATCTCAGCTCACTGCGAGCTCCGCCTCCCGGGTTCACGCCATTCTCCTGCCTCAGCCTCCTGAGCAGCTGGGACTACAGCCGCCCACAACCACACCTGGCTAATTTTTTGTATTTTTAGTAGAGATGGGGTTTCACCATGTTAGCCAGGAGGGTCTCGATCTCCTGACCTCGTGATCTGCCCGCCTCGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCCACTGCACCCAGCCGAGTAGAAATTTTTTGTCTTGGCCTAAGCAGCAATGAGAAACCATGAGTCTATGATGGCAGAGGTACAGGGTCTTAGACTATGAGATTCAGAAGGCATCGTCAGGACTGTCTAAAACATTCTCTTCTCCCCATCTTTCACATCTTTTGAAATGAAGGCCCAGAAAGGGGCCCAGATGGATTGGGATTCATGAATCTTCAAGCATACACATTTTGGACTGCCCTCTTTAAAGAATGCAAAGTTACCAATACAGAATTAGGTACAGGGCCTTAAGCAGCCCATGCAAATGAGGGCTTGGGTTACAAGCTCACCCTTCTGATGGGGGAATGAATGGGATCTATTTTGGAAAAGAGTGAGCATGGGGCCTGGGGAACGTGTGAAAGGGGATGCCCATCCTCCAATTTGTACCTACTATAAGACAGAACAAACAGAGGAACATAAAGCCGGGGTGCTTTTTAGAGACCACAGAGATTAGAAGGGCTTCTGAGTGGCAAAGAATGATTGAGGTTATAGGACAGTGTAAGGATTTAGGGGATCAGTGACAAAGCTCCCATTTTTGATCCCCTTTCCAGCAAAAGTGATCCAGAATCTGAATGGAAAGGAATCTGGAGATCATCTAGTCCCAACTCCTATATAACACAGTTCGTCTTCAGTATTACCCAAAATGTGTATAGTCTGTGCTTGAACACCGTGTGTCACAGAGAATTCACTGACTCACATCACTCCTCGCCATTGTGCATCAGCTTCAGATATTAAAACGCCTTCCCTTGAACCAAACTGATCTTCTGGCAACTTCCACCAGCTGGGGTAAGTTTGGACTTTTGGGGCCATGGTTAAGTCAATTCCCTTTTCCCCATGGCAATACTTCATCAATAAACTATGGGTTTTTTGCTTTTTTGTTCTTGTTGTTTTTGAGACAGGGTCTCACTCTGCCGCCCAGGCTGGAGTGCAGTGGCACAATCTCGGCTTACTGCAGCCTCTGCCTCCCAGGCTCAGGTGATCCTCCCACCTCAGCCTCAGTCCCAGTAGCTGGGACTACAGGCGTGCACCACCATGCCTGTTAGTTTTTGAATTTTTGGTGGAGATGAGGTTTCACCATGTTGCCCATGGCTGGTCTTGAACTCCTGGACTCAAGCAATCTGCTTGCCTCGGCCTTCCAAAGTGCTGGGATTACAGGTGTTAGCCACTGCGCCTGGCCTAATAAAATAAACTATGTTCTATTAGTGCCTGCTTCCTGGGGATACTGTGAGGACTAAATGAGGACCTGCCCATAGTGAGGACTCAGGAAATGTTCGCAATGATTACATAATTTGAATAGCATTCATGGGCTCCATCAACCCTGGCTAGTTGCTACCCCCTGGTAATAATAACAGCGAATATTTATTGAAGGCTTACTGAGAGGCCTTGTACCAACTCTCCTCTATGTAGTCCTCAAAACAACTCTGTAATTTGGATTATGCCCACAGAGAAGATACATCACTTGTCCAAGATGACATTATGGCAAAACTAAGGCAGGAACTGGGCTGTTTGATTCCAAGCCCATGTACTTTGCCTCATCTTTTTTTTTTTTTTTTTTGTAAGCGATAGGGGTCTCACTCTGTGGTCCAGCCTGGGGTCTAGTGTTGCAATCACAGTTCATTGTATCCTCGAACTCCTGGGTTCAAGGGATCCTCCTTCCTTAGCCTCGCAAGTAGCTGGGAATGCAGACGTGCATCACCATGCCAGGCTAATTCTTTTTTTTTTTTTTTTGGTAGCGATGGGGTCTCCTTATGTTGCCCAGACTCGTCTTGAACTCCTGGCCTCAAGCAATCCACCTGCCTTGGCCTCCCAAAGTGCTGGGATTACAGGTGTGAGCCACTGTGCCTGACCTGCCTCATCTTTAAAAAAAGTTTTAAAATTAATTTTAAATTTAAAAAAATTGCCTCATATTTTGTGCACTCAAGTCTCAGACTATTGCCACTCACCTCTGGGCAGGTTCCAATGGGAAGCGCTCTTCTGTGCGACTCCTCGTGCAGGTCCTTGGGTCCTGGTGTTGGCCACCATAACAGGCCATAGCAGAATGATTTCTGTGGTATCCCTGGGAGCTTTGGCAATTTCAGAGCCAAAGGAGATGCCAGACTGCCTGGCTCCAAAGGGGCCGAGACTGGGTCTCAACTGTCTTTCCTCATTGGATAGCCTACATTAAAGGATCATTTTCAAAAAAGAGTAAAATCACGATTCTCATTGGGATATTAAAAAAACACATGTTAAAGATTTTATTTATTCTTTTTTTAAATTATTTATTTATTTTTTTGAGATGGAGTTTTGCTCTTGTTGCCCAGGCTGGAGTACAGTGGCCCAGTCTCAGCTCACTGCAACCTCTGCCTCCTGGGTTCAAGCGATTCTCATGCCTCAGCCTCCCGAGTAGCTGGGATTACAGGCATGCGCCACCATGCCTGGCTAATTTTTTGTATTTTTAGTAGAGACAGGGTTTCCCCATGTTGGCCAGGCTGATCCGCCCACCTTGGCCTCCCAAAGTGCTGGAATTACAGGCTTGAGCCACCGAGCCCAACCCCTAATTCATTATTAATGAGGGAGCCAGTAAGCTGTTACAACCAGTTCACAGGAGAATTCAAAGAACAGACACATTTTTTGATCAAAAATATTCACATAAATGTGCAAATGGAAGCAAAATTGGCTTCTTCCGCAGTCAGGGAGAGAAGTTAATGTAACCTCTGCTAGACAGAATTTGCACGTCAATAGACAGGAATTATTTTACCTTGCTATGAGGTTTTTTACAATTTATAGAGTTGTGAAATAGCTCAAAAGCAATGAGAGGCTAGAATCAGATAACCTGGAAGGGTGTGTGCTAGACCAGGGATCAGCAAACTTTTACTGTAAAGGGCCAGATAGTAGATATTTTGTGGACCATATAATTTTTGTTTGAACTATTTAATTCTGTCCTTGTACTATAAAACAACCACAGATAATACATAAACACATGAGCATGGCTGTATTCCAATAAAACTTTATTTGTCGACACTGAAATTTGAATTTTATACCTTTTTTTTTTTTTTTTTTGAGACAGAGTCTCACTCTGTCGCCCAGGCTGGAGTGCAGTGGTGCCATCTTGGCTCACTGCAAGCTCTGCCTCCTGGGTACACGCCATTCTCCTGCCTCAGCCTCCCAAGTAGCTCGGACTACACGCGCCCGCCACCACGCCCAGCTAATTTCTTTTTTTGTATTTTTAGTAGAGATGGGGTTTCACCATGTTAGCCAGGATGGTCTCGATCTCCTGACCTCGTGATCTGCCTGCCTCAGCCTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACCGCGCCCAGCCTGAATTTTATACAATTTTTACATCACACAATATTGTTGTTCTAATTTTCTTAAGCATTTAAAAATGTAAAATCCATTCATAGGATGAATACAAAAACACGTGGCTGCTGGATTTACCCCATAGGAAGCAGTTTGCCAACTACTGCTCTAGACAATGCAATTTTCCCTTAAAGCACAAATTTTCCCTAGACTCTATGGTAGGCAGAATAATGATTCCCTAAAGATGCCTATATCTTTTTTTTTTTTTTAAGCAAAGTCTCGCTTTGTCGCCCAGGCTGGAGTGCAGTGGCGCAATCTTGGCTCACTGCAACCTCCGCCTCCTGGGTTCAAGTGATTCTCCTCCTTAGCCTCTGGAGTAGCTGGGATTACAGGCACACGCCACCAAGCCTGGCTAATTTTTGTTTCACCATGTTGGCCAGGCTGGTCGGAAACTCCTGACCTGAAGTGATCCGCCCGCCTTGGCCTCCCAAAGTGCTGGGATTACAGCCGTGAGCCACCGCACCTGGCCAAAGATGCCTGTATCTTAACCCTGGAATCTGTGAATATGTTATTAGGTTGGTGCAAAAGTAATTGCAATTTCTGCAATTAAAAATAAAGGGGGAGGGGCAAAAACCGAAATTACTTTTGCACCAACCTAGTACGTTACATGGCAGGAGATAATTCAAGTTGTTCACCAGATGACCTTGAGATGAGGTGTTACCCTGGGTGGAATGAGCCAAATGTAATCCAAAGGGTGCTTAAATGGGAAAGAGGGAGGCTTAGCAGTCAGAACAGAGAGATGGATAGAATCATGAGAAAGACTTGACTATCTATTGCTGGCTTGGAAGTTGGAAGGGGACCATGAGCCAAGGAATGCAGGACACCTCTAGAAGCTGGAAACGACAAGGAAATGGCCTCTCCCCTGGAGCCTCTGGAAGGAAAATCCTTCTGACACCTTGATTTTAGCCCAGGGAGAGCCATTTTGGGCTTTTTAATTTTTTATTTATTATTTTTTTGAGACGGAGCCTCACTCTGTCACCCAGGCTGCAGTGCAGTGGCACAATCTGGATTCACTGCAACCTCCGCCTCCCAGGTTTAAGCAATTCTCTCCTCAGCCTCCCCAACAGGTGGGATTACAGGCACGTGTCACCACGCCCGGCTAATTTTTTGTATTTTTAGTAGAGATGGGGTTTCATTATCTTGGCCAGGCTGGTCTTGAACTCCTGACCTTGTGATCCACCAGCCTCGACCTCCCAAAGTGCTGGGATTACAGGTGTAAGCCACCATGCCCGGCCCCCCCTTTTTTTTTTGAACTTAAAAAATTTTTTGTGGGTACCTAGTAGGTATATATATTTACAGTGTACATGAAATATTTCAATACAGACATATGGAGCATAATAATGACATCAGGGTGGGCCAGGCATGGTGGTTCACACCTGTAATCTCAGCACTTTGGGAAGCTGCGGTGGGTGAATCATCTGAGATCAGGAGTTCAAGACCAGCCTGACAAACATGGTGACACCCCAACTCTACTAAAAATACAAAAATTAGCCGGGTGTGGTGGTGTGCGCCTGTAGTCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATCACTTGAACCCGGGAGGCAGAGGTTGCAGTGAGCCGAGATCGGCCCATTGCACCCCAGTCTGGGCAAGAAGAGCAAAATTCCGCCTCAATAATAATAATAATAACACCAGGGTAAATGGGGTATCCAATATCTCAAGCATTTGTCCTTTCTTTGTATTACAAACAATCCAATTATTATCTTTCAATTATTATTTTTTCTTTCTTTCTTGTTATATCCACCTGAATTTAAATCTTTCAGTTATTTTTAAATGTACAATAAATTATTGTTGGCTGTAGTCACCCTGTTGTGTTGTCAAATACTAGATCTTATTCATTCTAACTACATTTTTATACCCATTTACCATCCCCATTTATCATCCTCCCCATTACCCTTCCCAGCCTCTGGGAGTTCAATTAATTTTTTTTAGCTCCCAGAAATAAATAATAACATGTGAAGTTTGTTTTTCTGTGCCTGGCTTCTATCACTTAACATAATGACCTCCAGTTCCATCCCTGTTGTTGTAAATGACAGGATCTCATTCTTTTTATGGACAAATAGTACTTCATTGTGTGTATGTACCATACTTTATTTATCCATTCATCTGTTGATGGACACTTAGGTTGCTTCTAAATCTTGGCTACTGTGGATAGTGCTAACATGGAAGTATAGCTACCTCTTTGATATATTGATTTCCTTTCTTTTCTTTTCTTTTTCTTTTTCTTTTTTTTTTTTGAGACAGAGTCGCGCTGTGTCTCCAGGCTGGAGTGCAGTGGCTCGATCTCAGCTCACTGCAACCTCCGCC";
+        const SV1_CHR1_DN_9399: &[u8] = b"GTAATCCCAACACTTTGGAAGGCCGAGGCAGGTGTATCACGAGGTCAGGAGTTTGAGACCAGCCTGGCCAATATGGTGAAACCCCATCTCTACTAAAAATACAAAAATTAGCCGGGTGTGGTGGCTCATGCCTGTAATCTCAGCTACTCGGGAGGCTGAGGCAGGAGAAGAGCTTGAACCCAGGAGGCGGAGGTTGCAGCAAGTTGAGATCACACCACTGCACTCCGGCCTGGGCAACAGAGCAAGACTCTGTCTTAAAAAAAAAAAAAAATTGCTGGAAATTTTCAGAAGGAATCTCAGACTGGACTTTACGTTTTGCTGAATTCCTGTTTACTTGAGCAAATATCTAAGATTTGGGCGCCTGCCAAGAAGTGGCCTTCCTTACTCATCTGTAAGCTGTGCCCCAGGACCATTTTTCTGAGAGGGCTTTGAAAGTGCTGGCTCCATGAAAGCCAAATGTGTTTCCTCAGAAAGACTGGTCATACTTGATTAAATAAGCAACATTTTCAAATATGACAAGGCAAGGCCTTGGTTGCAAAGCCAATTTTTCCAATTATAGTCTGGTGAAAAGGACATTTATAACAAACCTATGCAAATAACTATACTGCCATTCAGCAAAGACCCAGTAAGAGTTTCTGGAAGAGGAGGAGGAGATGGGCCTATGAGAATGAGATATTTTTATTTTTACTTACATATTCATTTTTTAGACACAGAGTGTTGATTCTGTCATCCAGGCTGGAGTGCAGTGGCGTAATCATAGCTCACTATAACCTCGAACTGGGCTCAGGCAATCCTCCTGCCTCAGCCTCCCGAGTAGCTAGGACTACAGGCACATACCATTACATCCATCTAATTTTCAAAAAATTTTTGTAGAGACGAAGTTTTGCTATGTTGCCGGGTGGTCTCAAACTCCTGGACTCAAGCAACCCTCCTGCTTCAGCCTCCCAAAGTGCTGGGATTACAGGCTTGAGCCACCGCGCCCAGCCTGGAATGAAATATTTTAAAATGGTATCTTAGGCTGACATTTTGATTTTATGATTAGCCATCATTTCTCCCACTACCTTCATGCATTGCCCCGCCCTCAGCTCCAGGGCTGAAACAACTCAGCAGCTCAAGCAGCATTTTTCCTTCTTTTTTCTAATAAGGATACGCCTATCCTCATTCCTTACACTGAAATTCACTGCTGAGTGGCTGTGCTATTTTTCTTGTTATTTTAACACATTTCAGTATATAGGGTGTTTTTGTTATTGAAAATTGCCCAAAGTGATTTTCCTACTAGTTATTTCTACCTTCCAGTAACCTAAATTCTACCTTTTCAATTTGGACCCATTACCTCTTTGAAAACCCAACTTGGAGACTATATGGTTCATGTAAACTTGTTTTTGAGGCAAAGGGATGACCAGAAATCTAGGACAATTGGCATCAAAATAATTAACAATAGCAATGGATTACAAACCACAGAATAAAATACAAGTCCATGAGTCCATACTGACATAAGTGAATGGGGAGAAGGGAAAGCTCTTCCTTACAGTAGATTGACAGCTAATAAATACAAAAGGAATGATGTTAAAACCAGTAGGTGCAAGTTTAATGAGGAACATAGTCTCAAAGAATATCCTCACTAATTGGCCGGGTGTGGTGACTCACGCCTGGAATCCCAGCACTTTGGAAGGCCGAGTCGGACAGATCACTTGAGGCCAAGAGTTCGAGACCAGCCTGGGCAGCATAGCAAAACCCCATCTCTACTGAGGCGGCAGGATTGCTTGAACCTTCGAGGCAGAGGTTGCAGTGAGCTGAGATGGGGCCTCTGCACTCCAGCCTGGAGGACAGAGCCAGACTCCATCTCAAAACAAAGAAACAAACAAAAACACAAAGAAAGGCTGAAAGATGATTTCAGATTAAAGGAGACTAAGAGCAGTGTATGATCCTGACTTCGATGCAAGATTGGGAAAAAATTGCTATAAATGACATTACTGGGACAGTGGATGAAATTTGAAAATGGGCAATGAGCTGGATGTGGTGGCTCACACCTGTAATCCCAACACTTTCAGAGGCTAAGGTGGGCAGATCGCTTGAGGCCAGGAGATCAAAACCAGCCTGGGCAACAAAGTGAGATGGCATCTCTACATAAAATTAAAAATTTGCTGGGCGTGGAGGCGCGTGCCTGAGGTCCCAGCTACTTGGGGGGCTGAGGTGGGAGGATCGTTTGAGCCCAAGAGGTGGAGGCTGCAGTGATCTATGATCACCCCACTGCACTCCAGCCTGGGCAATAGAGCAAGACCAGGAAAGAAAATGGGCTATGGGAGGTTGTGCCATTGCACTCCAGCTTGGGCAACAAGAGTGAAACTGTCTCAAAAAAAAACAAAAAACAAAAAGGTGGGGGGGCTATGGATTAGATAATTCTATTGTATCAATGTTCGATTTTCTGATATTGACAACTGTAAGATAACGTCCTCACTTTTAAAAGACACACTTGAAATATTTATGGGTACAGGTACACAATGTTTCCAATTTACTCAGAAGTTTTAGGAACACACAAGCACATGCACACACACACACACACACACACACAGAGGAAATGATAAATAATGTAGACAATTGGTGAATCTGGGTAGAGGGTATAGGAAGTTCCTTGTATCATTCTTGCAACTTTTCCATAAGTTTGAAATTATATAAAAATAAATTATAACAAAAATGGTTGACCAGAAACTTTTTTTTTTTTTTAGACAGAGTCTTGCTCTGTCACCCAGGCTGGAGTGCAGTGGCACGATCTCTGCTCACTGCAAGCTCTGCCTCCCGGGTTCATGCCATTCTCCTGCCTCAGCCTCCCGAGTAGCTGGGACCACAGGCACCTGCCACCACGCCCGGCTAATTTTTTGTATTTTTAGTAGAGACGGGGTTTCACCGTGTTAGCCAGGATGGTCTGGATCTCCTGACCTCGTGATCCGCCCTCCTCAGCCTCCCAAAGTGCTGGGATTACAAGCTTGAGCCACTGTGCCCGGCCAACCAGAAACTTTTAATTTCACCCCACAGTGCTAAAAATATTCCTAAACTATGAGTCTACTTTCTTGGTTTGGTAAACACTCTCTAAGAAACATAACCGTAGCTCTCTGAAATAATTAAGAAATTCTTCAAGATCCTAAATCTTCAATAACCATTTATGCATGATGAGAAAAAGTTAGTAAATTTAATTTTCCATATAACCAAAACTTATTCCTTTAAGTCATTCTTTTAGCAAGTGTGTGGGAAACTTCTATGTACCAGATACACTCTAGGTGTTGATCCCTGCACTTGTGGAGTTTATATCTAGCAGAGAGAGAGAGACAACAATAAATGTAATTAATAAGTAAATTATATACTGTAGGATAAAAAATGATAAGTGCTGGAGAAGCAGCAGAGCAGATGATGATAAGTGCAAGGGCAAGGGAGGTCGGGCTGGGCTGCAATCTCAAATAGGGCCTTCTTGTGGAGAAGGCCTTTGAGTATAGGCTTGGAGGTGAGGGAGTGAGCTGTGCAGATACTCTGCCTAAAGGCTCTCCAGGCAGAGGGAACAGCCAGTGCAGAGACCCTGGGGTAGAAGTTGCCCAGAGTTTCAAGGAGCAGTAAGGAAGCCACTGTGGCTACAGTGAAGTGAAAAAGTAATATTTTAGCTCAAAATCCTCCACTGCCTTCCCATTTGTCTCAAAAATCCTCGCAGCAGGTTTTAAGGTCCTACAGACCTGATTTCACTACCTTTCTGATTTCACCTCTTACTTCTCTTTTAAGTTCATAAACATTTTTATTTATTAATATTGGAACAAAAATATCTTTTAAAAAATGCATTATTGGCTGGGTACGGTGGCTCACGCCTGTAATCCAGCACTTTGGGAGGCCGAGGTGGGCAGATCACCTGAGGTCAGGAGTTTGAGACCAGCCTGGCCAACATGGTGAAACCCTGTCTCTACTAAAAATACAAAAATTAGCTGGTCGTGGTGGTGCATGCCTGTGGTCCCAGCTACTCAGGAGGCTGAGGCATGAGAATTGCTTGAACCTGGGAGACGGAGGTTGCAGTGAGCCAAGATCGCGCCACTGCACTCCAGCCTGGACAACAAAGCGAGACTCCATCTCAAAAAAAAAAAAAAAACAGTCTCACTATGTTGCTCAGGCTGAAGGGCAATGGCTATTCAGAGGCATGAACATTGCACACTACAGCCTCAAGCTCCCAGGCTCAAGCAATCCTTCTGCCTCAGCTTCCAAGTGCCACTGGTGTGCATGACCACACCTGGCTTTAGTTGAGCAAGTACTGAGCACCTTACATATGTTAAAACATACTACAATTCATCCTGGTGTAGATATTAAACTCCCTTTTAGAAAAATGTATGCATAGTGAATGATATATTTACATTTAGGTCAAAATGCTTCTGAAGAAATCACTATAGAGTATTAAAGTGTATCAGGAATCATAAATAGGTATTACTAAGTTTGCATGTCAAAGGTCAGCTTTATACACTTAATAGGAAAGTAGCCTCAAATTCATCCTAAGTTTTGGCAGCCAGCCTCCAAGGTGGCCCTGATGATTCTCACTTCATGGTATTCTAGCCCTGGGTAGTCTCCTCCCATACTGAAGAGGGTTGACCTGTGTGGTCAATGAGATACTGTGGAAATGGAGTCTTCCTATTCACTTTGTGGGGGAAGCCAGCTACATGAGAATATTCAGTATATGCAGAAGTCCACTTGCCTAGGAAGTGAGGTGTAGTCATGCACGTGAGCCACCTTGAAAGCAAATCCTGCAACCCTAGTCAAGCCTTCAGATTACTTTTTAAAAAAAAAAAAAAAAAGACATGGTCTTCCTCTGTCACCCAGGCTGGAATGCAGTGGCACAACCACAGCTCACTGAAGCCTCAACCTGTCGATCTGCTGGGCTCAAGCAGTCCTCCCACCTCAGCCTCCCGAGCAGCTGGGACTACAAGTGTGTGCCACCATGCCTGGCTAATTTTTAAATTTTTTTGTAGAGACGAGGTCTCACTATTGTTGCCCAGGCTGGTCTTGAACTCCTGAGCTCAAGCGATTCTCCTACCTTGGCCTCCCAAAGTGCTGGGATTACAGGTGTTAGCCACCGCACCCAGCCTGCAACCTCTTAAGAGTCAGAATCACTCAGCTAAGTGACTCTTGGATTCTTCACCCAGAGTAATTGTAGAGGATAATAAATGTTTGTTTTAAGCTGCTAAGTTTTAGGGGGGTAATTTGTTATGCAACAACAGGTAATGCATAGAAACCTGTCCAATATAACTCATGGAAATTTTGTCTTGCCATTTCATCTATTGGGATGGGAAAAGATTGAAGGACTCTTAATTGTGAACAGTCAAAAGGTTGAAAATGTTATAAGAAGTTGCTTTAAAGAGCAGCTCATAAATCAATCTTTGTAGGAAAGCTGACAATTTCCAACTATGGGGTACAGAAGTTGGGCCTTGGAGTATACTAGGTAATTCATTTTCTTAAAACTGAGGACCAGACCAGGTACTCTGTACCTCCAGTAAAGATCAATGATCACAAGGGAGAGTCACACAGGAACTAATGGAAGAAAAGGAACCCAAACTCAGACTCCTGCTGCTCCCCTCTCATTACTCGTCACATGCTTAGTTTTTTAGACCATTTCTGCCAAAGTAAACAACAGTAAATAACAGCCCAACTTACCTTTACATCTGTATTTCCTACTCCTTTTATTTCAGGCACCCATGAGTCAAACCAAACAGAACCAACCACCAGTCAAGAAAATTACGCCTTCTTAAAAACTAATCTATACCTCCTACCACACACACAATGTGATTTTTCATACAAATCACATTGTATTACACTTCAAACATCTCACTTGAGTTCTAATTATGAAGGCAGGGTCATGTTTTATGTTTTTGTGTACCTGAGGCTTAACACAGCACCTCTAGGCATATTTCAGTAAATACAGCTGGTATACGTCGTGCCATTTGACTTCTGTATTTTAGTTCCTTCTGCTTTATCATCTTAGAACACACCCTTCTCATATACCTCTGTATCTAAAATCCTGGCTTACTTCAAGTATCATCCCAAAGAAATATTCTAATTTCTACTACCACCTACCCCCATTGTCATCCTACCTCATATAAAACAGAAGTAATCCCTACCTCATCTGAACCCCCACAGAATCTAGATCTCCTACATTAAATCTTAGTTGAATGAATTAAGAGATTGAGTTCAGGACTCGTCTCCTGGAAGTCTTCCTTGAATCTGCCCTCCTTTGCTCTATCCCAACATGCACTACAATGTATTAAATCATTTGTGTGCATGCTCCACCAGCATACCCTTCCTTCTCTGATGGCACCTAGAAAGGATCAACATGCTTTCAGGACACTATCAAAAACAGTGTTACCACACTGACAGTATGGCCATTCTCATCTTAGAAATGCCTCTTTCAACTAAAAATGAATATTCTTTCTTTTTTAGATAGCAGATATATCAATTTACATGAAGAGTTCGAAGGCTAGAACAATAAGCCCAGGTACATTAAGACTAATGGTAGAAAATCGGAGGTACCAAGGCCCTATGAAAACCAAAACCACCCCACCTTCTTTGCTGCTGGCCAGATTTTGGCAGCTGAACTCAGTTAAAGTTCATGTTCCTGTTTTCTTGATAGATGTCAAAATGTAATCTAGAGCCTGCTATTCAGTATCACCTGGATGCTTGTCAGGAATGCACTCTCAAATGGTCCAGCCACCTTAGAAAATAGTTTCCCGGTTCTTTAAAATGTTAGTTACCATATGACCCAATAATTCCACTCCTAGGTATATTCCCAACAGAAATGAAAACATACTTTCACACAAAATCTTGTACATAAATGTTCATAGCTGTATTATTCATAATAGCCAAAAAATGGAAACTGATGCAGGGACACAGAAAACGTGCTATAGCCATACAATGGAGTATTATTCAGCCACAAAAAGGAATGAAGTACTGATACATGCTACAACATCGATGAACCTTGAACACTAAGTGAAAGACGCCAGGTACAGAAGTCTATAAAACGTTATGAAATGTCCAGAAGATATAAATTAAGGCAGAAAGTGGATTAACAGTTGCCAGATGCTGGTGGAGGGGAAAAGGGTGGAAGGGAGAGGGGGATGGGGAGTGATAGGTACAAGGTTTCTTTTTCAGCACGGTGAAAATGTCCTGAAATTAGAATGGTGATAGTGGAACAACTCTACATGCTAAAAAACAGTTAATTGGACAGTTTTAAAGAGTGAATTTTATGGTATGTGAAATATATTTCAAACTACTTTTAAAAAAAGAGAAAATAAATTCAAATTCTCCAGGTTGACCCCAGACCTACTAAATCAAAATCTGCATTTTAACAAGATCCCTGGTGATTCCCATACACACTGAAGTTTGAGAAACAGTGATTTAAAAGATACATGGTCAAAATTGTTCCTCTGGTTAATCTCATTCACAGAATAGTTAACTTGATTTCACTAGGGTGAATTTTTTCTGCCACAATTGCTTGCTATACAATTAAATGCTCATATTGATTCTACAACTTCTGGTTTTTCCCTCAAAAATTTGCAAAGTTTTAGTACTGGTTGGAACCTGCACCGAACTAGGAGCAAAGCCTTGGCACTTTTTCTTTTTTCTATTGAGACAGGGTCTCGCTTTGTCGCCCAGGCTGGAGTGCAGTGGCTTGTTCTCAGCTCACTGCAGCGTTGACCTCCCAGGATCAAGTGACCCTCCCACCTCTCAGCCTCCCAAGTAGCTGGGGTGAGAGGTGCACAACATCAGGCCCAGTTAACTTTCTGTCTTTTTAGTAGAGATGGGGTTTTGCCACGTTGACCAGGCTGGTCTCGAACTCCTTAGCTCAAGCAATCCTCCTGCCTGAGGCCTCCCAAAGTGCTAGGATTATAGGTGTGTGCCACCACATCCGGCACACATGTATTTTTTAATCCTCAACAGTACTGGGTATATAGAAGATGCTGTCACTTTAATTAAACCACCAGTTTTGAAGGGAGTGGCAATAACATACGTAAAGTGAACAAAGAAGGTAGAGAATCTAATGGGAAATAAGACAAAAAAAACTCACTCACTTCAGAAAAGTTTATTAAAGGTAAAATCAGATTTACAGAGTATAAAACAATAAGGGATAGAGGTGAAGAGGTTTCAAACAAACTATGAGTACAATAGAAAGTAAATTACCTACCTGGGGTTCTCACAGCACTTTTTCTTTACTTCTGCACAAAGCCTAATGTGTTTTTTAAAAAATCCTTGGAAAAGTCTCAGCAGTCATATATTCTCATGATTTAGCAGTTAAACAAAATGTCCACAATCCACAAAGAAAGAGGGGTGGACCTAAGTGACAGGGTACTAAACATATATACTATGATAAGCTCTGCTTCCTCTGTTCCAGTTCTTTAAATTTTGTGTCTGTGTTTTTTGGGGAAACGGTTATCATGCAAAATGACTGTCTTGGAAGCAGGAGTTGAGGAAAGGAAATTCTGGGCTCTCTAAAAAGCCTTCTTGCCTCCTTGGTGCAGTAAGCAGCATGTCTTGTAAAAAGCCTAACTTCTACCAGACTTATAACCATATTATGCAATTGGTACTTTTTTAACTAAGCAAATTTTATAAAGAATTTGAAACGTTTTGTGGGTACTTATAGCCAGGTACTGCACATAAATATCACACTCAAATTAAGAGTGCAGGCTCTGCAATCAGCCTGTATGGGTTCAAATATTGATCCCAGATCACAGTTATGCAAACTTAGGCCAAGTTACTTAATTTTTCTGCCTTCCTTTAACAATAAGCTTTAGTATTAGTACATACCTCAGAGAACAGTTATGAGAATTAAAAAAATATACGTAGTTTAAAACAGTACCTGGCACACACGAGTATTTAGTGTAGATGCACACAGAGCTTCTTTCATATAGAATGTGTCATATTCAGATTTACACACTAGTTATTAGTGTTAATGGGAAAATGGAATTAGCCTCATTTTATTAGATTTTGATTCCCTAAACTACAATTCTATCTGTATCATGTCAATAAAAATGAACTCCTTGAGCACATGAACTATATGCTAGTCTACCTTTGTATACTCCAGGATGGCGGAATGTGTCTTTTTACCACATGAGGTGATGCCATTAGTATATTCCAGGGCCTGGCACGACATCTATTACATGGGTGTGTAATAAATGTGGAATAATTTATTTCTGGTAATTTATGGATTATCTACAAAACCAATATAAGTGGATGTTATTAGAGACCTTTAAAAACCTATAATTTTACTCATATTTGCTGCAAATAAGAGTAATGCAAATGTAATGCTGAATGGAACTTTTGAGGCATTAAAGATTTTTTTCCTATATAGTGAGGAATAAAACTAAGACTTGATTGAAATAACTTTTT";
+        const SV1_CHR5_UP_9399: &[u8] = b"GTTTTACTGACTTAAAAGGAACTTGTAATAAAAAGCCCCTTTTCAATGGGGGCCTCTGTGTGTTACTTTGTTCCCTTCATCACTGTTAAGGTATATTATTTGGCCTCAGGTTAATCTACCTTTTTAGAGACCAAAAATGACTTTCTTTACACTCTGCTGTGTTTTTTCAATTATGGGATCTTACAGTTTTCGTGTTAGCTCTCCATGTTGTACTGAATGCTCAATGACAGATATTTTCTATAAAATAAAATATAAAATATTACTAGACTAATTAGGTCTTTGTTTTGCTGTGGTCATGATGGCCTATCCAGACATTTCATTCTTGGTTTAATATCAGATGTGTTAACGCATTTCTTTTGTTGTTATTGAAACAGTGGATCACATTCAACACTTTTGGGAGAATCTGAGGTTTATATTTATATGATAATTTTGCATGTTACTTAACATCACTCTTCATTTTTCTTATGTCCTATCCGTGGTAGCTGCAGCAAGTGTTTAGCCTAGATTTTCTGAGATAGTCCTAATATTAAATATTTTTCTCTTATTTTCAGACTCTTTATTACAGTGTCAAGACAGGGATGGCAAATTTTTCTTTGGAAAATAAAATTACAAAGTCAATACATGCCTTAGAAATGACTGACCTAATTTGAGCATTTCTGGGGCAACCTTCTTCTTACTTCTTCTCCCATTCTTGGGCTCTGTTAGGATGCCGACTTGTAGAGGTTGGCATTGACCTTAATGCTCAAGGCCTTGGGAAGCTCTTGATCTGTAAATAACATCATCTGTTTCCTGCCTCTGCAAGAGGAGATTTTCTGCTGAATAGACTGTGCCTTGGTTTCAAGGCTCTCTTATCTCTTGGACAAGTGTCTGCTGCTGCTCTCCTGGTAATTTTTCTAACTGTGACCTGGAATTGAACTCTGGTTTTCATCTTTTCTCTTCTTCCTCTTACTCAGCCACAGCCTCCTGGTTTACATCATCAGGGATTTTTCCATCTCCATTACTCTGGCCCTTCTGGTTCAAGCTTTTAGCCTTAAAAACCAATAGCATCCTGACTTGTGACTCAGCTCAACCCCATCACCTGCTTTCAAATTCTCCTCCATATTAACTCCCACCTACAGACTTTCTCATGCTCTCTCTCACTACACAAAACCCATTTCCTTCCTTATATTTTCTGTTCCAATCTTTGGTTTTCTCTTCTCTGCCACTGCATCTATGTTTCTCAGATGAATTTCAGACCATTGAAGCTACAAGTAACAGAAGCAGAGATCTACTCAGAAATTAGCATTTAAAAAGAAATATATGTAATCCTGAGAAAAATGTTGATATTGAACTTTGAGAGTTCAGCTTCAAAAGATGAGTGCTACACATTAATATATTTAGCTTTTTTTCATACACAAACCAGTTTGTTTTAATTTATTCATTAGTGAAAAGAAATACCAAGGTAGTAAAAAGGCTTGTAAAGTTAATTATTCAACTGACTTGAGAGCTTTTCTAAAACCAAATTTTGCAGGCAATTTGATCTGAATACCAAGCTTGTTTGAACATATGGCCCAGTCTCAAAAAAATACACATATCATAGCCAAGAGCCTCATATGTTTTTAAACTATTAAGTGTTAGATAAACTTATTAGCCATCAATAATAACCCAGGTAGTTTCCAGCTTTTCTAATTGTGAGTACTTTCCTATGTGCATATATTGCTTATTTTATACCTTTTTATTCCCCAACAATATCTAGCCTGACCTGTAGTTCATGACAAAAACACTAATGTCAACTCCCCTTATTTCACATACCAACATGGTTTTTCAGTAGCTGTCCGTCAAAACACAAGGTGATTGTATAATAAAGATGCTATTTCCAATGAGATAAACCACTTATATCAATAAGGAAGCAAATTGCACTCAAATTAATGAAGAAAAGAAATCAATCACCTGGCCTTTTTAGTAGTCTGCAGACTATATTGGTTTCATTTGAAATATATGTTTTTGGGCTAGGGCTTTCTCTGGAAGGCTAGAGCTTTGAGGAGTTACCAATATGGTAGTTGAAGTCATGGGGTTAGATGATATTTCCAAGAGATACTCATTGTTTGGCATTAAAAGAAAAGTCAGTGTTTCGTTGGTAGGAGATAAATTTAAAACAGGTAGGATCTTTTGTAATCTCCCAAAGTCACATTACTTTATCCTAACTGAGGTCAACTCTTGAAGTTGAAATGTCTGTCTCTATGTGCAGGCCTCTGCACACACACAAGTGCACACATACTTATGCAAGTGTACATGTGTGCACAAATACACACACACATTACATCAATCATTTGAATTACTTATACACATAAAAAAGTATGGCATATTTATATAAGACTGTTGAGCAGAGAGGCAAAGTCAAGCCCTCATAAATATGGGTAGAGAAGGGTAAGCATTTGTTGAAATCCCTGTGGTAATCATGGTTGAAATGCGGGATAACAGAAGAACCCAAAATAAATAGCCTTAAATATTATGAATCTTTTTATATGCTGTGTGGATACCAAACACACACACACACACAAACACAACACAAACACACACACACACACACACACACACACACAAAGGCTCCACAACTGCGTTCTTAGCTGAACATAGATGTTTAATGGTCTTAGCCCCTAGTAAAATTGTAATATGGCTAAAATGCATCCCTGGCACTTCAGAAATACAGAGCTGAAAGTACCTAGCAGTCATTTAACCTAAATATTAATTTTACAGATAAGAAAACTAACAATCAATATGATGAAATGATATCTCAAATCTCACACAGACCATTGCTTCCTCAATCCATGCGACATTTTCCTCTTGATGACAGGAAGCAGCTGTCTTTTGGGATTTTCCCTAGGGCAAAAGCCACATCTGATTTATATATGTTCCTCTACCCCAGAGTGTTGGCTAATTTTAAAGTCCACACTTAGTTTTTGTAATGGAAAAATGCCAGCACTTTACATTTTCCTCATGGGTGTAACAGTAGCTGCCACTCATTGAGCATTAAATTGGCCAGGCCTCGTGCTAGGCACTTGATTCATTGTGTCTCATTTCATCCTTACAATAATCTTGTATATTGGATATTGTATTGTAATTTTATAAATAAGGACAATGAAGCTGAAAAAATAGAGATTATGCCTCAGACAGTATACTAGAAAGGTGATAAAATCAAGATGTAAACCCAAGTCCATCTGATTACTAAGGCTTTTCTGTGCTTCTTTCATCACTGGATTCTATTACCAGGGACCAGGGATAAAAGAAGAGCAACAGAGGGCACCCAAACAGAATCACCTCTGTAGAGTGCTCAGAAGAAACACTGTAGAAGCTCTCCTGACACAGCTACGTGGCCGGCCAGCTCTTATTTAGGAGAATGGTAGGTAATGCTGTTCCAGCACTTAGAAACACATGCTTGATGGAAAGGAGTGGGGAGACACTCCAACAAAGTCTCTCATGATATCACTGGGTTCAGTTTTACCAGAGCAGACTTCAGTGCCTGCCTACATCAAATTGACTGGTAGAACAAAATATCCTGCTACAAAATTCTAATAATTCTGAAAAAGAATAGATACCAATTTGGGATATTGCCTAATTGAAATTATTTACATATCTGAATTTAAGTATCAAACCTAATCCAGCATGGGTTTTTTTTGTAATAAATTCTCAAACTCCCAAATATTAGGAAATATTATCCACAAATTGTTGGGGACAGCTGGAAAGTAAACATTTTGGGCTTTAGCAATTTCTTTGGCATGTCCTTTCAGGAGCCTTAAGAAATGGATTGCACCTTGATAAATAAGAGGTAAATTTCACACGGAATCTGAAAAGTAACGAAGAGTAGGTGGGATCAGATCCAAGGAATTATTTGGTAGGAGTTATGGATTTCAGTTTGCCAATATGTAAAATATACCTCAGAATGTGGCCAAGGAAAAAGATAATGTTTGTCCCTCAACCTTTCCACTGAAGATCAAGAATCCAAATCCCTGTGAGAACATCATGCCAGCTGACATGCTAGATTCTGTCACTCCTTGGCTTAAAACCCTTCAGTAGTTACTCATGGTTCTTAGAATAAAATCTAAACTGTTACGTATGGATTTATGGCTCTCCCTTATTGTCTCTTCTTCTTTATTTTCAGCCACACCACTTATTCTACTCTCCAGTCATAGTTTCTTTCCTCTCCAGTTTCTGTCTCTTCTTCAAGCCTTATCTTACAATATTCCTTCTTGCTGGGACATTCTCTGCTGCAACGCTCTCCTGCCCTCCATATTCCTTCCATTACCCACACAGCCACTCCTGGCTGGTAAGCCCCATTCATCCTCCAGTTTGCACTTGGACACCACTTTTTGCAGAAGCTCTTCCCTGACTCCCCGGGTCTGGATTAAGTGCCTCCCTGTGAGGCCCTCACTTCCCTCTGTAATTATCATAGTTCACTATAACTTCTTGTTATATGGTTTCTTTTGCCAGTTAGACTGTAAGTTCCAAAATGGCAAAGACATGCTGCCAATTAGCAAATATTTTTCATGTTCACTCTATGCTAGACATTTGGGATACTGTGGCACACTAAATATAAAGTGTGCCCAACATTGCGTCTTAAAATGAGGCTTTTCCTCCCAGATGTGGTGCATTTATGATAGAAGACATGCCTAGGGATACCATGGACCTTTTTGTTCCATGCATATACATGAGGCAGGGCAATTTCTAGAGGATGGAATCACATTCTCCTGGAAGGTAGAATTAGGGTGCAACCATTGGAAATTGCCTCTGCCTGGGCTAGATAAGGCGGTGCCAAGGGTAAAATAACTTTGGTGGATTTTTGAAGTACTATGTGTCAAACCCTATGCTGAAAACAAGAAAGAGATTATTCTTGAACTGAAGCCAACATGTCTCAAAATACTCTGAGCACGAATCTTAGTGGTCTTTATGGTGACAGTGTTTGATAGTACTAACCCATTATAAGATTACTTTCCTGTATGTACTTCCTGCTAATTTATTTAACAAAAATCCTGATATGTGATATACCTGCCAAGCAATTAACGAGATTAGAAATGAAGTAGTCCAGGAATATAAACTGCAGAAGAAAGCAATTTTCACCCCAAAAGTTTACATTTGGCTGAAAAGCCACAATTTAGACCCCATCTCACTGGTCTAATAACACCTGAACTAAAGGAGGCATTTCATTTAATTATCCAAACATATTGGCATGTAAATTCAGGCTATCAGTAAAAATGAAGCGAGATGATGAACTCATCCCTTAGGACTCGTGATTTTGAACAGCTTTTCTCTTTTTAGGATAATTTGTGCTGCTTTATCATCTCAGAAAATCTTTCATTTGTCATGGATGAACTGAGATAAGGGAAGTTATTGCCACCTGGGTGCCTCTCTAATTTTCTAGTATAACAATTGGTATATATTCACCCAGTGAGCAGATTATACAATTTTACCTCTTTCCCTCAATCTAAGGGCCACTGGGAAAATGGAAAAAGTTGAGAGAAAGGGAGAGACAGGCAGAGAGAAGGTAAAAAAAAAAAAAACCCAAAAGAGTAGAATTTTATATTAGATGTTTGACATGAGATTTAATGAGTCTACCTCTGTGGTGGCTTTGTGAGAGACATCTGTTAGTCTTAAGTCCAGAAGAGATAAATTTATTATTATTAAGAGGAATTTGGGGCCTCTGAACATACATGTTAACTTCTTTTTCTTTATTAAATTACTTTAAAATTATAATGTAGAAAAAGTGGTATTGATACTGCAAAGTAGATATAGGACTGGTTACTGACTGAATAGAGCAAAGGAAGTGACTGCTGAAGTCTCCACAGGGGAAAGGCACCAAAGACCGTGAGTCATTTCCCTCTGCAGAAGCCTTGAGGGTCTCAGGGTTTAGGGCCACTAGAGATCAGGATAAGCAAGGCCCTGGGAAGGCACTTAGCTAAAAATAGAGTGATTATTCAAAGTCTGCATTATAAACTGAGGTCTTTTCAAAAAGGCAATGATTAACTCTAGGAAAAGCCAAAAGTTGTCTGAGAAATAAACTTGGAAAAGCGATGGATGTTATTTATGTAACCATAACCATGCTAACATGCTTGTTTAAAGAGAATGTGTGGTAGAGCTATGCTGGGAGGCTGAAGAAAAGGCAAGTCGGGGTGTGGTGATGGCAAGGGAATGCTGAGAAGCGCAACATTTTTCAATGACTACCAAAGGAAGCTAGTAAATCATACATAATCGTGACATATGAAGACATATCAGTAATATTATCTATAAATGTGGAGGAAATAGGGTGAAAAAGTTGAAGAGTTGAAAATGGTTGCTCTGGGGCCTAAGGCTGGAGCATTGGGTAGAGTGGGTAGGAGAAGGGACCACTGCTTTCTAACAGGGCACTTTTATCTCTATCTGATTTCTTAAACTCTGTACATGTATAAAAACAAAAACGTTTTTAATAATTAAAAAGAAGAGAAGTGGGTGGCTTAGGTTGCTGGAGTAGTGGGGATATTAGCCTGGAAGAAATTTTTGATCCCATACCTTTTATTCATTAGCTTTATATACTCAGAATTTCAGGATCTTCTGTGTCAGTAAGTAGGTGATACATACTCAAGCCTGAATTGGTTCATCACTAAAGTAATCATAGCAGTTTGCAGCAAAGAGAAGACAGCACAAAAATTCAAGCCACAAAAGGTTGCACTGTGACTCTTCTGTAAACCTCAACCCAGTGTCAGACGGCTGTTTTTTCCTTTCTTACTGCTATATTTTCAGTGCTAGCACAGTGGCTGACTCACATGGGTGCCTCAGAAGTAGTTGACAAAAATGCACAGAGATTACAGAAATGTTAGTTAAGAAAAGATTGATGAATTAATTGGCATGGATTGGGAGGAAGGAAGTTCTAAGGAAGACTCAACTTGCAAAAGGCCAAATATAACTGGGAGCTAGGCCAAATTTTATCCCTTTTAAGGAATCAAAACCAAGGTTAAGCCAGGGTCAAACCACTAATAAAGGAAAATGAGAACAAAATAAGTTCAAACTGGTATATCTGTGAATTTAATTTGCTTGCTAAGCACGTTGTGTATGAAGTGGGTGGAGTTTGTGAACTGAGGGTGTTCCGTATCTCATATATAGTCCATATCTCATATACATTATTCTAGTTGATATTTCAAAATATAGAAAAATGACAAAGTTTTCATCATTCAACTTATTTGGATGGTCAAGAAAATATAGAGACTATGTGATAAGTGACATAATCAATCAAGTTCAAAATATAATTTTGAAAAAAAGAAGTGGTCTTCTGTCTAACTAGGAATACAAATTTTATGTTTAACAGCATGCATTGTTTACTAGGTCTGCCTTAAAAAGTACCGCACACTGGTTGGCTTAAACAACAGAAATGTATTGCCCTGAAGGTTTGAAGTCTATATTAGTCCAATTTCATACTGCTATGAAGAAATACCCGAGACTGGGTAATTTATCAAGAAAAATAGGTTTAATAGACTTACAGTTCCACGTAACTGGGGAGGCCTCACAATCATGGTGGAAGGCGAAGGAGGAGCAAAGTCACTATCACAAGAACAGCACAGGAGAAACCCACCCCCGTGATTCAATTACCTCCCACTGGGTCCCTTCCACAACACATGGGGATTATGGAGCTACAATTCAAGATGAGATTTGGATGGGGACACAGCCAAACCACATCAAAGTCCAAGATCAAGGTGTTGGCAGGTTTGGTTCCTCCTGAGGTTTCTGAGAAAGAATCTGTTCCATGCCTCTCCCCTAGCATCTAGTGGCTTGCCAGAAATCTTTGGCATTCCTTGACTTATAGATGCATCACCCCATCTCTGCCTTGATGTGCACATGGTATTCTTCATGTGTGCATTTATGTATCTAAATTTCCCTTTTTGTAAGGACACTAGTCATATTGAATTAGGGGCCTACCCTAGTGTATTAGTCAGGGTTCTCTAGAGGGACAAAACTCTCTCTCTATATATATATATGGGGAGTTTATTAAGTATTAACTTACATGATCACAAGGTCCCACAATAGGCCATCTGCAAGCTGAGGAGCAAGGAGAGCCAGTCTGAGTCCCAAAACTGAAGAACTTGGAGTCCAGTGTTCAAGGACAGGAAGCATCCAGCATGGGAGATAGATGTAGGCTGGGAAGCTAGGCCAGTCTCGTCTTTTCACACTTTTTTCTACCTGTTTTATATTCTAGCCATGCTGGTAGCTGATTAGCTTGTGCCCACACAGGTTAAGGGTGGGTCTGCCTTTCTCAGCACACTGACTCAAATGTTAATCTCCTTGGCCACACCCTCATAGACACACCCAGGATCAATACTTTGCATACTTCAATCCAATCAAGTTGACATTCAGTATTAACCATTACACCTAGTCTACTATGACCTCATCATAATGAATTACATCTTCAGTGATGTTATATCCAAATAAGCTCACATTCTGAGGTACTGGGGTTAGGACTTCAACCTATAAATTTGAGGAGATACCCACTATAATGAAGAAATCATGTAGTCTAGGTTTTCTAAAACAATAATCTTAGAGATAGACAGACTATCCAAAAGGGTAGATGACTGGATAAATGGAAGTGTCTGATTCTGATTGTTAGGCTGGGTCCAGCCCAGAAGATGATGATGATGTGTGTCCTTGGGAACAAAAACTAGTAGAGTAAGTGTCTCTTATCTGGAAACAGCACTAACAGCCAGGTGAAAAAAATGCAAAATATTTGAATAAAATGAATTGGGAAAGGAATAAGGTCCAACAGCAGAGGATCCAACTGCAGATCACAAAATCAAGGAGAGCCTACAGCTGAGACACAAGACAAAATGAAAAAGCTAAAGAACTGAAGAGCTGGTGAAATGAAAACAGAATACCGAAGACTGAGCACAGAAATCAGAGAGCTATGGGGAAATACCTTAGTTCAAGCTATAACCTGCTATCATCCTTTGCATGTCTGTGGCAAGCGGTGTGAGCAGATTAGGTATATTTAAAAGTCCAGAACCAAGAAGCATAATAATTATTTTTCTGTCCAACCATAAGACTCATAATTTTCATATCAATGTGATATTTGAAGAACTTAATATCAAATTGCATCTGAAGTTAATTTTTCCCTTGAGTAATAAAAGCAACTTAGAGAGAATCATAATTTGTATGCTTTGTGCCCCAGAAAACCTCTGTGTGGCTACAAGTAGCAGGAAGCCAGACCTAACAGAGTTATGATCCTTGTCTCCAATGTCCCTCAAATTGCACCACAGTCTAAACGGCATGTACTTCTGACCCCACATGAATATCAAGTTATTACAAACTTATGTGACTTTAATGACCTTTCAAAGATAATGCAAACATGAGAACATTCCTAAGTACATGCCATGAAAACTTATATCCAAATGGATGTTGCACTTC";
+        const SV1_CHR5_DN_9399: &[u8] = b"TACTTTCTTGTTCAGAAATGAACAAGCTGATCCTAAAATTCATATGGAAAGACAAGAAATTCTAAATAGAAAAACCAATCTTGGAAAAGAAAAACACAATGGGAGAAATTTTGAGAAGTTTCCTGATTTCTAAACTTGCTACAAAGCTACAGCAATCAAGACAGTGAGTGTGGTCATGGCATAAGGACATTATATAGACCAATGGAATACAATTGAGTGTTCAGAAAAAAACCCATACATTTGTGACCAGTTAATTTTCAACAAGAGTTCCAAGACCGTTCAATGAGGGAATAATAGTCTTTCTAACAAATAGTGCCAGGAGAAGTAGATATCCACATTCAAAAGAACAAAGTTGGACCTCTACTTACACAAAAACTAACTCAAAATGAATCACAAACCTAAATGTAAGAGCTAAAACTATAAAATTCTTAGAACAATACATAGTTGTAAATCTGCATGGACTTGGATTAGCAGTTTCTTAGATATGACACTAAAAGCCCCAAAACCAAAGATAAGTACATAAATTTGTCTTCATCAAAATTGGAAACTTTTGTGCTGCAATGAACACTATCAATAAAGTTAAAAGTTCTCAGGATGGAAGAAAATATTTGCAAATCATATATCTGAGAAGGATCTGGCATCTCCAATATGTAAAGAATTATTATAACTCAACAATAAAGAGACAAATAACCCAATTAAAAATGGGCAAAGCATTTCAACAGACATTTCTCCAAAGAAGATATAGAAGTGACCAATAAGTACATGAAAAGATACTCGTCTTTATTAGTCATCAGGAAAATGCAAATCAAAACCACAATGAGATAGTCTTTCACACCCACTAGGATAGCATCAAAACAGAAAATAACAAGTATTGGTGAGGATGTGGAGAAACTGGAGTCCTTATGCATGCTTGTATAAATGTAAAATTGTACAGACCCTTTAGAAAACAGTCTGGCAGTTTTTCCAAATGTTAAAGACATATTTGCCATTTAACACAGGGTCCCACTCTTATGTATGTACTCAAGAAAATTAAAAACATATTTTCACAGAAAAACATGTGCATAAACGTTCATGGCAGCATTGCTCACTACAGCCAAAAAGGAGAAACAACCCAAATGTCCATCAACTGATGAATGGATAAACAAGGTGTGGTATAACCAAACAATGTAATATTATTCAGCCATAAAAAGGAATAAAGTACTGTTTCATGCTACAGCATGGAGGAATCTTAAAAGCATTACACTAAACAAATGAAGTCAGACGCAGAAAGCCACATATTGTATAATATCACTTACATGGAAATTCCAAAATAGAAAAATCCATAAAGAAAATAGGTTAGTGGTTGCCAAAAGAGATGAGAGAAGGGGAAAATTAGGACTGGCTGCTGAAGGATAAGTGATGTTTTTGGAGTAGAATGGAAATTAGTGTTTGGAACTGGATAGAAAGATAGCAGCACAATATAGTGAACATACTAATAACTACTAGATTGTGTACTTTAAAATTATGAACTTATGATGTGAATTATATCTCAATTTAAAAAAAGAAGTAACAGTTCATTTTGTGCTCCTGCATCATAGTTATTTGCCTACATTTTAAACAATAAAATAGAAGTCATGTTGTCCATAGGACCTACATAAGAGTTACTGAAAAAAAGTTCCTATATGAGCCTGAGCCAGGTGGCTACAATGATACCTATCTGGGTGCCCAAAGACCAAATGTGGAGGAAAGAGGATATCACACTTAGTATAAATAATATAAGGAATATAAATGGAATTCAGGCACTATGTGTGTCACCCACACATGCTTTGAAATATGACCAAGAGTTGCTCTTTTGAGTTTCCCTGGGCTACTGGCTGTCTCTTTCCCTGCACCCAGTGGTTTAGATAGATGTGCATATTAAAGAGCAGCTAATTCAACTCAAGCAAAGAACAAAAGAGATTTCATGCTTAAACTTCAAAATTAACATGAGAGCAATTCTAGGAATCTGTCTCTCTACCAAACAACATCAAGAGACTAATAAGACAGAACAACTTTACTGGCTTTTACCCACACAGTTATAGACAAACTGAGAGAGAGGTACAGAGGGGTTTTGAAAACAGAATTTAGGGAGCCATAGATTGCAAAGTGCTGCCCCTTCCCATTTTTCTCTATTGCCTTTTACCGTATTTTCTCATACAATTTGGCAATGGTTTGGGCCTCTCTTAGGGAAGATTCCTCAGAAACAGACTCTGAGATGAAAATTTGCTGCAGGAATTTTACAGGTAAACACCCACGGATTAACCTCTGTGGTGATGGAGGAGGCAGGTAAGGATGAGGTGAGTTGTGGTAAACACACATGGATTAACCTCCGTGGTGACGGAGGAGGCAGGTAAGGATGAGGTGAGCTACAGTGCAGTGCAAGATAGGCTTTGGCCAGTCCCAGGAGAGTCAGATGGCCTAGGGGGAAGGGGCTGTGGCTTTATATGTCCACACCAACCTGCCGTTACTCATGAGTGAGCAACTTTGGGTTGAAGGTAATTTTTGGAGAGCAACTCAGTTAACGGCCATAAGCCACCTAAATTTCTACCAGCTGGGAGAATGAGCTCTGTCATCCTGAGGGGAACCTGGATAACGAGCTACAGGATCCACCACAGAGGTGTCTATATACCAGAAAAAAATGGATATCTCATTCGCAAGTTGAATTGTGTTATAGAGCAGTGTCTGTGGAACACAGAAAAGGCCTAATTATATTTGATAGGATGTTATTGTAGTCTCCTTTCTCCATTTTTTTGTGGACCAAACATTGGCATTGTGGGGAGACCTGGGTTTCCTAAAAGCTGAGAGAAAGTTGTAAGTAGAGCCCCCTTGGTGGGAGAGCAAAGGAATGGGGTGAATCCATTCCCTATATGAGTCTGAGCCAGGTGGCTACAATGATGCTTATCTGGGTGCCCAAAGACCATCAAAAAAAGCAACAGGACAGACCAGTATGAATTCCCAGGGTTCGAGGACTGCGGCAACCAGACCCATAAGGAAAGGAAATGAGGAAAACCCACATGAATCCCCATTCTCACTGACATGCTCCTCAAACCCCTCAAGAATGCACACTCTGCTCCTCTCCTCTCTTACTAAACTTGTTGCAAGAAAATAGTGTATCTGAGGCTCTCTGGGAGTTTTAAGTCAGAATTTATTAGGTTGATGCAAAAGTAATTGTGGCTCTTGCCATTTTAAAATGACAAACCTAATAAAAGGGAGGAAGGATCCAGGAATTATTAACATGAACTAATAAAATGATAATAGCAGAATTTGACTTAATATTTACCTATGAGTAACTGATTATAAATAGAGTGACTGAAATGGAGTTCCTGGAATGGCCTGTCTACATATTAGAAGAAATTTAGTTTTTCTGCTGCCAAGTGGGGATGAGGGATTGCCCAATAGGAGCATGATTATATATGTATGTGTGTGATTGTGTGTGTGTGTGTGTGTGTGTGTTCAGCTTTAGGTTTCTACATACCTGAGGTGTACTTGATGTGTGTCTGGTCATTTATATCTGCTGCATCCAATGTGGTCCTTACGAATTCCTTCTATGCAGAAAGGAAAATGAAGACATAAAAAAATTTTCCCTTTGTCAAAATGGCTAGTAAGTGACAGAACTATGATTCAAACCAAGTCTGTCTAACTCAAAAGTGTTTCAACTATTCTAAGGTACCTTTTTGGGAGTTTATTGACATCTTAAGCTGTCCAAGTATCTTAGTCATTTGTGCTGCTATAACAAAATATCACAGACTAGGTAATTTATAAATTAATAGAATTGGTTTTCACAGTTTTGAAGGCTGAAAAGTCCAAGATCAAGGCCCCAGCAAATTTGGTGTCTGGTGACGGCTGCGCTCTCTGCTTCCAAGATGGCGCCTTGTTGCTGCATCCTCCAGAACGGACGAATGCTGTGTCCTCATATGGCAAAAGGTGGAAAGGCAAAGGGGACAAACTCTCTCTGTCAAGTCCTTTAATAAGGGCACCTAAATCCCATTCAATCACTTCATAAAGGCCACACCTCTTCATACTATTGCATTGGGTATTAAGTTTCAACATGCAATTTGAAGAGAACAAAAACATTCAAACCATAGCACCAGGTAAAAATAAATACAAAGGATAAGAAAGGGTCAGAGGACCTCTGGGCCACCTCTAAATCTTACAGAGACCTCTCAGGACATCCCAGGACCAGGACTTTGTGTGAGACATGTAAAAATGGACCATGCACAGTTAGCCTGCTTGTGGCTGCTACAGGTTCCAGCTCTGGGCTATGAGTCTTGTGAGGCAGCTGCCTAGAGAAGCATTCAACAGAAGATCACTAGGAAGGAAGAATGAATCAAAACCCAAAGCACAATTTCTATCTTTGGCCAAGTTTAGTAAAGGAAGAGGGTGGGGTGGAAATATATGGAAATAATTTTGGTTTTGTAAAGACCATTTTTAATGTACTTAATTTCATATAAAGAAATGAACTAATAACTATGTATCATCCATTCTCTGGTCATTTTTGTTATAACCTTTAAAAATATACAAAATCAAAAAATCATAAAAGACTGATTTAACATTGCCATATCATTTTCTTCTTTATTTCAGAAATGTTTGATCTAGTTGTTTGGCTATTTTTGCTCTCCTCATGACAGTATTTATTTCATCAAGCAGTTGTTCATCACTTTCCATTCTCTGAAAGGCAGTAGTGTATTCTGGGCTCTTGTGCTCTGACCTTTCAAATAGTTTATAATTAAGCTAGTTAATGCTGTTCCCTATTTTCCAGCCTCAAAGTTAGCAAGCAACTGCTAGACTAGTCTCTGACCTATAAGAAAGAATGTGAAAAAGCTTATAATTATTACAGAATTGTCCTCTTTTGCAAAGCAACTAGACGCAGAACTTCTTGTTCTAGAGAAAGTAAATACTAGAATAAAAAATTCTCTGTAAAATTCTGTACGATTTATGATTAAAGTTATACTTTAACTCAATCAGAAAACATTTTGTCATTTATCATTTTCAATATATGCCCACTATGTGCCAGATACTCTGCTCAAGACAGAGATTTGGAATGAATAAGGACCTCAAAGTTTAGGGGTAGAGAAAGACATATAAACAAATAAATTTAAATTCATTTTGATAATCGTAACAACAGAACCATGCACATAATACCGGAGGAGGGGCTGCTTAATTCTGAAGAATGTCAACAATATCCCCACAAGGTCACATTTTGTAATTATAGGATTGCATGGCACTTTGACTATCATGACAGCACTGGTCACAGGGGCATCCCTCCATTTACCCATAGATTATCCGATTAATGCCTATCTCCTCCATTAATAAATAAGTTTCATTTGGGCATGAAGCATGTTTGTTGTTGCTCGCTATTAAATGCTCAACACCCAGGATAATGTGTACAAAAGTCTTTCAATTAATGTATCTTAAACATTGTCGACTATATGTAGGAAACATATCCTTAAAGGAATACATCCGGATACCTGACTTAGCTGTTGGAAGAGTTAGGAGTTTCTCATGAGAACAAGGCAAAAAGAGGAGGACATTGCAGGCAAGGGGTAGAGGCAGTATGTGCAAAGAGGTGGAGGCATGTGTGCTTGGTGCTGGGTGTAAGATGGGGTTTGAAGGTGAGTGTGATAGGGAGTGAAAGAAGGAGTGTGCAGAATATGAGAAATGTCATACTAAGGAATTACAGCTTTTATCTCACAGGTGTGTGATGGGGAGTCAGTAAAGCATTATATGCAAGTGACAAGCATAACTAGACTTTCCTTGAAATGTTAGAAGGACTAGTTTTTTGCAGTGCTCTGGTCATTAGGTTTTTTTTGTTTGCAAGTAACAGAAGCTCACTCAAGTTATACAAATAAGGGAGGTTTATTATAAGAATAAGCATGACAGTCGGGAGGGGTAATATTAACAACCAAAGAGAAAATACGGAGAAAAATTGGATGTCTTCTTTGACTTGGCAAGAGAAGTTACATTGATGGGAGCAGACCCCTGATTATAAGTAGAAGTCTTAATTGATGGGAAAGAAATGGAGATACTGCAAATAGACTACTTTTTCAAGAAGCTTGAAAAAAGAGAAGGAGGCTTCTGGGCCAACAGGATGCTGAGAATGTATGCTTCAAGAAACCTTCTTCCTAACACAGCAATGAATGATAAAATGTTAAACACACACACACATGCACACACACACACACCACACACCACAGCTGGACTCAAATATAAGACAAATATCTACATGGGTGAGAAACAGAACAGAAACAGAGTGGTGAATCAAAGCTGAAGTCACAATTTTCTAAGTTACGTAGTTGTGGCAAAGCACTAAGCAATGGTAGCTCAAAGGTCAATAATAGTAGTCCTCTCATAATTGGGGAGACTTGAGCTTCACTTGCTGCTGAAATCTGGTGAGCTGCCTCCCCTTGCAAAAGGAAGTAGGAAGAATGTAATGTCTATTAAACGTTATTAAATGTAGCTGAATAGAGCTAAGGGCACATAGAAATTGTGGGTCCAAGGAGTCACCGAGGAAAACAACCACAATTTCATTCTCTAAAACTGAATCAAGCTGCGTTCAAGCTGCAGCCTAGATTTCTCATATTCCTCACTGCTCCATAGGGCTGCTAACTCCAAACTGTGATGATAAAACCTAGTCCTGTATTGGAGACTAAAAGTGTACAGAGGCAACCACAAAATGCCTAGACCAGGAAGAGTGAGCAGCATGGGAACCGGGCAGAGGAGGGTGTGTGTGTGTGTCTGTGTGTGTGTGCGTGTGTGTGTGTGTGTGTAGAGTGAGAGAGAAAGAGAGAGAGAATATTCAAAGTAAACCAGCATACAAAAATTTTAAAACATATGTAGAAAATACAGTCAACAAAATCAACAATCAAGCTAATGAAGTTTTCTATATGATATGTATTTCGAAGAAGAGTTTGGCAAAGACTTAAAAATGTTGAGGTTGTCAAAGAGATAACAGAAAATATAGCTATTTAAATAGAATACAAAATTATTGAATAAAAGTAAACATGAACACAGCAAGAACAGAAATGACAGATGATAGATAGATAGATAAATAGATATGCTAATTAGAAATTTTGGAAAGAAAAAAAACTGTCAATGAATTTGAAAATGCAATAGATGAGAAATTTTCTGACAAAATAAAGCCCAAGAATAAATTAATGAGCTGGAACATAGAACTGAAGAATTCTAGCATGAAAAGACAAAGAGGTAAATAGGAAAATATTGTTAAGAAGCCAGATTGAGAGTCTCCAACATTTACAAAATAGGAGTTCTTGAAGGAAAAAAAGTAATAGTGAAGATGTAACCTTTAAGGAAATGATTATTGAGAAGTTTTTATAATTACAGAAGGACTAAATTTTCAGCTTCAGAGGGAGGCAAAGAAACAAGGCTACTAAATAAAAAATAAATCTCTGCAAGAATACATTATAAAAATCATGAAGATATGATCTCAAAAGTTAGCAGAGGAAAAAGAATGATTACTTATGGATAATGACAGTAAATTTAACAGGATATTATTTATTAGCAAAATGGAGGCCAGAAGAAAATAGGTAAAAGTAGGCAAGGGAAAATCAATGCCGAACTATAATTTTATACCCAGTCTAAAAATCATTCAAAACTAAAATATCTTTAGATATTTTCACATATACAAAGTCTACATACACACGCACACACATACATAATCCACTCAGTCACACTCATATACACTCACACATACAGATACACTTATGCTCACATTCACACACACACACACACACACACACACACAGTTCTTATTTAAGATGTGCTTTAGTTGGTGGACAAGTGAATCTGGAAGAAGAAATATAAAACAATGATAAAATATGTTAATTGGCTATTGATTATGAAAAATAATTTCTAAAGTTTAAAATAATGTTTAAATTTCGGCAGGGCCCGGTGGCTCATGGCTATAATACCAGCACTCTGGGAGGCCCAGTGGGTGGATCACCTGAGGTCAGGAGTTTGAGACCAGCCTGACCAATGTGGAGAAAGCCCGTCTCTACTAAAAATACAAAATTAGATGGGCATGGTCGTGAATGCCTGTAATCCCAGCTTCTCAGGAGGCTGAGGCAGGAGAATAGCTTGAACCCAGGAGTCGGAGGTTGCAGTGAGCCAAAATCGCACCATTGCACTCCAGCCTGGGCAACAAGAGCTAGACTCTGTCTCAAAAAATAAAAATAAAAATAAATAATGTTTAAACTTCAATAAAAACATAAAATTGAAATTTCAAACAACAGTAATGAAGTGACGGGGTGGAAGGTTATTCACTGGGTAAGTAAACCCTGACAGCTCTTATCATAGTTGAGAGAAGAGAGAATTACTGCACTGGACAGCGATAAATTTTTTAGATGGTTTTATATTTTATTATGCATATCCAAGTGTAGATAGTAAAAGAAAAAAAAATCAATCATGAAGCAGAAGAGATTTTGCTGAGATAAACCATTATCCCTGATCAGCAAGTTTTCTCCAGGTGGATACAAGTTTTCTCAAGGACAAAGTAGAGGTTGGTTGATCTTAGAGAAATAGGGGGCTATTCGGGCAGGGTGACAATTAGATGTTTCTTTTAAAAGATAGCAAGCTTCAAGGAAGTGAATTTCTGTCTTCACCAGTGAAGATACCCTTTGAAGTTGGCCTTAGAGCACTGTGATTGACACTGGATGTTTTTGCAATAGTTGCTACCATAGGGTGCTGGAGTGGAATTTTCATAGGGTTTCTTTAGGAAAAGGGAATTTCCCAACTCAGGGATAGGGCTTTCAAGCTCTCCCTGCCCAGAGTTCACAGCTTGAGGTGAGCTCTTGGGTTTTCCCTCAAAGCCATGCATCAGGGCCTGGGTCTGTCCTTGGAACACCAGGTCAGACTGAATCAATAACTCCCGTCACACTAAGACACAACTCTGTTGTTTCCTCCCATTCTCTTGGAAATCCATTTTTTCAGTGGAGAGAATCAGGCCAAAATGGGTCTTTCTATAGAGCTCCCACCCCCAGACTCTCACAGTAACTGTCATTTATTTATCTTACTGGAGCCTACCCTCCATGGTGCCGGGGTAACATTCTGTCCCTGTCTATGCTGTGATTGGGGGTCATATAGAATGCTACAGAGGAGAGAAAAAGCTGAAGCAGTATTTTGAGCCCTCCCTGATGACACTGCTGACCCCAGCTGGTTCCAGGCACTGCTGCAGGGGGACATAGAACACTTTGAGGAAAGCATTTTAAAGTACATGGCTCTGTGAGGCACAGGGTCCCTGCTTGCTCAGGTCTAAGGCCAGTACTGTGCAATGAGGAAAATGCTACGTAAATGTTCAGGAATGAATTTGACCCCATTTCTCAATTCTGGCTGGGTTGAATGGCCATAGGGCTTAGGACTTAGGTT";
+
         let dir = tempfile::tempdir().unwrap();
-        // Build `1,200 bp` deterministic high-complexity contigs embedding verbatim `HG008_SV1_CHR1_201`
-        // and `HG008_SV1_CHR5_201` in the middle so `19 kbp` long reads align cleanly without hitting contig edges:
-        let make_padded_contig = |core_201: &[u8], seed: u64| -> Vec<u8> {
-            let mut out = Vec::with_capacity(1_201);
-            let mut st = seed;
-            for _ in 0..500 {
-                st = st
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                out.push(b"ACGT"[((st >> 62) as usize) & 3]);
-            }
-            out.extend_from_slice(core_201); // 501..=701 (`core[100]` == `pos 601`)
-            for _ in 0..500 {
-                st = st
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                out.push(b"ACGT"[((st >> 62) as usize) & 3]);
-            }
-            out
-        };
-        let chr1_seq = make_padded_contig(HG008_SV1_CHR1_201, 0x1111_2222_3333_4444);
-        let chr5_seq = make_padded_contig(HG008_SV1_CHR5_201, 0x9999_AAAA_BBBB_CCCC);
-        let bp1 = 601usize; // 1-based (`chr1_seq[600] == 'G'`)
-        let bp2 = 601usize; // 1-based (`chr5_seq[600] == 'G'`)
+        let chr1_seq = SV1_CHR1_1201.to_vec();
+        let chr5_seq = SV1_CHR5_1201.to_vec();
+        let bp1 = 601usize; // 1-based (`chr1:23,272,628 == 'G'`)
+        let bp2 = 601usize; // 1-based (`chr5:52,747,359 == 'G'`)
 
         let contigs_raw: &[(&'static str, &[u8])] = &[("chr1", &chr1_seq), ("chr5", &chr5_seq)];
         let fa_path = dir.path().join("hifi_sv1.fa");
@@ -14815,27 +14989,17 @@ mod tests {
             ("chr5".to_string(), chr5_seq.len() as u32),
         ]);
 
-        // Build a `19,000 bp` (`> 8,192 bp`) chimeric `++` (`G]chr5:601]`) HiFi read:
-        // - `[0..9000)`: synthetic upstream `chr1` tail + `chr1[1..=601]` (`601 bp` aligned ending at `bp1 = 601`)
-        // - `[9000..19000)`: `rc(chr5[1..=601])` (`601 bp` aligned ending at `bp2 = 601` on `-` strand) + downstream `chr5` tail
-        let mut filler_up = Vec::with_capacity(8_399);
-        let mut st = 0x5555_6666_7777_8888u64;
-        for _ in 0..8_399 {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-            filler_up.push(b"ACGT"[((st >> 62) as usize) & 3]);
-        }
-        let mut filler_dn = Vec::with_capacity(9_399);
-        for _ in 0..9_399 {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-            filler_dn.push(b"ACGT"[((st >> 62) as usize) & 3]);
-        }
+        // Build the verbatim `19,000 bp` (`> 8,192 bp`) chimeric `++` (`G]chr5:601]`) `SV_1` HiFi read:
+        let filler_up: &[u8] = SV1_CHR1_UP_8399;
+        let mut rc_chr5_up = SV1_CHR5_UP_9399.to_vec();
+        reverse_complement(&mut rc_chr5_up);
         let mut hifi_split_fwd = Vec::with_capacity(19_000);
-        hifi_split_fwd.extend_from_slice(&filler_up); // 8,399S leading soft-clip before chr1:1
+        hifi_split_fwd.extend_from_slice(filler_up); // 8,399S leading soft-clip (`chr1:23,263,629-23,272,027`)
         hifi_split_fwd.extend_from_slice(&chr1_seq[..bp1]); // 601M on chr1:1..=601 (`q_bp = 9,000`)
         let mut rc_chr5_left = chr5_seq[..bp2].to_vec();
         reverse_complement(&mut rc_chr5_left);
         hifi_split_fwd.extend_from_slice(&rc_chr5_left); // 601 bp partner arm on chr5 `-`
-        hifi_split_fwd.extend_from_slice(&filler_dn); // 9,399 bp trailing HiFi read body (`total = 19,000 bp`)
+        hifi_split_fwd.extend_from_slice(&rc_chr5_up); // 9,399 bp trailing chr5 `-` arm (`total = 19,000 bp`)
         assert_eq!(hifi_split_fwd.len(), 19_000);
 
         let hifi_split_fwd: &'static [u8] = Box::leak(hifi_split_fwd.into_boxed_slice());
@@ -14867,9 +15031,9 @@ mod tests {
 
         // Also build `19,000 bp` unclipped Tier-2 WT reads spanning `chr1:1..=1201` (`8399S1201M9400S`):
         let mut hifi_wt_chr1_vec = Vec::with_capacity(19_000);
-        hifi_wt_chr1_vec.extend_from_slice(&filler_up);
+        hifi_wt_chr1_vec.extend_from_slice(filler_up);
         hifi_wt_chr1_vec.extend_from_slice(&chr1_seq); // 1,201M across bp1=601
-        hifi_wt_chr1_vec.extend_from_slice(&filler_dn[..9_400 - 1]);
+        hifi_wt_chr1_vec.extend_from_slice(SV1_CHR1_DN_9399);
         let wt_qual: &'static [u8] =
             Box::leak(vec![b'~'; hifi_wt_chr1_vec.len()].into_boxed_slice());
         let wt_cigar = format!("8399S1201M{}S", hifi_wt_chr1_vec.len() - 8399 - 1201);
@@ -14914,9 +15078,9 @@ mod tests {
         }
         // Add 6 `19 kb` Tumor WT + 20 `19 kb` Normal WT spanning reads on both `chr1` and `chr5` (so `4/10` vs `0/20` has Fisher `p = 0.0077 <= 0.05` -> `StrongSomatic`):
         let mut hifi_wt_chr5_vec = Vec::with_capacity(hifi_wt_chr1.len());
-        hifi_wt_chr5_vec.extend_from_slice(&filler_up);
+        hifi_wt_chr5_vec.extend_from_slice(&SV1_CHR5_UP_9399[1_000..]);
         hifi_wt_chr5_vec.extend_from_slice(&chr5_seq);
-        hifi_wt_chr5_vec.extend_from_slice(&filler_dn[..9_400 - 1]);
+        hifi_wt_chr5_vec.extend_from_slice(SV1_CHR5_DN_9399);
         let leaked_c5: &'static [u8] = Box::leak(hifi_wt_chr5_vec.into_boxed_slice());
         let wt_cigar_leaked: &'static str = Box::leak(wt_cigar.into_boxed_str());
         let mut normal_reads = Vec::new();
@@ -15055,7 +15219,8 @@ mod tests {
         );
     }
 
-    /// Fix 2 (`C03-D1 SV_79` & `C11-D1 SV_82`):
+    /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_79` & `C11-D1_HG008_Onso_T_136x.cram` `SV_82`,
+    /// verbatim `GRCh38_GIABv3.fasta` `HG008_SV54_CHR6_201` / `HG008_SV54_CHR11_201`):
     /// 1. Verifies the 2-arm Gotoh junction guard (`read_crosses_both_bnd_arms`) requires `>= 12 bp`
     ///    non-low-complexity alignment on BOTH `arm1` and `arm2` beyond `ins_side1`, preventing
     ///    germline Alu poly-A + `AAAAAGTAGGTG` Normal reads (`SV_79`) and 1-arm adapter clips from
@@ -15084,6 +15249,7 @@ mod tests {
             min_mean_mapq: 10.0,
             ..DEFAULT_SV_SCORE_CONFIG
         };
+        let mut cross_scratch = BndCrossScratch::default();
 
         // True 2-arm somatic junction read (`60 bp` arm1 + `12 bp` ins + `60 bp` arm2):
         let mut true_2arm = Vec::new();
@@ -15096,13 +15262,13 @@ mod tests {
             score_single_read(&haps.ref1_hap, &haps.alt_hap_side1, &sr_true, &score_cfg).unwrap();
         assert!(
             read_crosses_both_bnd_arms(
-                &haps.ref1_hap,
                 &haps.alt_hap_side1,
                 haps.side1_left_arm_len,
                 ins_sv79.len(),
                 &sr_true,
                 sc_true.alt_score,
                 &score_cfg,
+                &mut cross_scratch,
             ),
             "genuine 2-arm junction read must pass read_crosses_both_bnd_arms"
         );
@@ -15111,20 +15277,20 @@ mod tests {
         let mut norm_1arm_polya = Vec::new();
         norm_1arm_polya.extend_from_slice(&HG008_SV54_CHR6_201[11..101]);
         norm_1arm_polya.extend_from_slice(ins_sv79);
-        norm_1arm_polya.extend_from_slice(&[b'A'; 35]);
+        norm_1arm_polya.extend_from_slice(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         let q_polya = vec![b'F'; norm_1arm_polya.len()];
         let sr_polya = ScoreRead::normal(&norm_1arm_polya, QualSlice::Phred33(&q_polya), false, 60);
         let sc_polya =
             score_single_read(&haps.ref1_hap, &haps.alt_hap_side1, &sr_polya, &score_cfg).unwrap();
         assert!(
             !read_crosses_both_bnd_arms(
-                &haps.ref1_hap,
                 &haps.alt_hap_side1,
                 haps.side1_left_arm_len,
                 ins_sv79.len(),
                 &sr_polya,
                 sc_polya.alt_score,
                 &score_cfg,
+                &mut cross_scratch,
             ),
             "SV_79 1-arm + ins_side1 + poly-A germline Normal read must NOT count as 2-arm SR"
         );
@@ -15139,13 +15305,13 @@ mod tests {
             score_single_read(&haps.ref1_hap, &haps.alt_hap_side1, &sr_adp, &score_cfg).unwrap();
         assert!(
             !read_crosses_both_bnd_arms(
-                &haps.ref1_hap,
                 &haps.alt_hap_side1,
                 haps.side1_left_arm_len,
                 ins_sv79.len(),
                 &sr_adp,
                 sc_adp.alt_score,
                 &score_cfg,
+                &mut cross_scratch,
             ),
             "1-arm + adapter soft-clip read must fail read_crosses_both_bnd_arms"
         );
@@ -15386,8 +15552,14 @@ mod tests {
     /// 4. Low-complexity tail / `chr2:32916277` poly-G arm rejection, single-sample BND `Bias`
     ///    (`vd >= 10 && min_strand == 0 && sbf < 0.01 && span_pair == 0`), and `hi_or_ss_exc`
     ///    waiver block (`dp < min_depth && vd < 5 && span_pair == 0`) + `CSF3R` concatemer depth cliff.
+    ///
+    /// Real-data provenance (`C06-D4` `PRJNA754686 SRR15461538` *JAK2* `chr9:5,073,700-5,073,800`
+    /// short-insert TruSeq read-through and Wroclaw `chr2:32,916,177-32,916,377` poly-G locus on
+    /// `GRCh38_GIABv3.fasta`).
     #[test]
     fn fix3_and_msg203_three_layer_multiplatform_adapter_low_complexity_bias_and_waiver() {
+        const SRR15461538_JAK2_READTHROUGH_151: &[u8] = b"TTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAAGATCGGAAGAGCACACGTCTGAACTCCAGTCACATCACGATCTCGTATG";
+        const GRCH38_CHR2_32916277_POLYG_201: &[u8] = b"TCCTTCCGGCGGGCGTACTTGCGGGCGGGCGGGGCTGCGGGGGGGCGTGGGTAGGGGGGGGGGGTGGGGGGGGGGCGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGAGGGAGGGGGGGGTGAGAGGGGGGGGGGGGGGGGGGGGGGGGGG";
         // --- 1. Layer 1: Short-insert PE adapter read-through geometry (`PRJNA754686 SRR15461538`) ---
         let rt_fwd = TestReadSpec {
             qname: "SRR15461538.91204",
@@ -15399,7 +15571,7 @@ mod tests {
             rnext: Some("="),
             pnext1: Some(5_073_700),
             tlen: 101,
-            seq: &[b'A'; 151],
+            seq: SRR15461538_JAK2_READTHROUGH_151,
             qual: &[b'F'; 151],
             sa: None,
             mc: Some("50S101M"),
@@ -15528,7 +15700,7 @@ mod tests {
         assert!(is_low_complexity_acgt(b"GTGTGTGTGTGTGTGTGTGT"));
         assert!(!is_low_complexity_acgt(&HG008_SV1_CHR1_201[50..114]));
 
-        let poly_g_ref = vec![b'G'; 201];
+        let poly_g_ref = GRCH38_CHR2_32916277_POLYG_201.to_vec();
         let mut dp_frags = BTreeMap::new();
         for qh in 1..=6u64 {
             dp_frags.insert(
@@ -15656,25 +15828,17 @@ mod tests {
         assert_eq!(filt_bias, "Bias");
     }
 
-    /// Fix 4 (`C03-D1 SV_203 / SV_205`):
+    /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_203` / `SV_205`
+    /// `chr18:28,482,566 ]chrX:95,810,797]G`, verbatim `GRCh38_GIABv3.fasta`
+    /// `chrX:95,810,376-95,810,975` where offset `Pos1(422)` is `chrX:95,810,797`):
     /// Verifies DP-only soft-clip overhang resolution (`25..=500 bp` downstream when `cand.tumor_sr == 0 && cand.tumor_dp > 0`,
     /// refining `SV_203` `chr18:28482566 ]chrX:95810797]G` across its `302 bp` mate overhang with `FILTER = PASS`)
     /// and `suppress_dp_zero_multichr_shadow_bnds` (suppressing `sp == 0` L1 multi-chr shadow splits
     /// at the same `(tid, pos, clip_is_right)` while preserving the `sp > 0` translocation).
     #[test]
     fn fix4_sv203_asym_dp_overhang_tail_refinement_and_dp_zero_l1_shadow_suppression() {
-        // Build a `600 bp` `chrX` slice where `cand.bp2_est = Pos1(120)` (`302 bp` upstream of true `bp2 = Pos1(422)`):
-        let mut chrx_600 = Vec::with_capacity(600);
-        let mut st = 0xCAFE_BABE_1234_5678u64;
-        for _ in 0..321 {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-            chrx_600.push(b"ACGT"[((st >> 62) as usize) & 3]);
-        }
-        chrx_600.extend_from_slice(HG008_SV26_CHR11_201); // 322..=522 (`true bp2 = 422`)
-        while chrx_600.len() < 600 {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-            chrx_600.push(b"ACGT"[((st >> 62) as usize) & 3]);
-        }
+        const HG008_SV203_CHRX_600: &[u8] = b"TGGGTCAAATGGTATTTCTAGTTCTAGATCCCTGAGGAATCGCCACACTGACTTCCACAATGGTTGAACTAGTTTACAGTCCCACCAACAGTGTAAAAGTGTTCCTATTTCTCCACATCCTCTCCAGCACCTGTTGTTTCCTGACTTTTTAATGATTACCATTCTAACTGGTGTGAGATGATATCTCATAGTGGTTTTGATTTGCATTTCTCTGATGGCCAGTGATGATGAGCATTTCTTCATGTGTTTTTTGGCTGCATAAATGTCTTCTTTTGAGAAGTGTCTGTTCATGTCCTTCGCCCACTTTTTGATGGGGTTGTTTGTTTTTTTCTTGTAAATTTGTTTGAGTTCATTGTAGATTCTGGATATTAGCCCTTTGTCAGATGAGTAGGTTGCAAAAATTTTCTCCCATGTTGTAGGTTGCCTGTTCACTCTGATGGTAGTTTCTTTTGCTGTGCAGAAGCTCTTTAGTTTAATTAGATCCCATTTGTCAATTTTGGCTTTTGTTGCCATTGCTTTTGGTGTTTTGGACATGAAGTCCTTGCCCACGCCTATGTCCTGAATGGTAATGCCTAGGTTTTCTTCTAGGGTTTTTATGGT";
+        let chrx_600 = HG008_SV203_CHRX_600;
 
         // `SV_203` is `MinusPlus`: `chr18` (`bp1 = 101`, left-clipped `bp1_clip_is_right = false`),
         // `chrX` (`bp2 = 422`, right-clipped `bp2_clip_is_right = true`, `same_strand = true`).
@@ -15686,7 +15850,7 @@ mod tests {
                 false,
                 true,
                 true,
-                &chrx_600,
+                chrx_600,
                 Pos1(1),
                 Pos1(120),
                 false,
@@ -15699,7 +15863,7 @@ mod tests {
             false,
             true,
             true,
-            &chrx_600,
+            chrx_600,
             Pos1(1),
             Pos1(120),
             true,
@@ -15774,37 +15938,28 @@ mod tests {
         assert_eq!(events[0].bp2.chrom, "chrX");
     }
 
-    /// Fix 5 (`sv_pass2.rs:4266-4300` placed-OEA `<INS>` rescue + post-BND `M-TSD` / `M-FAN` / `M-POLYA` MEI collapse):
+    /// Real-data provenance (`C08-D3` *FLT3* verbatim `GRCh38.d1.vd1.fa` `chr13:28,033,801-28,034,400`,
+    /// `HG008 SV_28` verbatim `100 bp` somatic L1Hs insertion sequence, and `HG008` `SV_80`/`SV_26`/
+    /// `SV_27`/`SV_28`/`SV_74` breakend coordinates):
     /// 1. Placed-OEA (`0x4`, `RNEXT = "="`, `unplaced_qname_hashes().is_empty() == true`, no `MQ:i:` tag)
-    ///    unblocks `rescue_eof_unplaced_oea_insertions`, inherits anchor `MAPQ = 60`, and emits `PASS` `<INS>`.
+    ///    unblocks `rescue_eof_unplaced_oea_insertions`, inherits anchor `MAPQ = 60` while rejecting
+    ///    orphan unknown-anchor `0x4` Tumor/Normal reads (`P1-7`), and emits `PASS` `<INS>`.
     /// 2. `collapse_templated_mei_shadow_bnds`:
-    ///    - `M-TSD` (`SV_80`/`SV_88`/`SV_17`): collapses opposing `L`+`R` TSD BNDs (`<= 25 bp` on `chrT`,
+    ///    - `M-TSD` (`SV_80`/`SV_88`/`SV_17`): collapses inward opposing `L`+`R` TSD BNDs (`<= 25 bp` on `chrT`,
     ///      `100..=10,000 bp` on intact donor `chrD`) into `PASS StrongSomatic` `<INS>` (`SVLEN = donor_span`),
-    ///      while preserving `SV_26/SV_27` when donor `chrD` carries an intra-`chrD` rearrangement BND!
+    ///      while preserving `SV_26/SV_27` rearranged-donor chromoplexy AND outward balanced reciprocal
+    ///      translocations `t(chr9; chr22)` with a `100..=10,000 bp` `chr22` bridge deletion (`P0-1`)!
     ///    - `M-FAN` (`SV_28`/`SV_30`): collapses `>= 3` multi-donor somatic `PASS` BNDs with `L`+`R` TSD into `<INS>`.
     ///    - `M-POLYA` (`SV_74`/`SV_31`): collapses 1-sided somatic `PASS` BND + opposing `SomaticPolyATsdMark` into `<INS>`.
     #[test]
     fn fix5_placed_oea_rescue_and_post_bnd_mei_tsd_fan_polya_collapse() {
+        const FLT3_CHR13_600: &[u8] = b"GGATGGAAAAGAGAAGAAGGCATGGGTGGGAAACTGTGCCTCCCATTTTTGTGCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAATTAGCAGGGTTAAAACGACAATGAAGAGGAGACAAACACCAATTGTTGCATAGAATGAGATGTTGTCTTGGATGAAAGGG";
+        const HG008_SV28_L1HS_100: &[u8] = b"GCACATTGTGCAGGTTAGTTACATATGTATACATGTGCCATGCTGGTGCACTGCACCCACTAATGTGTCATCTAGCATTAGGTATATCTCCCAATGCTAT";
         let dir = tempfile::tempdir().unwrap();
 
         // --- 1. Placed-OEA (`0x4`, `RNEXT="="`, zero EOF `*` reads) symbolic `<INS>` rescue ---
-        let mut chr13_ref_vec = Vec::with_capacity(600);
-        let mut st = 0x1357_9BDF_2468_ACE0u64;
-        for _ in 0..600 {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-            chr13_ref_vec.push(b"ACGT"[((st >> 62) as usize) & 3]);
-        }
-        let chr13_ref: &'static [u8] = Box::leak(chr13_ref_vec.into_boxed_slice());
-        // Novel `100 bp` sequence absent from `chr13_ref` (`ref_score * 2 < max_possible`):
-        let mut novel_mate_vec = Vec::with_capacity(100);
-        let mut st2 = 0xDEAD_BEEF_F00D_CAFEu64;
-        for _ in 0..100 {
-            st2 = st2
-                .wrapping_mul(2862933555777941757)
-                .wrapping_add(3037000493);
-            novel_mate_vec.push(b"ACGT"[((st2 >> 62) as usize) & 3]);
-        }
-        let novel_mate: &'static [u8] = Box::leak(novel_mate_vec.into_boxed_slice());
+        let chr13_ref: &'static [u8] = FLT3_CHR13_600;
+        let novel_mate: &'static [u8] = HG008_SV28_L1HS_100;
         let qual_100: &'static [u8] = Box::leak(vec![b'F'; 100].into_boxed_slice());
 
         let contigs_raw: &[(&'static str, &[u8])] = &[("chr13", chr13_ref)];
@@ -15915,7 +16070,46 @@ mod tests {
             tumor_reads.push(r.clone());
             wt_reads.push(r);
         }
+        // P1-7: Unknown-anchor placed `0x4` reads (missing `MQ` and no mapped anchor in window)
+        // must default to `anchor_mq = 0` (Tumor) and be skipped (Normal), neither inflating `vd`
+        // nor fabricating a Normal germline veto:
+        tumor_reads.push(TestReadSpec {
+            qname: "ORPHAN_UNMAPPED_T",
+            flags: 133,
+            rname: Some("chr13"),
+            pos1: Some(250),
+            mapq: Some(0),
+            cigar: "*",
+            rnext: Some("="),
+            pnext1: Some(250),
+            tlen: 0,
+            seq: novel_mate,
+            qual: qual_100,
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+        for idx in 0..4u32 {
+            let qn_o: &'static str = Box::leak(format!("ORPHAN_UNMAPPED_N_{idx}").into_boxed_str());
+            wt_reads.push(TestReadSpec {
+                qname: qn_o,
+                flags: 133,
+                rname: Some("chr13"),
+                pos1: Some(250),
+                mapq: Some(0),
+                cigar: "*",
+                rnext: Some("="),
+                pnext1: Some(250),
+                tlen: 0,
+                seq: novel_mate,
+                qual: qual_100,
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
         tumor_reads.sort_by_key(|r| (r.pos1.unwrap_or(u32::MAX), r.flags));
+        wt_reads.sort_by_key(|r| (r.pos1.unwrap_or(u32::MAX), r.flags));
 
         let t_bam = dir.path().join("placed_t.bam");
         let n_bam = dir.path().join("placed_n.bam");
@@ -16051,6 +16245,18 @@ mod tests {
                 mk_bnd_side(7, "chr8", 107_947_966, BndOrientation::PlusMinus, 24),
                 mk_bnd_side(21, "chr22", 28_670_100, BndOrientation::MinusPlus, 24),
             ),
+            // (e) P0-1 NEGATIVE CONTROL: Outward balanced reciprocal translocation `t(chr9; chr22)`
+            // with `12 bp <= 25 bp` focal gap on `chr9` and a `350 bp` (`100..=10,000 bp`) bridge
+            // deletion `[23,290,100..23,290,450]` on intact `chr22` (`d_lo` R-clipped `PlusMinus`,
+            // `d_hi` L-clipped `MinusPlus`). BOTH reciprocal BNDs MUST survive without MEI collapse!
+            mk_ev(
+                mk_bnd_side(8, "chr9", 130_854_000, BndOrientation::PlusMinus, 33),
+                mk_bnd_side(21, "chr22", 23_290_450, BndOrientation::MinusPlus, 33),
+            ),
+            mk_ev(
+                mk_bnd_side(8, "chr9", 130_854_012, BndOrientation::MinusPlus, 35),
+                mk_bnd_side(21, "chr22", 23_290_100, BndOrientation::PlusMinus, 35),
+            ),
         ];
         let mut polya_marks = BTreeSet::new();
         polya_marks.insert(SomaticPolyATsdMark {
@@ -16103,18 +16309,30 @@ mod tests {
         assert_eq!(ins_chr8.sv_len, 0);
         assert_eq!(ins_chr8.status, "StrongSomatic");
 
-        // Meanwhile `SV_26`, `SV_27`, and `SV_91` (all 3 chromoplexy BNDs on rearranged `chr11`) MUST survive untouched,
-        // while all 7 MEI shadow BNDs (including `SV_28`'s `166.6 Mb` same-contig `chr4` L1Hs shadow) are suppressed!
+        // Meanwhile `SV_26`, `SV_27`, `SV_91` (3 chromoplexy BNDs) AND BOTH outward balanced
+        // reciprocal-translocation `t(chr9; chr22)` BNDs (`P0-1`) MUST survive untouched (`3 + 2 = 5`),
+        // with zero fabricated `<INS>` on `chr9`, while all 7 MEI shadow BNDs are suppressed!
+        assert!(
+            mei_ins.iter().all(|i| i.chrom != "chr9" && i.chrom != "chr22"),
+            "outward reciprocal translocation t(chr9; chr22) must never be fabricated into an MEI <INS>"
+        );
         assert_eq!(
             bnd_events.len(),
-            3,
-            "all 3 SV_26/27/91 chromoplexy BNDs must survive while all 7 MEI shadow BNDs are suppressed"
+            5,
+            "all 3 SV_26/27/91 chromoplexy BNDs + both outward t(chr9; chr22) reciprocal BNDs must survive"
+        );
+        assert_eq!(
+            bnd_events.iter().filter(|e| e.bp1.chrom == "chr9").count(),
+            2,
+            "both outward reciprocal translocation BNDs on chr9<->chr22 must survive M-TSD"
         );
         assert!(bnd_events
             .iter()
-            .all(|e| e.bp1.chrom == "chr3" || e.bp1.chrom == "chr11"));
+            .all(|e| matches!(e.bp1.chrom.as_str(), "chr3" | "chr11" | "chr9")));
     }
 
+    /// Real-data provenance (`GRCh38.d1.vd1.fa` primary, `_alt`, `_fix`, `_random`, `_decoy`,
+    /// `chrUn_` / `Un_`, and `HLA-*` contig catalog on `C11-D2_HG008_Ultima_T_157x.stripped.cram`).
     #[test]
     fn alt_contig_and_alt_haplotype_classification_and_bed_target_exemption() {
         assert_eq!(alt_parent_contig("chr6_KI270800v1_alt"), Some("chr6"));
@@ -16147,6 +16365,7 @@ mod tests {
         assert!(is_alt_or_decoy_contig("chr14_GL000009v2_random"));
         assert!(is_alt_or_decoy_contig("chrUn_JTFH01000001v1_decoy"));
         assert!(is_alt_or_decoy_contig("chrUn_KI270442v1"));
+        assert!(is_alt_or_decoy_contig("Un_GL000220v1"));
         assert!(is_alt_or_decoy_contig("HLA-DRB1*15:01:01:01"));
         assert!(!is_alt_or_decoy_contig("chr6"));
         assert!(!is_alt_or_decoy_contig("chrM"));
@@ -16217,6 +16436,8 @@ mod tests {
         );
     }
 
+    /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_203` / `SV_57` paired-end repeat-partner
+    /// breakends and `C11-D2_HG008_Ultima_T_157x.stripped.cram` single-end `SA:Z:` breakends).
     #[test]
     fn pe_low_mq_dp_gate_and_subordinate_shadow_suppression_preserve_se_and_balanced_inv() {
         let mk_side =
@@ -16405,13 +16626,15 @@ mod tests {
         );
     }
 
+    /// Real-data provenance (`C11-D2_HG008_Ultima_T_157x.stripped.cram` off-FASTA
+    /// `chr6_KI270800v1_alt` partner against `GRCh38_GIABv3.fasta` `HG008_SV1_CHR1_201`):
+    /// Verifies Pass 2 skips off-FASTA partner contigs without failing and records the missing
+    /// partner contig name in `SvCapCategory::Pass2OffFastaPartnersSkipped`.
     #[test]
     fn off_fasta_contig_guard_in_pass2_skips_cleanly_and_records_sv_cap() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let fa_path = tmp.path().join("no_alt.fa");
-        let fai_path = tmp.path().join("no_alt.fa.fai");
-        std::fs::write(&fa_path, b">chr1\nACGTACGTACGTACGTACGTACGTACGTACGT\n").expect("write fa");
-        std::fs::write(&fai_path, b"chr1\t32\t6\t32\t33\n").expect("write fai");
+        write_fasta_and_fai(&fa_path, &[("chr1", HG008_SV1_CHR1_201)]);
 
         let cfg = Config {
             reference: fa_path.to_string_lossy().into_owned(),
@@ -16420,17 +16643,17 @@ mod tests {
             ..Config::default()
         };
         let contigs = contig_table_from_slice(&[
-            ("chr1".to_string(), 32),
+            ("chr1".to_string(), HG008_SV1_CHR1_201.len() as u32),
             ("chr6_KI270800v1_alt".to_string(), 175_055),
         ]);
 
         // Seed a Pass 1 cluster linking `chr1` (`tid=0`) to off-FASTA `chr6_KI270800v1_alt` (`tid=1`):
-        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(32));
-        let seq = [b'A'; 60];
+        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(HG008_SV1_CHR1_201.len() as u32));
+        let seq = &HG008_SV1_CHR1_201[9..69];
         let qual = [b'I'; 60];
         for i in 0..4u32 {
             let rec = SamRecord {
-                name: format!("Q:{i}").into_bytes(),
+                name: format!("012839_12-UGAv3-21-{}", 1_317_408_230 + i).into_bytes(),
                 flags: 97,
                 reference_name: Some("chr1".to_string()),
                 alignment_start: Some(Pos1(10)),
@@ -16488,5 +16711,199 @@ mod tests {
             tel.example_loci_for(SvCapCategory::Pass2OffFastaPartnersSkipped),
             vec!["chr6_KI270800v1_alt".to_string()]
         );
+    }
+
+    /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_54` / `SV_79` verbatim
+    /// `GRCh38_GIABv3.fasta` `HG008_SV54_CHR6_201` & `HG008_SV54_CHR11_201`):
+    /// Verifies `P1-7` symmetric `verified_normal_sr_mols` / `verified_tumor_sr_mols` accounting:
+    /// 1. When Normal molecules pass 2-arm crossing on Side 1 (`verified_normal_sr_mols`) while a
+    ///    Side-2 segment of the same `qname_hash` scores `Alt` (1-arm + `ins_side1`) and fails
+    ///    2-arm crossing, `normal_pair_frags[qh].has_sr` stays `true` (`normal_sr == 2 -> Germline`).
+    /// 2. Rejected 1-arm Tumor `SA:Z:` reads drop `has_sr = false` and are subtracted from
+    ///    `cand.tumor_sr`, preventing `tumor_sr`/`vd` inflation (`vd == 3`, not `6`).
+    #[test]
+    fn verified_normal_sr_survives_side2_failed_arm_and_rejected_tumor_sr_drops_cleanly() {
+        let ins_12 = b"AAAAAGTAGGTG";
+        let mut true_2arm = Vec::new();
+        true_2arm.extend_from_slice(&HG008_SV54_CHR6_201[41..101]);
+        true_2arm.extend_from_slice(ins_12);
+        true_2arm.extend_from_slice(&HG008_SV54_CHR11_201[100..160]);
+
+        // 1-arm + `ins_12` + TruSeq adapter read that scores `Alt` against `ref` (`+12 * match`)
+        // on Side 1 / Side 2 (`ins_12` matches `[I]`) but FAILS `read_crosses_both_bnd_arms`:
+        let mut t_1arm_adp = Vec::new();
+        t_1arm_adp.extend_from_slice(&HG008_SV54_CHR6_201[11..101]);
+        t_1arm_adp.extend_from_slice(ins_12);
+        t_1arm_adp.extend_from_slice(b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC");
+
+        let mut n_side2_1arm = Vec::new();
+        n_side2_1arm.extend_from_slice(b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC");
+        n_side2_1arm.extend_from_slice(ins_12);
+        n_side2_1arm.extend_from_slice(&HG008_SV54_CHR11_201[100..190]);
+
+        let mk_sr_obs = |is_rev: bool| SideFragObs {
+            has_sr: true,
+            has_dp: false,
+            is_rev,
+            read_dir_mask: if is_rev { 0b10 } else { 0b01 },
+            mapq: 60,
+            mate_is_rev: Some(false),
+            mate_mapq: Some(60),
+            mean_qual: 36.0,
+        };
+        let mk_wt = |n_wt: u32, base_qh: u64| -> Vec<CompactPileupObs> {
+            (0..n_wt)
+                .map(|i| CompactPileupObs {
+                    qname_hash: base_qh + u64::from(i),
+                    aln_start: 50,
+                    aln_end: 150,
+                    lead_total: 0,
+                    trail_total: 0,
+                    mean_qual: 36.0,
+                    mapq: 60,
+                    is_rev: i % 2 == 1,
+                })
+                .collect()
+        };
+
+        let mut t_frags1 = BTreeMap::new();
+        let mut n_frags1 = BTreeMap::new();
+        let mut n_frags2 = BTreeMap::new();
+        let mut ret1 = Vec::new();
+        let mut ret2 = Vec::new();
+
+        // 3 genuine 2-arm Tumor SR molecules (`qh = 1..=3`) + 3 rejected 1-arm Tumor SA molecules (`qh = 11..=13`):
+        for qh in 1..=3u64 {
+            t_frags1.insert(qh, mk_sr_obs(qh % 2 == 0));
+            ret1.push(RetainedJunctionRead {
+                qname_hash: qh,
+                is_tumor: true,
+                is_rev: qh % 2 == 0,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(42),
+                aln_end: Pos1(101),
+                clip_on_expected_side: 72,
+                sa_matched: true,
+                seq: true_2arm.clone().into_boxed_slice(),
+                qual_ascii: vec![b'F'; true_2arm.len()].into_boxed_slice(),
+            });
+        }
+        for qh in 11..=13u64 {
+            t_frags1.insert(qh, mk_sr_obs(false));
+            ret1.push(RetainedJunctionRead {
+                qname_hash: qh,
+                is_tumor: true,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(12),
+                aln_end: Pos1(101),
+                clip_on_expected_side: 46,
+                sa_matched: true,
+                seq: t_1arm_adp.clone().into_boxed_slice(),
+                qual_ascii: vec![b'F'; t_1arm_adp.len()].into_boxed_slice(),
+            });
+        }
+
+        // 2 Normal molecules (`qh = 21, 22`) that PASS 2-arm crossing on Side 1, while their
+        // Side-2 mate/SA segment (`n_side2_1arm`) scores `Alt` and FAILS 2-arm crossing on Side 2:
+        for qh in [21u64, 22u64] {
+            n_frags1.insert(qh, mk_sr_obs(false));
+            n_frags2.insert(qh, mk_sr_obs(true));
+            ret1.push(RetainedJunctionRead {
+                qname_hash: qh,
+                is_tumor: false,
+                is_rev: false,
+                is_supplementary: false,
+                mapq: 60,
+                aln_start: Pos1(42),
+                aln_end: Pos1(101),
+                clip_on_expected_side: 72,
+                sa_matched: true,
+                seq: true_2arm.clone().into_boxed_slice(),
+                qual_ascii: vec![b'F'; true_2arm.len()].into_boxed_slice(),
+            });
+            ret2.push(RetainedJunctionRead {
+                qname_hash: qh,
+                is_tumor: false,
+                is_rev: true,
+                is_supplementary: true,
+                mapq: 60,
+                aln_start: Pos1(101),
+                aln_end: Pos1(190),
+                clip_on_expected_side: 46,
+                sa_matched: true,
+                seq: n_side2_1arm.clone().into_boxed_slice(),
+                qual_ascii: vec![b'F'; n_side2_1arm.len()].into_boxed_slice(),
+            });
+        }
+
+        let mut consensus_tail = ins_12.to_vec();
+        consensus_tail.extend_from_slice(&HG008_SV54_CHR11_201[100..160]);
+        let side1 = SideWindowEvidence {
+            refined_pos: Pos1(101),
+            ref_seq: HG008_SV54_CHR6_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail,
+            tumor_frags: t_frags1,
+            normal_frags: n_frags1,
+            tumor_pileup_obs: mk_wt(30, 10_000),
+            normal_pileup_obs: mk_wt(30, 20_000),
+            retained_reads: ret1,
+        };
+        let side2 = SideWindowEvidence {
+            refined_pos: Pos1(101),
+            ref_seq: HG008_SV54_CHR11_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail: Vec::new(),
+            tumor_frags: BTreeMap::new(),
+            normal_frags: n_frags2,
+            tumor_pileup_obs: mk_wt(30, 30_000),
+            normal_pileup_obs: mk_wt(30, 40_000),
+            retained_reads: ret2,
+        };
+        let cand = BndClusterCandidate {
+            tid1: 5,
+            bp1_est: Pos1(101),
+            tid2: 10,
+            bp2_est: Pos1(101),
+            orient: BndOrientation::PlusMinus,
+            tumor_sr: 6, // 3 genuine + 3 rejected 1-arm SA molecules from Pass 1!
+            tumor_dp: 0,
+            normal_sr: 2,
+            normal_dp: 0,
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+        let cfg = Config {
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let ev = evaluate_and_build_bnd_event(
+            &cand,
+            "chr6",
+            "chr11",
+            &side1,
+            &side2,
+            &BTreeMap::new(),
+            true,
+            true,
+            &cfg,
+        )
+        .expect("verified 2-arm BND event must build");
+        assert_eq!(
+            ev.bp1.normal_sr, 2,
+            "Side-2 failed Normal segment must not clobber Side-1 verified Normal SR veto"
+        );
+        assert_eq!(ev.status, "Germline");
+        assert_eq!(
+            ev.bp1.sr, 3,
+            "rejected 1-arm Tumor SA reads must drop has_sr and must not resurrect via cand.tumor_sr"
+        );
+        assert_eq!(ev.bp1.vd, 3);
     }
 }

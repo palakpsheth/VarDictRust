@@ -93,6 +93,7 @@ pub mod types;
 pub mod util;
 pub mod variations;
 
+#[doc(inline)]
 pub use counters::{SvCapCategory, SvCapTelemetry, MAX_SV_CAP_EXAMPLE_LOCI};
 
 use std::collections::HashMap;
@@ -8558,8 +8559,7 @@ impl GraphSvRunPlan {
 
         let mut off_fasta_tids = std::collections::BTreeSet::new();
         if !config.reference.is_empty() {
-            let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)
-                .map_err(VardictError::Io)?;
+            let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)?;
             if !fai_contigs.is_empty() {
                 let fai_names: std::collections::BTreeSet<String> =
                     fai_contigs.into_iter().map(|(n, _)| n).collect();
