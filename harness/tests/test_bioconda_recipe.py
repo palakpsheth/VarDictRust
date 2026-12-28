@@ -702,15 +702,19 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
             expected_def_switches = (
-                "57 switches"
-                if default_ver_tuple >= (1, 3, 1)
+                "58 switches"
+                if default_ver_tuple >= (1, 4, 0)
                 else (
-                    "56 switches"
-                    if default_ver_tuple >= (1, 3, 0)
+                    "57 switches"
+                    if default_ver_tuple >= (1, 3, 1)
                     else (
-                        "53 switches"
-                        if default_ver_tuple >= (1, 2, 1)
-                        else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+                        "56 switches"
+                        if default_ver_tuple >= (1, 3, 0)
+                        else (
+                            "53 switches"
+                            if default_ver_tuple >= (1, 2, 1)
+                            else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+                        )
                     )
                 )
             )
@@ -734,7 +738,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"Update vardictrust to {default_ver}", r_def.stdout)
             self.assertNotIn("add-vardictrust", r_def.stdout)
 
-            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, 1.3.0 emits 56, and >= 1.3.1 emits 57 + --compat=v1.1|v1.2|v1.3|off
+            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, 1.3.0 emits 56, 1.3.1 emits 57, and >= 1.4.0 emits 58 + --compat=v1.1|v1.2|v1.3|off
             r120 = subprocess.run(
                 [
                     "bash",
@@ -828,8 +832,32 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn('{% set version = "1.3.1" %}', txt131)
             self.assertIn("57 switches", txt131)
             self.assertNotIn("56 switches", txt131)
+            self.assertNotIn("58 switches", txt131)
             self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt131)
             self.assertIn("Update vardictrust to 1.3.1", r131.stdout)
+
+            r140 = subprocess.run(
+                [
+                    "bash",
+                    str(prep_script),
+                    "1.4.0",
+                    "--offline-sha256",
+                    "e9" * 32,
+                    "--meta-yaml",
+                    str(tmp_meta),
+                ],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r140.returncode, 0, f"prepare_bioconda_pr.sh 1.4.0 failed:\n{r140.stderr}")
+            txt140 = tmp_meta.read_text(encoding="utf-8")
+            self.assertIn('{% set version = "1.4.0" %}', txt140)
+            self.assertIn("58 switches", txt140)
+            self.assertNotIn("57 switches", txt140)
+            self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt140)
+            self.assertIn("Update vardictrust to 1.4.0", r140.stdout)
 
             # 2) 1.1.0 transitions cleanly to pure MIT + 32 switches + presets + -sp
             r11 = subprocess.run(
@@ -1688,6 +1716,14 @@ class TestRepoAgentSkills(unittest.TestCase):
             bc_131_errs: list[str] = []
             mod.check_bioconda_meta_surface(fake_root, "1.3.1", bc_131_errs)
             self.assertEqual(bc_131_errs, [], f"Valid 1.3.1 meta.yaml rejected: {bc_131_errs}")
+
+            valid_140 = valid_131.replace("(57 switches)", "(58 switches)").replace(
+                '{% set version = "1.3.1" %}', '{% set version = "1.4.0" %}'
+            )
+            (bc_dir / "meta.yaml").write_text(valid_140, encoding="utf-8")
+            bc_140_errs: list[str] = []
+            mod.check_bioconda_meta_surface(fake_root, "1.4.0", bc_140_errs)
+            self.assertEqual(bc_140_errs, [], f"Valid 1.4.0 meta.yaml rejected: {bc_140_errs}")
 
             sec_stale_errs: list[str] = []
             mod.check_security_policy_surface(fake_root, "1.2.0", sec_stale_errs)

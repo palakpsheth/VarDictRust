@@ -69,7 +69,7 @@ def _make_sample_ratchet(tier: str = "portable") -> dict:
             "cohort_a_v13": {
                 "cohort": "cohort_a",
                 "mode": "preset:hifi",
-                "compat_tier": "v1.3",
+                "compat_tier": "off",
                 "lock_policy": "monotonic",
                 "cell_kind": "truth",
                 "input_sha256": {"cohort_a/eval.bed": sha_a},
@@ -128,11 +128,11 @@ class TestConfusionRatchet(unittest.TestCase):
         errs = cr.validate_ratchet_schema(bad_frozen)
         self.assertTrue(any("frozen tier 'v1.2' MUST set lock_policy='exact'" in e for e in errs), errs)
 
-        # Active tier (`v1.3`) cannot use `exact`
+        # Active tier (`off`) cannot use `exact`
         bad_active = copy.deepcopy(valid)
         bad_active["cells"]["cohort_a_v13"]["lock_policy"] = "exact"
         errs = cr.validate_ratchet_schema(bad_active)
-        self.assertTrue(any("active tier 'v1.3' MUST set lock_policy='monotonic'" in e for e in errs), errs)
+        self.assertTrue(any("active tier 'off' MUST set lock_policy='monotonic'" in e for e in errs), errs)
 
         # Bad SHA-256 rejected
         bad_sha = copy.deepcopy(valid)
@@ -344,7 +344,7 @@ class TestConfusionRatchet(unittest.TestCase):
             _git(repo, "commit", "-qm", "seed ratchets")
             _git(repo, "checkout", "-qb", "feature")
 
-            # 2) Tightening active tier (`v1.3` TP↑, FP↓, FN↓, TN↑) -> PASS
+            # 2) Tightening active tier (`off` TP↑, FP↓, FN↓, TN↑) -> PASS
             r_tight = copy.deepcopy(r_data)
             r_tight["cells"]["cohort_a_v13"]["quadrants"]["tp_baseline"] = 109
             r_tight["cells"]["cohort_a_v13"]["quadrants"]["fp"] = 0
@@ -422,7 +422,7 @@ class TestConfusionRatchet(unittest.TestCase):
             # 11) Input SHA bump + lock_policy exact -> monotonic or metadata mutation -> FAIL even with provenance
             r_meta = copy.deepcopy(r_data)
             r_meta["cells"]["cohort_a_v12"]["input_sha256"]["cohort_a/eval.bed"] = sha_a
-            r_meta["cells"]["cohort_a_v12"]["compat_tier"] = "v1.3"
+            r_meta["cells"]["cohort_a_v12"]["compat_tier"] = "off"
             r_meta["cells"]["cohort_a_v12"]["lock_policy"] = "monotonic"
             r_path.write_text(json.dumps(r_meta, indent=2) + "\n", encoding="utf-8")
             (repo / "golden" / "PROVENANCE").write_text(

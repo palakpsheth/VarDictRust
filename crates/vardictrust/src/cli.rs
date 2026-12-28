@@ -1083,7 +1083,7 @@ pub struct Cli {
     )]
     pub min_splitreads: Vec<i32>,
 
-    /// Disable the PSTD=0 read filter in VCF output (ports var2vcf_valid.pl -P 0; paired mode honors it under --compat=off / Switch 57).
+    /// Disable the PSTD=0 read filter in VCF output (ports var2vcf_valid.pl -P 0; paired mode honors it under --compat=v1.3|off / Switch 57).
     #[arg(long = "no-pstd-filter", help_heading = "VCF Post-Filtering (var2vcf)")]
     pub no_pstd_filter: bool,
 

@@ -51,7 +51,7 @@
       "input_sha256": {
         "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_1_246981051_246981611.bam": "cb045d65b21ad10f9794766a478937cb68dfcb8a4068fc0032ba68bc6350a463"
       },
-      "lock_policy": "monotonic",
+      "lock_policy": "exact",
       "mode": "simple",
       "quadrants": {
         "fn": 0,
@@ -158,7 +158,7 @@
         "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NormalA.StrongLOH.chr21.bam": "3603b6015d4948c378f208790ed46b5c9a48a5a7ae31d19727f89d246183a39f",
         "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/TumorA.StrongLOH.chr21.bam": "757b6a9a2e08335de46b1579edbb48eaec0432ca85ef0c773dd2ab7f70755361"
       },
-      "lock_policy": "monotonic",
+      "lock_policy": "exact",
       "mode": "somatic_loh",
       "quadrants": {
         "fn": 0,
@@ -221,7 +221,7 @@
       "input_sha256": {
         "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
       },
-      "lock_policy": "monotonic",
+      "lock_policy": "exact",
       "mode": "somatic",
       "quadrants": {
         "fn": 0,

@@ -4275,6 +4275,7 @@ fn realignlgdel_with_split_origin(
             }
         }
 
+        sc3_variation.invalidate_exact_moments();
         sc3_variation.pmean += (dellen as f64) * (sc3_variation.cnt as f64);
         {
             let tv = crate::variations::get_variation(non_insertion_variants, bp, &gt_str);
@@ -4283,6 +4284,7 @@ fn realignlgdel_with_split_origin(
 
         if let Some(sc) = soft_clips_3_end.get_mut(&p) {
             sc.used = p.saturating_add(dellen) != 0;
+            sc.variation.invalidate_exact_moments();
             sc.variation.pmean = sc3_variation.pmean;
         }
 
@@ -6356,6 +6358,7 @@ fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
     if factor_f < -1.0 {
         return;
     }
+    vref.invalidate_exact_moments();
     vref.cnt = vref.cnt.saturating_add((factor_f * vref.cnt as f64) as i32);
     vref.hicnt = vref
         .hicnt
@@ -8500,13 +8503,24 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
             .min(fold_meth_cnt.saturating_mul(255))
     };
 
+    let total_p_m2 = if total.is_p_exact_valid() {
+        Variation::exact_m2_f64(total.cnt, total.p_sum_int, total.p_sq_u128())
+    } else {
+        total.p_m2
+    };
+    let total_q_m2 = if total.is_q_exact_valid() {
+        Variation::exact_m2_f64(total.cnt, total.q_sum_int, u128::from(total.q_sq_int))
+    } else {
+        total.q_m2
+    };
+
     let frac = (fold_c as f64) / (total_cnt as f64);
     let fp_mean = total.pmean * frac;
     let fq_mean = total.qmean * frac;
     let fmq_mean = total.mqmean * frac;
     let fnm = total.nm * frac;
-    let fp_m2 = (total.p_m2 * frac).max(0.0);
-    let fq_m2 = (total.q_m2 * frac).max(0.0);
+    let fp_m2 = (total_p_m2 * frac).max(0.0);
+    let fq_m2 = (total_q_m2 * frac).max(0.0);
 
     let fold_part = Variation {
         cnt: fold_c,
@@ -8561,8 +8575,8 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         qmean: (total.qmean - fq_mean).max(0.0),
         mqmean: (total.mqmean - fmq_mean).max(0.0),
         nm: (total.nm - fnm).max(0.0),
-        p_m2: (total.p_m2 - fp_m2).max(0.0),
-        q_m2: (total.q_m2 - fq_m2).max(0.0),
+        p_m2: (total_p_m2 - fp_m2).max(0.0),
+        q_m2: (total_q_m2 - fq_m2).max(0.0),
         pstd: total.pstd && rem_c > 1,
         qstd: total.qstd && rem_c > 1,
         pp: total.pp,
