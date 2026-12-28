@@ -61,8 +61,8 @@ const MIN_ACTIVE_FOR_END_INSET: usize = 130;
 /// End inset in active bases (`5`) applied on `>= 130`-active-base reads to tighten 1-probe clip bounds.
 const END_INSET_ACTIVE_BASES: usize = 5;
 
-/// Vertical indel drift padding (`24 bp`) around seed diagonals for exact local-window gapped certification.
-const LOCAL_CERT_DRIFT_BP: usize = 24;
+/// Vertical indel drift padding (`24 bp`) around seed diagonals for exact local-window gapped verification.
+const LOCAL_WINDOW_DRIFT_BP: usize = 24;
 
 /// Hard cap on total cached `active_read` entries (`cache_mapped + cache_oea`) per haplotype pair.
 const MAX_HAP_PAIR_CACHE_ENTRIES: usize = 4_096;
@@ -1172,7 +1172,7 @@ enum SeededOutcome {
     Exact(i32),
     NeedDp {
         can_hit_gapless_max: bool,
-        local_cert: Option<(usize, i32)>,
+        local_window_bound: Option<(usize, i32)>,
     },
 }
 
@@ -1239,7 +1239,7 @@ fn seeded_kadane_probe(
         if num_diags == 0 {
             return Some(SeededOutcome::NeedDp {
                 can_hit_gapless_max: any_overflowed,
-                local_cert: None,
+                local_window_bound: None,
             });
         }
         unvisited_loss = if !any_overflowed && complete == spaced_k {
@@ -1259,7 +1259,7 @@ fn seeded_kadane_probe(
         if probe_count == 0 {
             return Some(SeededOutcome::NeedDp {
                 can_hit_gapless_max: true,
-                local_cert: None,
+                local_window_bound: None,
             });
         }
         let mut disjoint_complete = 0usize;
@@ -1300,7 +1300,7 @@ fn seeded_kadane_probe(
         if num_diags == 0 {
             return Some(SeededOutcome::NeedDp {
                 can_hit_gapless_max: any_overflowed,
-                local_cert: None,
+                local_window_bound: None,
             });
         }
         let match_score = config.scoring.match_score;
@@ -1368,18 +1368,18 @@ fn seeded_kadane_probe(
         return Some(SeededOutcome::Exact(best_gapless));
     }
 
-    let local_cert = if !any_overflowed && spaced_k >= 3 && unvisited_loss > 0 {
-        let drift_plus_1 = i32::try_from(LOCAL_CERT_DRIFT_BP.saturating_add(1)).ok()?;
+    let local_window_bound = if !any_overflowed && spaced_k >= 3 && unvisited_loss > 0 {
+        let drift_plus_1 = i32::try_from(LOCAL_WINDOW_DRIFT_BP.saturating_add(1)).ok()?;
         let p1_escape = config
             .scoring
             .gap_open1
             .saturating_add(config.scoring.gap_extend1.saturating_mul(drift_plus_1));
         let escape_loss = g2.min(p1_escape);
-        let cert_loss = escape_loss.min(unvisited_loss);
-        if cert_loss > 0 {
-            let cert_floor = max_possible.saturating_sub(cert_loss);
-            (global_absent_ub >= cert_floor)
-                .then_some((num_diags, cert_floor.min(global_absent_ub)))
+        let window_loss = escape_loss.min(unvisited_loss);
+        if window_loss > 0 {
+            let exact_floor = max_possible.saturating_sub(window_loss);
+            (global_absent_ub >= exact_floor)
+                .then_some((num_diags, exact_floor.min(global_absent_ub)))
         } else {
             None
         }
@@ -1389,7 +1389,7 @@ fn seeded_kadane_probe(
 
     Some(SeededOutcome::NeedDp {
         can_hit_gapless_max: any_overflowed && global_absent_ub == max_possible,
-        local_cert,
+        local_window_bound,
     })
 }
 
@@ -2580,14 +2580,14 @@ fn sw_local_2piece_dp_pair(
     Some((ref_best, alt_best))
 }
 
-/// Evaluates bounded `[d - LOCAL_CERT_DRIFT_BP .. d + M + LOCAL_CERT_DRIFT_BP]` mini-windows
+/// Evaluates bounded `[d - LOCAL_WINDOW_DRIFT_BP .. d + M + LOCAL_WINDOW_DRIFT_BP]` mini-windows
 /// around complete non-overflowed seed diagonals and returns `Some(best_local)` iff
-/// `best_local >= cert_floor` (provably equal to the global `hap_upper` maximum).
-fn try_certified_local_gapped_dp(
+/// `best_local >= exact_floor` (provably equal to the global `hap_upper` maximum).
+fn try_verified_local_gapped_dp(
     hap_upper: &[u8],
     diags: &[isize; MAX_PROBED_DIAGONALS],
     num_diags: usize,
-    cert_floor: i32,
+    exact_floor: i32,
     active_read: &[u8],
     active_count: usize,
     config: &SvScoreConfig,
@@ -2599,7 +2599,7 @@ fn try_certified_local_gapped_dp(
     }
     let hap_len_isize = isize::try_from(hap_len).ok()?;
     let read_len_isize = isize::try_from(active_read.len()).ok()?;
-    let drift_isize = isize::try_from(LOCAL_CERT_DRIFT_BP).ok()?;
+    let drift_isize = isize::try_from(LOCAL_WINDOW_DRIFT_BP).ok()?;
 
     let mut spans = [(0usize, 0usize); MAX_PROBED_DIAGONALS];
     let mut n_spans = 0usize;
@@ -2665,7 +2665,7 @@ fn try_certified_local_gapped_dp(
             best_local = sc;
         }
     }
-    (best_local >= cert_floor).then_some(best_local)
+    (best_local >= exact_floor).then_some(best_local)
 }
 
 #[inline]
@@ -2682,7 +2682,7 @@ fn try_fast_gapless_score(
     }
     let mut check_exact_ub = true;
     let mut diags = [0isize; MAX_PROBED_DIAGONALS];
-    let mut pending_local_cert = None;
+    let mut pending_local_window = None;
     if let Some(idx) = hap_index {
         match seeded_kadane_probe(
             hap_upper,
@@ -2695,10 +2695,10 @@ fn try_fast_gapless_score(
             SeededOutcome::Exact(seeded) => return Some(Some(seeded)),
             SeededOutcome::NeedDp {
                 can_hit_gapless_max,
-                local_cert,
+                local_window_bound,
             } => {
                 check_exact_ub = can_hit_gapless_max;
-                pending_local_cert = local_cert;
+                pending_local_window = local_window_bound;
             }
         }
     }
@@ -2714,18 +2714,18 @@ fn try_fast_gapless_score(
             return Some(Some(exact));
         }
     }
-    if let Some((num_diags, cert_floor)) = pending_local_cert {
-        if let Some(certified) = try_certified_local_gapped_dp(
+    if let Some((num_diags, exact_floor)) = pending_local_window {
+        if let Some(exact_score) = try_verified_local_gapped_dp(
             hap_upper,
             &diags,
             num_diags,
-            cert_floor,
+            exact_floor,
             active_read,
             active_count,
             config,
             dp_cells,
         ) {
-            return Some(Some(certified));
+            return Some(Some(exact_score));
         }
     }
     Some(None)
@@ -6667,12 +6667,12 @@ mod tests {
     /// - `404937_2-Z0023-2463018334` (`166M103S`, `269 bp` chimeric `chr1<->chr5` `SV_1` split read).
     ///
     /// Proves 100% bit-for-bit score equivalence of spaced 15-mer pigeonhole + absent-probe global
-    /// upper bounds (`probe_spaced_disjoint_15mers`, `compute_spaced_unvisited_loss`), certified
-    /// local-window gapped DP (`try_certified_local_gapped_dp`), and plateau-SIMD lazy-`F`
+    /// upper bounds (`probe_spaced_disjoint_15mers`, `compute_spaced_unvisited_loss`), verified
+    /// local-window gapped DP (`try_verified_local_gapped_dp`), and plateau-SIMD lazy-`F`
     /// horizontal sweeps (`sweep_horiz_e2_zero_i16` / `sweep_horiz_e2_zero_i32`, including `e1 == 0`)
     /// against an unpruned textbook 5-state Gotoh local SW oracle.
     #[test]
-    fn ultima_c11_d2_spaced_seed_absent_bound_local_gapped_cert_and_plateau_simd_equal_textbook_oracle(
+    fn ultima_c11_d2_spaced_seed_absent_bound_local_gapped_dp_and_plateau_simd_equal_textbook_oracle(
     ) {
         fn textbook_oracle(
             hap_upper: &[u8],
@@ -6743,7 +6743,7 @@ mod tests {
 
         // Build a `2,402 bp` (`> 2 * mini_window`) reference haplotype and a `3,102 bp` tandem-dup
         // alt haplotype from real `CHR1_ULTIMA_REF_1201` so `total_rows * 2 < hap_len` actively
-        // engages `try_certified_local_gapped_dp` and `global_absent_ub`:
+        // engages `try_verified_local_gapped_dp` and `global_absent_ub`:
         let mut long_ref = Vec::with_capacity(2_402);
         long_ref.extend_from_slice(CHR1_ULTIMA_REF_1201);
         long_ref.extend_from_slice(&CHR1_ULTIMA_REF_1201[100..]);
@@ -6756,9 +6756,9 @@ mod tests {
         let mut long_ref_with_n = long_ref.clone();
         long_ref_with_n[520] = b'N';
 
-        // Direct check: 1-indel Ultima read (`169M1I46M`) is certified by `try_fast_gapless_score`
-        // via `try_certified_local_gapped_dp`, whereas `166M103S` chimeric `SV_1` split read skips
-        // doomed mini-DP (`global_absent_ub < cert_floor` -> `Some(None)`):
+        // Direct check: 1-indel Ultima read (`169M1I46M`) is verified exact by `try_fast_gapless_score`
+        // via `try_verified_local_gapped_dp`, whereas `166M103S` chimeric `SV_1` split read skips
+        // doomed mini-DP (`global_absent_ub < exact_floor` -> `Some(None)`):
         let long_ref_up: Vec<u8> = long_ref.iter().copied().map(acgt_upper_or_zero).collect();
         let long_ref_idx = HapSeedIndex::build(&long_ref_up);
         let mut scratch = SwScratch::with_capacity(320);
@@ -6783,7 +6783,7 @@ mod tests {
                 &mut scratch.dp_cells,
             ),
             Some(Some(expected_1indel)),
-            "1-indel Ultima read must be certified exact via local-window gapped DP"
+            "1-indel Ultima read must be verified exact via local-window gapped DP"
         );
 
         let cnt_split = scratch.prepare_active_read(
@@ -6801,7 +6801,7 @@ mod tests {
                 &mut scratch.dp_cells,
             ),
             Some(None),
-            "chimeric chr1<->chr5 split read must decline local cert cleanly without false ceiling"
+            "chimeric chr1<->chr5 split read must decline local window bound cleanly without false ceiling"
         );
 
         let ultima_reads = [

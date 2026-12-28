@@ -234,7 +234,7 @@ Driven via [`harness/profile.sh`](../harness/README.md).
 | `INFO/HAP` | `Number=2,Type=Integer` | phased ALT counts on `HP:i:1,HP:i:2` |
 | `INFO/HPS` | `Number=1,Type=Integer` | dominant `PS:i` phase-set ID |
 | `FILTER=HapBias` | filter | unphased homopolymer/repeat indel artifact contradicting local `HP:i` haplotype structure (single-sample, and paired somatic tumor calls when normal `VD == 0`) |
-| `FILTER=AltHaplotype` | filter | `--sv=graph\|full` only: breakend pair links a primary chromosome to its own `_alt`/`_fix` haplotype patch (or two patches of the same parent chromosome) when both contigs exist in `-G` |
+| `FILTER=AltHaplotype` | filter | `--sv=graph\|full` only: breakend pair links a primary chromosome to its own `_alt`/`_fix` haplotype patch (or two patches of the same parent chromosome) when both contigs exist in `-G` and neither `_alt`/`_fix` side was explicitly targeted in `BED`/`-R` |
 | `FILTER=AltContig` | filter | `--sv=graph\|full` only: breakend partner maps to an `_alt`, `_decoy`, `_random`, `_fix`, `chrUn_`, or `HLA-` contig present in `-G` that was not explicitly targeted in `BED`/`-R` |
 
 ### `--sv` Resource-Cap Transparency (`stderr` & `--stats-json`)

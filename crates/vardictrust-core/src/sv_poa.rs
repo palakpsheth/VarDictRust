@@ -156,14 +156,17 @@ const MAX_COALESCED_DEL_INTERNAL_QSPAN_BP: usize = 100;
 /// SAM flag mask (`0x4 | 0x100 | 0x200 | 0x400`) rejecting unmapped, secondary, QC-fail, and PCR-dup reads.
 const REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200 | 0x0400;
 
-/// Accounted per-cluster struct + heap base footprint (`256 B`) inside [`LongReadSvCollector`].
-const CLUSTER_BASE_OVERHEAD_BYTES: usize = 256;
-/// Accounted `BTreeMap<u64, DedupObsMeta>` node footprint (`48 B`) per distinct molecule in a cluster.
-const DEDUP_QNAME_ENTRY_BYTES: usize = 48;
-/// Accounted `BTreeMap<PoaReservoirKey, RetainedPoaEntry>` node + slice header footprint (`96 B`).
-const POA_RESERVOIR_ENTRY_OVERHEAD_BYTES: usize = 96;
-/// Accounted `BTreeMap<SpanReservoirKey, LongReadSpan>` node footprint (`48 B`) per retained 1-D span.
-const SPAN_RESERVOIR_ENTRY_BYTES: usize = 48;
+/// Struct footprint of [`LongReadCluster`] inside [`LongReadSvCollector`]'s `Vec` buffer.
+const CLUSTER_BASE_OVERHEAD_BYTES: usize = std::mem::size_of::<LongReadCluster>();
+/// Accounted `BTreeMap<u64, DedupObsMeta>` node footprint (`2x` fill factor + header) per distinct molecule.
+const DEDUP_QNAME_ENTRY_BYTES: usize =
+    (std::mem::size_of::<u64>() + std::mem::size_of::<DedupObsMeta>()) * 2 + 16;
+/// Accounted `BTreeMap<PoaReservoirKey, RetainedPoaEntry>` node + slice header footprint (`2x` fill factor + header).
+const POA_RESERVOIR_ENTRY_OVERHEAD_BYTES: usize =
+    (std::mem::size_of::<PoaReservoirKey>() + std::mem::size_of::<RetainedPoaEntry>()) * 2 + 32;
+/// Accounted `BTreeMap<SpanReservoirKey, LongReadSpan>` node footprint (`2x` fill factor + header) per retained 1-D span.
+const SPAN_RESERVOIR_ENTRY_BYTES: usize =
+    (std::mem::size_of::<SpanReservoirKey>() + std::mem::size_of::<LongReadSpan>()) * 2 + 16;
 /// Fixed-point multiplier (`4,096`) prioritizing column net base support `(weight - del_weight)` over tie-break edge weight.
 const CONSENSUS_NODE_GAIN_SCALE: i64 = 4_096;
 
@@ -3146,10 +3149,10 @@ impl LongReadCluster {
     }
 
     #[inline]
-    fn accounted_bytes(&self) -> usize {
+    fn accounted_heap_bytes(&self) -> usize {
         let dedup_entries = self.tumor_seen.len().saturating_add(self.normal_seen.len());
-        CLUSTER_BASE_OVERHEAD_BYTES
-            .saturating_add(dedup_entries.saturating_mul(DEDUP_QNAME_ENTRY_BYTES))
+        dedup_entries
+            .saturating_mul(DEDUP_QNAME_ENTRY_BYTES)
             .saturating_add(self.poa_bytes)
     }
 
@@ -3728,12 +3731,14 @@ impl LongReadCollectorConfig {
                 self.max_clusters
             )));
         }
-        if self.max_tile_bytes < CLUSTER_BASE_OVERHEAD_BYTES + SPAN_RESERVOIR_ENTRY_BYTES
-            || self.max_tile_bytes > MAX_LONG_READ_TILE_BYTES
-        {
+        let min_init_clusters = 8usize.min(self.max_clusters);
+        let min_tile_bytes = min_init_clusters
+            .saturating_mul(CLUSTER_BASE_OVERHEAD_BYTES)
+            .saturating_add(DEDUP_QNAME_ENTRY_BYTES)
+            .saturating_add(SPAN_RESERVOIR_ENTRY_BYTES);
+        if self.max_tile_bytes < min_tile_bytes || self.max_tile_bytes > MAX_LONG_READ_TILE_BYTES {
             return Err(VardictError::Parse(format!(
-                "LongReadCollectorConfig::max_tile_bytes must be in {}..={MAX_LONG_READ_TILE_BYTES} (got {})",
-                CLUSTER_BASE_OVERHEAD_BYTES + SPAN_RESERVOIR_ENTRY_BYTES,
+                "LongReadCollectorConfig::max_tile_bytes must be in {min_tile_bytes}..={MAX_LONG_READ_TILE_BYTES} (got {})",
                 self.max_tile_bytes
             )));
         }
@@ -3834,7 +3839,7 @@ impl SpanReservoirKey {
 /// Combines `O(|cigar|)` gap-coalescing extraction, per-allele `<= 24`-read POA downsampling,
 /// full deduplicated Tumor/Normal statistics (including `HP`/`PS` phasing), and a `<= 8,192`-entry
 /// 1-D read-span depth reservoir.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LongReadSvCollector {
     chr: String,
     tile_start: Pos1,
@@ -3844,6 +3849,23 @@ pub struct LongReadSvCollector {
     read_spans: BTreeMap<SpanReservoirKey, LongReadSpan>,
     used_tile_bytes: usize,
     stats: LongReadCollectorStats,
+}
+
+impl Clone for LongReadSvCollector {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            chr: self.chr.clone(),
+            tile_start: self.tile_start,
+            tile_end: self.tile_end,
+            config: self.config,
+            clusters: self.clusters.clone(),
+            read_spans: self.read_spans.clone(),
+            used_tile_bytes: 0,
+            stats: self.stats,
+        };
+        cloned.used_tile_bytes = cloned.recompute_tile_bytes();
+        cloned
+    }
 }
 
 impl LongReadSvCollector {
@@ -3926,19 +3948,26 @@ impl LongReadSvCollector {
         self.used_tile_bytes
     }
 
-    /// Exact bottom-up recomputation of accounted heap bytes across all clusters and `read_spans`.
+    /// Exact bottom-up recomputation of accounted heap bytes across the `clusters` buffer,
+    /// per-cluster dedup/POA maps, and `read_spans`.
     #[must_use]
     pub fn recompute_tile_bytes(&self) -> usize {
-        let cluster_bytes: usize = self
+        let vec_bytes = self
+            .clusters
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LongReadCluster>());
+        let cluster_heap_bytes: usize = self
             .clusters
             .iter()
-            .map(LongReadCluster::accounted_bytes)
+            .map(LongReadCluster::accounted_heap_bytes)
             .sum();
         let span_bytes = self
             .read_spans
             .len()
             .saturating_mul(SPAN_RESERVOIR_ENTRY_BYTES);
-        cluster_bytes.saturating_add(span_bytes)
+        vec_bytes
+            .saturating_add(cluster_heap_bytes)
+            .saturating_add(span_bytes)
     }
 
     /// Number of active SV allele clusters (`<= config.max_clusters <= MAX_LONG_READ_CLUSTERS`).
@@ -4192,16 +4221,32 @@ impl LongReadSvCollector {
                         self.stats.sv_obs_dropped_cluster_cap.saturating_add(1);
                     return;
                 }
-                let init_need = CLUSTER_BASE_OVERHEAD_BYTES.saturating_add(DEDUP_QNAME_ENTRY_BYTES);
+                let cap = self.clusters.capacity();
+                let extra_slots = if self.clusters.len() == cap {
+                    let next_cap = cap.max(4).saturating_mul(2).min(self.config.max_clusters);
+                    next_cap.saturating_sub(cap)
+                } else {
+                    0
+                };
+                let extra_vec_bytes =
+                    extra_slots.saturating_mul(std::mem::size_of::<LongReadCluster>());
+                let init_need = extra_vec_bytes.saturating_add(DEDUP_QNAME_ENTRY_BYTES);
                 if !self.try_reclaim_poa_bytes(init_need) {
                     self.stats.byte_cap_evictions_or_skips =
                         self.stats.byte_cap_evictions_or_skips.saturating_add(1);
                     return;
                 }
+                if extra_slots > 0 {
+                    self.clusters.reserve_exact(extra_slots);
+                    let actual_extra_vec_bytes = self
+                        .clusters
+                        .capacity()
+                        .saturating_sub(cap)
+                        .saturating_mul(std::mem::size_of::<LongReadCluster>());
+                    self.used_tile_bytes =
+                        self.used_tile_bytes.saturating_add(actual_extra_vec_bytes);
+                }
                 self.clusters.push(LongReadCluster::new_from_obs(&obs));
-                self.used_tile_bytes = self
-                    .used_tile_bytes
-                    .saturating_add(CLUSTER_BASE_OVERHEAD_BYTES);
                 self.clusters.len() - 1
             }
         };
@@ -5522,6 +5567,11 @@ mod tests {
             collector.used_tile_bytes(),
             collector.recompute_tile_bytes()
         );
+        assert!(
+            collector.used_tile_bytes()
+                >= collector.clusters.capacity() * std::mem::size_of::<LongReadCluster>()
+        );
+        assert!(collector.used_tile_bytes() <= collector.config().max_tile_bytes);
         let clusters = collector.clusters();
         assert_eq!(
             clusters.len(),
@@ -6042,6 +6092,10 @@ mod tests {
             collector.used_tile_bytes(),
             collector.recompute_tile_bytes()
         );
+        assert!(
+            collector.used_tile_bytes()
+                >= collector.clusters.capacity() * std::mem::size_of::<LongReadCluster>()
+        );
         assert!(collector.used_tile_bytes() <= tight_byte_cap);
         assert!(collector.used_tile_bytes() <= MAX_LONG_READ_TILE_BYTES);
         assert!(collector.stats().byte_cap_evictions_or_skips > 0);
@@ -6518,7 +6572,8 @@ mod tests {
         let rw_del = &ONT_DEL189.reads[0];
         let cig_del_part = parse_cigar_str("100M189D100M"); // 200 bp (`left_flank = 100 < 125` -> rank 1)
         let part_b = POA_RESERVOIR_ENTRY_OVERHEAD_BYTES + 200 + 200;
-        let tight_24_bytes = CLUSTER_BASE_OVERHEAD_BYTES
+        let init_vec_cap = 8usize.min(DEFAULT_LONG_READ_COLLECTOR_CONFIG.max_clusters);
+        let tight_24_bytes = init_vec_cap * std::mem::size_of::<LongReadCluster>()
             + 25 * DEDUP_QNAME_ENTRY_BYTES
             + 24 * part_b
             + 25 * SPAN_RESERVOIR_ENTRY_BYTES
@@ -6607,6 +6662,11 @@ mod tests {
             cap24_col.used_tile_bytes(),
             cap24_col.recompute_tile_bytes()
         );
+        assert!(
+            cap24_col.used_tile_bytes()
+                >= cap24_col.clusters.capacity() * std::mem::size_of::<LongReadCluster>()
+        );
+        assert!(cap24_col.used_tile_bytes() <= tight_24_bytes);
 
         // 4. Localized 3' VNTR copy difference (`4,000 bp` backbone vs `3,000 bp` read, `len_diff = 1,000 > 512`):
         let vntr_4000 = &real_5k[..4_000];

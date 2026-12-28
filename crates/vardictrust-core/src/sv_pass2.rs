@@ -5502,11 +5502,15 @@ fn evaluate_and_build_bnd_event_with_marks(
         && (mean_mapq1.max(mean_mapq2) >= MIN_ASYM_ANCHOR_MEAN_MAPQ
             || (mean_mapq1 >= MIN_IMPRECISE_MEAN_MAPQ && t_ge30_1 >= 2)
             || (mean_mapq2 >= MIN_IMPRECISE_MEAN_MAPQ && t_ge30_2 >= 2));
-    let alt_haplotype = is_same_parent_alt_haplotype_pair(chrom1, chrom2);
+    let is_explicitly_targeted = |tid: u32| -> bool {
+        !unrestricted_bed && normalized_bed.get(&tid).is_some_and(|ivs| !ivs.is_empty())
+    };
+    let any_alt_side_targeted = (is_alt_or_decoy_contig(chrom1)
+        && is_explicitly_targeted(cand.tid1))
+        || (is_alt_or_decoy_contig(chrom2) && is_explicitly_targeted(cand.tid2));
+    let alt_haplotype = !any_alt_side_targeted && is_same_parent_alt_haplotype_pair(chrom1, chrom2);
     let is_untargeted_alt_or_decoy = |tid: u32, chrom: &str| -> bool {
-        let explicitly_targeted =
-            !unrestricted_bed && normalized_bed.get(&tid).is_some_and(|ivs| !ivs.is_empty());
-        !explicitly_targeted && is_alt_or_decoy_contig(chrom)
+        !is_explicitly_targeted(tid) && is_alt_or_decoy_contig(chrom)
     };
     let alt_contig = !alt_haplotype
         && (is_untargeted_alt_or_decoy(cand.tid1, chrom1)
@@ -16432,6 +16436,130 @@ mod tests {
             is_untargeted_alt(5, "chrUn_KI270442v1"),
             "untargeted chrUn contig must be tagged AltContig"
         );
+
+        // 4. End-to-end `evaluate_and_build_bnd_event` on `chr6` (`tid = 0`) <-> `chr6_KI270800v1_alt` (`tid = 6`):
+        //    - Filtered as `AltHaplotype` when unrestricted or when ONLY primary `chr6` (`tid = 0`) is targeted;
+        //    - Exempt (`PASS`, neither `AltHaplotype` nor `AltContig`) when `chr6_KI270800v1_alt` (`tid = 6`) is explicitly targeted in BED/`-R`.
+        let mut frags1 = BTreeMap::new();
+        let mut frags2 = BTreeMap::new();
+        for qh in 1..=6u64 {
+            let rev = qh > 3;
+            frags1.insert(
+                qh,
+                SideFragObs {
+                    has_sr: false,
+                    has_dp: true,
+                    is_rev: rev,
+                    read_dir_mask: 0b01,
+                    mapq: 60,
+                    mate_is_rev: Some(rev),
+                    mate_mapq: Some(60),
+                    mean_qual: 36.0,
+                },
+            );
+            frags2.insert(
+                qh,
+                SideFragObs {
+                    has_sr: false,
+                    has_dp: true,
+                    is_rev: rev,
+                    read_dir_mask: 0b10,
+                    mapq: 60,
+                    mate_is_rev: Some(rev),
+                    mate_mapq: Some(60),
+                    mean_qual: 36.0,
+                },
+            );
+        }
+        let side_chr6 = SideWindowEvidence {
+            refined_pos: Pos1(101),
+            ref_seq: HG008_SV54_CHR6_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail: Vec::new(),
+            tumor_frags: frags1,
+            normal_frags: BTreeMap::new(),
+            tumor_pileup_obs: Vec::new(),
+            normal_pileup_obs: Vec::new(),
+            retained_reads: Vec::new(),
+        };
+        let side_alt = SideWindowEvidence {
+            refined_pos: Pos1(101),
+            ref_seq: HG008_SV54_CHR11_201.to_vec(),
+            ref_start: Pos1(1),
+            consensus_tail: Vec::new(),
+            tumor_frags: frags2,
+            normal_frags: BTreeMap::new(),
+            tumor_pileup_obs: Vec::new(),
+            normal_pileup_obs: Vec::new(),
+            retained_reads: Vec::new(),
+        };
+        let cand_chr6_alt = BndClusterCandidate {
+            tid1: 0,
+            bp1_est: Pos1(101),
+            tid2: 6,
+            bp2_est: Pos1(101),
+            orient: BndOrientation::MinusMinus,
+            tumor_sr: 0,
+            tumor_dp: 6,
+            normal_sr: 0,
+            normal_dp: 0,
+            mean_mapq1: 60.0,
+            mean_mapq2: 60.0,
+            bp1_in_bed: true,
+            bp2_in_bed: true,
+        };
+
+        let mut bed_only_chr6 = BTreeMap::new();
+        bed_only_chr6.insert(0u32, vec![(1, 50_000)]);
+        let ev_only_chr6 = evaluate_and_build_bnd_event(
+            &cand_chr6_alt,
+            "chr6",
+            "chr6_KI270800v1_alt",
+            &side_chr6,
+            &side_alt,
+            &bed_only_chr6,
+            false,
+            false,
+            &cfg,
+        )
+        .expect("chr6 <-> chr6_KI270800v1_alt event must build when chr6 is in BED");
+        assert_eq!(
+            ev_only_chr6.filter, "AltHaplotype",
+            "chr6 <-> chr6_KI270800v1_alt must be tagged AltHaplotype when only primary chr6 is targeted"
+        );
+
+        let mut bed_with_alt = bed_only_chr6;
+        bed_with_alt.insert(6u32, vec![(1, 50_000)]);
+        let ev_alt_targeted = evaluate_and_build_bnd_event(
+            &cand_chr6_alt,
+            "chr6",
+            "chr6_KI270800v1_alt",
+            &side_chr6,
+            &side_alt,
+            &bed_with_alt,
+            false,
+            false,
+            &cfg,
+        )
+        .expect("chr6 <-> chr6_KI270800v1_alt event must build when _alt is in BED");
+        assert_eq!(
+            ev_alt_targeted.filter, "PASS",
+            "explicitly BED-targeted chr6_KI270800v1_alt must be exempt from AltHaplotype and AltContig"
+        );
+
+        let ev_unrestricted = evaluate_and_build_bnd_event(
+            &cand_chr6_alt,
+            "chr6",
+            "chr6_KI270800v1_alt",
+            &side_chr6,
+            &side_alt,
+            &bed_with_alt,
+            true,
+            false,
+            &cfg,
+        )
+        .expect("unrestricted run must build chr6 <-> chr6_KI270800v1_alt event");
+        assert_eq!(ev_unrestricted.filter, "AltHaplotype");
     }
 
     /// Real-data provenance (`C03-D1_HG008_T_195x.cram` `SV_203` / `SV_57` paired-end repeat-partner

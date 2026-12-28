@@ -263,11 +263,11 @@ fn record_collector_caps_once(ctx: &LocalSvContext) {
         return;
     };
     let col_stats = ctx.collector.stats();
-    if col_stats.discovery_sv_evicted_or_skipped > 0 {
-        let loci = ctx.collector.discovery_sv_evicted_example_loci();
+    if col_stats.sv_evicted_or_skipped > 0 {
+        let loci = ctx.collector.sv_evicted_example_loci();
         tel.record_loci(
             SvCapCategory::LocalSvReadsEvicted,
-            col_stats.discovery_sv_evicted_or_skipped,
+            col_stats.sv_evicted_or_skipped,
             loci.iter().map(String::as_str),
         );
     }
@@ -14402,8 +14402,8 @@ mod tests {
     /// Verbatim `GRCh38.d1.vd1.fa` `chr21:45506665-45506930` (`GIAB HG002 C12-D3` / `C15-D1`),
     /// *FLT3* (`chr13:28033853-28034320`, `C08-D3 SRR15006484`), and *CALR* (`chr19:12943650-12943938`,
     /// `SRR30868984`) windows verifying Wave D2 fixes in `sv_local`:
-    /// 1. `3..5S` recount-only eviction neither triggers false `LocalSvReadsEvicted` nor inflates
-    ///    `scale_accum_for_window_eviction` `VD`/`AF`;
+    /// 1. `3..5S` recount-only eviction is reported to `LocalSvReadsEvicted` while keeping
+    ///    `discovery_sv_*` strictly isolated so `scale_accum_for_window_eviction` never inflates `VD`/`AF`;
     /// 2. Single-sample POA seam (`!owns_pos`) failing `passes_local_sv_vd_af_gate` preserves owned
     ///    inline calls (`Tiled == Untiled`);
     /// 3. Somatic sub-`lofreq` normal-enriched SV with partial inline Tumor call (`0 < inline_cnt < local_cnt`)
@@ -14420,7 +14420,7 @@ mod tests {
     fn wave_d2_recount_isolation_seam_gate_partial_tumor_veto_a3_50bp_and_poa_p2s() {
         use crate::config::WorkflowPreset;
 
-        // --- 1. `3..5S` recount-only eviction excluded from `LocalSvReadsEvicted` ---
+        // --- 1. `3..5S` recount-only eviction reported in `LocalSvReadsEvicted`, isolated from `scale_accum_for_window_eviction` ---
         let cfg = compat_off_config();
         let tel_recount = std::sync::Arc::new(SvCapTelemetry::new());
         let tight_recount_cfg = CollectorConfig {
@@ -14437,9 +14437,26 @@ mod tests {
             long_read_collector: None,
             sv_caps: Some(std::sync::Arc::clone(&tel_recount)),
         };
+        let mut uncapped_recount_ctx = LocalSvContext {
+            collector: LocalSvCollector::new(
+                "chr19",
+                CALR_START1,
+                CALR_END1,
+                CollectorConfig {
+                    recount_min_clip_bp: DEFAULT_RECOUNT_MIN_CLIP_BP,
+                    allow_placed_oea: true,
+                    ..CollectorConfig::default()
+                },
+            )
+            .unwrap(),
+            sink_tracker: BinDensityTracker::new(DEFAULT_SINK_GUARD_CONFIG),
+            long_read_collector: None,
+            sv_caps: None,
+        };
         for tup in SRR30868984_CALR_52D {
             let rec = tuple_to_sam_record("chr19", tup);
             observe_record_for_local_sv(&mut recount_ctx, &rec, SampleColor::Tumor, &cfg);
+            observe_record_for_local_sv(&mut uncapped_recount_ctx, &rec, SampleColor::Tumor, &cfg);
         }
         for i in 0..20usize {
             let rec = SamRecord {
@@ -14456,14 +14473,13 @@ mod tests {
                 ..SamRecord::default()
             };
             observe_record_for_local_sv(&mut recount_ctx, &rec, SampleColor::Tumor, &cfg);
+            observe_record_for_local_sv(&mut uncapped_recount_ctx, &rec, SampleColor::Tumor, &cfg);
         }
-        assert!(
-            recount_ctx
-                .collector
-                .stats()
-                .recount_only_sv_evicted_or_skipped
-                > 0
-        );
+        let evicted_recount = recount_ctx
+            .collector
+            .stats()
+            .recount_only_sv_evicted_or_skipped;
+        assert!(evicted_recount > 0);
         assert_eq!(
             recount_ctx
                 .collector
@@ -14471,6 +14487,21 @@ mod tests {
                 .discovery_sv_evicted_or_skipped,
             0
         );
+        assert_eq!(
+            recount_ctx.collector.stats().sv_evicted_or_skipped,
+            evicted_recount
+        );
+        assert_eq!(
+            uncapped_recount_ctx.collector.stats().sv_evicted_or_skipped,
+            0
+        );
+        let expected_evicted_loci: Vec<String> = recount_ctx
+            .collector
+            .sv_evicted_example_loci()
+            .into_iter()
+            .collect();
+        assert!(!expected_evicted_loci.is_empty());
+
         let mut ref_calr = make_in_memory_reference("chr19", CALR_START1, CALR_REF_SEQ);
         let mut recount_vd = VariationData::new();
         recount_vd.max_read_length = 151;
@@ -14483,10 +14514,44 @@ mod tests {
             &cfg,
         )
         .unwrap();
+        let mut uncapped_vd = VariationData::new();
+        uncapped_vd.max_read_length = 151;
+        let _ = run_local_sv_single(
+            &uncapped_recount_ctx,
+            &mut uncapped_vd,
+            &mut ref_calr,
+            "chr19",
+            58_617_616,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(
             tel_recount.count(SvCapCategory::LocalSvReadsEvicted),
-            0,
-            "3..5S recount-only churn must NOT fire false LocalSvReadsEvicted"
+            evicted_recount,
+            "total sv_evicted_or_skipped (including 3..5S recount reads) must be reported to LocalSvReadsEvicted"
+        );
+        assert_eq!(
+            tel_recount.example_loci_for(SvCapCategory::LocalSvReadsEvicted),
+            expected_evicted_loci
+        );
+        let evicted_del52_cnt = recount_vd
+            .non_insertion_variants
+            .get(&12_943_751)
+            .and_then(|vm| vm.map.get("-52"))
+            .map(|v| v.cnt);
+        let uncapped_del52_cnt = uncapped_vd
+            .non_insertion_variants
+            .get(&12_943_751)
+            .and_then(|vm| vm.map.get("-52"))
+            .map(|v| v.cnt);
+        assert_eq!(
+            evicted_del52_cnt,
+            Some(6),
+            "CALR 52D deletion VD must stay at 6 (not inflated to 22 by 3..5S recount-only eviction)"
+        );
+        assert_eq!(
+            evicted_del52_cnt, uncapped_del52_cnt,
+            "recount-only 3..5S eviction must not inflate discovery VD scaling in scale_accum_for_window_eviction"
         );
 
         // --- 2. Single-sample POA seam (`!owns_pos`) failing `passes_local_sv_vd_af_gate` preserves owned inline call ---
