@@ -376,12 +376,12 @@ macro_rules! count {
 // Always-On Thread-Safe `--sv` Resource-Cap Transparency Telemetry
 // ---------------------------------------------------------------------------
 
-/// Maximum number of lexicographically-smallest `chrom:start-end` example loci retained per
-/// evidence-limiting `--sv` cap category in [`SvCapTelemetry`].
+/// Maximum number of lexicographically-smallest `chrom:start-end` (or missing partner contig)
+/// example loci retained per evidence-limiting `--sv` cap category in [`SvCapTelemetry`].
 pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
 
 /// Total number of evidence-limiting `--sv` resource cap categories.
-pub const NUM_SV_EVIDENCE_CAPS: usize = 16;
+pub const NUM_SV_EVIDENCE_CAPS: usize = 17;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -423,10 +423,13 @@ pub enum SvCapCategory {
     /// Pass 2 windows where SV junction/OEA reads or fragments hit `MAX_PASS2_WINDOW_READS = 256`
     /// or `MAX_PASS2_FRAGS_PER_SIDE = 4,096`.
     Pass2WindowReadsCappedWindows = 15,
+    /// Pass 1/Pass 2 SV partner contigs present in BAM/CRAM headers (`SA:Z:`/`RNEXT`) but absent
+    /// from the `-G` reference FASTA `.fai` index.
+    Pass2OffFastaPartnersSkipped = 16,
 }
 
 impl SvCapCategory {
-    /// All 16 evidence-limiting `--sv` cap categories in canonical index order.
+    /// All 17 evidence-limiting `--sv` cap categories in canonical index order.
     pub const ALL: [Self; NUM_SV_EVIDENCE_CAPS] = [
         Self::SinkGuardLocalWindows,
         Self::SinkGuardPass2Windows,
@@ -444,6 +447,7 @@ impl SvCapCategory {
         Self::Pass2ClustersCapped,
         Self::Pass2ScanTruncatedWindows,
         Self::Pass2WindowReadsCappedWindows,
+        Self::Pass2OffFastaPartnersSkipped,
     ];
 
     /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
@@ -467,6 +471,7 @@ impl SvCapCategory {
             Self::Pass2ClustersCapped => "pass2_clusters_capped",
             Self::Pass2ScanTruncatedWindows => "pass2_scan_truncated_windows",
             Self::Pass2WindowReadsCappedWindows => "pass2_window_reads_capped_windows",
+            Self::Pass2OffFastaPartnersSkipped => "pass2_off_fasta_partners_skipped",
         }
     }
 
@@ -499,10 +504,11 @@ impl SvCapCategory {
             Self::Pass2WindowReadsCappedWindows => {
                 "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096"
             }
+            Self::Pass2OffFastaPartnersSkipped => "fasta_fai_missing_contig=skip",
         }
     }
 
-    /// Numeric index into the 16-element [`SvCapTelemetry`] counter array.
+    /// Numeric index into the 17-element [`SvCapTelemetry`] counter array.
     #[inline(always)]
     #[must_use]
     pub const fn index(self) -> usize {
@@ -571,9 +577,10 @@ fn push_json_escaped_str(out: &mut String, s: &str) {
 
 /// Thread-safe, deterministic resource-cap telemetry for `--sv=local|graph|full`.
 ///
-/// Tracks all 16 evidence-limiting `--sv` caps via lock-free [`AtomicU64`] counters alongside
-/// up to [`MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest `chrom:start-end` example
-/// loci per category (guaranteeing arrival-order and `-th` thread-count invariance), plus 2
+/// Tracks all 17 evidence-limiting `--sv` caps via lock-free [`AtomicU64`] counters alongside
+/// up to [`MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest `chrom:start-end` (or
+/// missing partner contig) example loci per category (guaranteeing arrival-order and `-th`
+/// thread-count invariance), plus 2
 /// informational subsampling counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`)
 /// reported exclusively in `--stats-json`.
 #[derive(Debug)]
@@ -680,7 +687,7 @@ impl SvCapTelemetry {
         self.poa_clusters_subsampled.load(Ordering::Relaxed)
     }
 
-    /// Returns `true` iff any of the 16 evidence-limiting cap categories has count `> 0`.
+    /// Returns `true` iff any of the 17 evidence-limiting cap categories has count `> 0`.
     ///
     /// Informational subsampling counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`)
     /// never set `any_triggered`.
@@ -876,6 +883,12 @@ mod tests {
 
     #[test]
     fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 17);
+        assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
+        assert_eq!(
+            SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
+            "pass2_off_fasta_partners_skipped"
+        );
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);
             assert!(!cat.name().is_empty());
@@ -953,5 +966,28 @@ mod tests {
         let json_esc = tel.to_json_indented("  ");
         assert!(json_esc.contains("\"any_triggered\": true"));
         assert!(json_esc.contains("\"chr\\u001b[31m1:1-1024\""));
+
+        // Off-FASTA partner skips retain the 3 lexicographically-smallest missing contig names.
+        for ctg in [
+            "chrUn_KI270442v1",
+            "chr6_KI270800v1_alt",
+            "HLA-A*01:01:01:01",
+            "chr14_GL000009v2_random",
+        ] {
+            tel.record(SvCapCategory::Pass2OffFastaPartnersSkipped, 3, Some(ctg));
+        }
+        assert_eq!(tel.count(SvCapCategory::Pass2OffFastaPartnersSkipped), 12);
+        assert_eq!(
+            tel.example_loci_for(SvCapCategory::Pass2OffFastaPartnersSkipped),
+            vec![
+                "HLA-A*01:01:01:01".to_string(),
+                "chr14_GL000009v2_random".to_string(),
+                "chr6_KI270800v1_alt".to_string(),
+            ]
+        );
+        let warn_off = tel.format_stderr_warning().expect("off-fasta warning");
+        assert!(warn_off.contains(
+            "  - pass2_off_fasta_partners_skipped: 12 (fasta_fai_missing_contig=skip; e.g. HLA-A*01:01:01:01, chr14_GL000009v2_random, chr6_KI270800v1_alt)\n"
+        ));
     }
 }

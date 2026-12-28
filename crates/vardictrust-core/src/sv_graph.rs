@@ -117,6 +117,27 @@ const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
 /// flanking `chrA` segments of a 3-hop `chrA -> chrSrc -> chrA` transduced-MEI `SA:Z:` chain.
 const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
 
+/// Maximum single-linkage gap (`2,500 bp`) clustering Pass 1 MEI donor observations on a single donor contig.
+const MAX_MEI_DONOR_CLUSTER_GAP_BP: u32 = 2_500;
+
+/// Minimum templated MEI donor span (`100 bp`) estimated from bilateral Pass 1 donor evidence.
+const MIN_MEI_DONOR_SPAN_EST_BP: u32 = 100;
+
+/// Maximum templated MEI donor span (`10,000 bp`) estimated from bilateral Pass 1 donor evidence.
+const MAX_MEI_DONOR_SPAN_EST_BP: u32 = 10_000;
+
+/// Intra-chromosomal rearrangement exclusion padding (`250 bp`) around candidate MEI donor intervals.
+const MEI_DONOR_REARRANGEMENT_GUARD_BP: u32 = 250;
+
+/// Split-read target coordinate tolerance (`30 bp`) around a collapsed MEI TSD interval.
+const MEI_TARGET_SR_TOL_BP: u32 = 30;
+
+/// Discordant-pair outer-coordinate reach (`450 bp`) upstream/downstream of a collapsed MEI TSD interval.
+const MEI_TARGET_DP_REACH_BP: u32 = 450;
+
+/// Minimum distinct Tumor molecules (`3`) required on each TSD flank (`L` and `R`) to infer an MEI donor span.
+const MIN_MEI_DONOR_SIDE_MOLS: usize = 3;
+
 const SAM_FLAG_PAIRED: u16 = 0x0001;
 const SAM_FLAG_PROPER_PAIR: u16 = 0x0002;
 const SAM_FLAG_UNMAPPED: u16 = 0x0004;
@@ -935,6 +956,8 @@ pub struct TileSvSketch {
     oea_anchors: BTreeMap<(u32, u32, bool), OeaAnchorBucket>,
     unplaced_qname_hashes: Vec<u64>,
     unplaced_seen: BTreeSet<u64>,
+    off_fasta_skipped_by_tid: BTreeMap<u32, u64>,
+    has_paired_reads: bool,
     edges_overflowed: bool,
     oea_overflowed: bool,
     dropped_edges: u64,
@@ -958,6 +981,8 @@ impl TileSvSketch {
             oea_anchors: BTreeMap::new(),
             unplaced_qname_hashes: Vec::new(),
             unplaced_seen: BTreeSet::new(),
+            off_fasta_skipped_by_tid: BTreeMap::new(),
+            has_paired_reads: false,
             edges_overflowed: false,
             oea_overflowed: false,
             dropped_edges: 0,
@@ -1067,6 +1092,20 @@ impl TileSvSketch {
         self.dropped_oea_anchors
     }
 
+    /// Returns `true` if at least one owned primary paired-end (`0x1`) read was observed in this tile.
+    #[inline]
+    #[must_use]
+    pub const fn has_paired_reads(&self) -> bool {
+        self.has_paired_reads
+    }
+
+    /// Per-contig counts of Pass 1 edges/anchors skipped because a partner `tid` was absent from FASTA `.fai`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn off_fasta_skipped_by_tid(&self) -> &BTreeMap<u32, u64> {
+        &self.off_fasta_skipped_by_tid
+    }
+
     /// Approximate memory footprint (struct + heap buffers + `BTreeMap`/`BTreeSet` nodes) in bytes.
     #[inline]
     #[must_use]
@@ -1087,12 +1126,39 @@ impl TileSvSketch {
             .unplaced_seen
             .len()
             .saturating_mul(std::mem::size_of::<u64>().saturating_add(BTREE_NODE_OVERHEAD_BYTES));
+        let off_fasta_bytes = self.off_fasta_skipped_by_tid.len().saturating_mul(
+            std::mem::size_of::<(u32, u64)>().saturating_add(BTREE_NODE_OVERHEAD_BYTES),
+        );
 
         std::mem::size_of::<Self>()
             .saturating_add(edges_bytes)
             .saturating_add(oea_bytes)
             .saturating_add(unplaced_vec_bytes)
             .saturating_add(unplaced_set_bytes)
+            .saturating_add(off_fasta_bytes)
+    }
+
+    #[inline]
+    fn record_off_fasta_skip(
+        &mut self,
+        tid1: u32,
+        tid2: u32,
+        off_fasta_tids: &BTreeSet<u32>,
+    ) -> bool {
+        let m1 = off_fasta_tids.contains(&tid1);
+        let m2 = off_fasta_tids.contains(&tid2);
+        if !m1 && !m2 {
+            return false;
+        }
+        if m1 {
+            let e = self.off_fasta_skipped_by_tid.entry(tid1).or_insert(0);
+            *e = e.saturating_add(1);
+        }
+        if m2 && tid2 != tid1 {
+            let e = self.off_fasta_skipped_by_tid.entry(tid2).or_insert(0);
+            *e = e.saturating_add(1);
+        }
+        true
     }
 
     #[inline]
@@ -1124,6 +1190,30 @@ impl TileSvSketch {
         is_tumor: bool,
         record_full_oea: bool,
         sink_tripped: bool,
+        tid_lookup: impl Fn(&str) -> Option<u32>,
+    ) {
+        let empty = BTreeSet::new();
+        self.observe_record_with_off_fasta(
+            record,
+            is_tumor,
+            record_full_oea,
+            sink_tripped,
+            &empty,
+            tid_lookup,
+        );
+    }
+
+    /// Crate-internal counterpart to [`Self::observe_record`] that skips inserting edges/anchors
+    /// referencing contigs in `off_fasta_tids` (preventing off-FASTA `_alt`/decoy partners from
+    /// starving [`MAX_TILE_EDGES`] while preserving intermediate `SA:Z:` query-segment ordering
+    /// and counting skipped off-FASTA partner references per `tid`).
+    pub(crate) fn observe_record_with_off_fasta(
+        &mut self,
+        record: &SamRecord,
+        is_tumor: bool,
+        record_full_oea: bool,
+        sink_tripped: bool,
+        off_fasta_tids: &BTreeSet<u32>,
         tid_lookup: impl Fn(&str) -> Option<u32>,
     ) {
         if sink_tripped {
@@ -1186,6 +1276,9 @@ impl TileSvSketch {
         let is_supplementary = (record.flags & SAM_FLAG_SUPPLEMENTARY) != 0;
         let is_paired = (record.flags & SAM_FLAG_PAIRED) != 0;
         let mate_unmapped = (record.flags & SAM_FLAG_MATE_UNMAPPED) != 0;
+        if !is_supplementary && is_paired {
+            self.has_paired_reads = true;
+        }
 
         // Lazily compute `qname_hash` only when at least one SV/OEA feature fires.
         let mut cached_qname_hash: Option<u64> = None;
@@ -1198,6 +1291,7 @@ impl TileSvSketch {
             && is_paired
             && mate_unmapped
             && rec_mapq >= MIN_OEA_ANCHOR_MAPQ
+            && !self.record_off_fasta_skip(rec_tid, rec_tid, off_fasta_tids)
         {
             let inner_u32 = if rec_is_rev { aln_start.0 } else { aln_end_u32 };
             let inner_pos = Pos1(inner_u32);
@@ -1362,21 +1456,23 @@ impl TileSvSketch {
                                 (self_dir, mate_dir)
                             };
                             let dir_bits = (dir1 & 0x03) | ((dir2 & 0x03) << 2);
-                            let qh = get_qh();
-                            self.push_edge(SketchEdge {
-                                tid1,
-                                pos1,
-                                tid2,
-                                pos2,
-                                abs_tlen: edge_abs_tlen,
-                                orient,
-                                kind: EdgeKind::DiscordantPair,
-                                is_tumor,
-                                dir_bits,
-                                qname_hash: qh,
-                                mapq1,
-                                mapq2,
-                            });
+                            if !self.record_off_fasta_skip(tid1, tid2, off_fasta_tids) {
+                                let qh = get_qh();
+                                self.push_edge(SketchEdge {
+                                    tid1,
+                                    pos1,
+                                    tid2,
+                                    pos2,
+                                    abs_tlen: edge_abs_tlen,
+                                    orient,
+                                    kind: EdgeKind::DiscordantPair,
+                                    is_tumor,
+                                    dir_bits,
+                                    qname_hash: qh,
+                                    mapq1,
+                                    mapq2,
+                                });
+                            }
                         }
                     }
                 }
@@ -1624,6 +1720,9 @@ impl TileSvSketch {
             } else {
                 0
             };
+            if self.record_off_fasta_skip(tid1, tid2, off_fasta_tids) {
+                continue;
+            }
             let qh = get_qh();
             self.push_edge(SketchEdge {
                 tid1,
@@ -2076,6 +2175,7 @@ pub struct GlobalSvGraph {
     total_edges: usize,
     oea_anchors: BTreeMap<(u32, u32, bool), OeaAnchorBucket>,
     unplaced_qname_hashes: FxHashSet<u64>,
+    has_paired_reads: bool,
     overflowed: bool,
     dropped_edges: u64,
     dropped_oea_anchors: u64,
@@ -2111,6 +2211,7 @@ impl GlobalSvGraph {
             total_edges: 0,
             oea_anchors: BTreeMap::new(),
             unplaced_qname_hashes: FxHashSet::default(),
+            has_paired_reads: false,
             overflowed: false,
             dropped_edges: 0,
             dropped_oea_anchors: 0,
@@ -2205,10 +2306,24 @@ impl GlobalSvGraph {
         &self.unplaced_qname_hashes
     }
 
+    /// Returns `true` if any merged tile sketch observed primary paired-end (`0x1`) reads.
+    #[inline]
+    #[must_use]
+    pub const fn has_paired_reads(&self) -> bool {
+        self.has_paired_reads
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_has_paired_reads(&mut self, val: bool) {
+        self.has_paired_reads = val;
+    }
+
     /// Deterministically merges a [`TileSvSketch`] in tile order while strictly enforcing
     /// `self.approx_bytes() <= self.max_bytes()` (`<= 128 MiB`).
     pub fn merge_tile_sketch(&mut self, sketch: TileSvSketch) {
         self.tlen_hist.merge(&sketch.tlen_hist);
+        self.has_paired_reads |= sketch.has_paired_reads;
         if sketch.edges_overflowed || sketch.oea_overflowed {
             self.overflowed = true;
         }
@@ -2782,6 +2897,206 @@ impl GlobalSvGraph {
         }
         loci.sort_by_key(|l| (l.tid, l.pos_est));
         (loci, dropped_loci)
+    }
+
+    /// Estimates a bounded templated mobile-element donor span (`100..=10,000 bp`) for a collapsed
+    /// MEI TSD interval `[target_lo, target_hi]` on `target_tid` from retained Pass 1 Tumor edges
+    /// when both target TSD flanks (`R` and `L`, `>= 3` distinct molecules each) link to opposing
+    /// clip orientations within a single un-rearranged donor interval (`<= 2,500 bp` single-linkage gap).
+    #[must_use]
+    pub(crate) fn estimate_mei_donor_span(
+        &self,
+        target_tid: u32,
+        target_lo: u32,
+        target_hi: u32,
+        intra_chr_bp_by_tid: &BTreeMap<u32, Vec<u32>>,
+        is_somatic: bool,
+    ) -> Option<i32> {
+        #[derive(Clone, Copy)]
+        struct DonorObs {
+            d_pos: u32,
+            t_clip_right: bool,
+            d_clip_right: bool,
+            is_sr: bool,
+            qname_hash: u64,
+        }
+
+        let hi_norm = target_hi.max(target_lo);
+        let mut tumor_by_donor: BTreeMap<u32, Vec<DonorObs>> = BTreeMap::new();
+        let mut normal_by_donor: BTreeMap<u32, Vec<(u32, u64)>> = BTreeMap::new();
+
+        for (&(tid1, tid2, part_orient), raw_edges) in &self.partitions {
+            if tid1 == tid2 || (tid1 != target_tid && tid2 != target_tid) {
+                continue;
+            }
+            let target_is_1 = tid1 == target_tid;
+            let donor_tid = if target_is_1 { tid2 } else { tid1 };
+            let (t_clip_right, d_clip_right) = if target_is_1 {
+                (
+                    part_orient.bp1_clip_is_right(),
+                    part_orient.bp2_clip_is_right(),
+                )
+            } else {
+                (
+                    part_orient.bp2_clip_is_right(),
+                    part_orient.bp1_clip_is_right(),
+                )
+            };
+
+            for edge in raw_edges {
+                let (t_pos, d_pos) = if target_is_1 {
+                    (edge.pos1, edge.pos2)
+                } else {
+                    (edge.pos2, edge.pos1)
+                };
+                let near_target = if edge.is_sr() {
+                    t_pos >= target_lo.saturating_sub(MEI_TARGET_SR_TOL_BP)
+                        && t_pos <= hi_norm.saturating_add(MEI_TARGET_SR_TOL_BP)
+                } else if t_clip_right {
+                    t_pos >= target_lo.saturating_sub(MEI_TARGET_DP_REACH_BP)
+                        && t_pos <= hi_norm.saturating_add(MEI_TARGET_SR_TOL_BP)
+                } else {
+                    t_pos >= target_lo.saturating_sub(MEI_TARGET_SR_TOL_BP)
+                        && t_pos <= hi_norm.saturating_add(MEI_TARGET_DP_REACH_BP)
+                };
+                if !near_target {
+                    continue;
+                }
+                if edge.is_tumor() {
+                    tumor_by_donor.entry(donor_tid).or_default().push(DonorObs {
+                        d_pos,
+                        t_clip_right,
+                        d_clip_right,
+                        is_sr: edge.is_sr(),
+                        qname_hash: edge.qname_hash,
+                    });
+                } else if is_somatic {
+                    normal_by_donor
+                        .entry(donor_tid)
+                        .or_default()
+                        .push((d_pos, edge.qname_hash));
+                }
+            }
+        }
+
+        let mut best: Option<(usize, usize, u32)> = None;
+
+        for (donor_tid, mut obs) in tumor_by_donor {
+            obs.sort_unstable_by_key(|o| (o.d_pos, o.qname_hash));
+            let mut c_start = 0usize;
+            while c_start < obs.len() {
+                let mut c_end = c_start.saturating_add(1);
+                while let (Some(prev), Some(cur)) =
+                    (obs.get(c_end.saturating_sub(1)), obs.get(c_end))
+                {
+                    if cur.d_pos.saturating_sub(prev.d_pos) <= MAX_MEI_DONOR_CLUSTER_GAP_BP {
+                        c_end = c_end.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(slice) = obs.get(c_start..c_end) {
+                    let mut r_qhs = BTreeSet::new();
+                    let mut l_qhs = BTreeSet::new();
+                    let mut all_qhs = BTreeSet::new();
+                    let mut sr_qhs = BTreeSet::new();
+                    let mut r_has_d_left = false;
+                    let mut r_has_d_right = false;
+                    let mut l_has_d_left = false;
+                    let mut l_has_d_right = false;
+                    let mut min_d = u32::MAX;
+                    let mut max_d = 0u32;
+                    let mut sr_d_left_min: Option<u32> = None;
+                    let mut sr_d_right_max: Option<u32> = None;
+
+                    for o in slice {
+                        min_d = min_d.min(o.d_pos);
+                        max_d = max_d.max(o.d_pos);
+                        all_qhs.insert(o.qname_hash);
+                        if o.is_sr {
+                            sr_qhs.insert(o.qname_hash);
+                            if o.d_clip_right {
+                                sr_d_right_max =
+                                    Some(sr_d_right_max.map_or(o.d_pos, |c| c.max(o.d_pos)));
+                            } else {
+                                sr_d_left_min =
+                                    Some(sr_d_left_min.map_or(o.d_pos, |c| c.min(o.d_pos)));
+                            }
+                        }
+                        if o.t_clip_right {
+                            r_qhs.insert(o.qname_hash);
+                            if o.d_clip_right {
+                                r_has_d_right = true;
+                            } else {
+                                r_has_d_left = true;
+                            }
+                        } else {
+                            l_qhs.insert(o.qname_hash);
+                            if o.d_clip_right {
+                                l_has_d_right = true;
+                            } else {
+                                l_has_d_left = true;
+                            }
+                        }
+                    }
+
+                    let opposing_donor_orients =
+                        (r_has_d_left && l_has_d_right) || (r_has_d_right && l_has_d_left);
+                    if r_qhs.len() >= MIN_MEI_DONOR_SIDE_MOLS
+                        && l_qhs.len() >= MIN_MEI_DONOR_SIDE_MOLS
+                        && opposing_donor_orients
+                        && min_d <= max_d
+                    {
+                        let (eff_lo, eff_hi) = match (sr_d_left_min, sr_d_right_max) {
+                            (Some(s_lo), Some(s_hi))
+                                if s_hi >= s_lo
+                                    && (MIN_MEI_DONOR_SPAN_EST_BP..=MAX_MEI_DONOR_SPAN_EST_BP)
+                                        .contains(&(s_hi - s_lo)) =>
+                            {
+                                (s_lo, s_hi)
+                            }
+                            _ => (min_d, max_d),
+                        };
+                        let d_span = eff_hi.saturating_sub(eff_lo);
+                        if (MIN_MEI_DONOR_SPAN_EST_BP..=MAX_MEI_DONOR_SPAN_EST_BP).contains(&d_span)
+                        {
+                            let donor_rearranged =
+                                intra_chr_bp_by_tid.get(&donor_tid).is_some_and(|bps| {
+                                    let g_lo =
+                                        eff_lo.saturating_sub(MEI_DONOR_REARRANGEMENT_GUARD_BP);
+                                    let g_hi =
+                                        eff_hi.saturating_add(MEI_DONOR_REARRANGEMENT_GUARD_BP);
+                                    bps.iter().any(|&bp| bp >= g_lo && bp <= g_hi)
+                                });
+                            let normal_clean = !is_somatic
+                                || normal_by_donor.get(&donor_tid).is_none_or(|n_obs| {
+                                    let n_lo = eff_lo.saturating_sub(MEI_TARGET_DP_REACH_BP);
+                                    let n_hi = eff_hi.saturating_add(MEI_TARGET_DP_REACH_BP);
+                                    let mut n_qhs = BTreeSet::new();
+                                    for &(np, nqh) in n_obs {
+                                        if np >= n_lo && np <= n_hi {
+                                            n_qhs.insert(nqh);
+                                            if n_qhs.len() >= 2 {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    true
+                                });
+                            if !donor_rearranged && normal_clean {
+                                let rank = (all_qhs.len(), sr_qhs.len(), d_span);
+                                if best.is_none_or(|cur| rank > cur) {
+                                    best = Some(rank);
+                                }
+                            }
+                        }
+                    }
+                }
+                c_start = c_end;
+            }
+        }
+
+        best.and_then(|(_, _, span)| i32::try_from(span).ok())
     }
 }
 
@@ -6200,6 +6515,170 @@ mod tests {
                 .finalize_clusters_with_mode(&BTreeMap::new(), true)
                 .is_empty(),
             "R1-only (!bidir_anchor) dp=4 low-partner-MAPQ cluster must be rejected"
+        );
+    }
+
+    #[test]
+    fn off_fasta_tids_skip_edges_without_coalescing_intermediate_sa_hops_and_track_paired_reads() {
+        const SEQ_151: &[u8] = &[b'A'; 151];
+        const QUAL_151: &[u8] = &[b'I'; 151];
+        let tid_lookup = |chr: &str| -> Option<u32> {
+            match chr {
+                "chr1" => Some(0),
+                "chr5" => Some(1),
+                "chr6_KI270800v1_alt" => Some(2),
+                _ => None,
+            }
+        };
+        let mut off_fasta = BTreeSet::new();
+        off_fasta.insert(2u32); // `chr6_KI270800v1_alt` absent from FASTA `.fai`
+
+        // 1. Single-end (`flags = 0`) 3-segment `SA:Z:` read `chr1 (q=0..50) -> chr6_alt (q=50..100) -> chr5 (q=100..151)`:
+        // Keeping `chr6_alt` in `name_to_tid` prevents `chr1` and `chr5` from falsely becoming adjacent,
+        // while `off_fasta` skips the `chr1 -> chr6_alt` edge and records `off_fasta_skipped_by_tid[2] == 1`.
+        let mut sk_se = TileSvSketch::new(0, Pos1(1), Pos1(50_000));
+        let se_three_hop = make_verbatim_sam_record(
+            "ULTIMA:SE:ALT_HOP",
+            0,
+            "chr1",
+            10_000,
+            10_049,
+            60,
+            "50M101S",
+            None,
+            None,
+            0,
+            SEQ_151,
+            QUAL_151,
+            Some("chr6_KI270800v1_alt,42000,+,50S50M51S,0,0;chr5,20000,+,100S51M,60,0;"),
+            None,
+            None,
+        );
+        sk_se.observe_record_with_off_fasta(
+            &se_three_hop,
+            true,
+            false,
+            false,
+            &off_fasta,
+            tid_lookup,
+        );
+        assert!(
+            !sk_se.has_paired_reads(),
+            "SE record must leave has_paired_reads false"
+        );
+        assert!(
+            sk_se.edges().is_empty(),
+            "off-FASTA middle SA hop must neither insert an off-FASTA edge nor bridge chr1->chr5"
+        );
+        assert_eq!(sk_se.off_fasta_skipped_by_tid().get(&2), Some(&1));
+
+        // 2. Paired-end (`flags = 97`) discordant read pair targeting `chr6_KI270800v1_alt`:
+        let mut sk_pe = TileSvSketch::new(0, Pos1(1), Pos1(50_000));
+        let pe_dp_alt = make_verbatim_sam_record(
+            "ILLUMINA:PE:ALT_DP",
+            97,
+            "chr1",
+            12_000,
+            12_150,
+            60,
+            "151M",
+            Some("chr6_KI270800v1_alt"),
+            Some(42_500),
+            0,
+            SEQ_151,
+            QUAL_151,
+            None,
+            Some("151M"),
+            Some(0),
+        );
+        sk_pe.observe_record_with_off_fasta(&pe_dp_alt, true, false, false, &off_fasta, tid_lookup);
+        assert!(
+            sk_pe.has_paired_reads(),
+            "PE record must set has_paired_reads"
+        );
+        assert!(sk_pe.edges().is_empty());
+        assert_eq!(sk_pe.off_fasta_skipped_by_tid().get(&2), Some(&1));
+
+        let mut graph = GlobalSvGraph::new();
+        graph.merge_tile_sketch(sk_se);
+        assert!(!graph.has_paired_reads());
+        graph.set_has_paired_reads(true);
+        assert!(graph.has_paired_reads());
+        graph.set_has_paired_reads(false);
+        graph.merge_tile_sketch(sk_pe);
+        assert!(graph.has_paired_reads());
+    }
+
+    #[test]
+    fn estimate_mei_donor_span_recovers_bounded_bilateral_donor_and_rejects_rearranged_or_germline()
+    {
+        const SEQ_151: &[u8] = &[b'A'; 151];
+        const QUAL_151: &[u8] = &[b'I'; 151];
+        let tid_lookup = |chr: &str| -> Option<u32> {
+            match chr {
+                "chr4" => Some(3),
+                "chrX" => Some(22),
+                _ => None,
+            }
+        };
+        let mut sk = TileSvSketch::new(3, Pos1(1), Pos1(30_000_000));
+        // Target TSD on `chr4:14,331,587..14,331,602` templating `548 bp` from `chrX:72,000,100..72,000,648`:
+        for i in 0..3u32 {
+            // Right-clipped on `chr4` (`14,331,602`) entering 5' of `chrX:72,000,100` (`L`-clip, `+ -> +`):
+            let r_sr = make_verbatim_sam_record(
+                &format!("SV28:R:{i}"),
+                99,
+                "chr4",
+                14_331_503,
+                14_331_602,
+                60,
+                "100M51S",
+                Some("chrX"),
+                Some(72_000_100 + i * 5),
+                0,
+                SEQ_151,
+                QUAL_151,
+                Some("chrX,72000100,+,100S51M,2,0;"),
+                Some("151M"),
+                Some(2),
+            );
+            sk.observe_record(&r_sr, true, false, false, tid_lookup);
+
+            // Left-clipped on `chr4` (`14,331,587`) exiting 3' of `chrX:72,000,648` (`R`-clip, `+ -> +`):
+            let l_sr = make_verbatim_sam_record(
+                &format!("SV28:L:{i}"),
+                99,
+                "chr4",
+                14_331_587,
+                14_331_686,
+                60,
+                "51S100M",
+                Some("chrX"),
+                Some(72_000_500 + i * 5),
+                0,
+                SEQ_151,
+                QUAL_151,
+                Some("chrX,72000549,+,100M51S,0,0;"),
+                Some("151M"),
+                Some(0),
+            );
+            sk.observe_record(&l_sr, true, false, false, tid_lookup);
+        }
+
+        let mut graph = GlobalSvGraph::new();
+        graph.merge_tile_sketch(sk);
+        assert_eq!(
+            graph.estimate_mei_donor_span(3, 14_331_587, 14_331_602, &BTreeMap::new(), true),
+            Some(548),
+            "expected exact 548 bp templated MEI donor span on chrX"
+        );
+
+        // If `chrX` carries a local intra-chromosomal rearrangement breakpoint near `72,000,300`, reject!
+        let mut rearranged = BTreeMap::new();
+        rearranged.insert(22u32, vec![72_000_300u32]);
+        assert_eq!(
+            graph.estimate_mei_donor_span(3, 14_331_587, 14_331_602, &rearranged, true),
+            None
         );
     }
 }

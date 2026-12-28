@@ -1562,6 +1562,7 @@ struct TileSvSketchCollector<'a> {
     sketch: &'a mut crate::sv_graph::TileSvSketch,
     spans: &'a [(u32, crate::types::Pos1, crate::types::Pos1)],
     name_to_tid: &'a indexmap::IndexMap<String, u32>,
+    off_fasta_tids: &'a std::collections::BTreeSet<u32>,
 }
 
 /// Per-invocation `--sv=local|graph|full` orchestration mode for
@@ -2177,11 +2178,12 @@ fn run_pipeline_on_records_ext_with_sa(
                                         let record_full_oea =
                                             config.sv_mode == crate::config::SvMode::Full;
                                         let name_map = sk_col.name_to_tid;
-                                        sk_col.sketch.observe_record(
+                                        sk_col.sketch.observe_record_with_off_fasta(
                                             r,
                                             is_tumor,
                                             record_full_oea,
                                             sink_tripped,
+                                            sk_col.off_fasta_tids,
                                             |name| name_map.get(name).copied(),
                                         );
                                     }
@@ -7069,6 +7071,20 @@ fn record_graph_sketch_merge_caps(
     plan: Option<&GraphSvRunPlan>,
     telemetry: Option<&RunTelemetryCounters>,
 ) {
+    if let Some(tel) = telemetry {
+        for (&missing_tid, &cnt) in sketch.off_fasta_skipped_by_tid() {
+            if cnt > 0 {
+                let cname = plan
+                    .and_then(|p| p.contigs.get(&missing_tid))
+                    .map(|(n, _)| n.as_str());
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::Pass2OffFastaPartnersSkipped,
+                    cnt,
+                    cname,
+                );
+            }
+        }
+    }
     let prev_edges = graph.dropped_edges();
     let prev_oea = graph.dropped_oea_anchors();
     let tile_tid = sketch.tile_tid();
@@ -8484,6 +8500,7 @@ fn read_ordered_header_contigs(path: &Path) -> Result<Vec<(String, u64)>, Vardic
 struct GraphSvRunPlan {
     contigs: crate::sv_pass2::ContigTable,
     name_to_tid: std::sync::Arc<indexmap::IndexMap<String, u32>>,
+    off_fasta_tids: std::sync::Arc<std::collections::BTreeSet<u32>>,
     bed_intervals: std::collections::BTreeMap<u32, Vec<(u32, u32)>>,
 }
 
@@ -8539,6 +8556,21 @@ impl GraphSvRunPlan {
             }
         }
 
+        let mut off_fasta_tids = std::collections::BTreeSet::new();
+        if !config.reference.is_empty() {
+            let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)
+                .map_err(VardictError::Io)?;
+            if !fai_contigs.is_empty() {
+                let fai_names: std::collections::BTreeSet<String> =
+                    fai_contigs.into_iter().map(|(n, _)| n).collect();
+                for (&tid, (cname, _)) in &contigs {
+                    if !fai_names.contains(cname) {
+                        off_fasta_tids.insert(tid);
+                    }
+                }
+            }
+        }
+
         let mut raw_bed: std::collections::BTreeMap<u32, Vec<(u32, u32)>> =
             std::collections::BTreeMap::new();
         for seg in regions {
@@ -8559,6 +8591,7 @@ impl GraphSvRunPlan {
         Ok(Self {
             contigs,
             name_to_tid: std::sync::Arc::new(name_to_tid),
+            off_fasta_tids: std::sync::Arc::new(off_fasta_tids),
             bed_intervals,
         })
     }
@@ -8994,7 +9027,11 @@ fn variant_from_pass2_sample(
     v.left_seq = "0".to_string();
     v.right_seq = "0".to_string();
     if is_symbolic {
-        v.genotype = Some(format!("<INS{}>", sv_len.max(1)));
+        v.genotype = if sv_len > 0 {
+            Some(format!("<INS{sv_len}>"))
+        } else {
+            Some("<INS>".to_string())
+        };
     }
     v.sv = format!("{sr}-{sp}-1");
     v
@@ -9655,6 +9692,9 @@ fn run_with_writer_inner<W: EngineWriter>(
     let graph_name_to_tid_worker = graph_sv_plan
         .as_ref()
         .map(|p| std::sync::Arc::clone(&p.name_to_tid));
+    let graph_off_fasta_tids_worker = graph_sv_plan
+        .as_ref()
+        .map(|p| std::sync::Arc::clone(&p.off_fasta_tids));
 
     let (raw_tile_batches, multi_tile_seeds) = prepare_tiles_and_prescan(
         config,
@@ -9993,40 +10033,44 @@ fn run_with_writer_inner<W: EngineWriter>(
                 tile_sketch.as_mut(),
                 sketch_plan.as_ref(),
                 graph_name_to_tid_worker.as_deref(),
+                graph_off_fasta_tids_worker.as_deref(),
             ) {
-                (Some(sk), Some(p), Some(name_map)) => run_pipeline_on_records_ext_with_sa(
-                    &bam_list,
-                    &tile.chr,
-                    pileup_region.start.to_zero_based(),
-                    crate::types::Pos0(pileup_region.end.0),
-                    Some(&bed_region),
-                    &mut reference,
-                    pileup_region,
-                    if config_clone.splice {
-                        PipelineTail::Stop
-                    } else {
-                        PipelineTail::Full
-                    },
-                    &config_clone,
-                    &chromosomes_lengths_clone,
-                    0,
-                    None,
-                    steps_slice,
-                    post_max_rl,
-                    parent_orig_start,
-                    parent_orig_end,
-                    parent_active_bams,
-                    parent_read_counts,
-                    None,
-                    LocalSvPipelineMode::AutoSingleWithSketch {
-                        sketch: TileSvSketchCollector {
-                            sketch: sk,
-                            spans: &p.spans,
-                            name_to_tid: name_map,
+                (Some(sk), Some(p), Some(name_map), Some(off_fasta)) => {
+                    run_pipeline_on_records_ext_with_sa(
+                        &bam_list,
+                        &tile.chr,
+                        pileup_region.start.to_zero_based(),
+                        crate::types::Pos0(pileup_region.end.0),
+                        Some(&bed_region),
+                        &mut reference,
+                        pileup_region,
+                        if config_clone.splice {
+                            PipelineTail::Stop
+                        } else {
+                            PipelineTail::Full
                         },
-                        sv_caps: sv_caps_worker.clone(),
-                    },
-                )?,
+                        &config_clone,
+                        &chromosomes_lengths_clone,
+                        0,
+                        None,
+                        steps_slice,
+                        post_max_rl,
+                        parent_orig_start,
+                        parent_orig_end,
+                        parent_active_bams,
+                        parent_read_counts,
+                        None,
+                        LocalSvPipelineMode::AutoSingleWithSketch {
+                            sketch: TileSvSketchCollector {
+                                sketch: sk,
+                                spans: &p.spans,
+                                name_to_tid: name_map,
+                                off_fasta_tids: off_fasta,
+                            },
+                            sv_caps: sv_caps_worker.clone(),
+                        },
+                    )?
+                }
                 _ => run_pipeline_on_records_ext_with_sa(
                     &bam_list,
                     &tile.chr,
@@ -11421,6 +11465,9 @@ fn run_somatic<W: EngineWriter>(
     let graph_name_to_tid_worker = graph_sv_plan
         .as_ref()
         .map(|p| std::sync::Arc::clone(&p.name_to_tid));
+    let graph_off_fasta_tids_worker = graph_sv_plan
+        .as_ref()
+        .map(|p| std::sync::Arc::clone(&p.off_fasta_tids));
 
     let (raw_tile_batches, multi_tile_seeds) = prepare_tiles_and_prescan(
         config,
@@ -11883,12 +11930,16 @@ fn run_somatic<W: EngineWriter>(
                             tile_sketch.as_mut(),
                             sketch_plan.as_ref(),
                             graph_name_to_tid_worker.as_deref(),
+                            graph_off_fasta_tids_worker.as_deref(),
                         ) {
-                            (Some(sk), Some(p), Some(name_map)) => Some(TileSvSketchCollector {
-                                sketch: sk,
-                                spans: &p.spans,
-                                name_to_tid: name_map,
-                            }),
+                            (Some(sk), Some(p), Some(name_map), Some(off_fasta)) => {
+                                Some(TileSvSketchCollector {
+                                    sketch: sk,
+                                    spans: &p.spans,
+                                    name_to_tid: name_map,
+                                    off_fasta_tids: off_fasta,
+                                })
+                            }
                             _ => None,
                         },
                     },
@@ -11970,12 +12021,16 @@ fn run_somatic<W: EngineWriter>(
                             tile_sketch.as_mut(),
                             sketch_plan.as_ref(),
                             graph_name_to_tid_worker.as_deref(),
+                            graph_off_fasta_tids_worker.as_deref(),
                         ) {
-                            (Some(sk), Some(p), Some(name_map)) => Some(TileSvSketchCollector {
-                                sketch: sk,
-                                spans: &p.spans,
-                                name_to_tid: name_map,
-                            }),
+                            (Some(sk), Some(p), Some(name_map), Some(off_fasta)) => {
+                                Some(TileSvSketchCollector {
+                                    sketch: sk,
+                                    spans: &p.spans,
+                                    name_to_tid: name_map,
+                                    off_fasta_tids: off_fasta,
+                                })
+                            }
                             _ => None,
                         },
                     },
@@ -24663,6 +24718,7 @@ mod shared_helper_tests {
                 ("chr5".to_string(), 201),
             ]),
             name_to_tid: std::sync::Arc::new(name_to_tid),
+            off_fasta_tids: std::sync::Arc::new(std::collections::BTreeSet::new()),
             bed_intervals: std::collections::BTreeMap::new(),
         };
 

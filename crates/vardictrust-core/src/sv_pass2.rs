@@ -38,7 +38,10 @@ use crate::config::{
     Config, SvMode, VcfThreshold,
 };
 use crate::counters::{SvCapCategory, SvCapTelemetry};
-use crate::reference::{base_2bit, ensure_overhang_reference_loaded, fetch_subsequence, Reference};
+use crate::reference::{
+    base_2bit, ensure_overhang_reference_loaded, fetch_subsequence, resolve_contig_len,
+    resolve_fasta_fai_path, Reference,
+};
 use crate::stats::FisherExact;
 use crate::sv_align::{
     acgt_upper_or_zero, align_anchored_contig_to_ref, align_contig_to_ref, AlignedSvEvent,
@@ -453,11 +456,16 @@ const LOW_COMPLEXITY_ARM_CHECK_BP: usize = 64;
 const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
 const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
 const MAX_MEI_FOCAL_TSD_BP: u32 = 25;
+const MAX_MEI_IMPRECISE_FOCAL_TSD_BP: u32 = 64;
 const MIN_MEI_DONOR_SPAN_BP: u32 = 100;
 const MAX_MEI_DONOR_SPAN_BP: u32 = 10_000;
 const MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP: u32 = 250;
 const MAX_LOCAL_REARRANGED_SHARD_SPAN_BP: u32 = 50_000;
 const DP_SHADOW_ANCHOR_RADIUS_BP: u32 = 5;
+const SUBORDINATE_SHADOW_ANCHOR_RADIUS_BP: u32 = 25;
+const MIN_PE_LOW_MQ_TUMOR_DP_MOLS: u32 = 3;
+const LOW_PARTNER_MAPQ_THRESHOLD: f64 = 10.0;
+const MIN_DOMINANT_SOMATIC_PARTNER_MAPQ: f64 = 1.5;
 const MAX_DP_ONLY_TAIL_OVERHANG_BP: i32 = 500;
 const MIN_DP_ONLY_TAIL_ALIGN_BP: usize = 25;
 const MAX_SHORT_INSERT_READ_LEN_BP: usize = 4_096;
@@ -1572,6 +1580,14 @@ fn load_pinned_reference_window(
     }
 
     if !config.reference.is_empty() {
+        let in_mem = reference.loaded_regions.iter().any(|lr| lr.chr == chr)
+            || reference.reference_sequences.contains_key(chr);
+        if !in_mem
+            && resolve_fasta_fai_path(Path::new(&config.reference)).exists()
+            && resolve_contig_len(chr, 0, config) == 0
+        {
+            return Ok(None);
+        }
         let _ =
             ensure_overhang_reference_loaded(chr, req_lo, clamped_hi, chr_len, config, reference)?;
     }
@@ -2130,6 +2146,7 @@ struct StreamedBndSampleSide {
     pileup_obs: Vec<CompactPileupObs>,
     tier1: Vec<(usize, BndTier1Rank, RetainedJunctionRead)>,
     tier2: Vec<(usize, BndTier2Rank, RetainedJunctionRead)>,
+    observed_paired_reads: bool,
     scan_truncated: bool,
     window_reads_capped: bool,
 }
@@ -2171,6 +2188,7 @@ fn stream_bnd_side_sample(
     let mut tier1: Vec<(usize, BndTier1Rank, RetainedJunctionRead)> = Vec::new();
     let mut tier2: Vec<(usize, BndTier2Rank, RetainedJunctionRead)> = Vec::new();
     let mut arrival_seq = 0usize;
+    let mut observed_paired_reads = false;
     let mut window_reads_capped = false;
 
     let scan_truncated = stream_window_records_with_fallback(
@@ -2187,6 +2205,9 @@ fn stream_bnd_side_sample(
             let Some(geom) = parse_cigar_ops_geom(&rec.cigar) else {
                 return;
             };
+            if (rec.flags & SAM_FLAG_PAIRED) != 0 {
+                observed_paired_reads = true;
+            }
             arrival_seq = arrival_seq.saturating_add(1);
             let cur_seq = arrival_seq;
             let aln_end_u32 = aln_start
@@ -2462,6 +2483,7 @@ fn stream_bnd_side_sample(
         pileup_obs,
         tier1,
         tier2,
+        observed_paired_reads,
         scan_truncated,
         window_reads_capped,
     })
@@ -2570,6 +2592,7 @@ fn stream_and_analyze_side_window(
         max_window_bytes,
         config,
         None,
+        None,
     )
 }
 
@@ -2591,6 +2614,7 @@ fn stream_and_analyze_side_window_with_caps(
     max_window_bytes: usize,
     config: &Config,
     sv_caps: Option<&SvCapTelemetry>,
+    observed_paired_out: Option<&mut bool>,
 ) -> Result<SideWindowEvidence, VardictError> {
     let self_chr = if is_side1 { chrom1 } else { chrom2 };
     let bp_est = if is_side1 { cand.bp1_est } else { cand.bp2_est };
@@ -2697,6 +2721,7 @@ fn stream_and_analyze_side_window_with_caps(
 
     let mut any_scan_truncated = tumor_scan.scan_truncated;
     let mut any_window_reads_capped = tumor_scan.window_reads_capped;
+    let mut any_paired = tumor_scan.observed_paired_reads;
 
     let (normal_frags, mut normal_pileup_obs, normal_t1, normal_t2) =
         if is_somatic && !normal_bam_spec.is_empty() {
@@ -2717,6 +2742,7 @@ fn stream_and_analyze_side_window_with_caps(
             )?;
             any_scan_truncated |= normal_scan.scan_truncated;
             any_window_reads_capped |= normal_scan.window_reads_capped;
+            any_paired |= normal_scan.observed_paired_reads;
             let n_obs: Vec<CompactPileupObs> = normal_scan
                 .pileup_obs
                 .into_iter()
@@ -2848,6 +2874,10 @@ fn stream_and_analyze_side_window_with_caps(
                 tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
             }
         }
+    }
+
+    if let Some(paired_flag) = observed_paired_out {
+        *paired_flag |= any_paired;
     }
 
     Ok(SideWindowEvidence {
@@ -3871,11 +3901,56 @@ fn compute_somatic_fisher_p(
     fe.get_p_value_greater().min(fe.get_p_value_less())
 }
 
-#[derive(Clone, Copy)]
+/// Extracts the primary parent chromosome prefix of an `_alt` or `_fix` haplotype patch contig
+/// (e.g. `"chr6_KI270800v1_alt" -> Some("chr6")`, `"6_GL000250v2_alt" -> Some("6")`,
+/// `"chr19_KV575255v1_fix" -> Some("chr19")`), returning `None` for primary chromosomes,
+/// decoys, random/unplaced (`chrUn_*` / `Un_*`), and HLA contigs.
+#[inline]
+#[must_use]
+pub(crate) fn alt_parent_contig(name: &str) -> Option<&str> {
+    let base = name
+        .strip_suffix("_alt")
+        .or_else(|| name.strip_suffix("_fix"))?;
+    let parent = base.split('_').next()?;
+    if parent.is_empty() || parent == "chrUn" || parent == "Un" {
+        return None;
+    }
+    Some(parent)
+}
+
+/// Returns `true` when `chrom1` and `chrom2` link a primary chromosome to its own `_alt`/`_fix`
+/// haplotype patch or link two distinct `_alt`/`_fix` patches of the same parent chromosome.
+#[inline]
+#[must_use]
+pub(crate) fn is_same_parent_alt_haplotype_pair(chrom1: &str, chrom2: &str) -> bool {
+    if chrom1 == chrom2 {
+        return false;
+    }
+    let p1 = alt_parent_contig(chrom1);
+    let p2 = alt_parent_contig(chrom2);
+    p1 == Some(chrom2) || p2 == Some(chrom1) || matches!((p1, p2), (Some(a), Some(b)) if a == b)
+}
+
+/// Returns `true` when `name` is an alternate, fix, decoy, random, unplaced (`chrUn_`), or `HLA-`
+/// contig (`_alt` / `_decoy` / `_random` / `_fix` / `chrUn_` / `HLA-`).
+#[inline]
+#[must_use]
+pub(crate) fn is_alt_or_decoy_contig(name: &str) -> bool {
+    name.ends_with("_alt")
+        || name.ends_with("_decoy")
+        || name.ends_with("_random")
+        || name.ends_with("_fix")
+        || name.starts_with("chrUn_")
+        || name.starts_with("HLA-")
+}
+
+#[derive(Clone, Copy, Default)]
 struct BndFilterContext {
     span_pair: u32,
     single_sample_strand_bias: bool,
     asym_anchor_mapq_waiver: bool,
+    alt_haplotype: bool,
+    alt_contig: bool,
 }
 
 /// Evaluates header-declared VarDict VCF `FILTER` tags across one or two linked loci so both
@@ -4006,6 +4081,13 @@ fn compute_atomic_vcf_filter_with_bnd_ctx(
             tags.push(format_pval_filter_tag(config));
         }
     }
+    if let Some(ctx) = bnd_ctx {
+        if ctx.alt_haplotype {
+            tags.push("AltHaplotype".to_string());
+        } else if ctx.alt_contig {
+            tags.push("AltContig".to_string());
+        }
+    }
 
     if tags.is_empty() {
         "PASS".to_string()
@@ -4107,6 +4189,7 @@ struct PendingBndEvent {
     bp1: PendingBndSide,
     bp2: PendingBndSide,
     imprecise: bool,
+    tumor_dp_mols: u32,
     filter: String,
     status: String,
 }
@@ -5311,6 +5394,15 @@ fn evaluate_and_build_bnd_event_with_marks(
         && (mean_mapq1.max(mean_mapq2) >= MIN_ASYM_ANCHOR_MEAN_MAPQ
             || (mean_mapq1 >= MIN_IMPRECISE_MEAN_MAPQ && t_ge30_1 >= 2)
             || (mean_mapq2 >= MIN_IMPRECISE_MEAN_MAPQ && t_ge30_2 >= 2));
+    let alt_haplotype = is_same_parent_alt_haplotype_pair(chrom1, chrom2);
+    let is_untargeted_alt_or_decoy = |tid: u32, chrom: &str| -> bool {
+        let explicitly_targeted =
+            !unrestricted_bed && normalized_bed.get(&tid).is_some_and(|ivs| !ivs.is_empty());
+        !explicitly_targeted && is_alt_or_decoy_contig(chrom)
+    };
+    let alt_contig = !alt_haplotype
+        && (is_untargeted_alt_or_decoy(cand.tid1, chrom1)
+            || is_untargeted_alt_or_decoy(cand.tid2, chrom2));
     let filter = compute_atomic_vcf_filter_with_bnd_ctx(
         m1,
         Some(m2),
@@ -5320,6 +5412,8 @@ fn evaluate_and_build_bnd_event_with_marks(
             span_pair: tumor_sp,
             single_sample_strand_bias,
             asym_anchor_mapq_waiver,
+            alt_haplotype,
+            alt_contig,
         }),
         config,
     );
@@ -5405,6 +5499,10 @@ fn evaluate_and_build_bnd_event_with_marks(
         qual: qual2,
     };
 
+    let raw_tumor_dp_mols =
+        u32::try_from(tumor_pair_frags.values().filter(|f| f.has_dp).count()).unwrap_or(u32::MAX);
+    let tumor_dp_mols = raw_tumor_dp_mols.max(cand.tumor_dp).max(tumor_sp);
+
     // Ensure canonical ordering `(bp1.tid, bp1.pos) <= (bp2.tid, bp2.pos)` even if microhomology shifted intra-chr coords.
     if (s1.tid, s1.pos.0) > (s2.tid, s2.pos.0) {
         std::mem::swap(&mut s1, &mut s2);
@@ -5414,6 +5512,7 @@ fn evaluate_and_build_bnd_event_with_marks(
         bp1: s1,
         bp2: s2,
         imprecise,
+        tumor_dp_mols,
         filter,
         status,
     })
@@ -5989,12 +6088,24 @@ fn is_verified_novel_unplaced_mate(
     )
 }
 
+#[inline]
+fn has_reference_contig(
+    chrom: &str,
+    reference: &Reference,
+    fasta_contigs: Option<&BTreeSet<String>>,
+) -> bool {
+    reference.loaded_regions.iter().any(|lr| lr.chr == chrom)
+        || reference.reference_sequences.contains_key(chrom)
+        || fasta_contigs.is_none_or(|s| s.contains(chrom))
+}
+
 fn rescue_eof_unplaced_oea_insertions(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
     normal_bam_spec: &str,
     is_somatic: bool,
     contigs: &ContigTable,
+    fasta_contigs: Option<&BTreeSet<String>>,
     normalized_bed: &BTreeMap<u32, Vec<(u32, u32)>>,
     unrestricted_bed: bool,
     existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
@@ -6093,6 +6204,16 @@ fn rescue_eof_unplaced_oea_insertions(
         let Some((chrom, chr_len)) = contigs.get(&tid) else {
             continue;
         };
+        if !has_reference_contig(chrom, reference, fasta_contigs) {
+            if let Some(tel) = sv_caps {
+                tel.record(
+                    SvCapCategory::Pass2OffFastaPartnersSkipped,
+                    u64::try_from(tid_loci.len()).unwrap_or(u64::MAX).max(1),
+                    Some(chrom.as_str()),
+                );
+            }
+            continue;
+        }
         if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom) {
             *reference = Reference::new();
         }
@@ -6787,6 +6908,7 @@ struct WaveBFlushCtx<'a> {
     normal_bam_spec: &'a str,
     is_somatic: bool,
     contigs: &'a ContigTable,
+    fasta_contigs: Option<&'a BTreeSet<String>>,
     normalized_bed: &'a BTreeMap<u32, Vec<(u32, u32)>>,
     unrestricted_bed: bool,
     existing_local_sv_positions: &'a BTreeMap<u32, Vec<ExistingLocalSv>>,
@@ -6808,6 +6930,7 @@ struct TargetBndProj {
     donor_tid: u32,
     donor_pos: Pos1,
     vd: u32,
+    imprecise: bool,
 }
 
 fn suppress_dp_zero_multichr_shadow_bnds(events: &mut Vec<PendingBndEvent>) {
@@ -6855,7 +6978,152 @@ fn suppress_dp_zero_multichr_shadow_bnds(events: &mut Vec<PendingBndEvent>) {
     });
 }
 
+/// Suppresses subordinate `min_MQ < 10` somatic asymmetric shadow BNDs when their high-MAPQ
+/// (`>= 10`) anchor (`±25 bp`) already carries either:
+/// 1. `>= 1` `Germline` inter-chromosomal BND (e.g. germline polymorphic retrotransposon/repeat
+///    at the same TSD whose alternative `MQ = 0` paralogous copy lacked normal reads), or
+/// 2. `>= 1` higher-MAPQ (`other_partner_mq >= 1.5 && other_partner_mq > partner_mq + 0.5`)
+///    discordant-pair-supported (`other.tumor_dp_mols > 0`) somatic BND on the same anchor clip
+///    side (preserving opposite-clip reciprocal balanced inversion breakends).
+fn suppress_subordinate_low_mq_shadow_bnds(events: &mut Vec<PendingBndEvent>, is_somatic: bool) {
+    if !is_somatic || events.len() < 2 {
+        return;
+    }
+
+    #[derive(Clone, Copy)]
+    struct DominantSomaticAnchor {
+        pos: u32,
+        clip_is_right: bool,
+        partner_mq: f64,
+        is_pass: bool,
+        ev_idx: usize,
+    }
+
+    let mut germline_inter_anchors: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut dominant_somatic_anchors: BTreeMap<u32, Vec<DominantSomaticAnchor>> = BTreeMap::new();
+
+    for (idx, ev) in events.iter().enumerate() {
+        if ev.status == "Germline" && ev.bp1.tid != ev.bp2.tid {
+            germline_inter_anchors
+                .entry(ev.bp1.tid)
+                .or_default()
+                .push(ev.bp1.pos.0);
+            germline_inter_anchors
+                .entry(ev.bp2.tid)
+                .or_default()
+                .push(ev.bp2.pos.0);
+            continue;
+        }
+        if matches!(ev.status.as_str(), "StrongSomatic" | "LikelySomatic") && ev.tumor_dp_mols > 0 {
+            let is_pass = ev.filter == "PASS";
+            if ev.bp1.mean_mapq >= LOW_PARTNER_MAPQ_THRESHOLD
+                && ev.bp2.mean_mapq >= MIN_DOMINANT_SOMATIC_PARTNER_MAPQ
+            {
+                dominant_somatic_anchors
+                    .entry(ev.bp1.tid)
+                    .or_default()
+                    .push(DominantSomaticAnchor {
+                        pos: ev.bp1.pos.0,
+                        clip_is_right: ev.bp1.orient.bp1_clip_is_right(),
+                        partner_mq: ev.bp2.mean_mapq,
+                        is_pass,
+                        ev_idx: idx,
+                    });
+            }
+            if ev.bp2.mean_mapq >= LOW_PARTNER_MAPQ_THRESHOLD
+                && ev.bp1.mean_mapq >= MIN_DOMINANT_SOMATIC_PARTNER_MAPQ
+            {
+                dominant_somatic_anchors
+                    .entry(ev.bp2.tid)
+                    .or_default()
+                    .push(DominantSomaticAnchor {
+                        pos: ev.bp2.pos.0,
+                        clip_is_right: ev.bp2.orient.bp1_clip_is_right(),
+                        partner_mq: ev.bp1.mean_mapq,
+                        is_pass,
+                        ev_idx: idx,
+                    });
+            }
+        }
+    }
+
+    if germline_inter_anchors.is_empty() && dominant_somatic_anchors.is_empty() {
+        return;
+    }
+
+    let mut cur_idx = 0usize;
+    events.retain(|ev| {
+        let ev_idx = cur_idx;
+        cur_idx = cur_idx.saturating_add(1);
+        if !matches!(ev.status.as_str(), "StrongSomatic" | "LikelySomatic") {
+            return true;
+        }
+        let min_mq = ev.bp1.mean_mapq.min(ev.bp2.mean_mapq);
+        let max_mq = ev.bp1.mean_mapq.max(ev.bp2.mean_mapq);
+        if min_mq >= LOW_PARTNER_MAPQ_THRESHOLD || max_mq < LOW_PARTNER_MAPQ_THRESHOLD {
+            return true;
+        }
+        let (anchor_tid, anchor_pos, anchor_clip_right, partner_mq) =
+            if ev.bp1.mean_mapq >= ev.bp2.mean_mapq {
+                (
+                    ev.bp1.tid,
+                    ev.bp1.pos.0,
+                    ev.bp1.orient.bp1_clip_is_right(),
+                    ev.bp2.mean_mapq,
+                )
+            } else {
+                (
+                    ev.bp2.tid,
+                    ev.bp2.pos.0,
+                    ev.bp2.orient.bp1_clip_is_right(),
+                    ev.bp1.mean_mapq,
+                )
+            };
+
+        let shadowed_by_germline =
+            germline_inter_anchors
+                .get(&anchor_tid)
+                .is_some_and(|positions| {
+                    positions
+                        .iter()
+                        .any(|&gp| gp.abs_diff(anchor_pos) <= SUBORDINATE_SHADOW_ANCHOR_RADIUS_BP)
+                });
+        if shadowed_by_germline {
+            return false;
+        }
+
+        let self_is_pass = ev.filter == "PASS";
+        let shadowed_by_dominant_somatic =
+            dominant_somatic_anchors
+                .get(&anchor_tid)
+                .is_some_and(|doms| {
+                    doms.iter().any(|dom| {
+                        dom.ev_idx != ev_idx
+                            && dom.clip_is_right == anchor_clip_right
+                            && (dom.is_pass || !self_is_pass)
+                            && dom.pos.abs_diff(anchor_pos) <= SUBORDINATE_SHADOW_ANCHOR_RADIUS_BP
+                            && dom.partner_mq > partner_mq + 0.5
+                    })
+                });
+        !shadowed_by_dominant_somatic
+    });
+}
+
+/// Requires `>= 3` discordant-pair-supported Tumor fragments (`tumor_dp_mols >= 3`) whenever
+/// `min(mq1, mq2) < 10.0` on paired-end libraries (`has_paired_reads`), preserving single-end
+/// long-read / Ultima `SA:Z:` breakends (`!has_paired_reads`) untouched.
+fn suppress_pe_low_mq_low_dp_bnds(events: &mut Vec<PendingBndEvent>, has_paired_reads: bool) {
+    if !has_paired_reads {
+        return;
+    }
+    events.retain(|ev| {
+        let min_mq = ev.bp1.mean_mapq.min(ev.bp2.mean_mapq);
+        min_mq >= LOW_PARTNER_MAPQ_THRESHOLD || ev.tumor_dp_mols >= MIN_PE_LOW_MQ_TUMOR_DP_MOLS
+    });
+}
+
 fn collapse_templated_mei_shadow_bnds(
+    graph: &GlobalSvGraph,
     events: &mut Vec<PendingBndEvent>,
     polya_marks: &BTreeSet<SomaticPolyATsdMark>,
     existing_local_sv_positions: &BTreeMap<u32, Vec<ExistingLocalSv>>,
@@ -6940,6 +7208,7 @@ fn collapse_templated_mei_shadow_bnds(
                     donor_tid: ev.bp2.tid,
                     donor_pos: ev.bp2.pos,
                     vd: ev.bp1.vd,
+                    imprecise: ev.imprecise,
                 });
         }
         if in_bed(ev.bp2.tid, ev.bp2.pos) {
@@ -6954,6 +7223,7 @@ fn collapse_templated_mei_shadow_bnds(
                     donor_tid: ev.bp1.tid,
                     donor_pos: ev.bp1.pos,
                     vd: ev.bp2.vd,
+                    imprecise: ev.imprecise,
                 });
         }
     }
@@ -6967,9 +7237,24 @@ fn collapse_templated_mei_shadow_bnds(
         while let Some(&first_p) = projs.get(start_i) {
             let mut end_i = start_i.saturating_add(1);
             let mut cluster_hi = first_p.target_pos.0;
+            let mut first_precise_pos = (!first_p.imprecise).then_some(first_p.target_pos.0);
             while let Some(&next_p) = projs.get(end_i) {
-                if next_p.target_pos.0.saturating_sub(first_p.target_pos.0) <= MAX_MEI_FOCAL_TSD_BP
-                {
+                let within_window = if !next_p.imprecise {
+                    match first_precise_pos {
+                        Some(p0) => next_p.target_pos.0.saturating_sub(p0) <= MAX_MEI_FOCAL_TSD_BP,
+                        None => {
+                            next_p.target_pos.0.saturating_sub(first_p.target_pos.0)
+                                <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                        }
+                    }
+                } else {
+                    let ref_anchor = first_precise_pos.unwrap_or(first_p.target_pos.0);
+                    next_p.target_pos.0.saturating_sub(ref_anchor) <= MAX_MEI_IMPRECISE_FOCAL_TSD_BP
+                };
+                if within_window {
+                    if !next_p.imprecise && first_precise_pos.is_none() {
+                        first_precise_pos = Some(next_p.target_pos.0);
+                    }
                     cluster_hi = cluster_hi.max(next_p.target_pos.0);
                     end_i = end_i.saturating_add(1);
                 } else {
@@ -6989,6 +7274,18 @@ fn collapse_templated_mei_shadow_bnds(
                 start_i = end_i;
                 continue;
             }
+            let precise_lo = active
+                .iter()
+                .filter(|p| !p.imprecise)
+                .map(|p| p.target_pos.0)
+                .min()
+                .unwrap_or(first_p.target_pos.0);
+            let precise_hi = active
+                .iter()
+                .filter(|p| !p.imprecise)
+                .map(|p| p.target_pos.0)
+                .max()
+                .unwrap_or(cluster_hi);
 
             // Do not collapse chromosomal-breakage / chromoplexy breakends (`SV_26/27/91`) where
             // `target_tid` itself carries an intra-chromosomal rearrangement BND within +/-250 bp.
@@ -7068,7 +7365,17 @@ fn collapse_templated_mei_shadow_bnds(
                 });
 
             if m_tsd_svlen.is_some() || m_fan || m_polya {
-                let sv_len = m_tsd_svlen.unwrap_or(SYMBOLIC_LARGE_INS_SVLEN);
+                let sv_len = m_tsd_svlen
+                    .or_else(|| {
+                        graph.estimate_mei_donor_span(
+                            target_tid,
+                            precise_lo,
+                            precise_hi,
+                            &intra_chr_bp_by_tid,
+                            is_somatic,
+                        )
+                    })
+                    .unwrap_or(0);
                 let best_right = active
                     .iter()
                     .filter(|p| p.clip_is_right)
@@ -7081,7 +7388,7 @@ fn collapse_templated_mei_shadow_bnds(
                     .copied();
                 let anchor_proj = active
                     .iter()
-                    .min_by_key(|p| (p.target_pos.0, std::cmp::Reverse(p.vd)))
+                    .min_by_key(|p| (p.imprecise, p.target_pos.0, std::cmp::Reverse(p.vd)))
                     .copied();
 
                 if let Some(ap) = anchor_proj {
@@ -7248,21 +7555,41 @@ fn collapse_templated_mei_shadow_bnds(
                         }
 
                         // Suppress all dispersed shadow BNDs (inter-chr or `> 50 kb` same-contig L1 copy)
-                        // anchored within +/-25 bp of this collapsed MEI TSD.
-                        let sup_lo = first_p.target_pos.0.saturating_sub(MAX_MEI_FOCAL_TSD_BP);
-                        let sup_hi = cluster_hi.saturating_add(MAX_MEI_FOCAL_TSD_BP);
+                        // anchored within +/-25 bp of this collapsed MEI TSD (plus `IMPRECISE`
+                        // `min_MQ < 10` DP-only flank shadows within +/-64 bp).
+                        let sup_lo = precise_lo.saturating_sub(MAX_MEI_FOCAL_TSD_BP);
+                        let sup_hi = precise_hi.saturating_add(MAX_MEI_FOCAL_TSD_BP);
+                        let imp_sup_lo = first_p
+                            .target_pos
+                            .0
+                            .min(precise_lo)
+                            .saturating_sub(MAX_MEI_IMPRECISE_FOCAL_TSD_BP);
+                        let imp_sup_hi = cluster_hi
+                            .max(precise_hi)
+                            .saturating_add(MAX_MEI_IMPRECISE_FOCAL_TSD_BP);
                         for (e_idx, ev) in events.iter().enumerate() {
                             let is_dispersed_shadow_cand = ev.bp1.tid != ev.bp2.tid
                                 || ev.bp2.pos.0.abs_diff(ev.bp1.pos.0)
                                     > MAX_LOCAL_REARRANGED_SHARD_SPAN_BP;
-                            if is_dispersed_shadow_cand
+                            if !is_dispersed_shadow_cand {
+                                continue;
+                            }
+                            let in_core = (ev.bp1.tid == target_tid
+                                && ev.bp1.pos.0 >= sup_lo
+                                && ev.bp1.pos.0 <= sup_hi)
+                                || (ev.bp2.tid == target_tid
+                                    && ev.bp2.pos.0 >= sup_lo
+                                    && ev.bp2.pos.0 <= sup_hi);
+                            let in_imprecise_flank = ev.imprecise
+                                && ev.bp1.mean_mapq.min(ev.bp2.mean_mapq)
+                                    < LOW_PARTNER_MAPQ_THRESHOLD
                                 && ((ev.bp1.tid == target_tid
-                                    && ev.bp1.pos.0 >= sup_lo
-                                    && ev.bp1.pos.0 <= sup_hi)
+                                    && ev.bp1.pos.0 >= imp_sup_lo
+                                    && ev.bp1.pos.0 <= imp_sup_hi)
                                     || (ev.bp2.tid == target_tid
-                                        && ev.bp2.pos.0 >= sup_lo
-                                        && ev.bp2.pos.0 <= sup_hi))
-                            {
+                                        && ev.bp2.pos.0 >= imp_sup_lo
+                                        && ev.bp2.pos.0 <= imp_sup_hi));
+                            if in_core || in_imprecise_flank {
                                 suppressed_ev_indices.insert(e_idx);
                             }
                         }
@@ -7295,6 +7622,7 @@ fn flush_wave_b_batch(
     windows_refined: &mut usize,
     deduped_events: &mut DedupedBndEventsMap,
     polya_marks: &mut BTreeSet<SomaticPolyATsdMark>,
+    any_window_paired_reads: &mut bool,
     sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if pending_batch.is_empty() {
@@ -7318,6 +7646,16 @@ fn flush_wave_b_batch(
         let Some((chrom2, chr2_len)) = ctx.contigs.get(&tid2) else {
             continue;
         };
+        if !has_reference_contig(chrom2, reference, ctx.fasta_contigs) {
+            if let Some(tel) = sv_caps {
+                tel.record(
+                    SvCapCategory::Pass2OffFastaPartnersSkipped,
+                    u64::try_from(items.len()).unwrap_or(u64::MAX).max(1),
+                    Some(chrom2.as_str()),
+                );
+            }
+            continue;
+        }
         if reference.loaded_regions.iter().any(|lr| lr.chr != *chrom2) {
             *reference = Reference::new();
         }
@@ -7394,6 +7732,7 @@ fn flush_wave_b_batch(
                 ctx.max_window_bytes,
                 ctx.config,
                 sv_caps,
+                Some(any_window_paired_reads),
             )?;
             *windows_refined = windows_refined.saturating_add(1);
 
@@ -7494,6 +7833,14 @@ fn run_pass2_internal_with_caps(
         return Ok((Pass2Output::default(), Pass2BatchStats::default()));
     }
 
+    let fasta_contigs: Option<BTreeSet<String>> = if !config.reference.is_empty() {
+        let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)
+            .map_err(VardictError::Io)?;
+        (!fai_contigs.is_empty()).then(|| fai_contigs.into_iter().map(|(n, _)| n).collect())
+    } else {
+        None
+    };
+
     let unrestricted_bed = bed_intervals.is_empty();
     let normalized_bed: BTreeMap<u32, Vec<(u32, u32)>> = if unrestricted_bed {
         BTreeMap::new()
@@ -7561,6 +7908,7 @@ fn run_pass2_internal_with_caps(
         normal_bam_spec,
         is_somatic,
         contigs,
+        fasta_contigs: fasta_contigs.as_ref(),
         normalized_bed: &normalized_bed,
         unrestricted_bed,
         existing_local_sv_positions,
@@ -7574,11 +7922,22 @@ fn run_pass2_internal_with_caps(
     let mut pending_batch: Vec<(usize, SideWindowEvidence)> = Vec::new();
     let mut deduped_events: DedupedBndEventsMap = BTreeMap::new();
     let mut polya_marks: BTreeSet<SomaticPolyATsdMark> = BTreeSet::new();
+    let mut any_window_paired_reads = false;
 
     for (tid1, indices) in wave_a_by_tid1 {
         let Some((chrom1, chr1_len)) = contigs.get(&tid1) else {
             continue;
         };
+        if !has_reference_contig(chrom1, reference, fasta_contigs.as_ref()) {
+            if let Some(tel) = sv_caps {
+                tel.record(
+                    SvCapCategory::Pass2OffFastaPartnersSkipped,
+                    u64::try_from(indices.len()).unwrap_or(u64::MAX).max(1),
+                    Some(chrom1.as_str()),
+                );
+            }
+            continue;
+        }
         let mut active_pins = None;
 
         for idx in indices {
@@ -7588,6 +7947,16 @@ fn run_pass2_internal_with_caps(
             let Some((chrom2, chr2_len)) = contigs.get(&cand.tid2) else {
                 continue;
             };
+            if !has_reference_contig(chrom2, reference, fasta_contigs.as_ref()) {
+                if let Some(tel) = sv_caps {
+                    tel.record(
+                        SvCapCategory::Pass2OffFastaPartnersSkipped,
+                        1,
+                        Some(chrom2.as_str()),
+                    );
+                }
+                continue;
+            }
 
             let win1_lo = cand.bp1_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
             let unclamped1_hi = cand.bp1_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
@@ -7671,6 +8040,7 @@ fn run_pass2_internal_with_caps(
                 max_retained_bytes,
                 config,
                 sv_caps,
+                Some(&mut any_window_paired_reads),
             )?;
             windows_refined = windows_refined.saturating_add(1);
             let ev1_bytes = ev1.approx_bytes();
@@ -7687,6 +8057,7 @@ fn run_pass2_internal_with_caps(
                     &mut windows_refined,
                     &mut deduped_events,
                     &mut polya_marks,
+                    &mut any_window_paired_reads,
                     sv_caps,
                 )?;
                 stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
@@ -7707,15 +8078,18 @@ fn run_pass2_internal_with_caps(
             &mut windows_refined,
             &mut deduped_events,
             &mut polya_marks,
+            &mut any_window_paired_reads,
             sv_caps,
         )?;
         stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
     }
 
+    let has_paired_reads = graph.has_paired_reads() || any_window_paired_reads;
     let mut accepted_events: Vec<PendingBndEvent> =
         deduped_events.into_values().map(|(_, ev)| ev).collect();
     suppress_dp_zero_multichr_shadow_bnds(&mut accepted_events);
     let mei_rescued = collapse_templated_mei_shadow_bnds(
+        graph,
         &mut accepted_events,
         &polya_marks,
         existing_local_sv_positions,
@@ -7724,6 +8098,8 @@ fn run_pass2_internal_with_caps(
         is_somatic,
         config,
     );
+    suppress_subordinate_low_mq_shadow_bnds(&mut accepted_events, is_somatic);
+    suppress_pe_low_mq_low_dp_bnds(&mut accepted_events, has_paired_reads);
 
     let bnd_pairs: Vec<Pass2BndPair> = accepted_events
         .into_iter()
@@ -7737,6 +8113,7 @@ fn run_pass2_internal_with_caps(
         normal_bam_spec,
         is_somatic,
         contigs,
+        fasta_contigs.as_ref(),
         &normalized_bed,
         unrestricted_bed,
         existing_local_sv_positions,
@@ -11417,6 +11794,7 @@ mod tests {
                 bp1: mk_side(bp1_tid, bp1_pos, orient),
                 bp2: mk_side(bp2_tid, bp2_pos, orient.reciprocal()),
                 imprecise: false,
+                tumor_dp_mols: 2,
                 filter: filter.to_string(),
                 status: status.to_string(),
             }
@@ -15239,6 +15617,7 @@ mod tests {
                 span_pair: 0,
                 single_sample_strand_bias: false,
                 asym_anchor_mapq_waiver: false,
+                ..BndFilterContext::default()
             }),
             &cfg_d8,
         );
@@ -15270,6 +15649,7 @@ mod tests {
                 span_pair: 0,
                 single_sample_strand_bias: true,
                 asym_anchor_mapq_waiver: false,
+                ..BndFilterContext::default()
             }),
             &cfg_d8,
         );
@@ -15367,6 +15747,7 @@ mod tests {
                 bp1: mk_side(17, "chr18", 28_482_566, BndOrientation::MinusPlus, 4, 12),
                 bp2: mk_side(22, "chrX", 95_810_797, BndOrientation::PlusMinus, 4, 12),
                 imprecise: false,
+                tumor_dp_mols: 4,
                 filter: "PASS".to_string(),
                 status: "StrongSomatic".to_string(),
             },
@@ -15374,6 +15755,7 @@ mod tests {
                 bp1: mk_side(0, "chr1", 114_400_120, BndOrientation::PlusMinus, 0, 8),
                 bp2: mk_side(17, "chr18", 28_482_566, BndOrientation::MinusPlus, 0, 8),
                 imprecise: false,
+                tumor_dp_mols: 0,
                 filter: "PASS".to_string(),
                 status: "StrongSomatic".to_string(),
             },
@@ -15381,6 +15763,7 @@ mod tests {
                 bp1: mk_side(7, "chr8", 72_100_400, BndOrientation::PlusMinus, 0, 6),
                 bp2: mk_side(17, "chr18", 28_482_567, BndOrientation::MinusPlus, 0, 6),
                 imprecise: false,
+                tumor_dp_mols: 0,
                 filter: "PASS".to_string(),
                 status: "StrongSomatic".to_string(),
             },
@@ -15610,12 +15993,16 @@ mod tests {
                 normal_sp: 0,
                 qual: 140.0,
             };
-        let mk_ev = |s1: PendingBndSide, s2: PendingBndSide| PendingBndEvent {
-            bp1: s1,
-            bp2: s2,
-            imprecise: false,
-            filter: "PASS".to_string(),
-            status: "StrongSomatic".to_string(),
+        let mk_ev = |s1: PendingBndSide, s2: PendingBndSide| {
+            let dp_mols = s1.sp.max(s2.sp);
+            PendingBndEvent {
+                bp1: s1,
+                bp2: s2,
+                imprecise: false,
+                tumor_dp_mols: dp_mols,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            }
         };
 
         let mut bnd_events = vec![
@@ -15672,7 +16059,9 @@ mod tests {
             clip_is_right: false, // Opposing `L`-clip poly-A/T within `15 bp` of `107_947_966`!
         });
 
+        let empty_graph = GlobalSvGraph::new();
         let mei_ins = collapse_templated_mei_shadow_bnds(
+            &empty_graph,
             &mut bnd_events,
             &polya_marks,
             &BTreeMap::new(),
@@ -15682,7 +16071,8 @@ mod tests {
             &cfg,
         );
 
-        // `SV_80` (M-TSD, `sv_len = 327`), `SV_28` (M-FAN, `sv_len = 6000`), and `SV_74` (M-POLYA, `sv_len = 6000`) collapsed -> 3 `<INS>`:
+        // `SV_80` (M-TSD, `sv_len = 327`), `SV_28` (M-FAN, unknown donor span -> `sv_len = 0`),
+        // and `SV_74` (M-POLYA, unknown donor span -> `sv_len = 0`) collapsed -> 3 `<INS>`:
         assert_eq!(
             mei_ins.len(),
             3,
@@ -15702,7 +16092,7 @@ mod tests {
             .find(|i| i.chrom == "chr4")
             .expect("SV_28 M-FAN <INS>");
         assert_eq!(ins_chr4.pos, Pos1(14_331_587));
-        assert_eq!(ins_chr4.sv_len, SYMBOLIC_LARGE_INS_SVLEN);
+        assert_eq!(ins_chr4.sv_len, 0);
         assert_eq!(ins_chr4.status, "StrongSomatic");
 
         let ins_chr8 = mei_ins
@@ -15710,7 +16100,7 @@ mod tests {
             .find(|i| i.chrom == "chr8")
             .expect("SV_74 M-POLYA <INS>");
         assert_eq!(ins_chr8.pos, Pos1(107_947_966));
-        assert_eq!(ins_chr8.sv_len, SYMBOLIC_LARGE_INS_SVLEN);
+        assert_eq!(ins_chr8.sv_len, 0);
         assert_eq!(ins_chr8.status, "StrongSomatic");
 
         // Meanwhile `SV_26`, `SV_27`, and `SV_91` (all 3 chromoplexy BNDs on rearranged `chr11`) MUST survive untouched,
@@ -15723,5 +16113,380 @@ mod tests {
         assert!(bnd_events
             .iter()
             .all(|e| e.bp1.chrom == "chr3" || e.bp1.chrom == "chr11"));
+    }
+
+    #[test]
+    fn alt_contig_and_alt_haplotype_classification_and_bed_target_exemption() {
+        assert_eq!(alt_parent_contig("chr6_KI270800v1_alt"), Some("chr6"));
+        assert_eq!(alt_parent_contig("6_GL000250v2_alt"), Some("6"));
+        assert_eq!(alt_parent_contig("chr19_KV575255v1_fix"), Some("chr19"));
+        assert_eq!(alt_parent_contig("chrUn_KI270442v1"), None);
+        assert_eq!(alt_parent_contig("Un_GL000220_alt"), None);
+        assert_eq!(alt_parent_contig("chr6"), None);
+        assert_eq!(alt_parent_contig("HLA-A*01:01:01:01"), None);
+
+        assert!(is_same_parent_alt_haplotype_pair(
+            "chr6",
+            "chr6_KI270800v1_alt"
+        ));
+        assert!(is_same_parent_alt_haplotype_pair(
+            "chr6_GL000251v2_alt",
+            "chr6_KI270800v1_alt"
+        ));
+        assert!(!is_same_parent_alt_haplotype_pair(
+            "chr6_KI270800v1_alt",
+            "chr6_KI270800v1_alt"
+        ));
+        assert!(!is_same_parent_alt_haplotype_pair(
+            "chr1",
+            "chr6_KI270800v1_alt"
+        ));
+
+        assert!(is_alt_or_decoy_contig("chr6_KI270800v1_alt"));
+        assert!(is_alt_or_decoy_contig("chr19_KV575255v1_fix"));
+        assert!(is_alt_or_decoy_contig("chr14_GL000009v2_random"));
+        assert!(is_alt_or_decoy_contig("chrUn_JTFH01000001v1_decoy"));
+        assert!(is_alt_or_decoy_contig("chrUn_KI270442v1"));
+        assert!(is_alt_or_decoy_contig("HLA-DRB1*15:01:01:01"));
+        assert!(!is_alt_or_decoy_contig("chr6"));
+        assert!(!is_alt_or_decoy_contig("chrM"));
+
+        let cfg = Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Full,
+            ..Config::default()
+        };
+        let clean_m = FilterInputMetrics {
+            dp: 60,
+            vd: 15,
+            af: 0.25,
+            mean_qual: 36.0,
+            mean_mapq: 58.0,
+            normal_dp: 55,
+            normal_vd: 0,
+            normal_af: 0.0,
+        };
+
+        // 1. Primary <-> own `_alt` patch -> `AltHaplotype`:
+        let flt_hap = compute_atomic_vcf_filter_with_bnd_ctx(
+            clean_m,
+            Some(clean_m),
+            "StrongSomatic",
+            true,
+            Some(BndFilterContext {
+                span_pair: 8,
+                alt_haplotype: true,
+                alt_contig: false,
+                ..BndFilterContext::default()
+            }),
+            &cfg,
+        );
+        assert_eq!(flt_hap, "AltHaplotype");
+
+        // 2. Primary <-> untargeted `_alt`/`_decoy`/`HLA-` -> `AltContig`:
+        let flt_ctg = compute_atomic_vcf_filter_with_bnd_ctx(
+            clean_m,
+            Some(clean_m),
+            "StrongSomatic",
+            true,
+            Some(BndFilterContext {
+                span_pair: 8,
+                alt_haplotype: false,
+                alt_contig: true,
+                ..BndFilterContext::default()
+            }),
+            &cfg,
+        );
+        assert_eq!(flt_ctg, "AltContig");
+
+        // 3. Explicitly BED-targeted `HLA-A*01:01:01:01` (`tid = 4`) is exempt from `AltContig` -> `PASS`!
+        let mut bed = BTreeMap::new();
+        bed.insert(0u32, vec![(1, 50_000)]);
+        bed.insert(4u32, vec![(1, 3_500)]); // `HLA-A*01:01:01:01` explicitly targeted
+        let is_untargeted_alt = |tid: u32, chrom: &str| -> bool {
+            let explicitly_targeted = bed.get(&tid).is_some_and(|ivs| !ivs.is_empty());
+            !explicitly_targeted && is_alt_or_decoy_contig(chrom)
+        };
+        assert!(
+            !is_untargeted_alt(4, "HLA-A*01:01:01:01"),
+            "BED-targeted HLA contig must never be tagged AltContig"
+        );
+        assert!(
+            is_untargeted_alt(5, "chrUn_KI270442v1"),
+            "untargeted chrUn contig must be tagged AltContig"
+        );
+    }
+
+    #[test]
+    fn pe_low_mq_dp_gate_and_subordinate_shadow_suppression_preserve_se_and_balanced_inv() {
+        let mk_side =
+            |tid: u32, chrom: &str, pos: u32, orient: BndOrientation, mq: f64, sr: u32, sp: u32| {
+                PendingBndSide {
+                    tid,
+                    chrom: chrom.to_string(),
+                    pos: Pos1(pos),
+                    ref_base: b'G',
+                    alt: format!("G[{chrom}:{pos}["),
+                    orient,
+                    offtarget_mate: false,
+                    dp: 60,
+                    vd: sr + sp,
+                    ref_fwd: 22,
+                    ref_rev: 22,
+                    alt_fwd: (sr + sp).div_ceil(2),
+                    alt_rev: (sr + sp) / 2,
+                    mean_qual: 36.0,
+                    mean_mapq: mq,
+                    sr,
+                    sp,
+                    normal_dp: 50,
+                    normal_vd: 0,
+                    normal_ref_fwd: 25,
+                    normal_ref_rev: 25,
+                    normal_alt_fwd: 0,
+                    normal_alt_rev: 0,
+                    normal_mean_qual: 0.0,
+                    normal_mean_mapq: 0.0,
+                    normal_sr: 0,
+                    normal_sp: 0,
+                    qual: 120.0,
+                }
+            };
+
+        // 1. Subordinate `min_MQ < 10` shadow suppression:
+        // - `chr21:25880077` `Germline` inter-chr BND suppresses `chr21:25880080` `MQ=0` somatic shadow (`VRBND_11`),
+        // - `SV_203` (`chr18:28482566` `L`-clip, `partner_mq = 2.0`, `dp_mols = 4`) suppresses same-clip `MQ=0` shadow `VRBND_84`,
+        // - Balanced inversion `SV_57/58` (`chr7:35959031` `R`-clip `partner_mq = 4.0` vs `chr7:35959033` `L`-clip `partner_mq = 45.0`)
+        //   has OPPOSITE clip sides, so both reciprocal arms survive!
+        let mut events = vec![
+            // Germline inter-chr anchor at `chr21:25880077`:
+            PendingBndEvent {
+                bp1: mk_side(
+                    20,
+                    "chr21",
+                    25_880_077,
+                    BndOrientation::PlusMinus,
+                    60.0,
+                    8,
+                    6,
+                ),
+                bp2: mk_side(3, "chr4", 90_100_000, BndOrientation::MinusPlus, 12.0, 8, 6),
+                imprecise: false,
+                tumor_dp_mols: 8,
+                filter: "PASS".to_string(),
+                status: "Germline".to_string(),
+            },
+            // Subordinate `MQ=0` somatic shadow at `chr21:25880080` (`±3 bp <= 25 bp`), even with `dp_mols = 5`:
+            PendingBndEvent {
+                bp1: mk_side(
+                    20,
+                    "chr21",
+                    25_880_080,
+                    BndOrientation::MinusPlus,
+                    60.0,
+                    6,
+                    5,
+                ),
+                bp2: mk_side(
+                    10,
+                    "chr11",
+                    50_200_000,
+                    BndOrientation::PlusMinus,
+                    0.0,
+                    6,
+                    5,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 5,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // `SV_203` (`chr18:28482566` `L`-clip -> `chrX:95810797`, `partner_mq = 2.0`, `dp_mols = 4`):
+            PendingBndEvent {
+                bp1: mk_side(
+                    17,
+                    "chr18",
+                    28_482_566,
+                    BndOrientation::MinusPlus,
+                    58.0,
+                    31,
+                    2,
+                ),
+                bp2: mk_side(
+                    22,
+                    "chrX",
+                    95_810_797,
+                    BndOrientation::PlusMinus,
+                    2.0,
+                    31,
+                    2,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 4,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // Subordinate `VRBND_84` (`chr18:28482566` same `L`-clip -> `chr2`, `partner_mq = 0.0`, `dp_mols = 4`):
+            PendingBndEvent {
+                bp1: mk_side(1, "chr2", 131_000_000, BndOrientation::PlusMinus, 0.0, 5, 4),
+                bp2: mk_side(
+                    17,
+                    "chr18",
+                    28_482_566,
+                    BndOrientation::MinusPlus,
+                    58.0,
+                    5,
+                    4,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 4,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // Balanced inversion arm 1 (`chr7:361420` `mq=4.0` <-> `chr7:35959031` `R`-clip `mq=44.0`, `dp_mols = 13`):
+            PendingBndEvent {
+                bp1: mk_side(6, "chr7", 361_420, BndOrientation::PlusPlus, 4.0, 13, 2),
+                bp2: mk_side(6, "chr7", 35_959_031, BndOrientation::PlusPlus, 44.0, 13, 2),
+                imprecise: false,
+                tumor_dp_mols: 13,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // Balanced inversion arm 2 (`chr7:361422` `mq=38.0` <-> `chr7:35959033` `L`-clip `mq=45.0`, `dp_mols = 14`):
+            PendingBndEvent {
+                bp1: mk_side(6, "chr7", 361_422, BndOrientation::MinusMinus, 38.0, 14, 4),
+                bp2: mk_side(
+                    6,
+                    "chr7",
+                    35_959_033,
+                    BndOrientation::MinusMinus,
+                    45.0,
+                    14,
+                    4,
+                ),
+                imprecise: false,
+                tumor_dp_mols: 14,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+            // Low-MQ (`min_mq = 0.0`) somatic shadow with `tumor_dp_mols = 2 < 3`:
+            PendingBndEvent {
+                bp1: mk_side(4, "chr5", 10_000_000, BndOrientation::PlusMinus, 60.0, 8, 2),
+                bp2: mk_side(8, "chr9", 40_000_000, BndOrientation::MinusPlus, 0.0, 8, 2),
+                imprecise: false,
+                tumor_dp_mols: 2,
+                filter: "PASS".to_string(),
+                status: "StrongSomatic".to_string(),
+            },
+        ];
+
+        suppress_subordinate_low_mq_shadow_bnds(&mut events, true);
+        assert_eq!(
+            events.len(),
+            5,
+            "VRBND_11 (germline-shadowed) and VRBND_84 (SV_203-shadowed) must be suppressed while SV_203 and both SV_57/58 inversion arms survive"
+        );
+
+        // Single-end (`has_paired_reads = false`, e.g. HiFi/ONT/Ultima) preserves `min_mq < 10` `SA:Z:` breakends:
+        let mut se_copy = events.clone();
+        suppress_pe_low_mq_low_dp_bnds(&mut se_copy, false);
+        assert_eq!(se_copy.len(), 5);
+
+        // Paired-end (`has_paired_reads = true`) drops the `min_mq = 0.0, tumor_dp_mols = 2 < 3` shadow while keeping `SV_203` (`dp_mols = 4`) and `SV_57` (`dp_mols = 13`):
+        suppress_pe_low_mq_low_dp_bnds(&mut events, true);
+        assert_eq!(events.len(), 4);
+        assert!(events
+            .iter()
+            .any(|e| e.bp1.chrom == "chr18" && e.bp2.chrom == "chrX"));
+        assert_eq!(
+            events.iter().filter(|e| e.bp1.chrom == "chr7").count(),
+            2,
+            "both balanced inversion arms on chr7 must survive"
+        );
+    }
+
+    #[test]
+    fn off_fasta_contig_guard_in_pass2_skips_cleanly_and_records_sv_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fa_path = tmp.path().join("no_alt.fa");
+        let fai_path = tmp.path().join("no_alt.fa.fai");
+        std::fs::write(&fa_path, b">chr1\nACGTACGTACGTACGTACGTACGTACGTACGT\n").expect("write fa");
+        std::fs::write(&fai_path, b"chr1\t32\t6\t32\t33\n").expect("write fai");
+
+        let cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Full,
+            ..Config::default()
+        };
+        let contigs = contig_table_from_slice(&[
+            ("chr1".to_string(), 32),
+            ("chr6_KI270800v1_alt".to_string(), 175_055),
+        ]);
+
+        // Seed a Pass 1 cluster linking `chr1` (`tid=0`) to off-FASTA `chr6_KI270800v1_alt` (`tid=1`):
+        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(32));
+        let seq = [b'A'; 60];
+        let qual = [b'I'; 60];
+        for i in 0..4u32 {
+            let rec = SamRecord {
+                name: format!("Q:{i}").into_bytes(),
+                flags: 97,
+                reference_name: Some("chr1".to_string()),
+                alignment_start: Some(Pos1(10)),
+                mapping_quality: Some(60),
+                cigar: vec![(60, CigarKind::Match)],
+                mate_reference_name: Some("chr6_KI270800v1_alt".to_string()),
+                mate_alignment_start: Some(Pos1(1_000 + i * 10)),
+                template_length: 0,
+                sequence: seq.to_vec(),
+                quality_scores: qual.to_vec(),
+                alignment_end: Some(Pos1(69)),
+                nm: Some(0),
+                sa: Some("chr6_KI270800v1_alt,1000,+,30S30M,60,0;".to_string()),
+                mc: Some("60M".to_string()),
+                mq: Some(60),
+                consensus_depth: None,
+                duplex_both_strands: false,
+                consensus_mol_id: None,
+                consensus_bases: ConsensusBaseScratch::default(),
+                hp: None,
+                ps: None,
+                mm: None,
+                ml: None,
+            };
+            sk.observe_record(&rec, true, false, false, |c| match c {
+                "chr1" => Some(0),
+                "chr6_KI270800v1_alt" => Some(1),
+                _ => None,
+            });
+        }
+        let mut graph = GlobalSvGraph::new();
+        graph.merge_tile_sketch(sk);
+        assert_eq!(graph.finalize_clusters(&BTreeMap::new()).len(), 1);
+
+        let tel = SvCapTelemetry::new();
+        let mut ref_obj = Reference::new();
+        let out = run_pass2_single_with_caps(
+            &graph,
+            "",
+            &contigs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut ref_obj,
+            &cfg,
+            Some(&tel),
+        )
+        .expect("off-FASTA partner contig in Pass 2 must skip cleanly without Err");
+        assert!(out.bnd_pairs.is_empty());
+        assert_eq!(
+            tel.count(SvCapCategory::Pass2OffFastaPartnersSkipped),
+            1,
+            "Pass 2 defense-in-depth must record Pass2OffFastaPartnersSkipped"
+        );
+        assert_eq!(
+            tel.example_loci_for(SvCapCategory::Pass2OffFastaPartnersSkipped),
+            vec!["chr6_KI270800v1_alt".to_string()]
+        );
     }
 }
