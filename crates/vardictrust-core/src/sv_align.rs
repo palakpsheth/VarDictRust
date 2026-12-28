@@ -2101,7 +2101,8 @@ mod tests {
     ///   plus `C15-D1` Wave B POA `chr21:45987933` (`339 -> 294 bp` multi-cluster VNTR chain):
     ///   must never chain-merge across `> 15 bp` match runs via same-sign indels or `1..=5 bp`
     ///   micro-indels, while preserving a single non-transitive opposite-sign `+57 / -15`
-    ///   *FLT3*-ITD compound pair without transitively absorbing a third downstream indel.
+    ///   *FLT3*-ITD compound pair without transitively absorbing a third downstream `+20 bp`
+    ///   verbatim `GRCh38.d1.vd1.fa` *CALR* exon-9 (`chr19:12943650-12943669`, `CALR_REF_SEQ[..20]`) insertion.
     #[test]
     fn hg002_cmrg_blocks_transitive_and_same_sign_cluster_chaining_while_keeping_single_flt3_pair()
     {
@@ -2222,7 +2223,7 @@ mod tests {
         let del_off = (28_034_182 - FLT3_REF_START1.0 + 1) as usize + 57 + 25;
         three_cluster.drain(del_off..del_off + 15);
         let ins3_off = del_off + 30;
-        three_cluster.splice(ins3_off..ins3_off, *b"ACGTACGTACGTACGTACGT");
+        three_cluster.splice(ins3_off..ins3_off, CALR_REF_SEQ[..20].iter().copied());
 
         let ev_non_trans = align_contig_to_ref(
             FLT3_REF_SEQ,
