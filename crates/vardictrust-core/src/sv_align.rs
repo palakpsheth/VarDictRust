@@ -61,20 +61,41 @@ pub const MAX_SCORE_PARAM: i32 = 4_000;
 /// Safe negative-infinity DP sentinel (`-1,073,741,824`), leaving `> 1.07e9` headroom above `i32::MIN`.
 pub const NEG_INF: i32 = i32::MIN / 2;
 
-/// Minimum contiguous exact-match run (`15 bp`) separating edit clusters inside a core alignment.
+/// Minimum contiguous exact-match run (`15 bp`) separating edit clusters inside a core alignment
+/// and maximum match gap across which independent same-sign `< 200 bp` indels merge (matching
+/// `crate::sv_poa::MAX_CIGAR_COALESCE_GAP_BP`).
 ///
 /// Chosen above typical intra-complex micro-indel spacing (`<= 12 bp`, e.g., `HG002` `1D+9=+1I`)
-/// so genuine compound `delins` remain one cluster while distant `>= 15 bp` sequencing-error
-/// SNVs separate cleanly from an SV/indel cluster.
+/// so genuine compound `delins` remain one cluster while distant `> 15 bp` edits separate cleanly.
 const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
 
-/// Maximum intervening match span (`100 bp`) across which adjacent non-1bp edit clusters are merged.
+/// Maximum intervening match span (`100 bp`) across which a single non-transitive opposite-sign
+/// compound indel pair (each `>= MIN_OPPOSITE_CLUSTER_MERGE_BP`) is merged.
 ///
-/// Chosen within one short-read span above genuine cis-linked compound indels (e.g., `57 bp`
-/// *FLT3*-ITD + `15 bp` cis-deletion `25 bp` downstream, whose 5'-placed DP gap leaves an
-/// `82 bp` match run across the duplicated unit + spacer) and well below unrelated indels on
-/// one assembled window contig (such as `HG002` `45108716 -64D` + `45109198 -2D` across `354 bp`).
+/// Chosen within one short-read span above genuine cis-linked opposite-sign compound indels
+/// (e.g., `57 bp` *FLT3*-ITD + `15 bp` cis-deletion `25 bp` downstream, whose 5'-placed DP gap
+/// leaves an `82 bp` match run across the duplicated unit + spacer) while forbidding transitive
+/// or same-sign chain-merging across `16..=100 bp` exact-match spacers (`HG002` `45489862`,
+/// `45483909`, `45987794`, `45987933`, `43057861`).
 const MAX_CLUSTER_MERGE_MATCH_BP: usize = 100;
+
+/// Minimum net length delta (`6 bp`) required on both clusters of a `> 15 bp` opposite-sign
+/// compound pair so `1..=5 bp` micro-indel noise never glues onto an adjacent SV across `16..=100 bp`.
+const MIN_OPPOSITE_CLUSTER_MERGE_BP: usize = 6;
+
+/// Minimum net deletion size (`200 bp`) required on both components when bridging an internal
+/// compound-deletion scar across `> 15 bp` (`gap <= (prev_del / 8).min(64)`, matching `sv_poa`).
+const LARGE_DEL_MERGE_MIN_BP: usize = 200;
+
+/// Proportional divisor (`8`, i.e., `prev_del / 8`) for `>= 200 bp` same-kind deletion scar bridging.
+const LARGE_DEL_MERGE_GAP_DIV: usize = 8;
+
+/// Hard upper bound (`64 bp`) on intervening match span when coalescing two `>= 200 bp` deletions.
+const MAX_LARGE_DEL_MERGE_GAP_BP: usize = 64;
+
+/// Maximum total internal ALT span (`100 bp`, matching `sv_poa::MAX_COALESCED_DEL_INTERNAL_QSPAN_BP`)
+/// permitted across a coalesced `>= 200 bp` deletion pair.
+const MAX_LARGE_DEL_INTERNAL_ALT_BP: usize = 100;
 
 /// Minimum residual core length (`8 bp`) required to evaluate a local sequence inversion.
 ///
@@ -470,12 +491,10 @@ fn banded_convex_affine_dp(
         prev_j_h = h;
     }
 
+    let alt_acgt: Vec<u8> = alt_mid.iter().copied().map(acgt_upper_or_zero).collect();
+
     // Rows i = 1..=n
     for i in 1..=n {
-        curr_h.fill(NEG_INF);
-        curr_d1.fill(NEG_INF);
-        curr_d2.fill(NEG_INF);
-
         let i_isize = isize::try_from(i).ok()?;
         let j_lo = usize::try_from(i_isize.checked_add(d_min)?.max(0)).ok()?;
         let j_hi = usize::try_from(i_isize.checked_add(d_max)?.max(0))
@@ -485,7 +504,23 @@ fn banded_convex_affine_dp(
             return None;
         }
 
-        let r_base = *ref_mid.get(i.saturating_sub(1))?;
+        let j_lo_isize = isize::try_from(j_lo).ok()?;
+        let col_lo = usize::try_from(j_lo_isize.checked_sub(i_isize)?.checked_sub(d_min)?).ok()?;
+        let span_len = j_hi.checked_sub(j_lo)?.checked_add(1)?;
+        let col_hi = col_lo.checked_add(span_len.saturating_sub(1))?;
+        if let Some(left_pad) = col_lo.checked_sub(1) {
+            *curr_h.get_mut(left_pad)? = NEG_INF;
+            *curr_d1.get_mut(left_pad)? = NEG_INF;
+            *curr_d2.get_mut(left_pad)? = NEG_INF;
+        }
+        let right_pad = col_hi.saturating_add(1);
+        if right_pad < band_span {
+            *curr_h.get_mut(right_pad)? = NEG_INF;
+            *curr_d1.get_mut(right_pad)? = NEG_INF;
+            *curr_d2.get_mut(right_pad)? = NEG_INF;
+        }
+
+        let r_acgt = acgt_upper_or_zero(*ref_mid.get(i.saturating_sub(1))?);
         run_i1 = NEG_INF;
         run_i2 = NEG_INF;
         prev_j_h = NEG_INF;
@@ -546,13 +581,11 @@ fn banded_convex_affine_dp(
 
             // Diagonal match/mismatch transition from `(i - 1, j - 1)` at `col` (neutral `0` on `'N'`).
             let diag = if j >= 1 {
-                let q_base = *alt_mid.get(j.saturating_sub(1))?;
+                let q_acgt = *alt_acgt.get(j.saturating_sub(1))?;
                 let diag_prev = *prev_h.get(col)?;
                 if diag_prev <= NEG_INF / 2 {
                     NEG_INF
                 } else {
-                    let r_acgt = acgt_upper_or_zero(r_base);
-                    let q_acgt = acgt_upper_or_zero(q_base);
                     let sub = if r_acgt != 0 && q_acgt != 0 {
                         if r_acgt == q_acgt {
                             config.scoring.match_score
@@ -736,6 +769,13 @@ impl EditCluster {
     }
 
     #[inline]
+    fn signed_len_delta(&self) -> isize {
+        let r_len = isize::try_from(self.ref_end.saturating_sub(self.ref_start)).unwrap_or(0);
+        let a_len = isize::try_from(self.alt_end.saturating_sub(self.alt_start)).unwrap_or(0);
+        a_len.saturating_sub(r_len)
+    }
+
+    #[inline]
     fn total_span(&self) -> usize {
         let r_len = self.ref_end.saturating_sub(self.ref_start);
         let a_len = self.alt_end.saturating_sub(self.alt_start);
@@ -748,11 +788,11 @@ impl EditCluster {
     }
 }
 
-/// Splits non-equal edit clusters across `>= CLUSTER_SEPARATOR_MATCH_BP` exact-match runs,
-/// merging adjacent non-1bp clusters only across `<= MAX_CLUSTER_MERGE_MATCH_BP` (`100 bp`) and
-/// selecting the dominant indel/SV cluster deterministically by
-/// `(abs_len_delta, total_edit_bases, Reverse(ref_start))` while keeping cis-phased multi-SNVs
-/// intact when no indel is present.
+/// Splits non-equal edit clusters across `>= CLUSTER_SEPARATOR_MATCH_BP` (`15 bp`) exact-match runs,
+/// capping same-sign merges at `<= 15 bp` (except `>= 200 bp` large-deletion scar pairs bounded by
+/// `<= (prev_del / 8).min(64)`) and allowing `16..=100 bp` merging strictly for a single
+/// non-transitive opposite-sign compound pair (`abs_len_delta >= 6` each), before selecting the
+/// dominant indel/SV cluster deterministically by `(abs_len_delta, total_edit_bases, Reverse(ref_start))`.
 fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<(EditCluster, u32)> {
     let mut clusters: Vec<EditCluster> = Vec::new();
     let mut r_idx = 0usize;
@@ -807,26 +847,51 @@ fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<(EditCluster, u32)> {
 
     let has_indel_or_sv = clusters.iter().any(|c| c.abs_len_delta() > 0);
     if has_indel_or_sv {
-        let mut merged_clusters: Vec<EditCluster> = Vec::new();
+        let mut merged_clusters: Vec<(EditCluster, bool)> = Vec::new();
         for c in clusters
             .into_iter()
             .filter(|c| !c.is_isolated_1bp_mismatch())
         {
-            if let Some(prev) = merged_clusters.last_mut() {
+            if let Some((prev, prev_merged_long)) = merged_clusters.last_mut() {
                 let ref_gap = c.ref_start.saturating_sub(prev.ref_end);
                 let alt_gap = c.alt_start.saturating_sub(prev.alt_end);
-                if ref_gap.max(alt_gap) <= MAX_CLUSTER_MERGE_MATCH_BP {
+                let gap = ref_gap.max(alt_gap);
+                let prev_delta = prev.signed_len_delta();
+                let curr_delta = c.signed_len_delta();
+                let is_opposite_sign_compound = ((prev_delta > 0 && curr_delta < 0)
+                    || (prev_delta < 0 && curr_delta > 0))
+                    && prev.abs_len_delta() >= MIN_OPPOSITE_CLUSTER_MERGE_BP
+                    && c.abs_len_delta() >= MIN_OPPOSITE_CLUSTER_MERGE_BP;
+                let is_large_del_scar_pair = prev_delta < 0
+                    && curr_delta < 0
+                    && prev.abs_len_delta() >= LARGE_DEL_MERGE_MIN_BP
+                    && c.abs_len_delta() >= LARGE_DEL_MERGE_MIN_BP
+                    && gap
+                        <= (prev.abs_len_delta() / LARGE_DEL_MERGE_GAP_DIV)
+                            .min(MAX_LARGE_DEL_MERGE_GAP_BP)
+                    && c.alt_end.saturating_sub(prev.alt_start) <= MAX_LARGE_DEL_INTERNAL_ALT_BP;
+                if !*prev_merged_long && gap <= CLUSTER_SEPARATOR_MATCH_BP {
                     prev.ref_end = c.ref_end;
                     prev.alt_end = c.alt_end;
                     prev.op_end = c.op_end;
                     continue;
                 }
+                if !*prev_merged_long
+                    && ((gap <= MAX_CLUSTER_MERGE_MATCH_BP && is_opposite_sign_compound)
+                        || is_large_del_scar_pair)
+                {
+                    prev.ref_end = c.ref_end;
+                    prev.alt_end = c.alt_end;
+                    prev.op_end = c.op_end;
+                    *prev_merged_long = true;
+                    continue;
+                }
             }
-            merged_clusters.push(c);
+            merged_clusters.push((c, false));
         }
 
         let mut best: Option<(EditCluster, usize, u32)> = None;
-        for c in merged_clusters {
+        for (c, _) in merged_clusters {
             let edit_bases = ops
                 .get(c.op_start..c.op_end)?
                 .iter()
@@ -2023,5 +2088,152 @@ mod tests {
         .expect("5'-most cluster wins equal (abs_len_delta, total_edit_bases)");
         assert!(ev_5p.pos.0 <= HG002_EXT_START1.0 + 80);
         assert_eq!(ev_5p.sv_len, -2);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr21` reference windows and spurious transitive/same-sign
+    /// `Complex` haplotypes observed in `HG002` `cmrg_chr21` (`rca-hg002-fn A1 P0`):
+    /// - `C15-D1` HiFi / `C16-D1` ONT Wave B POA `chr21:45489862` (`136 -> 66 bp = -29D + 66= + -41D`
+    ///   across `chr21:45489800-45490050`, must emit dominant `-41 bp` CMRG truth `Deletion` at
+    ///   `Pos1(45_489_956)` rather than a duplicate `136 -> 66 bp` `Complex` call);
+    /// - `C01-D1` AVITI `chr21:45483909` (`287 -> 140 bp` across `chr21:45483880-45484220`) and
+    ///   `chr21:43057861` (`158 -> 65 bp = -62D + 65= + -31D` across `chr21:43057800-43058100`),
+    ///   plus `C15-D1` Wave B POA `chr21:45987933` (`339 -> 294 bp` multi-cluster VNTR chain):
+    ///   must never chain-merge across `> 15 bp` match runs via same-sign indels or `1..=5 bp`
+    ///   micro-indels, while preserving a single non-transitive opposite-sign `+57 / -15`
+    ///   *FLT3*-ITD compound pair without transitively absorbing a third downstream `+20 bp`
+    ///   verbatim `GRCh38.d1.vd1.fa` *CALR* exon-9 (`chr19:12943650-12943669`, `CALR_REF_SEQ[..20]`) insertion.
+    #[test]
+    fn hg002_cmrg_blocks_transitive_and_same_sign_cluster_chaining_while_keeping_single_flt3_pair()
+    {
+        // 1. HG002 C15-D1 / C16-D1 `chr21:45489862` (`-29D + 66= + -41D` in `chr21:45489800-45490050`)
+        //    must NOT merge `-29D` and `-41D` across `66 bp` (`> 15 bp`), emitting the canonical
+        //    `-41 bp` CMRG truth deletion at `Pos1(45_489_956)`.
+        const REF_45489800_START1: Pos1 = Pos1(45_489_800);
+        const REF_45489800: &[u8] = b"GGCCTCCCGCCTCTCCCTCCTTTTCCCCGACTTCCCCCTCCCCCACACTGCCTCCCCCACTTGCCCCTCCCCCACACCTCCTCCCCGACTTCCCCCTCCCCCACTTCCACCTGCCCCACACCTCCTCCCCGACTTCCCCCTCCCCCACTTCCCCCTGCCCCACACCTCCTCCCCCACACCCTCCCCCACTTCCCCGTCCCCCACACCTCCTCCCCCACACCCTCCCCCACTTCCCCGTCCCCCACACCTCC";
+        const POA_45489862_REF_136: &[u8] = b"GCCCCTCCCCCACACCTCCTCCCCGACTTCCCCCTCCCCCACTTCCACCTGCCCCACACCTCCTCCCCGACTTCCCCCTCCCCCACTTCCCCCTGCCCCACACCTCCTCCCCCACACCCTCCCCCACTTCCCCGTC";
+        const POA_45489862_ALT_66: &[u8] =
+            b"CCCCCTCCCCCACTTCCACCTGCCCCACACCTCCTCCCCGACTTCCCCCTCCCCCACTTCCCCCTG";
+        let off_862 = (45_489_862 - REF_45489800_START1.0) as usize;
+        assert_eq!(
+            &REF_45489800[off_862..off_862 + POA_45489862_REF_136.len()],
+            POA_45489862_REF_136
+        );
+        let mut contig_45489862 = Vec::new();
+        contig_45489862.extend_from_slice(&REF_45489800[..off_862]);
+        contig_45489862.extend_from_slice(POA_45489862_ALT_66);
+        contig_45489862.extend_from_slice(&REF_45489800[off_862 + POA_45489862_REF_136.len()..]);
+
+        let ev_862 = align_contig_to_ref(
+            REF_45489800,
+            REF_45489800_START1,
+            &contig_45489862,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("HG002 45489862 dominant -41D");
+        assert_eq!(ev_862.pos, Pos1(45_489_956));
+        assert_eq!(ev_862.kind, SvEventKind::Deletion);
+        assert_eq!(ev_862.sv_len, -41);
+        assert_eq!(ev_862.ref_allele.len(), 42);
+        assert_eq!(ev_862.alt_allele.len(), 1);
+
+        // 2. HG002 C01-D1 `chr21:43057861` (`-62D + 65= + -31D` in `chr21:43057800-43058100`)
+        //    must NOT chain `-62D` and `-31D` across `65 bp` into a `158 -> 65 bp` `Complex` call.
+        const REF_43057800_START1: Pos1 = Pos1(43_057_800);
+        const REF_43057800: &[u8] = b"GCACCCGTTTGAGCTGCCTGTAGGTGACCGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGGGCACCCGTTTGAGCTGCCTGTAGGTGACTGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCTCACCTGTTTGAGCTGCCTGTAGGTGACCGCGCACCTGTTTGAGCTGCGTGTAGGTGACCGGGCACCTGTTTGAGCTGCCTGTA";
+        const FP_43057861_REF_158: &[u8] = b"GGCACCCGTTTGAGCTGCCTGTAGGTGACTGGGCACCCGTTTGAGCTGCCTGTAGGTGACCGCGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGTACCTGTTTGAGCTGCCTGTAGGTGACCGCTC";
+        const FP_43057861_ALT_65: &[u8] =
+            b"CGCACCCGCTTGAGCTGCCTGTAGCTGACCGCGCACCTGTTTGAGCTGCCTGTAGGTGACCGGGT";
+        let off_861 = (43_057_861 - REF_43057800_START1.0) as usize;
+        assert_eq!(
+            &REF_43057800[off_861..off_861 + FP_43057861_REF_158.len()],
+            FP_43057861_REF_158
+        );
+        let mut contig_43057861 = Vec::new();
+        contig_43057861.extend_from_slice(&REF_43057800[..off_861]);
+        contig_43057861.extend_from_slice(FP_43057861_ALT_65);
+        contig_43057861.extend_from_slice(&REF_43057800[off_861 + FP_43057861_REF_158.len()..]);
+
+        let ev_861 = align_contig_to_ref(
+            REF_43057800,
+            REF_43057800_START1,
+            &contig_43057861,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("HG002 43057861 unmerged");
+        assert_eq!(ev_861.kind, SvEventKind::Deletion);
+        assert_eq!(ev_861.sv_len, -62);
+        assert!(ev_861.ref_allele.len() < 100);
+
+        // 3. HG002 C01-D1 `chr21:45483909` (`287 -> 140 bp` across `chr21:45483880-45484220`) and
+        //    C15-D1 Wave B POA `chr21:45987933` (`339 -> 294 bp` multi-indel VNTR chain) must NOT
+        //    chain-merge across `20..77 bp` spacers via `+1I`/`+2I` micro-indels into `287..339 bp`
+        //    RTG-excising `Complex` spans.
+        const REF_45483880_START1: Pos1 = Pos1(45_483_880);
+        const REF_45483880: &[u8] = b"CTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACACACACACACTTCTCCAGCATATGTACACACACACACCTCTCCAGCATATGTGCACACGCACACACACCTCTCCAGCGTATGTACACACACACCTCTCCAGCATATGTACACGCGCACACACCTCTCCAGCATATGTGCACACACACATAGGCACACACATCT";
+        const FP_45483909_REF_287: &[u8] = b"ACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACATGCACACACACCTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACACACACACACTTCTCCAGCATATGTACACACACACACCTCTCCAGCATATGTGCACACGCACACACACCTCTCCAGCGTATGTACACACACACCTCTCCAGCATATGTACACGCGCACACACCTCTCCAGCATATGTG";
+        const FP_45483909_ALT_140: &[u8] = b"CTCTCCAGCATATGTACACATGCACACACACACCTCTCCAGCATATGTACACACACACACACCTCTCCAGCATATGTGAGCACACACACACCTCTCCAGCATGTGTGCACACACATGCACGCCTCTCCAGCATATGTGCA";
+        let off_909 = (45_483_909 - REF_45483880_START1.0) as usize;
+        assert_eq!(
+            &REF_45483880[off_909..off_909 + FP_45483909_REF_287.len()],
+            FP_45483909_REF_287
+        );
+        let mut contig_45483909 = Vec::new();
+        contig_45483909.extend_from_slice(&REF_45483880[..off_909]);
+        contig_45483909.extend_from_slice(FP_45483909_ALT_140);
+        contig_45483909.extend_from_slice(&REF_45483880[off_909 + FP_45483909_REF_287.len()..]);
+
+        let ev_909 = align_contig_to_ref(
+            REF_45483880,
+            REF_45483880_START1,
+            &contig_45483909,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("HG002 45483909 unchained");
+        assert_eq!(ev_909.kind, SvEventKind::Deletion);
+        assert_eq!(ev_909.sv_len, -97);
+        assert!(ev_909.ref_allele.len() <= 98);
+
+        const POA_45987933_REF_339: &[u8] = b"GTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGTCGGGGCTCCAGATGGAGGGGACGGCGGGAGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGTCGGGGCTCCAGATGGAGGGGACGGCGGGAGTCCAGATGGAGGGGACGGCGTGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGTCGGGGCTCCAGATGGAGGGGACGGCGGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGA";
+        const POA_45987933_ALT_294: &[u8] = b"AGTCCAGATGGAGGGGACGGCGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGAGTCCAGATGGAGGGGACGGCGGGGACGGCGGGGTCCAGATGGAGGGGATGGCGGGGTCCAGATGGAGGGGACGGCGTGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGAGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGCGGGGTCCAGATGGAGGGGACGGC";
+        let mut ref_933 = Vec::from(b"CAGATGGAGGGGACGGCGGG".as_slice());
+        ref_933.extend_from_slice(POA_45987933_REF_339);
+        ref_933.extend_from_slice(b"GGGGACGGCGGGGTCCAGAT");
+        let mut alt_933 = Vec::from(b"CAGATGGAGGGGACGGCGGG".as_slice());
+        alt_933.extend_from_slice(POA_45987933_ALT_294);
+        alt_933.extend_from_slice(b"GGGGACGGCGGGGTCCAGAT");
+        let ev_933 = align_contig_to_ref(
+            &ref_933,
+            Pos1(45_987_913),
+            &alt_933,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("HG002 45987933 unchained");
+        assert_eq!(ev_933.sv_len, -39);
+        assert!(
+            ev_933.ref_allele.len() <= 60,
+            "45987933 ref span {} must stay localized (not 339 bp)",
+            ev_933.ref_allele.len()
+        );
+
+        // 4. Non-transitivity check: `+57 bp` FLT3-ITD + `-15 bp` cis-del `25 bp` downstream +
+        //    `+20 bp` insertion `30 bp` further downstream merges ONLY the single `+57 / -15`
+        //    pair (`sv_len = 42`, `edit_distance = 72`), never chaining the third `+20 bp` cluster.
+        let mut three_cluster = build_flt3_itd_contig(28_034_126, 28_034_182, b"");
+        let del_off = (28_034_182 - FLT3_REF_START1.0 + 1) as usize + 57 + 25;
+        three_cluster.drain(del_off..del_off + 15);
+        let ins3_off = del_off + 30;
+        three_cluster.splice(ins3_off..ins3_off, CALR_REF_SEQ[..20].iter().copied());
+
+        let ev_non_trans = align_contig_to_ref(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &three_cluster,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("non-transitive 3-cluster FLT3");
+        assert_eq!(ev_non_trans.kind, SvEventKind::Complex);
+        assert_eq!(ev_non_trans.sv_len, 57 - 15);
+        assert_eq!(ev_non_trans.edit_distance, 57 + 15);
     }
 }

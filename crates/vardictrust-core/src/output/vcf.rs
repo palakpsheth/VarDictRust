@@ -46,7 +46,9 @@ fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn load_contigs_from_fai_checked(reference_path: &str) -> io::Result<Vec<(String, Option<u64>)>> {
+pub(crate) fn load_contigs_from_fai_checked(
+    reference_path: &str,
+) -> io::Result<Vec<(String, Option<u64>)>> {
     if reference_path.is_empty() {
         return Ok(Vec::new());
     }
@@ -831,6 +833,10 @@ const GRAPH_BND_INFO_HEADERS: &[&str] = &[
     r#"##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description="Imprecise structural variation">"#,
     r#"##INFO=<ID=OFFTARGET_MATE,Number=0,Type=Flag,Description="Mate breakend lies outside target BED regions">"#,
 ];
+const GRAPH_BND_FILTER_HEADERS: &[&str] = &[
+    r#"##FILTER=<ID=AltHaplotype,Description="Breakend links primary contig to its own alternate/fix haplotype patch">"#,
+    r#"##FILTER=<ID=AltContig,Description="Breakend partner maps to an untargeted alternate, decoy, unplaced, or HLA contig">"#,
+];
 const SVLEN_INFO_HEADER_LEGACY: &str =
     r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#;
 const SVLEN_INFO_HEADER_INTEROP: &str =
@@ -1009,6 +1015,11 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
     if let Some(nm) = config.noise_model {
         if !nm.annotate_only {
             write_polymer_noise_filter_header(w, nm)?;
+        }
+    }
+    if config.sv_mode.is_graph_enabled() {
+        for line in GRAPH_BND_FILTER_HEADERS {
+            writeln!(w, "{line}")?;
         }
     }
 
@@ -2447,12 +2458,16 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
             // `AstraZeneca-NGS/VarDictJava#342` mid-allele `<dup-N>` when `--min-splitreads 0`);
             // under `canonical_sv_vcf_anchoring` (`clintval/vartovcf#107`), `<DEL>` negates
             // `SVLEN` and shifted `<INV>` omits `+1` (`SVLEN == END - POS`).
+            let inv_hint = variant
+                .genotype
+                .as_deref()
+                .and_then(parse_genotype_inv_len_str);
+            let omit_unknown_ins_svlen = config.sv_mode.is_new_engine()
+                && variant.var_allele == "<INS>"
+                && inv_hint.is_none()
+                && variant.end_pos <= variant.start_pos;
             let svlen = if config.compat.canonical_sv_vcf_anchoring || variant.var_allele == "<INS>"
             {
-                let inv_hint = variant
-                    .genotype
-                    .as_deref()
-                    .and_then(parse_genotype_inv_len_str);
                 compute_canonical_svlen(
                     variant.start_pos,
                     variant.end_pos,
@@ -2472,8 +2487,10 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
                     buf.push(c);
                 }
             }
-            buf.push_str(";SVLEN=");
-            crate::util::push_i64(buf, svlen);
+            if !omit_unknown_ins_svlen {
+                buf.push_str(";SVLEN=");
+                crate::util::push_i64(buf, svlen);
+            }
         }
         buf.push_str(";SPLITREAD=");
         crate::util::push_i32(buf, splitreads);
@@ -2485,6 +2502,10 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
                 .genotype
                 .as_deref()
                 .and_then(parse_genotype_inv_len_str);
+            let omit_unknown_ins_svlen = config.sv_mode.is_new_engine()
+                && variant.var_allele == "<INS>"
+                && inv_hint.is_none()
+                && variant.end_pos <= variant.start_pos;
             let svlen = compute_canonical_svlen(
                 variant.start_pos,
                 variant.end_pos,
@@ -2493,8 +2514,10 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
             );
             buf.push_str(";SVTYPE=");
             buf.push_str(svtype);
-            buf.push_str(";SVLEN=");
-            crate::util::push_i64(buf, svlen);
+            if !omit_unknown_ins_svlen {
+                buf.push_str(";SVLEN=");
+                crate::util::push_i64(buf, svlen);
+            }
         }
     }
 
@@ -3793,6 +3816,11 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
             write_polymer_noise_filter_header(w, nm)?;
         }
     }
+    if config.sv_mode.is_graph_enabled() {
+        for line in GRAPH_BND_FILTER_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
 
     // ports var2vcf_paired.pl:94-112
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(PAIRED_FORMAT_TAIL) {
@@ -4775,6 +4803,10 @@ pub fn format_paired_vcf_record(
                             .as_deref()
                             .and_then(parse_genotype_inv_len_str)
                     });
+                let omit_unknown_ins_svlen = config.sv_mode.is_new_engine()
+                    && v1_var_allele == "<INS>"
+                    && inv_hint.is_none()
+                    && v1.end_pos <= v1.start_pos;
                 let svlen =
                     compute_canonical_svlen(v1.start_pos, v1.end_pos, v1_var_allele, inv_hint);
                 if !config.vcf_no_end_explicit {
@@ -4783,8 +4815,10 @@ pub fn format_paired_vcf_record(
                 }
                 line.push_str(";SVTYPE=");
                 line.push_str(svtype);
-                line.push_str(";SVLEN=");
-                crate::util::push_i64(&mut line, svlen);
+                if !omit_unknown_ins_svlen {
+                    line.push_str(";SVLEN=");
+                    crate::util::push_i64(&mut line, svlen);
+                }
             }
             if config.compat.sv_downstream_vcf_interop && active_amp.is_none() {
                 let raw_sv1 = if !sv.sv1.is_empty() {
@@ -13117,21 +13151,26 @@ mod tests {
                 assert!(!hdr.contains("ID=EVENT,"));
                 assert!(!hdr.contains("ID=IMPRECISE,"));
                 assert!(!hdr.contains("ID=OFFTARGET_MATE,"));
+                assert!(!hdr.contains("ID=AltHaplotype,"));
+                assert!(!hdr.contains("ID=AltContig,"));
                 assert!(!hdr.contains("INV DUP DEL INS FUS BND"));
             }
         }
         assert!(local_single.contains(SVTYPE_INFO_HEADER));
         assert!(local_paired.contains(SVTYPE_INFO_HEADER));
 
-        // 2. Graph and Full emit SVTYPE with BND + exact 4 INFO headers, and stripping ONLY those
-        //    expected graph additions reproduces the SvMode::Local headers byte-for-byte!
+        // 2. Graph and Full emit SVTYPE with BND + exact 4 INFO headers + 2 FILTER headers, and
+        //    stripping ONLY those expected graph additions reproduces SvMode::Local byte-for-byte!
         for (mode, label) in [(SvMode::Graph, "graph"), (SvMode::Full, "full")] {
             let mut graph_cfg = local_cfg.clone();
             graph_cfg.sv_mode = mode;
             let (g_single, g_paired) = render_both(&graph_cfg);
             for (g_hdr, l_hdr) in [(&g_single, &local_single), (&g_paired, &local_paired)] {
                 assert!(g_hdr.contains(SVTYPE_INFO_HEADER_GRAPH));
-                for req in GRAPH_BND_INFO_HEADERS {
+                for req in GRAPH_BND_INFO_HEADERS
+                    .iter()
+                    .chain(GRAPH_BND_FILTER_HEADERS)
+                {
                     assert!(
                         g_hdr.contains(req),
                         "missing BND header `{req}` for {mode}:\n{g_hdr}"
@@ -13143,7 +13182,10 @@ mod tests {
                         "##VarDictRustSv=mode=local\n",
                     )
                     .replace(SVTYPE_INFO_HEADER_GRAPH, SVTYPE_INFO_HEADER);
-                for req in GRAPH_BND_INFO_HEADERS {
+                for req in GRAPH_BND_INFO_HEADERS
+                    .iter()
+                    .chain(GRAPH_BND_FILTER_HEADERS)
+                {
                     reverted = reverted.replace(&format!("{req}\n"), "");
                 }
                 assert_eq!(
@@ -13636,5 +13678,182 @@ mod tests {
         assert_eq!(p_out[1].split('\t').nth(6), Some("PASS"));
         assert_eq!(p_out[2].split('\t').nth(4), Some("T"));
         assert_eq!(p_out[2].split('\t').nth(6), Some("Cluster10bp"));
+    }
+
+    #[test]
+    fn graph_alt_filter_headers_are_strictly_gated_on_graph_sv_modes_and_unknown_ins_omits_svlen() {
+        let contigs = vec![("chr1".to_string(), Some(248_956_422u64))];
+        for non_graph_mode in [
+            crate::config::SvMode::Legacy,
+            crate::config::SvMode::Off,
+            crate::config::SvMode::Local,
+        ] {
+            let mut cfg = Config {
+                sample: "T|N".to_string(),
+                sv_mode: non_graph_mode,
+                compat: if non_graph_mode == crate::config::SvMode::Local {
+                    crate::config::COMPAT_OFF
+                } else {
+                    crate::config::COMPAT_VARDICTJAVA_1_8_3
+                },
+                ..Config::default()
+            };
+            let mut s_hdr = Vec::new();
+            print_vcf_header_with_contigs(&mut s_hdr, &cfg, &contigs).unwrap();
+            let s_str = String::from_utf8(s_hdr).unwrap();
+            assert!(
+                !s_str.contains("AltHaplotype") && !s_str.contains("AltContig"),
+                "single header must omit AltHaplotype/AltContig under {non_graph_mode:?}"
+            );
+
+            let mut p_hdr = Vec::new();
+            print_paired_vcf_header_with_contigs(&mut p_hdr, &cfg, &contigs).unwrap();
+            let p_str = String::from_utf8(p_hdr).unwrap();
+            assert!(
+                !p_str.contains("AltHaplotype") && !p_str.contains("AltContig"),
+                "paired header must omit AltHaplotype/AltContig under {non_graph_mode:?}"
+            );
+
+            cfg.compat = crate::config::COMPAT_OFF;
+            let mut s_hdr_off = Vec::new();
+            print_vcf_header_with_contigs(&mut s_hdr_off, &cfg, &contigs).unwrap();
+            let s_off_str = String::from_utf8(s_hdr_off).unwrap();
+            assert!(
+                !s_off_str.contains("AltHaplotype") && !s_off_str.contains("AltContig"),
+                "COMPAT_OFF without graph SV must omit AltHaplotype/AltContig under {non_graph_mode:?}"
+            );
+        }
+
+        for graph_mode in [crate::config::SvMode::Graph, crate::config::SvMode::Full] {
+            let cfg = Config {
+                sample: "T|N".to_string(),
+                sv_mode: graph_mode,
+                compat: crate::config::COMPAT_OFF,
+                ..Config::default()
+            };
+            let mut s_hdr = Vec::new();
+            print_vcf_header_with_contigs(&mut s_hdr, &cfg, &contigs).unwrap();
+            let s_str = String::from_utf8(s_hdr).unwrap();
+            assert!(
+                s_str.contains("##FILTER=<ID=AltHaplotype,")
+                    && s_str.contains("##FILTER=<ID=AltContig,"),
+                "single header must declare AltHaplotype & AltContig under {graph_mode:?}"
+            );
+
+            let mut p_hdr = Vec::new();
+            print_paired_vcf_header_with_contigs(&mut p_hdr, &cfg, &contigs).unwrap();
+            let p_str = String::from_utf8(p_hdr).unwrap();
+            assert!(
+                p_str.contains("##FILTER=<ID=AltHaplotype,")
+                    && p_str.contains("##FILTER=<ID=AltContig,"),
+                "paired header must declare AltHaplotype & AltContig under {graph_mode:?}"
+            );
+        }
+
+        // Unknown-length `<INS>` (`genotype = Some("<INS>")`, `end_pos == start_pos`) omits `SVLEN=`
+        // while known-length `<INS548>` emits `;SVLEN=548`.
+        let cfg = Config {
+            sample: "T|N".to_string(),
+            sv_mode: crate::config::SvMode::Full,
+            compat: crate::config::COMPAT_OFF,
+            ..Config::default()
+        };
+        let reg = crate::regions::Region {
+            chr: "chr4".to_string(),
+            start: crate::types::Pos1(14_331_500),
+            end: crate::types::Pos1(14_331_700),
+            gene: "MEI".to_string(),
+            amplicon: None,
+        };
+        let mk_ins = |geno: &str| Variant {
+            start_pos: 14_331_587,
+            end_pos: 14_331_587,
+            ref_allele: "A".to_string(),
+            var_allele: "<INS>".to_string(),
+            var_type: "Insertion".to_string(),
+            total_pos_cov: 60,
+            pos_coverage: 18,
+            ref_fwd_cov: 21,
+            ref_rev_cov: 21,
+            fwd: 9,
+            rev: 9,
+            bias: "2;2".to_string(),
+            frequency: 0.30,
+            hi_freq: 0.30,
+            hicnt: 18,
+            hicov: 60,
+            mean_position: 25.0,
+            pstd: true,
+            mean_quality: 35.0,
+            qstd: true,
+            mean_mapping_quality: 58.0,
+            hq_lq_ratio: 36.0,
+            genotype: Some(geno.to_string()),
+            sv: "12-6-1".to_string(),
+            ..Variant::default()
+        };
+        let mut s_unknown = String::new();
+        format_vcf_record_into(
+            &mut s_unknown,
+            &mk_ins("<INS>"),
+            &reg,
+            &cfg,
+            &[],
+            1.0,
+            "1",
+            None,
+        );
+        assert!(
+            s_unknown.contains(";SVTYPE=INS;") && !s_unknown.contains(";SVLEN="),
+            "single unknown-length <INS> must omit SVLEN: {s_unknown}"
+        );
+        let mut s_known = String::new();
+        format_vcf_record_into(
+            &mut s_known,
+            &mk_ins("<INS548>"),
+            &reg,
+            &cfg,
+            &[],
+            1.0,
+            "1",
+            None,
+        );
+        assert!(
+            s_known.contains(";SVTYPE=INS;SVLEN=548;"),
+            "single known-length <INS548> must emit SVLEN=548: {s_known}"
+        );
+
+        let zero_n = Variant {
+            start_pos: 14_331_587,
+            end_pos: 14_331_587,
+            ref_allele: "A".to_string(),
+            var_allele: "<INS>".to_string(),
+            total_pos_cov: 50,
+            ref_fwd_cov: 25,
+            ref_rev_cov: 25,
+            bias: "2;0".to_string(),
+            genotype: Some("<INS>".to_string()),
+            ..Variant::default()
+        };
+        let p_unknown = format_paired_vcf_record(
+            &somatic_sv(mk_ins("<INS>"), Some(zero_n.clone()), "StrongSomatic"),
+            "chr4",
+            &cfg,
+        );
+        assert!(
+            p_unknown.as_str().contains(";SVTYPE=INS;") && !p_unknown.as_str().contains(";SVLEN="),
+            "paired unknown-length <INS> must omit SVLEN: {}",
+            p_unknown.as_str()
+        );
+        let p_known = format_paired_vcf_record(
+            &somatic_sv(mk_ins("<INS548>"), Some(zero_n), "StrongSomatic"),
+            "chr4",
+            &cfg,
+        );
+        assert!(
+            p_known.as_str().contains(";SVTYPE=INS;SVLEN=548;"),
+            "paired known-length <INS548> must emit SVLEN=548: {}",
+            p_known.as_str()
+        );
     }
 }

@@ -8,7 +8,8 @@
 
 #[cfg(any(feature = "profile-counters", test))]
 use std::cell::Cell;
-#[cfg(feature = "profile-counters")]
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Total number of registered work counters.
@@ -371,6 +372,457 @@ macro_rules! count {
     ($c:ident) => {{}};
 }
 
+// ---------------------------------------------------------------------------
+// Always-On Thread-Safe `--sv` Resource-Cap Transparency Telemetry
+// ---------------------------------------------------------------------------
+
+/// Maximum number of lexicographically-smallest `chrom:start-end` (or missing partner contig)
+/// example loci retained per evidence-limiting `--sv` cap category in [`SvCapTelemetry`].
+pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
+
+/// Total number of evidence-limiting `--sv` resource cap categories.
+pub const NUM_SV_EVIDENCE_CAPS: usize = 17;
+
+/// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(usize)]
+pub enum SvCapCategory {
+    /// Local SV windows or long-read clusters skipped by the 3-tier collapsed-repeat sink guard.
+    SinkGuardLocalWindows = 0,
+    /// Pass 2 BND/OEA windows skipped by the Tier-1 CRAI collapsed-repeat sink guard.
+    SinkGuardPass2Windows = 1,
+    /// `ReadStratum::SvCandidate` reads evicted or skipped by window/tile byte reservoirs.
+    LocalSvReadsEvicted = 2,
+    /// Tile/amplicon SV collector intervals clamped by `MAX_LOGICAL_WINDOWS = 16,384`.
+    LocalLogicalWindowsCapped = 3,
+    /// Local assembly windows where any `k` order reached `MAX_GRAPH_KMERS = 65,536`.
+    AsmGraphKmersCappedWindows = 4,
+    /// Local assembly windows where best-first search truncated at `MAX_SEARCH_EXPANSIONS = 32,768`
+    /// or `MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION = 2,048`.
+    AsmSearchTruncatedWindows = 5,
+    /// Local assembly windows where candidate haplotypes were capped at `MAX_CANDIDATE_PATHS = 32`.
+    AsmCandidatePathsCappedWindows = 6,
+    /// Local SV windows where eligible SV events exceeded `MAX_SCORED_EVENTS_PER_WINDOW = 8`.
+    LocalScoredEventsCappedWindows = 7,
+    /// Local SV windows whose reference slice was clamped to `MAX_ASM_WINDOW_REF_SPAN_BP = 3,072`.
+    LocalWindowSpanClampedWindows = 8,
+    /// Long-read POA consensus reads skipped to honor `MAX_POA_DAG_NODES = 12,000`,
+    /// `max_dp_cells`, or bounded DP band limits.
+    PoaReadsCappedByNodes = 9,
+    /// Long-read tile collector evictions/skips across `MAX_LONG_READ_TILE_BYTES = 16 MiB`,
+    /// `MAX_LONG_READ_CLUSTERS = 1,024`, and `MAX_LONG_READ_TILE_SPANS = 8,192`.
+    PoaTileCapEvictions = 10,
+    /// Breakpoint-graph edges dropped at `MAX_TILE_EDGES = 32,768` or `MAX_GLOBAL_GRAPH_BYTES = 128 MiB`.
+    GraphDroppedEdges = 11,
+    /// Breakpoint-graph OEA anchor bins dropped at `MAX_TILE_OEA_ANCHORS = 16,384` or
+    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB`.
+    GraphDroppedOeaAnchors = 12,
+    /// Pass 2 BND/OEA candidate clusters truncated at `MAX_PASS2_CLUSTERS = 8,192`.
+    Pass2ClustersCapped = 13,
+    /// Pass 2 windows whose BAM/CRAM stream hit `MAX_PASS2_SCAN_READS = 16,384` (or EOF
+    /// unplaced-unmapped `UnplacedScanBudget`).
+    Pass2ScanTruncatedWindows = 14,
+    /// Pass 2 windows where SV junction/OEA reads or fragments hit `MAX_PASS2_WINDOW_READS = 256`
+    /// or `MAX_PASS2_FRAGS_PER_SIDE = 4,096`.
+    Pass2WindowReadsCappedWindows = 15,
+    /// Pass 1/Pass 2 SV partner contigs present in BAM/CRAM headers (`SA:Z:`/`RNEXT`) but absent
+    /// from the `-G` reference FASTA `.fai` index.
+    Pass2OffFastaPartnersSkipped = 16,
+}
+
+impl SvCapCategory {
+    /// All 17 evidence-limiting `--sv` cap categories in canonical index order.
+    pub const ALL: [Self; NUM_SV_EVIDENCE_CAPS] = [
+        Self::SinkGuardLocalWindows,
+        Self::SinkGuardPass2Windows,
+        Self::LocalSvReadsEvicted,
+        Self::LocalLogicalWindowsCapped,
+        Self::AsmGraphKmersCappedWindows,
+        Self::AsmSearchTruncatedWindows,
+        Self::AsmCandidatePathsCappedWindows,
+        Self::LocalScoredEventsCappedWindows,
+        Self::LocalWindowSpanClampedWindows,
+        Self::PoaReadsCappedByNodes,
+        Self::PoaTileCapEvictions,
+        Self::GraphDroppedEdges,
+        Self::GraphDroppedOeaAnchors,
+        Self::Pass2ClustersCapped,
+        Self::Pass2ScanTruncatedWindows,
+        Self::Pass2WindowReadsCappedWindows,
+        Self::Pass2OffFastaPartnersSkipped,
+    ];
+
+    /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SinkGuardLocalWindows => "sink_guard_local_windows",
+            Self::SinkGuardPass2Windows => "sink_guard_pass2_windows",
+            Self::LocalSvReadsEvicted => "local_sv_reads_evicted",
+            Self::LocalLogicalWindowsCapped => "local_logical_windows_capped",
+            Self::AsmGraphKmersCappedWindows => "asm_graph_kmers_capped_windows",
+            Self::AsmSearchTruncatedWindows => "asm_search_truncated_windows",
+            Self::AsmCandidatePathsCappedWindows => "asm_candidate_paths_capped_windows",
+            Self::LocalScoredEventsCappedWindows => "local_scored_events_capped_windows",
+            Self::LocalWindowSpanClampedWindows => "local_window_span_clamped_windows",
+            Self::PoaReadsCappedByNodes => "poa_reads_capped_by_nodes",
+            Self::PoaTileCapEvictions => "poa_tile_cap_evictions",
+            Self::GraphDroppedEdges => "graph_dropped_edges",
+            Self::GraphDroppedOeaAnchors => "graph_dropped_oea_anchors",
+            Self::Pass2ClustersCapped => "pass2_clusters_capped",
+            Self::Pass2ScanTruncatedWindows => "pass2_scan_truncated_windows",
+            Self::Pass2WindowReadsCappedWindows => "pass2_window_reads_capped_windows",
+            Self::Pass2OffFastaPartnersSkipped => "pass2_off_fasta_partners_skipped",
+        }
+    }
+
+    /// Human-readable `<cap_name>=<limit>` descriptor printed in deterministic `stderr` warnings.
+    #[inline]
+    #[must_use]
+    pub const fn cap_limit_label(self) -> &'static str {
+        match self {
+            Self::SinkGuardLocalWindows => "tier2_min_raw_reads=25000/tier3_min_raw_reads=250000",
+            Self::SinkGuardPass2Windows => "crai_max_ov_slices_1kb=128/crai_max_bytes_1kb=32MiB",
+            Self::LocalSvReadsEvicted => "MAX_WINDOW_BYTES=2MiB/MAX_TILE_BYTES=16MiB",
+            Self::LocalLogicalWindowsCapped => "MAX_LOGICAL_WINDOWS=16384",
+            Self::AsmGraphKmersCappedWindows => "MAX_GRAPH_KMERS=65536",
+            Self::AsmSearchTruncatedWindows => {
+                "MAX_SEARCH_EXPANSIONS=32768/MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION=2048"
+            }
+            Self::AsmCandidatePathsCappedWindows => "MAX_CANDIDATE_PATHS=32",
+            Self::LocalScoredEventsCappedWindows => "MAX_SCORED_EVENTS_PER_WINDOW=8",
+            Self::LocalWindowSpanClampedWindows => "MAX_ASM_WINDOW_REF_SPAN_BP=3072",
+            Self::PoaReadsCappedByNodes => "MAX_POA_DAG_NODES=12000",
+            Self::PoaTileCapEvictions => {
+                "MAX_LONG_READ_TILE_BYTES=16MiB/MAX_LONG_READ_CLUSTERS=1024/MAX_LONG_READ_TILE_SPANS=8192"
+            }
+            Self::GraphDroppedEdges => "MAX_TILE_EDGES=32768/MAX_GLOBAL_GRAPH_BYTES=128MiB",
+            Self::GraphDroppedOeaAnchors => {
+                "MAX_TILE_OEA_ANCHORS=16384/MAX_GLOBAL_GRAPH_BYTES=128MiB"
+            }
+            Self::Pass2ClustersCapped => "MAX_PASS2_CLUSTERS=8192",
+            Self::Pass2ScanTruncatedWindows => "MAX_PASS2_SCAN_READS=16384",
+            Self::Pass2WindowReadsCappedWindows => {
+                "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096"
+            }
+            Self::Pass2OffFastaPartnersSkipped => "fasta_fai_missing_contig=skip",
+        }
+    }
+
+    /// Numeric index into the 17-element [`SvCapTelemetry`] counter array.
+    #[inline(always)]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl std::fmt::Display for SvCapCategory {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[inline]
+fn atomic_saturating_add(slot: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_add(delta))
+    });
+}
+
+#[inline]
+fn insert_bounded_smallest_locus(set: &mut BTreeSet<String>, locus: &str) {
+    if locus.is_empty() || set.contains(locus) {
+        return;
+    }
+    if set.len() < MAX_SV_CAP_EXAMPLE_LOCI {
+        set.insert(locus.to_string());
+    } else if set.last().is_some_and(|max_cur| locus < max_cur.as_str()) {
+        set.pop_last();
+        set.insert(locus.to_string());
+    }
+}
+
+fn sanitize_locus_for_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let code = c as u32;
+        if code < 0x20 || c == '\x7f' || (0x80..=0x9f).contains(&code) {
+            for esc in c.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn push_json_escaped_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Thread-safe, deterministic resource-cap telemetry for `--sv=local|graph|full`.
+///
+/// Tracks all 17 evidence-limiting `--sv` caps via lock-free [`AtomicU64`] counters alongside
+/// up to [`MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest `chrom:start-end` (or
+/// missing partner contig) example loci per category (guaranteeing arrival-order and `-th`
+/// thread-count invariance), plus 2
+/// informational subsampling counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`)
+/// reported exclusively in `--stats-json`.
+#[derive(Debug)]
+pub struct SvCapTelemetry {
+    counts: [AtomicU64; NUM_SV_EVIDENCE_CAPS],
+    local_wt_reads_downsampled: AtomicU64,
+    poa_clusters_subsampled: AtomicU64,
+    example_loci: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
+}
+
+impl Default for SvCapTelemetry {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SvCapTelemetry {
+    /// Creates a zero-initialized [`SvCapTelemetry`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            counts: [const { AtomicU64::new(0) }; NUM_SV_EVIDENCE_CAPS],
+            local_wt_reads_downsampled: AtomicU64::new(0),
+            poa_clusters_subsampled: AtomicU64::new(0),
+            example_loci: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Records `delta` occurrences of `category` and optionally merges `locus` (`chrom:start-end`)
+    /// into the 3 lexicographically-smallest example loci for `category`.
+    ///
+    /// No-op when `delta == 0`.
+    pub fn record(&self, category: SvCapCategory, delta: u64, locus: Option<&str>) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(slot) = self.counts.get(category.index()) {
+            atomic_saturating_add(slot, delta);
+        }
+        if let Some(loc) = locus.filter(|s| !s.is_empty()) {
+            let mut map = self.example_loci.lock().unwrap_or_else(|e| e.into_inner());
+            let set = map.entry(category.name()).or_default();
+            insert_bounded_smallest_locus(set, loc);
+        }
+    }
+
+    /// Records `delta` occurrences of `category` and merges all non-empty `loci` into the 3
+    /// lexicographically-smallest example loci under a single mutex acquisition.
+    ///
+    /// No-op when `delta == 0`.
+    pub fn record_loci<'a, I>(&self, category: SvCapCategory, delta: u64, loci: I)
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        if delta == 0 {
+            return;
+        }
+        if let Some(slot) = self.counts.get(category.index()) {
+            atomic_saturating_add(slot, delta);
+        }
+        let mut iter = loci.into_iter().filter(|s| !s.is_empty()).peekable();
+        if iter.peek().is_some() {
+            let mut map = self.example_loci.lock().unwrap_or_else(|e| e.into_inner());
+            let set = map.entry(category.name()).or_default();
+            for loc in iter {
+                insert_bounded_smallest_locus(set, loc);
+            }
+        }
+    }
+
+    /// Increments the informational `local_wt_reads_downsampled` counter (`--stats-json` only).
+    #[inline]
+    pub fn record_local_wt_reads_downsampled(&self, delta: u64) {
+        atomic_saturating_add(&self.local_wt_reads_downsampled, delta);
+    }
+
+    /// Increments the informational `poa_clusters_subsampled` counter (`--stats-json` only).
+    #[inline]
+    pub fn record_poa_clusters_subsampled(&self, delta: u64) {
+        atomic_saturating_add(&self.poa_clusters_subsampled, delta);
+    }
+
+    /// Returns the accumulated count for `category`.
+    #[inline]
+    #[must_use]
+    pub fn count(&self, category: SvCapCategory) -> u64 {
+        self.counts
+            .get(category.index())
+            .map_or(0, |s| s.load(Ordering::Relaxed))
+    }
+
+    /// Returns the informational `local_wt_reads_downsampled` count.
+    #[inline]
+    #[must_use]
+    pub fn local_wt_reads_downsampled(&self) -> u64 {
+        self.local_wt_reads_downsampled.load(Ordering::Relaxed)
+    }
+
+    /// Returns the informational `poa_clusters_subsampled` count.
+    #[inline]
+    #[must_use]
+    pub fn poa_clusters_subsampled(&self) -> u64 {
+        self.poa_clusters_subsampled.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` iff any of the 17 evidence-limiting cap categories has count `> 0`.
+    ///
+    /// Informational subsampling counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`)
+    /// never set `any_triggered`.
+    #[inline]
+    #[must_use]
+    pub fn any_triggered(&self) -> bool {
+        self.counts.iter().any(|c| c.load(Ordering::Relaxed) > 0)
+    }
+
+    /// Returns a cloned sorted list (`len <= 3`) of the lexicographically-smallest example loci
+    /// recorded for `category`.
+    #[must_use]
+    pub fn example_loci_for(&self, category: SvCapCategory) -> Vec<String> {
+        let map = self.example_loci.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(category.name())
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Formats the deterministic multi-line `stderr` warning block when [`Self::any_triggered`] is
+    /// `true`, or returns `None` when no evidence-limiting cap was reached.
+    #[must_use]
+    pub fn format_stderr_warning(&self) -> Option<String> {
+        use std::fmt::Write as _;
+        if !self.any_triggered() {
+            return None;
+        }
+        let map = self.example_loci.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::with_capacity(256);
+        out.push_str(
+            "vardictrust: warning: --sv resource cap(s) reached; SV sensitivity may be reduced in affected loci (use --stats-json <path> for full machine-readable counts):\n",
+        );
+        for cat in SvCapCategory::ALL {
+            let cnt = self.count(cat);
+            if cnt == 0 {
+                continue;
+            }
+            let _ = write!(
+                out,
+                "  - {}: {} ({}",
+                cat.name(),
+                cnt,
+                cat.cap_limit_label()
+            );
+            if let Some(loci) = map.get(cat.name()).filter(|s| !s.is_empty()) {
+                out.push_str("; e.g. ");
+                for (idx, loc) in loci.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&sanitize_locus_for_terminal(loc));
+                }
+            }
+            out.push_str(")\n");
+        }
+        Some(out)
+    }
+
+    /// Serializes `self` as a deterministic JSON object suitable for embedding at `base_indent`
+    /// inside `--stats-json` under `"sv_caps"`.
+    #[must_use]
+    pub fn to_json_indented(&self, base_indent: &str) -> String {
+        use std::fmt::Write as _;
+        let any = self.any_triggered();
+        let map = self.example_loci.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::with_capacity(1024);
+        let field_indent = format!("{base_indent}  ");
+        let inner_indent = format!("{base_indent}    ");
+        let elem_indent = format!("{base_indent}      ");
+
+        out.push_str("{\n");
+        let _ = writeln!(out, "{field_indent}\"any_triggered\": {any},");
+        for cat in SvCapCategory::ALL {
+            let _ = writeln!(
+                out,
+                "{field_indent}\"{}\": {},",
+                cat.name(),
+                self.count(cat)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{field_indent}\"local_wt_reads_downsampled\": {},",
+            self.local_wt_reads_downsampled()
+        );
+        let _ = writeln!(
+            out,
+            "{field_indent}\"poa_clusters_subsampled\": {},",
+            self.poa_clusters_subsampled()
+        );
+
+        let active_loci: Vec<(&'static str, &BTreeSet<String>)> = map
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(&k, s)| (k, s))
+            .collect();
+        if active_loci.is_empty() {
+            let _ = writeln!(out, "{field_indent}\"example_loci\": {{}}");
+        } else {
+            let _ = writeln!(out, "{field_indent}\"example_loci\": {{");
+            for (idx, (cat_name, loci)) in active_loci.iter().enumerate() {
+                let _ = writeln!(out, "{inner_indent}\"{cat_name}\": [");
+                let loci_len = loci.len();
+                for (l_idx, loc) in loci.iter().enumerate() {
+                    out.push_str(&elem_indent);
+                    push_json_escaped_str(&mut out, loc);
+                    if l_idx + 1 < loci_len {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&inner_indent);
+                out.push(']');
+                if idx + 1 < active_loci.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{field_indent}}}");
+        }
+        out.push_str(base_indent);
+        out.push('}');
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +888,116 @@ mod tests {
         for ctr in Ctr::ALL {
             assert_eq!(snap.get(ctr), 0);
         }
+    }
+
+    #[test]
+    fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 17);
+        assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
+        assert_eq!(
+            SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
+            "pass2_off_fasta_partners_skipped"
+        );
+        for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
+            assert_eq!(cat.index(), idx);
+            assert!(!cat.name().is_empty());
+            assert_eq!(cat.to_string(), cat.name());
+            assert!(cat.cap_limit_label().contains('='));
+        }
+
+        let tel = std::sync::Arc::new(SvCapTelemetry::new());
+        assert!(!tel.any_triggered());
+        assert_eq!(tel.format_stderr_warning(), None);
+
+        // Informational subsampling counters MUST NOT trigger `any_triggered` or stderr warning.
+        tel.record_local_wt_reads_downsampled(120);
+        tel.record_poa_clusters_subsampled(3);
+        assert!(!tel.any_triggered());
+        assert_eq!(tel.format_stderr_warning(), None);
+        let clean_json = tel.to_json_indented("  ");
+        assert!(clean_json.contains("\"any_triggered\": false"));
+        assert!(clean_json.contains("\"local_wt_reads_downsampled\": 120"));
+        assert!(clean_json.contains("\"poa_clusters_subsampled\": 3"));
+        assert!(clean_json.contains("\"example_loci\": {}"));
+
+        // Out-of-order multi-threaded locus recording retains the exact 3 lexicographically-smallest loci.
+        let candidates = [
+            "chr9:900-1900",
+            "chr2:2000-3000",
+            "chr10:1000-2000",
+            "chr1:5000-6000",
+            "chr1:1000-2000",
+            "chr2:2000-3000", // duplicate locus still increments count
+            "chr1:3000-4000",
+        ];
+        std::thread::scope(|s| {
+            for loc in candidates {
+                let t = std::sync::Arc::clone(&tel);
+                s.spawn(move || {
+                    t.record(SvCapCategory::LocalSvReadsEvicted, 2, Some(loc));
+                });
+            }
+        });
+
+        assert!(tel.any_triggered());
+        assert_eq!(
+            tel.count(SvCapCategory::LocalSvReadsEvicted),
+            (candidates.len() as u64) * 2
+        );
+        assert_eq!(
+            tel.example_loci_for(SvCapCategory::LocalSvReadsEvicted),
+            vec![
+                "chr10:1000-2000".to_string(),
+                "chr1:1000-2000".to_string(),
+                "chr1:3000-4000".to_string(),
+            ]
+        );
+
+        let warn = tel.format_stderr_warning().expect("warning present");
+        assert!(warn.starts_with(
+            "vardictrust: warning: --sv resource cap(s) reached; SV sensitivity may be reduced in affected loci (use --stats-json <path> for full machine-readable counts):\n"
+        ));
+        assert!(
+            warn.contains(
+                "  - local_sv_reads_evicted: 14 (MAX_WINDOW_BYTES=2MiB/MAX_TILE_BYTES=16MiB; e.g. chr10:1000-2000, chr1:1000-2000, chr1:3000-4000)\n"
+            ),
+            "unexpected warning format:\n{warn}"
+        );
+
+        // Terminal control characters in contig names are escaped safely on stderr and in JSON.
+        tel.record(
+            SvCapCategory::SinkGuardLocalWindows,
+            1,
+            Some("chr\x1b[31m1:1-1024"),
+        );
+        let warn_esc = tel.format_stderr_warning().expect("escaped warning");
+        assert!(!warn_esc.contains('\x1b'));
+        assert!(warn_esc.contains("chr\\u{1b}[31m1:1-1024"));
+        let json_esc = tel.to_json_indented("  ");
+        assert!(json_esc.contains("\"any_triggered\": true"));
+        assert!(json_esc.contains("\"chr\\u001b[31m1:1-1024\""));
+
+        // Off-FASTA partner skips retain the 3 lexicographically-smallest missing contig names.
+        for ctg in [
+            "chrUn_KI270442v1",
+            "chr6_KI270800v1_alt",
+            "HLA-A*01:01:01:01",
+            "chr14_GL000009v2_random",
+        ] {
+            tel.record(SvCapCategory::Pass2OffFastaPartnersSkipped, 3, Some(ctg));
+        }
+        assert_eq!(tel.count(SvCapCategory::Pass2OffFastaPartnersSkipped), 12);
+        assert_eq!(
+            tel.example_loci_for(SvCapCategory::Pass2OffFastaPartnersSkipped),
+            vec![
+                "HLA-A*01:01:01:01".to_string(),
+                "chr14_GL000009v2_random".to_string(),
+                "chr6_KI270800v1_alt".to_string(),
+            ]
+        );
+        let warn_off = tel.format_stderr_warning().expect("off-fasta warning");
+        assert!(warn_off.contains(
+            "  - pass2_off_fasta_partners_skipped: 12 (fasta_fai_missing_contig=skip; e.g. HLA-A*01:01:01:01, chr14_GL000009v2_random, chr6_KI270800v1_alt)\n"
+        ));
     }
 }

@@ -73,6 +73,11 @@ pub const DEFAULT_WINDOW_HALO_BP: u32 = 128;
 /// Retains short `12S` and `14S` subclonal ITD anchors such as `C08-D3 SRR15006376` (`126 bp` ITD).
 pub const DEFAULT_MIN_CLIP_BP: u32 = 6;
 
+/// Minimum soft-clip overhang length (`3 bp`) retained as recount-only evidence for
+/// post-confirmation exact-junction short-overhang recounting (`C08-A2`) when opted in via
+/// [`CollectorConfig::recount_min_clip_bp`].
+pub const DEFAULT_RECOUNT_MIN_CLIP_BP: u32 = 3;
+
 /// Default minimum CIGAR `I`/`D` length (`3 bp`) promoting a read into [`ReadStratum::SvCandidate`].
 pub const DEFAULT_MIN_INDEL_BP: u32 = 3;
 
@@ -251,6 +256,10 @@ pub struct CollectorConfig {
     pub allow_placed_oea: bool,
     /// Minimum soft/hard-clip length in bp classifying a read as [`ReadStratum::SvCandidate`] (default: `6`).
     pub min_clip_bp: u32,
+    /// Minimum soft-clip length in bp (`1..=min_clip_bp`, default: `6`) retained in a low-priority
+    /// recount-only tier of the `SV` reservoir so `3..5 bp` exact-junction overhangs survive
+    /// ultra-deep `Wildtype` downsampling without participating in candidate discovery.
+    pub recount_min_clip_bp: u32,
     /// Minimum CIGAR `I`/`D` length in bp classifying a read as [`ReadStratum::SvCandidate`] (default: `3`).
     pub min_indel_bp: u32,
     /// Minimum `NM` edit distance classifying an unclipped read as [`ReadStratum::SvCandidate`] (default: `8`).
@@ -272,6 +281,7 @@ impl Default for CollectorConfig {
             min_mapq: 0,
             allow_placed_oea: false,
             min_clip_bp: DEFAULT_MIN_CLIP_BP,
+            recount_min_clip_bp: DEFAULT_MIN_CLIP_BP,
             min_indel_bp: DEFAULT_MIN_INDEL_BP,
             min_nm_for_sv: DEFAULT_MIN_NM_FOR_SV,
             reservoir_seed: DEFAULT_RESERVOIR_SEED,
@@ -381,9 +391,15 @@ pub struct BorrowedSvRead<'a> {
     pub color: SampleColor,
 }
 
-/// Deterministic 128-bit hash + scalar priority key ordering reads inside a reservoir [`BTreeMap`].
+/// Deterministic 128-bit hash + tier + scalar priority key ordering reads inside a reservoir [`BTreeMap`].
+///
+/// `recount_tier` (`0` = discovery, `1` = `3..5 bp` recount-only) sits first in tuple comparison
+/// order while occupying existing struct padding (`size_of::<ReservoirKey>() == 24`), guaranteeing
+/// **0% collision** between full-range 64-bit discovery priorities (`0..=u64::MAX`) and low-tier
+/// short-clip recount-only reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ReservoirKey {
+    recount_tier: u8,
     priority: u64,
     tie_hash: u64,
     pos: u32,
@@ -391,7 +407,16 @@ struct ReservoirKey {
     color_tag: u8,
 }
 
+const _: () = assert!(std::mem::size_of::<ReservoirKey>() == 24);
+
 impl ReservoirKey {
+    #[inline]
+    fn compute_tiered(seed: u64, read: &BorrowedSvRead<'_>, short_clip_recount_only: bool) -> Self {
+        let mut key = Self::compute(seed, read);
+        key.recount_tier = u8::from(short_clip_recount_only);
+        key
+    }
+
     #[inline]
     fn compute(seed: u64, read: &BorrowedSvRead<'_>) -> Self {
         let eff_mapq = if (read.flags & 0x0004) != 0 {
@@ -411,6 +436,7 @@ impl ReservoirKey {
             mix64(st)
         };
         Self {
+            recount_tier: 0,
             priority: hash_with_domain(DOMAIN_PRIORITY),
             tie_hash: hash_with_domain(DOMAIN_TIE),
             pos: read.pos.0,
@@ -433,8 +459,83 @@ pub struct CollectedSvRead {
     stratum: ReadStratum,
     is_rev: bool,
     is_placed_oea: bool,
+    is_short_clip_recount_only: bool,
+    has_internal_indel_or_hard_clip: bool,
+    lead_soft_clip_bp: u16,
+    trail_soft_clip_bp: u16,
     seq: Box<[u8]>,
     raw_qual: Box<[u8]>,
+}
+
+const _: () = assert!(CollectedSvRead::estimated_bytes_for(116, 116) == 384);
+
+#[inline]
+fn extract_cigar_soft_clip_summary(cigar: &[(u32, CigarKind)]) -> (u16, u16, bool) {
+    if cigar.is_empty() {
+        return (0, 0, false);
+    }
+    let mut idx = 0usize;
+    let mut lead_soft = 0u32;
+    let mut has_hc_or_indel = false;
+    while let Some(&(len, kind)) = cigar.get(idx) {
+        match kind {
+            CigarKind::SoftClip => {
+                lead_soft = lead_soft.saturating_add(len);
+                idx = idx.saturating_add(1);
+            }
+            CigarKind::HardClip => {
+                has_hc_or_indel = true;
+                idx = idx.saturating_add(1);
+            }
+            CigarKind::Pad => {
+                idx = idx.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+    let mut end_excl = cigar.len();
+    let mut trail_soft = 0u32;
+    while end_excl > idx {
+        let Some(&(len, kind)) = cigar.get(end_excl - 1) else {
+            break;
+        };
+        match kind {
+            CigarKind::SoftClip => {
+                trail_soft = trail_soft.saturating_add(len);
+                end_excl -= 1;
+            }
+            CigarKind::HardClip => {
+                has_hc_or_indel = true;
+                end_excl -= 1;
+            }
+            CigarKind::Pad => {
+                end_excl -= 1;
+            }
+            _ => break,
+        }
+    }
+    if let Some(mid) = cigar.get(idx..end_excl) {
+        for &(len, kind) in mid {
+            if len > 0
+                && matches!(
+                    kind,
+                    CigarKind::Insertion
+                        | CigarKind::Deletion
+                        | CigarKind::Skip
+                        | CigarKind::SoftClip
+                        | CigarKind::HardClip
+                )
+            {
+                has_hc_or_indel = true;
+                break;
+            }
+        }
+    }
+    (
+        u16::try_from(lead_soft).unwrap_or(u16::MAX),
+        u16::try_from(trail_soft).unwrap_or(u16::MAX),
+        has_hc_or_indel,
+    )
 }
 
 impl CollectedSvRead {
@@ -456,6 +557,8 @@ impl CollectedSvRead {
         qname_hash: u64,
         stratum: ReadStratum,
         is_placed_oea: bool,
+        is_short_clip_recount_only: bool,
+        clip_summary: (u16, u16, bool),
     ) -> Self {
         let seq: Box<[u8]> = read.seq.into();
         let raw_qual: Box<[u8]> = match read.qual {
@@ -479,6 +582,10 @@ impl CollectedSvRead {
             stratum,
             is_rev: (read.flags & 0x0010) != 0,
             is_placed_oea,
+            is_short_clip_recount_only,
+            has_internal_indel_or_hard_clip: clip_summary.2,
+            lead_soft_clip_bp: clip_summary.0,
+            trail_soft_clip_bp: clip_summary.1,
             seq,
             raw_qual,
         }
@@ -581,6 +688,35 @@ impl CollectedSvRead {
     pub const fn qname_hash(&self) -> u64 {
         self.qname_hash
     }
+
+    /// `true` when retained exclusively for post-confirmation short-overhang recounting (`C08-A2`)
+    /// rather than De Bruijn graph candidate discovery.
+    #[inline]
+    #[must_use]
+    pub const fn is_short_clip_recount_only(&self) -> bool {
+        self.is_short_clip_recount_only
+    }
+
+    /// `true` when the CIGAR contained any hard-clip or internal indel/skip operation.
+    #[inline]
+    #[must_use]
+    pub const fn has_internal_indel_or_hard_clip(&self) -> bool {
+        self.has_internal_indel_or_hard_clip
+    }
+
+    /// Leading 5' soft-clip length in bp (`0` for unclipped or placed-OEA reads).
+    #[inline]
+    #[must_use]
+    pub const fn lead_soft_clip_bp(&self) -> u16 {
+        self.lead_soft_clip_bp
+    }
+
+    /// Trailing 3' soft-clip length in bp (`0` for unclipped or placed-OEA reads).
+    #[inline]
+    #[must_use]
+    pub const fn trail_soft_clip_bp(&self) -> u16 {
+        self.trail_soft_clip_bp
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -613,6 +749,14 @@ enum WindowInsertResult {
     Rejected,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowSvSeenCounts {
+    total_tumor: u64,
+    total_normal: u64,
+    discovery_tumor: u64,
+    discovery_normal: u64,
+}
+
 /// One genomic window inside [`LocalSvCollector`] holding stratified `SV` and `WT` reservoirs.
 #[derive(Clone, Debug)]
 pub struct SvWindow {
@@ -623,6 +767,8 @@ pub struct SvWindow {
     capture_end: Pos1,
     sv_seen_tumor: u64,
     sv_seen_normal: u64,
+    discovery_sv_seen_tumor: u64,
+    discovery_sv_seen_normal: u64,
     sv: StratumReservoir,
     wt: StratumReservoir,
     oea_seen: BTreeMap<OeaDedupKey, ReservoirKey>,
@@ -637,7 +783,7 @@ impl SvWindow {
         core_end: Pos1,
         capture_start: Pos1,
         capture_end: Pos1,
-        (sv_seen_tumor, sv_seen_normal): (u64, u64),
+        seen: WindowSvSeenCounts,
     ) -> Self {
         Self {
             window_index,
@@ -645,8 +791,10 @@ impl SvWindow {
             core_end,
             capture_start,
             capture_end,
-            sv_seen_tumor,
-            sv_seen_normal,
+            sv_seen_tumor: seen.total_tumor,
+            sv_seen_normal: seen.total_normal,
+            discovery_sv_seen_tumor: seen.discovery_tumor,
+            discovery_sv_seen_normal: seen.discovery_normal,
             sv: StratumReservoir::default(),
             wt: StratumReservoir::default(),
             oea_seen: BTreeMap::new(),
@@ -733,6 +881,17 @@ impl SvWindow {
         self.sv.reads.len()
     }
 
+    /// Number of retained discovery-eligible (`!is_short_clip_recount_only`) `SV` reads in this window.
+    #[inline]
+    #[must_use]
+    pub fn discovery_sv_count(&self) -> usize {
+        self.sv
+            .reads
+            .values()
+            .filter(|r| !r.is_short_clip_recount_only)
+            .count()
+    }
+
     /// Valid `SV`-stratum reads observed for `color` in this window before downsampling.
     #[inline]
     #[must_use]
@@ -743,11 +902,34 @@ impl SvWindow {
         }
     }
 
+    /// Valid discovery-eligible (`!is_short_clip_recount_only`) `SV` reads observed for `color`
+    /// in this window before downsampling.
+    #[inline]
+    #[must_use]
+    pub const fn discovery_sv_seen(&self, color: SampleColor) -> u64 {
+        match color {
+            SampleColor::Tumor => self.discovery_sv_seen_tumor,
+            SampleColor::Normal => self.discovery_sv_seen_normal,
+        }
+    }
+
     /// Retained `SV`-stratum reads for `color` currently held in this window.
     #[inline]
     #[must_use]
     pub fn sv_retained_count(&self, color: SampleColor) -> usize {
         self.sv.reads.values().filter(|r| r.color == color).count()
+    }
+
+    /// Retained discovery-eligible (`!is_short_clip_recount_only`) `SV` reads for `color`
+    /// currently held in this window.
+    #[inline]
+    #[must_use]
+    pub fn discovery_sv_retained_count(&self, color: SampleColor) -> usize {
+        self.sv
+            .reads
+            .values()
+            .filter(|r| r.color == color && !r.is_short_clip_recount_only)
+            .count()
     }
 
     /// Number of retained [`ReadStratum::Wildtype`] reads in this window.
@@ -839,6 +1021,10 @@ pub struct CollectorStats {
     pub records_observed: u64,
     /// Valid [`ReadStratum::SvCandidate`] reads observed before reservoir downsampling.
     pub sv_candidates_seen: u64,
+    /// Discovery-eligible (`!is_short_clip_recount_only`) `SV` reads observed before downsampling.
+    pub discovery_sv_seen: u64,
+    /// Low-tier `3..5 bp` recount-only `SV` reads observed before downsampling.
+    pub recount_only_sv_seen: u64,
     /// Valid [`ReadStratum::Wildtype`] reads observed before reservoir downsampling.
     pub wt_reads_seen: u64,
     /// Valid placed OEA reads accepted (post-dedup, before reservoir downsampling).
@@ -847,6 +1033,10 @@ pub struct CollectorStats {
     pub duplicate_oea_dropped: u64,
     /// Reads dropped due to `SV` reservoir byte caps (`window` or `tile`).
     pub sv_evicted_or_skipped: u64,
+    /// Discovery-eligible (`!is_short_clip_recount_only`) `SV` reads dropped due to byte caps.
+    pub discovery_sv_evicted_or_skipped: u64,
+    /// Low-tier `3..5 bp` recount-only `SV` reads dropped due to byte caps.
+    pub recount_only_sv_evicted_or_skipped: u64,
     /// Reads dropped due to `WT` reservoir byte caps (`window` or `tile`).
     pub wt_evicted_or_skipped: u64,
     /// Reads rejected due to empty/`*` `SEQ` or exceeding [`MAX_READ_LEN_BP`] / [`MAX_PLACED_OEA_SEQ_LEN`].
@@ -881,8 +1071,8 @@ pub struct LocalSvCollector {
     /// Never deleted on `windows.remove` (required for deterministic retention); strictly bounded
     /// to `<= 2 * num_windows <= 2 * MAX_LOGICAL_WINDOWS` entries and pre-reserved in `cutoff_budget`.
     window_cutoffs: BTreeMap<(u32, ReadStratum), ReservoirKey>,
-    /// Persistent per-window `(tumor_sv_seen, normal_sv_seen)` counters (`0 <= w_idx < num_windows`).
-    window_sv_seen: BTreeMap<u32, (u64, u64)>,
+    /// Persistent per-window total and discovery-only `SV` seen counters (`0 <= w_idx < num_windows`).
+    window_sv_seen: BTreeMap<u32, WindowSvSeenCounts>,
     window_cutoff_entries: usize,
     tile_sv: TileStratumState,
     tile_wt: TileStratumState,
@@ -1046,6 +1236,82 @@ impl LocalSvCollector {
         self.windows.get(&window_index)
     }
 
+    /// Returns `true` when any [`ReadStratum::Wildtype`] read was evicted or downsampled out of
+    /// `window_index` (either by `window_cutoffs` or `tile_wt.cutoff`).
+    #[inline]
+    #[must_use]
+    pub fn window_wt_downsampled(&self, window_index: u32) -> bool {
+        self.tile_wt.cutoff.is_some()
+            || self
+                .window_cutoffs
+                .contains_key(&(window_index, ReadStratum::Wildtype))
+    }
+
+    /// Returns up to [`crate::counters::MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest
+    /// `chrom:start-end` window/tile loci where [`ReadStratum::SvCandidate`] reads were evicted.
+    ///
+    /// Allocates nothing when `self.stats.sv_evicted_or_skipped == 0`.
+    #[must_use]
+    pub fn sv_evicted_example_loci(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if self.stats.sv_evicted_or_skipped == 0 {
+            return out;
+        }
+        for &(w_idx, stratum) in self.window_cutoffs.keys() {
+            if stratum != ReadStratum::SvCandidate {
+                continue;
+            }
+            let (core_start, core_end, _, _) = self.window_bounds(w_idx);
+            let loc = format!("{}:{}-{}", self.chr, core_start.0, core_end.0);
+            if out.len() < crate::counters::MAX_SV_CAP_EXAMPLE_LOCI {
+                out.insert(loc);
+            } else if out.last().is_some_and(|max_cur| loc < *max_cur) {
+                out.pop_last();
+                out.insert(loc);
+            }
+        }
+        if out.is_empty() {
+            out.insert(format!(
+                "{}:{}-{}",
+                self.chr, self.tile_start.0, self.tile_end.0
+            ));
+        }
+        out
+    }
+
+    /// Returns up to [`crate::counters::MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest
+    /// `chrom:start-end` window/tile loci where discovery-eligible (`!is_short_clip_recount_only`)
+    /// [`ReadStratum::SvCandidate`] reads were evicted or skipped.
+    ///
+    /// Allocates nothing when `self.stats.discovery_sv_evicted_or_skipped == 0`.
+    #[must_use]
+    pub fn discovery_sv_evicted_example_loci(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if self.stats.discovery_sv_evicted_or_skipped == 0 {
+            return out;
+        }
+        for (&(w_idx, stratum), cutoff_key) in &self.window_cutoffs {
+            if stratum != ReadStratum::SvCandidate || cutoff_key.recount_tier != 0 {
+                continue;
+            }
+            let (core_start, core_end, _, _) = self.window_bounds(w_idx);
+            let loc = format!("{}:{}-{}", self.chr, core_start.0, core_end.0);
+            if out.len() < crate::counters::MAX_SV_CAP_EXAMPLE_LOCI {
+                out.insert(loc);
+            } else if out.last().is_some_and(|max_cur| loc < *max_cur) {
+                out.pop_last();
+                out.insert(loc);
+            }
+        }
+        if out.is_empty() {
+            out.insert(format!(
+                "{}:{}-{}",
+                self.chr, self.tile_start.0, self.tile_end.0
+            ));
+        }
+        out
+    }
+
     /// Maps a 1-based coordinate inside `[tile_start, tile_end]` to its core 0-based window index.
     #[inline]
     #[must_use]
@@ -1191,6 +1457,26 @@ impl LocalSvCollector {
         color: SampleColor,
         index: Option<&RefKmerIndex>,
     ) -> ObserveOutcome {
+        self.observe_sam_record_inner(record, color, index, false)
+    }
+
+    /// Ingests a decoded [`SamRecord`] strictly as post-confirmation short-overhang recount
+    /// evidence (`is_short_clip_recount_only = true`), never promoting it to discovery/assembly.
+    pub fn observe_sam_record_recount_only(
+        &mut self,
+        record: &SamRecord,
+        color: SampleColor,
+    ) -> ObserveOutcome {
+        self.observe_sam_record_inner(record, color, None, true)
+    }
+
+    fn observe_sam_record_inner(
+        &mut self,
+        record: &SamRecord,
+        color: SampleColor,
+        index: Option<&RefKmerIndex>,
+        force_recount_only: bool,
+    ) -> ObserveOutcome {
         match record.reference_name.as_deref() {
             Some(rn) if rn == self.chr => {}
             _ => {
@@ -1243,14 +1529,23 @@ impl LocalSvCollector {
             nm: record.nm,
             color,
         };
-        self.observe_read(borrowed, index)
+        self.observe_read_inner(borrowed, index, force_recount_only)
     }
 
     /// Validates, classifies, deduplicates, and inserts `read` into overlapping window reservoirs.
     pub fn observe_read(
         &mut self,
+        read: BorrowedSvRead<'_>,
+        index: Option<&RefKmerIndex>,
+    ) -> ObserveOutcome {
+        self.observe_read_inner(read, index, false)
+    }
+
+    fn observe_read_inner(
+        &mut self,
         mut read: BorrowedSvRead<'_>,
         index: Option<&RefKmerIndex>,
+        force_recount_only: bool,
     ) -> ObserveOutcome {
         self.stats.records_observed = self.stats.records_observed.saturating_add(1);
 
@@ -1315,11 +1610,11 @@ impl LocalSvCollector {
             return ObserveOutcome::OutsideTile;
         }
 
-        let key = ReservoirKey::compute(self.config.reservoir_seed, &read);
         let (qname_hash, flag_mate_bits) = oea_dedup_key(read.qname, read.flags);
         let dedup_tuple = (read.color, qname_hash, flag_mate_bits);
 
         let eff_cigar = if is_placed_oea { &[] } else { read.cigar };
+        let clip_summary = extract_cigar_soft_clip_summary(eff_cigar);
         let (target_windows, target_len) =
             self.overlapping_windows_for_span(read.pos, end_pos, eff_cigar);
 
@@ -1341,10 +1636,40 @@ impl LocalSvCollector {
         if is_placed_oea {
             self.stats.placed_oea_seen = self.stats.placed_oea_seen.saturating_add(1);
         }
-        let stratum = self.classify_stratum(&read, is_placed_oea, index);
+        let max_soft_clip = u32::from(clip_summary.0.max(clip_summary.1));
+        let min_recount_clip = self.config.recount_min_clip_bp.max(1);
+        let (stratum, is_short_clip_recount_only) = if force_recount_only {
+            if !is_placed_oea && max_soft_clip >= min_recount_clip {
+                (ReadStratum::SvCandidate, true)
+            } else {
+                (ReadStratum::Wildtype, false)
+            }
+        } else {
+            let base_stratum = self.classify_stratum(&read, is_placed_oea, index);
+            if base_stratum == ReadStratum::Wildtype
+                && !is_placed_oea
+                && self.config.recount_min_clip_bp < self.config.min_clip_bp
+                && max_soft_clip >= min_recount_clip
+            {
+                (ReadStratum::SvCandidate, true)
+            } else {
+                (base_stratum, false)
+            }
+        };
+        let key = ReservoirKey::compute_tiered(
+            self.config.reservoir_seed,
+            &read,
+            is_short_clip_recount_only,
+        );
         match stratum {
             ReadStratum::SvCandidate => {
                 self.stats.sv_candidates_seen = self.stats.sv_candidates_seen.saturating_add(1);
+                if is_short_clip_recount_only {
+                    self.stats.recount_only_sv_seen =
+                        self.stats.recount_only_sv_seen.saturating_add(1);
+                } else {
+                    self.stats.discovery_sv_seen = self.stats.discovery_sv_seen.saturating_add(1);
+                }
             }
             ReadStratum::Wildtype => {
                 self.stats.wt_reads_seen = self.stats.wt_reads_seen.saturating_add(1);
@@ -1365,7 +1690,7 @@ impl LocalSvCollector {
                 end_pos,
                 qname_hash,
                 dedup_tuple,
-                is_placed_oea,
+                (is_placed_oea, is_short_clip_recount_only, clip_summary),
             ) {
                 WindowInsertResult::Inserted => {
                     windows_inserted = windows_inserted.saturating_add(1);
@@ -1390,6 +1715,15 @@ impl LocalSvCollector {
                 ReadStratum::SvCandidate => {
                     self.stats.sv_evicted_or_skipped =
                         self.stats.sv_evicted_or_skipped.saturating_add(1);
+                    if is_short_clip_recount_only {
+                        self.stats.recount_only_sv_evicted_or_skipped = self
+                            .stats
+                            .recount_only_sv_evicted_or_skipped
+                            .saturating_add(1);
+                    } else {
+                        self.stats.discovery_sv_evicted_or_skipped =
+                            self.stats.discovery_sv_evicted_or_skipped.saturating_add(1);
+                    }
                 }
                 ReadStratum::Wildtype => {
                     self.stats.wt_evicted_or_skipped =
@@ -1471,6 +1805,15 @@ impl LocalSvCollector {
                 ReadStratum::SvCandidate => {
                     self.stats.sv_evicted_or_skipped =
                         self.stats.sv_evicted_or_skipped.saturating_add(1);
+                    if ev_k.recount_tier == 0 {
+                        self.stats.discovery_sv_evicted_or_skipped =
+                            self.stats.discovery_sv_evicted_or_skipped.saturating_add(1);
+                    } else {
+                        self.stats.recount_only_sv_evicted_or_skipped = self
+                            .stats
+                            .recount_only_sv_evicted_or_skipped
+                            .saturating_add(1);
+                    }
                 }
                 ReadStratum::Wildtype => {
                     self.stats.wt_evicted_or_skipped =
@@ -1621,7 +1964,7 @@ impl LocalSvCollector {
         end_pos: Pos1,
         qname_hash: u64,
         dedup_tuple: OeaDedupKey,
-        is_placed_oea: bool,
+        (is_placed_oea, is_short_clip_recount_only, clip_summary): (bool, bool, (u16, u16, bool)),
     ) -> WindowInsertResult {
         if let Some(win) = self.windows.get(&w_idx) {
             if is_placed_oea && win.oea_seen.contains_key(&dedup_tuple) {
@@ -1647,14 +1990,26 @@ impl LocalSvCollector {
         }
 
         if stratum == ReadStratum::SvCandidate {
-            let entry = self.window_sv_seen.entry(w_idx).or_insert((0, 0));
+            let entry = self.window_sv_seen.entry(w_idx).or_default();
             match read.color {
-                SampleColor::Tumor => entry.0 = entry.0.saturating_add(1),
-                SampleColor::Normal => entry.1 = entry.1.saturating_add(1),
+                SampleColor::Tumor => {
+                    entry.total_tumor = entry.total_tumor.saturating_add(1);
+                    if !is_short_clip_recount_only {
+                        entry.discovery_tumor = entry.discovery_tumor.saturating_add(1);
+                    }
+                }
+                SampleColor::Normal => {
+                    entry.total_normal = entry.total_normal.saturating_add(1);
+                    if !is_short_clip_recount_only {
+                        entry.discovery_normal = entry.discovery_normal.saturating_add(1);
+                    }
+                }
             }
             if let Some(win) = self.windows.get_mut(&w_idx) {
-                win.sv_seen_tumor = entry.0;
-                win.sv_seen_normal = entry.1;
+                win.sv_seen_tumor = entry.total_tumor;
+                win.sv_seen_normal = entry.total_normal;
+                win.discovery_sv_seen_tumor = entry.discovery_tumor;
+                win.discovery_sv_seen_normal = entry.discovery_normal;
             }
         }
 
@@ -1856,11 +2211,18 @@ impl LocalSvCollector {
         }
 
         // Step 3: Materialize exact-length `CollectedSvRead` and insert (recording per-window OEA dedup).
-        let collected =
-            CollectedSvRead::from_borrowed(read, end_pos, qname_hash, stratum, is_placed_oea);
+        let collected = CollectedSvRead::from_borrowed(
+            read,
+            end_pos,
+            qname_hash,
+            stratum,
+            is_placed_oea,
+            is_short_clip_recount_only,
+            clip_summary,
+        );
 
         let bounds = self.window_bounds(w_idx);
-        let seen_counts = self.window_sv_seen.get(&w_idx).copied().unwrap_or((0, 0));
+        let seen_counts = self.window_sv_seen.get(&w_idx).copied().unwrap_or_default();
         let win = self.windows.entry(w_idx).or_insert_with(|| {
             SvWindow::new(w_idx, bounds.0, bounds.1, bounds.2, bounds.3, seen_counts)
         });
@@ -5349,5 +5711,227 @@ mod tests {
         assert_eq!(w2.sv_retained_count(SampleColor::Tumor), 1);
         assert_eq!(w2.sv_seen(SampleColor::Normal), 1);
         assert_eq!(w2.sv_retained_count(SampleColor::Normal), 1);
+    }
+
+    /// Real-data provenance: verbatim `C08-D3 SRR15006503` `30 bp` *FLT3*-ITD `3S98M` forward
+    /// exact-junction reads (`SRR15006503.2302201`, `.3224812`), `22S76M` `>=6S` discovery reads
+    /// (`SRR15006503.381797`), and `101M` wildtype reads (`SRR15006532.683026`).
+    ///
+    /// Verifies `C08-A2` short-clip recount-only reservoir tiering & `window_wt_downsampled`:
+    /// 1. `CollectedSvRead::estimated_bytes_for(116, 116) == 384` (zero struct size bloat);
+    /// 2. With `recount_min_clip_bp = 3` (`< min_clip_bp = 6`), `3S98M` reads survive massive
+    ///    `Wildtype` downsampling (`window_wt_downsampled(0) == true`), populate exact
+    ///    `lead_soft_clip_bp() == 3`, `is_short_clip_recount_only() == true`, and do NOT
+    ///    increment `discovery_sv_count()`;
+    /// 3. Under `SV` reservoir byte pressure, standard `>= 6 bp` `SvCandidate` reads strictly
+    ///    outrank `is_short_clip_recount_only` reads (`0` discovery reads evicted by `3..5S`).
+    #[test]
+    fn c08_a2_short_clip_recount_tier_survives_wt_flood_without_evicting_discovery_sv_reads() {
+        assert_eq!(CollectedSvRead::estimated_bytes_for(116, 116), 384);
+
+        const SEQ_3S98M: &[u8] = b"CCCGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTT";
+        const QUAL_3S98M: &[u8] = b"AAAAA//EEEEEEAEEEAEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEAEEEEEEEEA<AEEAEEEEEAEEEAEEEEEEEAEEEEEEEEE";
+        const CIG_3S98M: &[(u32, CigarKind)] = &[(3, CigarKind::SoftClip), (98, CigarKind::Match)];
+
+        const SEQ_22S76M: &[u8] = b"CATTTGAGATCATATTCATCCCGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCAC";
+        const QUAL_22S76M: &[u8] = b"AAAAAEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
+        const CIG_22S76M: &[(u32, CigarKind)] =
+            &[(22, CigarKind::SoftClip), (76, CigarKind::Match)];
+
+        const SEQ_WT101: &[u8] = b"AAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTG";
+        const QUAL_WT101: &[u8] = b"AEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEAEEEEEEEEEEAAAAA";
+        const CIG_WT101: &[(u32, CigarKind)] = &[(101, CigarKind::Match)];
+
+        // 1. Tight `max_window_bytes = 8_192` (`WT` budget `2_048 B` ~ 5 reads): flood with 80 WT
+        //    reads so `window_wt_downsampled(0)` trips while both `3S98M` recount reads survive.
+        let mut col = LocalSvCollector::new(
+            "chr13",
+            Pos1(28_033_853),
+            Pos1(28_034_320),
+            CollectorConfig {
+                max_window_bytes: 8_192,
+                max_tile_bytes: 16_384,
+                sv_budget_percent: 75,
+                min_clip_bp: DEFAULT_MIN_CLIP_BP,
+                recount_min_clip_bp: DEFAULT_RECOUNT_MIN_CLIP_BP,
+                ..CollectorConfig::default()
+            },
+        )
+        .expect("collector init");
+        assert!(!col.window_wt_downsampled(0));
+
+        for qn in [
+            b"SRR15006503.2302201".as_slice(),
+            b"SRR15006503.3224812".as_slice(),
+        ] {
+            let out = col.observe_read(
+                BorrowedSvRead {
+                    qname: qn,
+                    flags: 163,
+                    pos: Pos1(28_034_103),
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: CIG_3S98M,
+                    seq: SEQ_3S98M,
+                    qual: QualSlice::Phred33(QUAL_3S98M),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+            assert!(matches!(
+                out,
+                ObserveOutcome::Accepted {
+                    stratum: ReadStratum::SvCandidate,
+                    ..
+                }
+            ));
+        }
+        for i in 0..80u32 {
+            let qn = format!("SRR15006532.wt.{i}");
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: qn.as_bytes(),
+                    flags: 147,
+                    pos: Pos1(28_034_090),
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: CIG_WT101,
+                    seq: SEQ_WT101,
+                    qual: QualSlice::Phred33(QUAL_WT101),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+        }
+
+        assert!(col.window_wt_downsampled(0));
+        let w0 = col.window(0).expect("window 0");
+        assert_eq!(
+            w0.discovery_sv_count(),
+            0,
+            "3S98M recount-only reads must NOT count toward discovery_sv_count"
+        );
+        assert_eq!(
+            w0.sv_count(),
+            2,
+            "both 3S98M reads must survive 80x WT eviction"
+        );
+        for r in w0.sv_reads() {
+            assert!(r.is_short_clip_recount_only());
+            assert_eq!(r.lead_soft_clip_bp(), 3);
+            assert_eq!(r.trail_soft_clip_bp(), 0);
+            assert!(!r.has_internal_indel_or_hard_clip());
+        }
+
+        // 2. Under tight `SV` reservoir cap (`win_sv_budget` fits exactly 8 reads), 8 genuine
+        //    `22S76M` discovery reads — specifically selected from the TOP `6.25%` (`>= 0xF000...`)
+        //    of raw 64-bit hashes that previously collided with `0xF000_0000_0000_0000` — MUST
+        //    achieve **0% collision** against `3S98M` recount-only reads (`recount_tier 0 < 1`),
+        //    evicting all recount-only reads while keeping `discovery_sv_evicted_or_skipped == 0`
+        //    and `discovery_sv_seen == discovery_sv_retained_count == 8`.
+        let sv22_b = CollectedSvRead::estimated_bytes_for(SEQ_22S76M.len(), QUAL_22S76M.len());
+        let cap_win = ((sv22_b * 8 * 100) / 75) + 32;
+        let mut tight_sv_col = LocalSvCollector::new(
+            "chr13",
+            Pos1(28_033_853),
+            Pos1(28_034_320),
+            CollectorConfig {
+                max_window_bytes: cap_win,
+                max_tile_bytes: cap_win * 2,
+                sv_budget_percent: 75,
+                min_clip_bp: DEFAULT_MIN_CLIP_BP,
+                recount_min_clip_bp: DEFAULT_RECOUNT_MIN_CLIP_BP,
+                ..CollectorConfig::default()
+            },
+        )
+        .expect("tight sv collector");
+        let mut min_recount_key: Option<ReservoirKey> = None;
+        for i in 0..64u32 {
+            let qn = format!("recount_3s_{i}");
+            let br_rec = BorrowedSvRead {
+                qname: qn.as_bytes(),
+                flags: 163,
+                pos: Pos1(28_034_103),
+                mapq: 60,
+                mate_mapq: Some(60),
+                cigar: CIG_3S98M,
+                seq: SEQ_3S98M,
+                qual: QualSlice::Phred33(QUAL_3S98M),
+                sa_present: false,
+                inter_chrom_mate: false,
+                nm: Some(0),
+                color: SampleColor::Tumor,
+            };
+            let rk = ReservoirKey::compute_tiered(DEFAULT_RESERVOIR_SEED, &br_rec, true);
+            min_recount_key = Some(min_recount_key.map_or(rk, |cur| cur.min(rk)));
+            let _ = tight_sv_col.observe_read(br_rec, None);
+        }
+        let best_recount_k = min_recount_key.expect("min recount key");
+        let mut high_hash_inserted = 0usize;
+        let mut probe_idx = 0u32;
+        while high_hash_inserted < 8 {
+            let qn = format!("SRR15006503.disc22s.{probe_idx}");
+            probe_idx += 1;
+            let br = BorrowedSvRead {
+                qname: qn.as_bytes(),
+                flags: 163,
+                pos: Pos1(28_034_103),
+                mapq: 60,
+                mate_mapq: Some(60),
+                cigar: CIG_22S76M,
+                seq: SEQ_22S76M,
+                qual: QualSlice::Phred33(QUAL_22S76M),
+                sa_present: false,
+                inter_chrom_mate: false,
+                nm: Some(0),
+                color: SampleColor::Tumor,
+            };
+            let dk = ReservoirKey::compute_tiered(DEFAULT_RESERVOIR_SEED, &br, false);
+            assert!(
+                dk < best_recount_k,
+                "every >=6S discovery key ({dk:?}) must strictly precede every 3..5S recount key ({best_recount_k:?})"
+            );
+            if dk.priority >= 0xF000_0000_0000_0000 {
+                let out = tight_sv_col.observe_read(br, None);
+                assert!(
+                    matches!(
+                        out,
+                        ObserveOutcome::Accepted {
+                            stratum: ReadStratum::SvCandidate,
+                            ..
+                        }
+                    ),
+                    "high-hash >=6S discovery read must never be rejected by 3..5S recount cutoff"
+                );
+                high_hash_inserted += 1;
+            }
+        }
+        let tw0 = tight_sv_col.window(0).expect("tight window 0");
+        assert_eq!(
+            tw0.discovery_sv_count(),
+            8,
+            "all 8 high-hash >=6bp discovery SV reads must evict low-tier 3S98M recount-only reads"
+        );
+        assert_eq!(tw0.discovery_sv_seen(SampleColor::Tumor), 8);
+        assert_eq!(tw0.discovery_sv_retained_count(SampleColor::Tumor), 8);
+        assert_eq!(tw0.sv_seen(SampleColor::Tumor), 72);
+        assert_eq!(tight_sv_col.stats().discovery_sv_seen, 8);
+        assert_eq!(tight_sv_col.stats().recount_only_sv_seen, 64);
+        assert_eq!(tight_sv_col.stats().discovery_sv_evicted_or_skipped, 0);
+        assert_eq!(tight_sv_col.stats().recount_only_sv_evicted_or_skipped, 64);
+        assert_eq!(tight_sv_col.stats().sv_evicted_or_skipped, 64);
+        assert!(
+            tight_sv_col.discovery_sv_evicted_example_loci().is_empty(),
+            "recount-only churn must not report false discovery eviction loci"
+        );
+        let evicted_loci = tight_sv_col.sv_evicted_example_loci();
+        assert_eq!(evicted_loci.len(), 1);
+        assert!(evicted_loci.iter().next().unwrap().starts_with("chr13:"));
     }
 }

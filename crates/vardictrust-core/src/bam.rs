@@ -9971,7 +9971,7 @@ fn scan_bam_unplaced_unmapped(
         {
             placed_skipped = placed_skipped.saturating_add(1);
             if placed_skipped > MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS {
-                return Ok(false);
+                return Ok(true);
             }
             continue;
         }
@@ -10150,6 +10150,7 @@ fn scan_cram_unplaced_unmapped(
                         {
                             placed_skipped = placed_skipped.saturating_add(1);
                             if placed_skipped > MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS {
+                                budget_exhausted = true;
                                 break 'slice_loop;
                             }
                             continue;
@@ -10288,24 +10289,41 @@ pub(crate) fn query_unplaced_unmapped_bounded(
     budget: &UnplacedScanBudget,
     config: &crate::config::Config,
 ) -> Result<Vec<UnplacedOeaRead>, crate::types::VardictError> {
-    if needed_qname_hashes.is_empty()
-        || budget.max_records_visited == 0
+    let (retained, _) =
+        query_unplaced_unmapped_bounded_with_status(bam_spec, needed_qname_hashes, budget, config)?;
+    Ok(retained)
+}
+
+/// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
+/// across all `:`-separated sub-BAMs/CRAMs in `bam_spec`, returning `(retained_reads, budget_exhausted)`.
+pub(crate) fn query_unplaced_unmapped_bounded_with_status(
+    bam_spec: &str,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
+) -> Result<(Vec<UnplacedOeaRead>, bool), crate::types::VardictError> {
+    if needed_qname_hashes.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    if budget.max_records_visited == 0
         || budget.max_retained_reads == 0
         || budget.max_retained_bytes == 0
         || budget.max_read_len == 0
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
 
     let mut records_visited = 0usize;
     let mut retained_bytes = 0usize;
     let mut dedup_seen: rustc_hash::FxHashSet<(u64, u16)> = rustc_hash::FxHashSet::default();
     let mut retained: Vec<UnplacedOeaRead> = Vec::new();
+    let mut any_budget_exhausted = false;
 
     for raw_sub_path in split_colon_bam_paths(bam_spec) {
         if records_visited >= budget.max_records_visited
             || retained.len() >= budget.max_retained_reads
         {
+            any_budget_exhausted = true;
             break;
         }
         let path = Path::new(raw_sub_path);
@@ -10332,11 +10350,12 @@ pub(crate) fn query_unplaced_unmapped_bounded(
             )?
         };
         if budget_exhausted {
+            any_budget_exhausted = true;
             break;
         }
     }
 
-    Ok(retained)
+    Ok((retained, any_budget_exhausted))
 }
 
 // Helper to reproduce getMateReferenceName(record) from VarDict
@@ -22126,13 +22145,22 @@ pub(crate) mod tests {
             max_records_visited: 5,
             ..def_budget
         };
-        let v5_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_visited_5, &cfg)
-                .unwrap();
-        let v5_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_visited_5, &cfg)
-                .unwrap();
+        let (v5_bc, v5_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_visited_5,
+            &cfg,
+        )
+        .unwrap();
+        let (v5_cb, v5_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_visited_5,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(v5_bc.len(), 4);
+        assert!(v5_bc_trunc && v5_cb_trunc);
         assert_eq!(v5_bc, v5_cb);
 
         // 3. `max_retained_reads = 3`: caps retained output at 3 reads across all specs:
@@ -22140,11 +22168,22 @@ pub(crate) mod tests {
             max_retained_reads: 3,
             ..def_budget
         };
-        let r3_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_reads_3, &cfg).unwrap();
-        let r3_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_reads_3, &cfg).unwrap();
+        let (r3_bc, r3_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_reads_3,
+            &cfg,
+        )
+        .unwrap();
+        let (r3_cb, r3_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_reads_3,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(r3_bc.len(), 3);
+        assert!(r3_bc_trunc && r3_cb_trunc);
         assert_eq!(r3_bc, r3_cb);
 
         // 4. `max_retained_bytes = 2 * one_150bp_read_bytes + 10`: retains strictly 2 reads:
@@ -22153,24 +22192,46 @@ pub(crate) mod tests {
             max_retained_bytes: one_150bp_bytes * 2 + 10,
             ..def_budget
         };
-        let by2_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_bytes_2, &cfg).unwrap();
-        let by2_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_bytes_2, &cfg).unwrap();
+        let (by2_bc, by2_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_bytes_2,
+            &cfg,
+        )
+        .unwrap();
+        let (by2_cb, by2_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_bytes_2,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(by2_bc.len(), 2);
+        assert!(by2_bc_trunc && by2_cb_trunc);
         assert_eq!(by2_bc, by2_cb);
 
-        // 5. `max_read_len = 120`: filters out all 150-bp reads and retains ONLY the 100-bp read:
+        // 5. `max_read_len = 120`: filters out all 150-bp reads and retains ONLY the 100-bp read (`budget_exhausted == false`):
         let b_len_120 = UnplacedScanBudget {
             max_read_len: 120,
             ..def_budget
         };
-        let l120_bc =
-            query_unplaced_unmapped_bounded(&spec_bam_cram, &all_needed, &b_len_120, &cfg).unwrap();
-        let l120_cb =
-            query_unplaced_unmapped_bounded(&spec_cram_bam, &all_needed, &b_len_120, &cfg).unwrap();
+        let (l120_bc, l120_bc_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_bam_cram,
+            &all_needed,
+            &b_len_120,
+            &cfg,
+        )
+        .unwrap();
+        let (l120_cb, l120_cb_trunc) = query_unplaced_unmapped_bounded_with_status(
+            &spec_cram_bam,
+            &all_needed,
+            &b_len_120,
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(l120_bc.len(), 1);
         assert_eq!(l120_bc[0].seq.len(), 100);
+        assert!(!l120_bc_trunc && !l120_cb_trunc);
         assert_eq!(l120_bc, l120_cb);
 
         // 6. Zero budgets return empty without opening files:
@@ -22201,5 +22262,157 @@ pub(crate) mod tests {
             .unwrap()
             .is_empty());
         }
+
+        // 7. Exceeding `MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS` (`65,536`) reports `truncated == true`
+        //    in both `scan_bam_unplaced_unmapped` and `scan_cram_unplaced_unmapped`:
+        let placed_oea_1bp = RecordBuf::builder()
+            .set_name("placed_oea")
+            .set_flags(Flags::from(77u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(noodles::core::Position::MIN)
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(b"A".to_vec()))
+            .set_quality_scores(vec![30u8].into())
+            .build();
+        let skip_cap_bam = dir.path().join("placed_skip_cap.bam");
+        {
+            let mut bw =
+                noodles::bam::io::Writer::new(std::fs::File::create(&skip_cap_bam).unwrap());
+            bw.write_alignment_header(&header).unwrap();
+            for _ in 0..=MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS {
+                bw.write_alignment_record(&header, &placed_oea_1bp).unwrap();
+            }
+            let tail_target = mk_rec(READS[0]);
+            bw.write_alignment_record(&header, &tail_target).unwrap();
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&skip_cap_bam).unwrap()
+            else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(skip_cap_bam.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let (bam_skip_out, bam_skip_trunc) = query_unplaced_unmapped_bounded_with_status(
+            skip_cap_bam.to_str().unwrap(),
+            &all_needed,
+            &def_budget,
+            &cfg,
+        )
+        .unwrap();
+        assert!(bam_skip_out.is_empty());
+        assert!(
+            bam_skip_trunc,
+            "BAM scan exceeding MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS must report truncated == true"
+        );
+
+        let skip_cap_cram = dir.path().join("placed_skip_cap.cram");
+        {
+            const PLACED_PER_SLICE: usize = 9_363; // 7 * 9_363 = 65_541 > 65_536, <= 10_240
+            const REPEAT_SLICES: usize = 7;
+            let one_slice_cram = dir.path().join("one_placed_slice.cram");
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&one_slice_cram)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for _ in 0..PLACED_PER_SLICE {
+                cw.write_alignment_record(&header, &placed_oea_1bp).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+
+            let src_bytes = std::fs::read(&one_slice_cram).unwrap();
+            let mut rdr =
+                noodles::cram::io::Reader::new(std::fs::File::open(&one_slice_cram).unwrap());
+            let _ = rdr.read_header().unwrap();
+            let c_pos = rdr.position().unwrap() as usize;
+            let mut orig_cont = noodles::cram::io::reader::Container::default();
+            let c_len = rdr.read_container(&mut orig_cont).unwrap();
+            let body_start =
+                std::io::Seek::stream_position(rdr.get_mut()).unwrap() as usize - c_len;
+            let lm0 = orig_cont.header().landmarks()[0];
+            let comp_hdr_bytes = &src_bytes[body_start..body_start + lm0];
+            let slice_bytes = &src_bytes[body_start + lm0..body_start + c_len];
+            let eof_bytes = &src_bytes[body_start + c_len..];
+
+            let mut cont_body =
+                Vec::with_capacity(comp_hdr_bytes.len() + REPEAT_SLICES * slice_bytes.len());
+            cont_body.extend_from_slice(comp_hdr_bytes);
+            let mut landmarks = Vec::with_capacity(REPEAT_SLICES);
+            for _ in 0..REPEAT_SLICES {
+                landmarks.push(cont_body.len());
+                cont_body.extend_from_slice(slice_bytes);
+            }
+
+            fn push_itf8(dst: &mut Vec<u8>, v: usize) {
+                if v < 0x80 {
+                    dst.push(v as u8);
+                } else if v < 0x4000 {
+                    dst.push(0x80 | ((v >> 8) as u8));
+                    dst.push((v & 0xff) as u8);
+                } else if v < 0x20_0000 {
+                    dst.push(0xc0 | ((v >> 16) as u8));
+                    dst.push(((v >> 8) & 0xff) as u8);
+                    dst.push((v & 0xff) as u8);
+                } else {
+                    dst.push(0xe0 | ((v >> 24) as u8));
+                    dst.push(((v >> 16) & 0xff) as u8);
+                    dst.push(((v >> 8) & 0xff) as u8);
+                    dst.push((v & 0xff) as u8);
+                }
+            }
+
+            let total_recs = PLACED_PER_SLICE * REPEAT_SLICES;
+            let mut hdr_body = Vec::new();
+            hdr_body.extend_from_slice(&(cont_body.len() as i32).to_le_bytes());
+            hdr_body.push(0x00); // ref_seq_id = 0
+            hdr_body.push(0x01); // alignment_start = 1
+            hdr_body.push(0x01); // alignment_span = 1
+            push_itf8(&mut hdr_body, total_recs);
+            hdr_body.push(0x00); // record_counter = 0 (LTF-8)
+            push_itf8(&mut hdr_body, total_recs); // base_count (LTF-8 == ITF-8 for < 2^21)
+            push_itf8(&mut hdr_body, 1 + REPEAT_SLICES * 8); // block_count
+            push_itf8(&mut hdr_body, landmarks.len());
+            for &lm in &landmarks {
+                push_itf8(&mut hdr_body, lm);
+            }
+            let mut h_crc = flate2::Crc::new();
+            h_crc.update(&hdr_body);
+            hdr_body.extend_from_slice(&h_crc.sum().to_le_bytes());
+
+            let mut crafted = src_bytes[..c_pos].to_vec();
+            crafted.extend_from_slice(&hdr_body);
+            crafted.extend_from_slice(&cont_body);
+            crafted.extend_from_slice(eof_bytes);
+            std::fs::write(&skip_cap_cram, &crafted).unwrap();
+
+            let crai = vec![noodles::cram::crai::Record::new(
+                None,
+                None,
+                1,
+                c_pos as u64,
+                landmarks[0] as u64,
+                slice_bytes.len() as u64,
+            )];
+            noodles::cram::crai::fs::write(skip_cap_cram.with_extension("cram.crai"), &crai)
+                .unwrap();
+        }
+        let (cram_skip_out, cram_skip_trunc) = query_unplaced_unmapped_bounded_with_status(
+            skip_cap_cram.to_str().unwrap(),
+            &all_needed,
+            &def_budget,
+            &cfg,
+        )
+        .unwrap();
+        assert!(cram_skip_out.is_empty());
+        assert!(
+            cram_skip_trunc,
+            "CRAM scan exceeding MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS must report truncated == true"
+        );
     }
 }
