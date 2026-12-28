@@ -60,6 +60,7 @@ _LEX_ANCHOR_RE = re.compile(r'//|/\*|"|\'')
 _CHAR_LIT_RE = re.compile(
     r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\\n])'"
 )
+_LIFETIME_RE = re.compile(r"'[A-Za-z_][A-Za-z0-9_]*")
 _NORM_STR_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\Z)')
 _BLOCK_STEP_RE = re.compile(r"/\*|\*/")
 _IDENT_PREV_CHARS = frozenset(
@@ -126,6 +127,16 @@ def _lex_transform(text: str, *, blank_strings: bool) -> str:
     pos = 0
     n = len(text)
     search = _LEX_ANCHOR_RE.search
+
+    def _emit_lit(start: int, end: int) -> None:
+        nonlocal pos
+        if start > pos:
+            chunks.append(text[pos:start])
+        chunks.append(
+            _blank_segment(text[start:end]) if blank_strings else text[start:end]
+        )
+        pos = end
+
     while pos < n:
         m = search(text, pos)
         if not m:
@@ -169,18 +180,12 @@ def _lex_transform(text: str, *, blank_strings: bool) -> str:
                     chunks.append(text[pos : m.end()])
                     pos = m.end()
                     continue
-                end = cm.end()
-                if start > pos:
-                    chunks.append(text[pos:start])
-                chunks.append(
-                    _blank_segment(text[start:end])
-                    if blank_strings
-                    else text[start:end]
-                )
-                pos = end
+                _emit_lit(start, cm.end())
             else:
-                chunks.append(text[pos : m.end()])
-                pos = m.end()
+                lm = _LIFETIME_RE.match(text, a_start)
+                end = lm.end() if lm else m.end()
+                chunks.append(text[pos:end])
+                pos = end
         else:
             h = a_start
             while h > pos and text[h - 1] == "#":
@@ -202,14 +207,7 @@ def _lex_transform(text: str, *, blank_strings: bool) -> str:
                 closing = '"' + text[h:a_start]
                 close_idx = text.find(closing, m.end())
                 end = n if close_idx == -1 else close_idx + len(closing)
-                if raw_start > pos:
-                    chunks.append(text[pos:raw_start])
-                chunks.append(
-                    _blank_segment(text[raw_start:end])
-                    if blank_strings
-                    else text[raw_start:end]
-                )
-                pos = end
+                _emit_lit(raw_start, end)
             else:
                 start = a_start
                 if (
@@ -218,20 +216,9 @@ def _lex_transform(text: str, *, blank_strings: bool) -> str:
                     and (a_start < 2 or text[a_start - 2] not in _IDENT_PREV_CHARS)
                 ):
                     start = a_start - 1
-                elif a_start > 0 and text[a_start - 1] in _IDENT_PREV_CHARS:
-                    chunks.append(text[pos : m.end()])
-                    pos = m.end()
-                    continue
                 sm = _NORM_STR_RE.match(text, a_start)
                 end = sm.end() if sm else n
-                if start > pos:
-                    chunks.append(text[pos:start])
-                chunks.append(
-                    _blank_segment(text[start:end])
-                    if blank_strings
-                    else text[start:end]
-                )
-                pos = end
+                _emit_lit(start, end)
     return "".join(chunks)
 
 

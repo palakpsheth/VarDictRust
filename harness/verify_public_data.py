@@ -11628,7 +11628,7 @@ def run_suite_v120(
             f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
         )
 
-    # Falsification 5 (Gap 8 — 4-tier --compat clinical ladder):
+    # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
     # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (58 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
@@ -11665,8 +11665,14 @@ def run_suite_v120(
     fmt_v11 = dict(zip(m_v11[r248q_key][8].split(":"), m_v11[r248q_key][9].split(":")))
     fmt_v12 = dict(zip(m_v12[r248q_key][8].split(":"), m_v12[r248q_key][9].split(":")))
     fmt_v13 = dict(zip(m_v13[r248q_key][8].split(":"), m_v13[r248q_key][9].split(":")))
-    vd_v11, vd_v12, vd_v13 = int(fmt_v11["VD"]), int(fmt_v12["VD"]), int(fmt_v13["VD"])
-    # Assert full 4-tier ladder headers & distinct transitions: vardictjava -> v1.1 -> v1.2 -> v1.3 == off
+    fmt_off = dict(zip(m_off_lrn[r248q_key][8].split(":"), m_off_lrn[r248q_key][9].split(":")))
+    vd_v11, vd_v12, vd_v13, vd_off = (
+        int(fmt_v11["VD"]),
+        int(fmt_v12["VD"]),
+        int(fmt_v13["VD"]),
+        int(fmt_off["VD"]),
+    )
+    # Assert full 5-tier ladder headers & distinct transitions: vardictjava != v1.1 != v1.2 != v1.3 != off
     if (
         "##VarDictRustCompat=" in dup_vj_txt
         or "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
@@ -11676,18 +11682,20 @@ def run_suite_v120(
         or vd_v11 != vd_r248q_vj
         or vd_v12 != vd_r248q_s42
         or vd_v13 != vd_r248q_s42
+        or vd_off != vd_r248q_s42
         or fmt_v11["PSTD"] != "1"
         or float(fmt_v12["PSTD"]) <= 1.0
         or float(fmt_v13["PSTD"]) <= 1.0
-        or m_v13 != m_off_lrn
+        or float(fmt_off["PSTD"]) <= 1.0
+        or m_v13 == m_off_lrn
         or vj_dup_map == m_v11
         or m_v11 == m_v12
     ):
         raise AssertionError(
-            f"Falsification 5 (4-tier --compat ladder vardictjava->v1.1->v1.2->v1.3==off) failed: "
-            f"fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12}, fmt_v13={fmt_v13} (exp VD={vd_r248q_s42})"
+            f"Falsification 5 (5-tier --compat ladder vardictjava!=v1.1!=v1.2!=v1.3!=off) failed: "
+            f"fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12}, fmt_v13={fmt_v13}, fmt_off={fmt_off} (exp VD={vd_r248q_s42})"
         )
-    # Complete the 4th rung (`v1.2` != `v1.3 == off`) on real GIAB HG008 Switches 55 & 56 clinical window
+    # Complete the 5-tier strict clinical ladder (`vardictjava != v1.1 != v1.2 != v1.3 != off`) on real GIAB HG008 Sw55/56 window
     lad_bed = os.path.join(p.work_tmp, "gap8_4tier_ladder_hg008.bed")
     with open(lad_bed, "w", encoding="utf-8") as fh:
         fh.write(
@@ -11756,10 +11764,10 @@ def run_suite_v120(
         lad_m[0] == lad_m[1]
         or lad_m[1] == lad_m[2]
         or lad_m[2] == lad_m[3]
-        or lad_m[3] != lad_m[4]
+        or lad_m[3] == lad_m[4]
     ):
         raise AssertionError(
-            "Gap 8 4-tier clinical ladder on HG008 failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 == off)"
+            "Gap 8 5-tier clinical ladder on HG008 Sw55/56 window failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 != off)"
         )
 
     # -------------------------------------------------------------------------
@@ -12321,17 +12329,16 @@ def run_suite_v120(
     )
     s_v12_m = _index_vcf_by_key(seqc2_v12_txt)
     s_v13_m = _index_vcf_by_key(seqc2_v13_tiled_txt)
+    s_off_m = _index_vcf_by_key(seqc2_off_txt)
     v12_tu_diff = {
         ln for ln in seqc2_v12_txt.splitlines() if not ln.startswith("#")
     } ^ {ln for ln in seqc2_v12_untiled_txt.splitlines() if not ln.startswith("#")}
     v13_tu_diff = {
         ln for ln in seqc2_v13_tiled_txt.splitlines() if not ln.startswith("#")
     } ^ {ln for ln in seqc2_v13_untiled_txt.splitlines() if not ln.startswith("#")}
-    if v13_tu_diff != v12_tu_diff or [
-        ln for ln in seqc2_v13_tiled_txt.splitlines() if not ln.startswith("#")
-    ] != [ln for ln in seqc2_off_txt.splitlines() if not ln.startswith("#")]:
+    if v13_tu_diff != v12_tu_diff or s_v13_m == s_off_m:
         raise AssertionError(
-            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or --compat=v1.3 == --compat=off mismatch: diff={v13_tu_diff ^ v12_tu_diff}"
+            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or frozen v1.3 != off (Sw58 active) check failed: diff={v13_tu_diff ^ v12_tu_diff}"
         )
     sw54_tile_bed = os.path.join(p.work_tmp, "i199_sw54_tile20k.bed")
     with open(sw54_tile_bed, "w", encoding="utf-8") as fh:
@@ -12414,9 +12421,11 @@ def run_suite_v120(
         or sw54_snv_key in s_v12_m
         or s_v13_m.get(sw54_snv_key, [""] * 8)[6] != "PASS"
         or "STATUS=StrongSomatic;" not in s_v13_m[sw54_snv_key][7]
+        or s_off_m.get(sw54_del572[0]) != s_v13_m[sw54_del572[0]]
+        or s_off_m.get(sw54_snv_key) != s_v13_m[sw54_snv_key]
     ):
         raise AssertionError(
-            f"Issue #199 Switch 54 SEQC2 bilateral soft-clip rescue failed: del572={sw54_del572}, snv_v12={s_v12_m.get(sw54_snv_key)}, snv_v13={s_v13_m.get(sw54_snv_key)}"
+            f"Issue #199 Switch 54 SEQC2 bilateral soft-clip rescue failed: del572={sw54_del572}, snv_v12={s_v12_m.get(sw54_snv_key)}, snv_v13={s_v13_m.get(sw54_snv_key)}, snv_off={s_off_m.get(sw54_snv_key)}"
         )
 
     ffpe_sw54_bed = os.path.join(p.work_tmp, "i199_ffpe_sw54.bed")

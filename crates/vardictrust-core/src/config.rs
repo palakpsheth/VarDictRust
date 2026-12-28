@@ -53,7 +53,7 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=56` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=58` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
     /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,

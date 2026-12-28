@@ -15823,9 +15823,10 @@ mod vcf_all_alleles_and_compat_off {
             "every switch 0..{COMPAT_SWITCH_COUNT} must be exercised with zero skips: {exercised:?}"
         );
         let elapsed = t0.elapsed();
+        // 58 switches x 4 laws runs ~124-140s under unthrottled debug / llvm-cov instrumentation.
         assert!(
-            elapsed < Duration::from_secs(120),
-            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix hung (> 120s): {elapsed:?}"
+            elapsed < Duration::from_secs(240),
+            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix hung (> 240s): {elapsed:?}"
         );
     }
 

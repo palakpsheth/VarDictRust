@@ -1,5 +1,5 @@
 pub use crate::util::{join_ref, ref_bases_into};
-use crate::variations::{Sclip, Variation};
+use crate::variations::{ExactChannel, Sclip, Variation};
 use std::collections::BTreeMap;
 
 /// Calculate strand bias flag.
@@ -485,6 +485,83 @@ pub(crate) fn chan_remove_m2(
     }
 }
 
+#[inline]
+fn combine_channel_moments(
+    dst: &mut ExactChannel,
+    dst_cnt: i32,
+    src: ExactChannel,
+    src_cnt: i32,
+    next_cnt_opt: Option<i32>,
+    max_sq: u128,
+) {
+    let dst_ok = dst.is_empty(dst_cnt) || dst.is_valid(dst_cnt);
+    let src_ok = src.is_empty(src_cnt) || src.is_valid(src_cnt);
+    if let (true, true, Some(next_cnt)) = (dst_ok, src_ok, next_cnt_opt) {
+        if let (Some(next_sum), Some(next_sq)) = (
+            dst.sum.checked_add(src.sum),
+            dst.sq.checked_add(src.sq).filter(|&s| s <= max_sq),
+        ) {
+            if let Some(next_m2) = Variation::exact_m2_checked(next_cnt, next_sum, next_sq) {
+                dst.sum = next_sum;
+                dst.sq = next_sq;
+                dst.exact_cnt = next_cnt as u32;
+                dst.m2 = next_m2;
+                dst.exact = true;
+                return;
+            }
+        }
+    }
+    let dst_m2 = dst.hydrated_m2(dst_cnt);
+    let src_m2 = src.hydrated_m2(src_cnt);
+    dst.exact = false;
+    dst.m2 = chan_combine_m2(dst_cnt, dst.mean_sum, dst_m2, src_cnt, src.mean_sum, src_m2);
+}
+
+#[inline]
+fn remove_channel_moments(
+    ref_ch: &mut ExactChannel,
+    ref_cnt: i32,
+    sub_ch: ExactChannel,
+    sub_cnt: i32,
+    next_ref_cnt: i32,
+    exact_cnt_match: bool,
+) {
+    let ref_ok = ref_ch.is_empty(ref_cnt) || ref_ch.is_valid(ref_cnt);
+    let sub_ok = sub_ch.is_empty(sub_cnt) || sub_ch.is_valid(sub_cnt);
+    if exact_cnt_match && ref_ok && sub_ok {
+        if let (Some(next_sum), Some(next_sq)) = (
+            ref_ch.sum.checked_sub(sub_ch.sum),
+            ref_ch.sq.checked_sub(sub_ch.sq),
+        ) {
+            if let Some(next_m2) = Variation::exact_m2_checked(next_ref_cnt, next_sum, next_sq) {
+                ref_ch.sum = next_sum;
+                ref_ch.sq = next_sq;
+                ref_ch.exact_cnt = next_ref_cnt as u32;
+                ref_ch.m2 = next_m2;
+                ref_ch.exact = true;
+                return;
+            }
+        }
+    }
+    let ref_m2 = ref_ch.hydrated_m2(ref_cnt);
+    let sub_m2_raw = sub_ch.hydrated_m2(sub_cnt);
+    let sub_m2 = if sub_cnt > 1 && sub_m2_raw.is_finite() {
+        sub_m2_raw.max(0.0)
+    } else {
+        0.0
+    };
+    ref_ch.exact = false;
+    ref_ch.m2 = chan_remove_m2(
+        ref_cnt,
+        ref_ch.mean_sum,
+        ref_m2,
+        next_ref_cnt,
+        f64::from(sub_cnt),
+        sub_ch.mean_sum,
+        sub_m2,
+    );
+}
+
 /// Combine exact integer `(pos, qual)` moments (or fall back per channel to [`chan_combine_m2`])
 /// **before** `dst.cnt = dst.cnt.saturating_add(src.cnt)` and `dst.pmean += src.pmean;
 /// dst.qmean += src.qmean` (`Issue #230`, `Switch 48`).
@@ -498,98 +575,27 @@ pub(crate) fn combine_pos_qual_moments(dst: &mut Variation, src: &Variation) {
         None
     };
 
-    let dst_p_ok = dst.is_p_exact_empty() || dst.is_p_exact_valid();
-    let src_p_ok = src.is_p_exact_empty() || src.is_p_exact_valid();
-    let p_combined = if let (true, true, Some(next_cnt)) = (dst_p_ok, src_p_ok, next_cnt_opt) {
-        if let (Some(next_sum), Some(next_sq)) = (
-            dst.p_sum_int.checked_add(src.p_sum_int),
-            dst.p_sq_u128().checked_add(src.p_sq_u128()),
-        ) {
-            let valid = if next_cnt == 0 {
-                next_sum == 0 && next_sq == 0
-            } else if next_cnt == 1 {
-                let s128 = u128::from(next_sum);
-                s128.checked_mul(s128) == Some(next_sq)
-            } else {
-                Variation::exact_m2_num_u128(next_cnt, next_sum, next_sq).is_some()
-            };
-            if valid {
-                dst.p_sum_int = next_sum;
-                dst.set_p_sq_u128(next_sq);
-                dst.p_exact_cnt = next_cnt as u32;
-                dst.p_m2 = Variation::exact_m2_f64(next_cnt, next_sum, next_sq);
-                dst.p_int_exact = true;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if !p_combined {
-        let dst_pm2 = if dst.is_p_exact_valid() {
-            Variation::exact_m2_f64(dst.cnt, dst.p_sum_int, dst.p_sq_u128())
-        } else {
-            dst.p_m2
-        };
-        let src_pm2 = if src.is_p_exact_valid() {
-            Variation::exact_m2_f64(src.cnt, src.p_sum_int, src.p_sq_u128())
-        } else {
-            src.p_m2
-        };
-        dst.p_int_exact = false;
-        dst.p_m2 = chan_combine_m2(dst.cnt, dst.pmean, dst_pm2, src.cnt, src.pmean, src_pm2);
-    }
+    let mut dst_p = dst.p_channel();
+    combine_channel_moments(
+        &mut dst_p,
+        dst.cnt,
+        src.p_channel(),
+        src.cnt,
+        next_cnt_opt,
+        u128::MAX,
+    );
+    dst.set_p_channel(dst_p);
 
-    let dst_q_ok = dst.is_q_exact_empty() || dst.is_q_exact_valid();
-    let src_q_ok = src.is_q_exact_empty() || src.is_q_exact_valid();
-    let q_combined = if let (true, true, Some(next_cnt)) = (dst_q_ok, src_q_ok, next_cnt_opt) {
-        if let (Some(next_sum), Some(next_sq)) = (
-            dst.q_sum_int.checked_add(src.q_sum_int),
-            dst.q_sq_int.checked_add(src.q_sq_int),
-        ) {
-            let next_sq128 = u128::from(next_sq);
-            let valid = if next_cnt == 0 {
-                next_sum == 0 && next_sq == 0
-            } else if next_cnt == 1 {
-                let s128 = u128::from(next_sum);
-                s128.checked_mul(s128) == Some(next_sq128)
-            } else {
-                Variation::exact_m2_num_u128(next_cnt, next_sum, next_sq128).is_some()
-            };
-            if valid {
-                dst.q_sum_int = next_sum;
-                dst.q_sq_int = next_sq;
-                dst.q_exact_cnt = next_cnt as u32;
-                dst.q_m2 = Variation::exact_m2_f64(next_cnt, next_sum, next_sq128);
-                dst.q_int_exact = true;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if !q_combined {
-        let dst_qm2 = if dst.is_q_exact_valid() {
-            Variation::exact_m2_f64(dst.cnt, dst.q_sum_int, u128::from(dst.q_sq_int))
-        } else {
-            dst.q_m2
-        };
-        let src_qm2 = if src.is_q_exact_valid() {
-            Variation::exact_m2_f64(src.cnt, src.q_sum_int, u128::from(src.q_sq_int))
-        } else {
-            src.q_m2
-        };
-        dst.q_int_exact = false;
-        dst.q_m2 = chan_combine_m2(dst.cnt, dst.qmean, dst_qm2, src.cnt, src.qmean, src_qm2);
-    }
+    let mut dst_q = dst.q_channel();
+    combine_channel_moments(
+        &mut dst_q,
+        dst.cnt,
+        src.q_channel(),
+        src.cnt,
+        next_cnt_opt,
+        u128::from(u64::MAX),
+    );
+    dst.set_q_channel(dst_q);
 }
 
 /// Subtract `sub_var`'s exact integer `(pos, qual)` moments from `ref_var` leaving `next_ref_cnt`
@@ -607,124 +613,27 @@ pub(crate) fn remove_pos_qual_moments(
         && ref_var.cnt >= sub_var.cnt
         && next_ref_cnt == ref_var.cnt - sub_var.cnt;
 
-    let ref_p_ok = ref_var.is_p_exact_empty() || ref_var.is_p_exact_valid();
-    let sub_p_ok = sub_var.is_p_exact_empty() || sub_var.is_p_exact_valid();
-    let p_removed = if exact_cnt_match && ref_p_ok && sub_p_ok {
-        if let (Some(next_sum), Some(next_sq)) = (
-            ref_var.p_sum_int.checked_sub(sub_var.p_sum_int),
-            ref_var.p_sq_u128().checked_sub(sub_var.p_sq_u128()),
-        ) {
-            let valid = if next_ref_cnt == 0 {
-                next_sum == 0 && next_sq == 0
-            } else if next_ref_cnt == 1 {
-                let s128 = u128::from(next_sum);
-                s128.checked_mul(s128) == Some(next_sq)
-            } else {
-                Variation::exact_m2_num_u128(next_ref_cnt, next_sum, next_sq).is_some()
-            };
-            if valid {
-                ref_var.p_sum_int = next_sum;
-                ref_var.set_p_sq_u128(next_sq);
-                ref_var.p_exact_cnt = next_ref_cnt as u32;
-                ref_var.p_m2 = Variation::exact_m2_f64(next_ref_cnt, next_sum, next_sq);
-                ref_var.p_int_exact = true;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if !p_removed {
-        let ref_pm2 = if ref_var.is_p_exact_valid() {
-            Variation::exact_m2_f64(ref_var.cnt, ref_var.p_sum_int, ref_var.p_sq_u128())
-        } else {
-            ref_var.p_m2
-        };
-        let sub_pm2_raw = if sub_var.is_p_exact_valid() {
-            Variation::exact_m2_f64(sub_var.cnt, sub_var.p_sum_int, sub_var.p_sq_u128())
-        } else {
-            sub_var.p_m2
-        };
-        let sub_pm2 = if sub_var.cnt > 1 && sub_pm2_raw.is_finite() {
-            sub_pm2_raw.max(0.0)
-        } else {
-            0.0
-        };
-        ref_var.p_int_exact = false;
-        ref_var.p_m2 = chan_remove_m2(
-            ref_var.cnt,
-            ref_var.pmean,
-            ref_pm2,
-            next_ref_cnt,
-            f64::from(sub_var.cnt),
-            sub_var.pmean,
-            sub_pm2,
-        );
-    }
+    let mut ref_p = ref_var.p_channel();
+    remove_channel_moments(
+        &mut ref_p,
+        ref_var.cnt,
+        sub_var.p_channel(),
+        sub_var.cnt,
+        next_ref_cnt,
+        exact_cnt_match,
+    );
+    ref_var.set_p_channel(ref_p);
 
-    let ref_q_ok = ref_var.is_q_exact_empty() || ref_var.is_q_exact_valid();
-    let sub_q_ok = sub_var.is_q_exact_empty() || sub_var.is_q_exact_valid();
-    let q_removed = if exact_cnt_match && ref_q_ok && sub_q_ok {
-        if let (Some(next_sum), Some(next_sq)) = (
-            ref_var.q_sum_int.checked_sub(sub_var.q_sum_int),
-            ref_var.q_sq_int.checked_sub(sub_var.q_sq_int),
-        ) {
-            let next_sq128 = u128::from(next_sq);
-            let valid = if next_ref_cnt == 0 {
-                next_sum == 0 && next_sq == 0
-            } else if next_ref_cnt == 1 {
-                let s128 = u128::from(next_sum);
-                s128.checked_mul(s128) == Some(next_sq128)
-            } else {
-                Variation::exact_m2_num_u128(next_ref_cnt, next_sum, next_sq128).is_some()
-            };
-            if valid {
-                ref_var.q_sum_int = next_sum;
-                ref_var.q_sq_int = next_sq;
-                ref_var.q_exact_cnt = next_ref_cnt as u32;
-                ref_var.q_m2 = Variation::exact_m2_f64(next_ref_cnt, next_sum, next_sq128);
-                ref_var.q_int_exact = true;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if !q_removed {
-        let ref_qm2 = if ref_var.is_q_exact_valid() {
-            Variation::exact_m2_f64(ref_var.cnt, ref_var.q_sum_int, u128::from(ref_var.q_sq_int))
-        } else {
-            ref_var.q_m2
-        };
-        let sub_qm2_raw = if sub_var.is_q_exact_valid() {
-            Variation::exact_m2_f64(sub_var.cnt, sub_var.q_sum_int, u128::from(sub_var.q_sq_int))
-        } else {
-            sub_var.q_m2
-        };
-        let sub_qm2 = if sub_var.cnt > 1 && sub_qm2_raw.is_finite() {
-            sub_qm2_raw.max(0.0)
-        } else {
-            0.0
-        };
-        ref_var.q_int_exact = false;
-        ref_var.q_m2 = chan_remove_m2(
-            ref_var.cnt,
-            ref_var.qmean,
-            ref_qm2,
-            next_ref_cnt,
-            f64::from(sub_var.cnt),
-            sub_var.qmean,
-            sub_qm2,
-        );
-    }
+    let mut ref_q = ref_var.q_channel();
+    remove_channel_moments(
+        &mut ref_q,
+        ref_var.cnt,
+        sub_var.q_channel(),
+        sub_var.cnt,
+        next_ref_cnt,
+        exact_cnt_match,
+    );
+    ref_var.set_q_channel(ref_q);
 }
 
 /// Correct counts for negative values.
@@ -998,13 +907,15 @@ pub fn adj_ref_cnt(tv: &Variation, ref_var: &mut Variation, len: i32) {
     ref_var.cnt = ref_var.cnt.saturating_sub((f * (tv.cnt as f64)) as i32);
     if tv.cnt > 0 && f > 0.0 {
         let nb_eff = f * f64::from(tv.cnt);
-        let sub_pm2 = if tv.cnt > 1 && tv.p_m2.is_finite() {
-            f * tv.p_m2.max(0.0)
+        let tv_pm2 = tv.p_channel().hydrated_m2(tv.cnt);
+        let tv_qm2 = tv.q_channel().hydrated_m2(tv.cnt);
+        let sub_pm2 = if tv.cnt > 1 && tv_pm2.is_finite() {
+            f * tv_pm2.max(0.0)
         } else {
             0.0
         };
-        let sub_qm2 = if tv.cnt > 1 && tv.q_m2.is_finite() {
-            f * tv.q_m2.max(0.0)
+        let sub_qm2 = if tv.cnt > 1 && tv_qm2.is_finite() {
+            f * tv_qm2.max(0.0)
         } else {
             0.0
         };

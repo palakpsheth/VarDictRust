@@ -7686,9 +7686,10 @@ pub fn adjust_mnp(
                     let (mut seq_rev, span_ok) = if config.compat.adjust_mnp_sclip_min_span_support
                     {
                         let keep = sclip_majority_prefix_len(sc5v, seq.len());
-                        let truncated = seq.get(..keep).unwrap_or(&[]).to_vec();
-                        let ok = mnt_len > 0 && truncated.len() >= mnt_len;
-                        (truncated, ok)
+                        let mut seq_rev = seq;
+                        seq_rev.truncate(keep);
+                        let ok = mnt_len > 0 && seq_rev.len() >= mnt_len;
+                        (seq_rev, ok)
                     } else {
                         let ok = !seq.is_empty() && seq.len() >= mnt_len;
                         (seq, ok)
@@ -7736,7 +7737,9 @@ pub fn adjust_mnp(
 /// Longest contiguous prefix `0..=max_len` of `sclip`'s consensus supported by >= 50%
 /// of reads in `sclip` (`sum(sclip.nt[k]) * 2 >= sclip.variation.cnt`, `Issue #240`, Switch #58).
 ///
-/// ports VariationRealigner.java:346-374
+/// Opt-in Switch `#58` (`CompatProfile::adjust_mnp_sclip_min_span_support`) guard applied to
+/// `adjust_mnp` (`VariationRealigner.java:346-374`) and `adj_snv`
+/// (`StructuralVariantsProcessor.java:1977-2027`); not present in upstream VarDictJava v1.8.3.
 #[inline]
 fn sclip_majority_prefix_len(sclip: &crate::variations::Sclip, max_len: usize) -> usize {
     let total_cnt = sclip.variation.cnt;

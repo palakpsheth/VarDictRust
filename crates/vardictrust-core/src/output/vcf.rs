@@ -1785,12 +1785,56 @@ const HOTSPOT_OB_MIN_MINOR_ORIENT: u32 = 2;
 /// `OrientationBias` exemption (`sob_r < 0.80`; extreme `SOB >= 0.80` artifacts remain filtered).
 const HOTSPOT_OB_MAX_SOB: f64 = 0.80;
 
-/// Strict upper bound on the reference-normalized symmetric orientation odds ratio
-/// `max((af1 / rf1) / (af2 / rf2), (af2 / rf2) / (af1 / rf1))` for `--hotspot`
-/// `OrientationBias` exemption (`sym_or < 3.5`; preserves true hotspots such as `C07-D1`
+/// Exact rational strict upper bound `7 / 2` (`3.5`) on the reference-normalized symmetric
+/// orientation odds ratio `max((af1 / rf1) / (af2 / rf2), (af2 / rf2) / (af1 / rf1))` for
+/// `--hotspot` `OrientationBias` exemption (`a.max(b) * 2 < a.min(b) * 7`, avoiding IEEE-754
+/// triple-division drift at exact `OR == 3.5`; preserves true hotspots such as `C07-D1`
 /// *PIK3CA* E545K `OR=2.75` while keeping ref-skewed FPs such as `C06-D2` `OR=3.80`/`7.10`
 /// filtered as `OrientationBias`).
-const HOTSPOT_OB_MAX_SYM_OR: f64 = 3.5;
+const HOTSPOT_OB_MAX_SYM_OR_NUM: u128 = 7;
+const HOTSPOT_OB_MAX_SYM_OR_DEN: u128 = 2;
+
+/// Clamp signed ref/alt orientation counts to non-negative `u32` and compute 4dp-rounded `SOB`
+/// (returning `None` when total alt orientation support is zero).
+#[inline]
+fn clamped_ob_counts_and_sob(
+    v: &Variant,
+    exact_binary_half_even: bool,
+) -> Option<(u32, u32, u32, u32, f64)> {
+    let rf1 = u32::try_from(v.ref_f1r2.max(0)).unwrap_or(0);
+    let rf2 = u32::try_from(v.ref_f2r1.max(0)).unwrap_or(0);
+    let af1 = u32::try_from(v.f1r2.max(0)).unwrap_or(0);
+    let af2 = u32::try_from(v.f2r1.max(0)).unwrap_or(0);
+    let alt_tot = u64::from(af1) + u64::from(af2);
+    if alt_tot == 0 {
+        return None;
+    }
+    let sob_raw = (af1.abs_diff(af2) as f64) / (alt_tot as f64);
+    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact_binary_half_even);
+    Some((rf1, rf2, af1, af2, sob_r))
+}
+
+/// Core `--hotspot` `OrientationBias` exemption check given a precomputed 4dp-rounded `sob_r`.
+#[inline]
+fn hotspot_exempt_from_orientation_bias_with_sob(
+    active_hotspot: bool,
+    rf1: u32,
+    rf2: u32,
+    af1: u32,
+    af2: u32,
+    sob_r: f64,
+) -> bool {
+    if !active_hotspot || af1.min(af2) < HOTSPOT_OB_MIN_MINOR_ORIENT || rf1 == 0 || rf2 == 0 {
+        return false;
+    }
+    if sob_r.partial_cmp(&HOTSPOT_OB_MAX_SOB) != Some(std::cmp::Ordering::Less) {
+        return false;
+    }
+    let a = u128::from(af1) * u128::from(rf2);
+    let b = u128::from(af2) * u128::from(rf1);
+    a.max(b).saturating_mul(HOTSPOT_OB_MAX_SYM_OR_DEN)
+        < a.min(b).saturating_mul(HOTSPOT_OB_MAX_SYM_OR_NUM)
+}
 
 /// Returns `true` when an active curated `--hotspot` call exhibits only moderate,
 /// bilateral, reference-normalized orientation skew and should be exempted from
@@ -1813,13 +1857,7 @@ fn hotspot_exempt_from_orientation_bias(
         4,
         exact_binary_half_even,
     );
-    if sob_r.partial_cmp(&HOTSPOT_OB_MAX_SOB) != Some(std::cmp::Ordering::Less) {
-        return false;
-    }
-    let rate1 = (af1 as f64) / (rf1 as f64);
-    let rate2 = (af2 as f64) / (rf2 as f64);
-    let sym_or = (rate1 / rate2).max(rate2 / rate1);
-    sym_or.is_finite() && sym_or < HOTSPOT_OB_MAX_SYM_OR
+    hotspot_exempt_from_orientation_bias_with_sob(true, rf1, rf2, af1, af2, sob_r)
 }
 
 #[inline]
@@ -1832,20 +1870,13 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
         };
     }
     let exact = config.compat.exact_binary_half_even;
-    let rf1 = u32::try_from(v.ref_f1r2.max(0)).unwrap_or(0);
-    let rf2 = u32::try_from(v.ref_f2r1.max(0)).unwrap_or(0);
-    let af1 = u32::try_from(v.f1r2.max(0)).unwrap_or(0);
-    let af2 = u32::try_from(v.f2r1.max(0)).unwrap_or(0);
-    let alt_tot = u64::from(af1) + u64::from(af2);
-    if alt_tot == 0 {
+    let Some((rf1, rf2, af1, af2, sob_r)) = clamped_ob_counts_and_sob(v, exact) else {
         return OrientationBiasMetrics {
             sob_r: 0.0,
             obp_r: 1.0,
             fires: false,
         };
-    }
-    let sob_raw = (af1.abs_diff(af2) as f64) / (alt_tot as f64);
-    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
+    };
     if config.has_learned_orientation_bias() {
         return OrientationBiasMetrics {
             sob_r,
@@ -1861,13 +1892,13 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
             && af_r < ob.max_af
             && sob_r >= ob.min_sob
             && obp_r < ob.max_obp
-            && !hotspot_exempt_from_orientation_bias(
+            && !hotspot_exempt_from_orientation_bias_with_sob(
                 config.hotspot.is_some() && v.is_hotspot,
                 rf1,
                 rf2,
                 af1,
                 af2,
-                exact,
+                sob_r,
             )
     });
     OrientationBiasMetrics {
@@ -1888,33 +1919,26 @@ fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
         return false;
     }
     let exact = config.compat.exact_binary_half_even;
-    let rf1 = u32::try_from(v.ref_f1r2.max(0)).unwrap_or(0);
-    let rf2 = u32::try_from(v.ref_f2r1.max(0)).unwrap_or(0);
-    let af1 = u32::try_from(v.f1r2.max(0)).unwrap_or(0);
-    let af2 = u32::try_from(v.f2r1.max(0)).unwrap_or(0);
-    let alt_tot = u64::from(af1) + u64::from(af2);
-    if alt_tot == 0 {
-        return false;
-    }
     let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
     if af_r.partial_cmp(&ob.max_af) != Some(std::cmp::Ordering::Less) {
         return false;
     }
-    let sob_raw = (af1.abs_diff(af2) as f64) / (alt_tot as f64);
-    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
+    let Some((rf1, rf2, af1, af2, sob_r)) = clamped_ob_counts_and_sob(v, exact) else {
+        return false;
+    };
     if matches!(
         sob_r.partial_cmp(&ob.min_sob),
         None | Some(std::cmp::Ordering::Less)
     ) {
         return false;
     }
-    if hotspot_exempt_from_orientation_bias(
+    if hotspot_exempt_from_orientation_bias_with_sob(
         config.hotspot.is_some() && v.is_hotspot,
         rf1,
         rf2,
         af1,
         af2,
-        exact,
+        sob_r,
     ) {
         return false;
     }
@@ -14014,6 +14038,19 @@ mod tests {
             n
         };
 
+        let make_sv =
+            |v: &Variant, pos: i32, ref_a: &str| crate::postprocess::somatic::SomaticVariant {
+                variant1: v.clone(),
+                variant2: Some(make_wt_normal(pos, ref_a)),
+                status: "StrongSomatic".to_string(),
+                sv1: String::new(),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            };
+
         // Fit a realistic sample-adaptive NetAsym prior where unilateral F2R1 G>A, F1R2 T>C,
         // and F1R2 A>G background artifacts exist so `evaluate_learned_obp` genuinely fires on
         // all three real-data loci prior to the hotspot exemption check.
@@ -14137,17 +14174,7 @@ mod tests {
             38,
             true,
         );
-        let sv_pik3ca = crate::postprocess::somatic::SomaticVariant {
-            variant1: pik3ca.clone(),
-            variant2: Some(make_wt_normal(179_218_303, "G")),
-            status: "StrongSomatic".to_string(),
-            sv1: String::new(),
-            sv2: String::new(),
-            end_is_variant2: false,
-            tumor_amplicon: None,
-            normal_amplicon: None,
-            v2_ref_variant: None,
-        };
+        let sv_pik3ca = make_sv(&pik3ca, 179_218_303, "G");
 
         let mut scratch = String::new();
         let expected_obp_learned_tok = {
@@ -14347,17 +14374,7 @@ mod tests {
                 amplicon: None,
             };
             let v = make_snv(pos, ref_a, alt_a, dp, vd, rf1, rf2, af1, af2, true);
-            let sv = crate::postprocess::somatic::SomaticVariant {
-                variant1: v.clone(),
-                variant2: Some(make_wt_normal(pos, ref_a)),
-                status: "StrongSomatic".to_string(),
-                sv1: String::new(),
-                sv2: String::new(),
-                end_is_variant2: false,
-                tumor_amplicon: None,
-                normal_amplicon: None,
-                v2_ref_variant: None,
-            };
+            let sv = make_sv(&v, pos, ref_a);
 
             // Single + Learned + `--hotspot`:
             let SingleVcfEvent::Record(mut s_fp) =
@@ -14406,17 +14423,7 @@ mod tests {
             amplicon: None,
         };
         let ffpe_unilat = make_snv(6_983_641, "G", "A", 124, 5, 107, 12, 0, 5, true);
-        let sv_ffpe = crate::postprocess::somatic::SomaticVariant {
-            variant1: ffpe_unilat.clone(),
-            variant2: Some(make_wt_normal(6_983_641, "G")),
-            status: "StrongSomatic".to_string(),
-            sv1: String::new(),
-            sv2: String::new(),
-            end_is_variant2: false,
-            tumor_amplicon: None,
-            normal_amplicon: None,
-            v2_ref_variant: None,
-        };
+        let sv_ffpe = make_sv(&ffpe_unilat, 6_983_641, "G");
         assert!(evaluate_orientation_bias(&ffpe_unilat, &cfg_s_fix_hs).fires);
         assert!(orientation_bias_fires(&ffpe_unilat, &cfg_s_fix_hs));
         let SingleVcfEvent::Record(mut s_ffpe) = build_single_vcf_event(
@@ -14522,9 +14529,22 @@ mod tests {
         assert!(hotspot_exempt_from_orientation_bias(
             true, 1000, 8500, 2, 17, true
         ));
-        // Exact sym_or == 3.5 rejected; sym_or = 3.4965 exempted:
+        // Exact sym_or == 3.5 rejected (including inputs where IEEE-754 float triple division
+        // drifts to 3.4999999999999996); sym_or = 3.4965 exempted:
         assert!(!hotspot_exempt_from_orientation_bias(
             true, 1000, 1000, 7, 2, true
+        ));
+        assert!(!hotspot_exempt_from_orientation_bias(
+            true, 5, 5, 7, 2, true
+        ));
+        assert!(!hotspot_exempt_from_orientation_bias(
+            true, 5, 5, 2, 7, true
+        ));
+        assert!(!hotspot_exempt_from_orientation_bias(
+            true, 5, 10, 7, 4, true
+        ));
+        assert!(!hotspot_exempt_from_orientation_bias(
+            true, 10, 5, 4, 7, true
         ));
         assert!(hotspot_exempt_from_orientation_bias(
             true, 1001, 1000, 7, 2, true
