@@ -14133,7 +14133,7 @@ mod vcf_all_alleles_and_compat_off {
 
         /// Real-data provenance:
         /// - Staged clinical MPN amplicon CRAMs `/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/a1_cram/C06-D4_MPN_SRR15461539.cram`
-        ///   (`SRR15461539.{2157,4115,96984,340570}`, plus WT spanning pairs `SRR15461539.{87,123514}`)
+        ///   (`SRR15461539.{2157,4115,4616,5077,5820,6438,7776,11929,12632,96984,340570}`, plus WT spanning pairs `SRR15461539.{87,123514}`)
         ///   and `C06-D4_MPN_SRR15461538.cram` (`SRR15461538.{5357,173851}`) at *JAK2* V617F
         ///   (`GRCh38` `chr9:5073601-5073900`, `offset = 5_073_600`, so `local 165..=180` ==
         ///   `chr9:5073765-5073780 = TATGTGTCTGTGGAGA` and `local 170` == `chr9:5073770 G>T`).
@@ -14537,8 +14537,9 @@ mod vcf_all_alleles_and_compat_off {
 
             // 4) Switch #58 v1.3-first preservation check (`bam58_neg_1s`): `1S` cluster (`6 x 146M1S "T"`)
             //    + `2 x 3S` reads (`146M3S "TTC"`, `pmean = 12 <= 5 * 8`, full `1..3` ref match)
-            //    + `2` spanning V617F R2s mirrors `HG002 chr20:10020969` (`2x 1S + 1x 4S "ATTA"`) and
-            //    is preserved (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
+            //    + `2` spanning V617F R2s mirrors `HG002.GRCh38.2x250.bam` `chr20:10020970`
+            //    (`HISEQ1:93:H2YHMBCXX:1:1110:9946:2834` `4S246M` `"ATTA"` & `D00360:96:H2YLYBCXX:1:1108:2120:43490` `1S248M` `"A"`)
+            //    and is preserved (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
             let bam58_neg_1s = dir.join("m_w58_neg_1s.bam");
             {
                 let mut recs = Vec::new();
@@ -16479,9 +16480,9 @@ mod vcf_all_alleles_and_compat_off {
                     );
                 }
 
-                // v1.3-first preservation (`bam58_neg_1s`, mirrors `HG002 chr20:10020969`
-                // `2x 1S + 1x 4S "ATTA"`): valid full-ref-matching `1S+3S` cluster stays rescued
-                // (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
+                // v1.3-first preservation (`bam58_neg_1s`, mirrors `HG002.GRCh38.2x250.bam` `chr20:10020970`
+                // `HISEQ1:93:H2YHMBCXX:1:1110:9946:2834` `4S246M` `"ATTA"` & `D00360:96:H2YLYBCXX:1:1108:2120:43490` `1S248M` `"A"`):
+                // valid full-ref-matching `1S+3S` cluster stays rescued (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
                 let vcf_1s_v13 =
                     run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_V1_3)).expect("1s v1.3");
                 let vcf_1s_only =
@@ -26289,7 +26290,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`, permanently frozen at `1..=57`) and
-        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=60`) must produce identical variant rows
+        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=62`) must produce identical variant rows
         // on this Switch 54/55 locus AND exact `Tiled == Untiled` parity!
         let vcf_v13_untiled = run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 0)).expect("v1.3 untiled");
         let vcf_v13_tiled =
@@ -26305,7 +26306,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=60) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
+            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=62) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(
@@ -28655,7 +28656,7 @@ mod issue231_switches_59_60 {
     /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.INVSV.bam`
     ///   (`VarDictJava/testdata/fastas/hg19.fa`, `chr20:46841555-46845755`) and
     ///   `NA21144.chrom11.INV5Disc.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`, `11:57970876-57971275`),
-    ///   verifying real `<INV>` calls remain 100% intact under 60-switch `COMPAT_OFF`.
+    ///   verifying real `<INV>` calls remain 100% intact under 62-switch `COMPAT_OFF`.
     #[test]
     fn switch60_preserves_colo829_invsv_and_na21144_inv5disc_real_bams_under_compat_off() {
         use vardictrust_core::config::{CompatProfile, COMPAT_OFF, COMPAT_SWITCH_COUNT};
@@ -28743,19 +28744,28 @@ mod issue231_sw61_sw62_fixtures {
 
     // Real-data provenance:
     // - Switch #61 (`sw61`): verbatim GRCh38 `chr21:16373450-16374000` + 9 verbatim
-    //   `HG002.GRCh38.2x250.bam` reads reproducing `chr21:16373691 GGG>AGC`
-    //   (`DP=9, VD=2, AF=0.2222, HIAF=1.0000, HICNT=2, HICOV=2`; `PASS` under `v1.3` -> `v4`
-    //   under `only_switch(60)`/`COMPAT_OFF` with `--vcf-min-vd 4`).
+    //   `HG002.GRCh38.2x250.bam` reads (out-of-window `mpos` clamped on 3/9 reads) reproducing
+    //   `chr21:16373691 GGG>AGC` (`DP=9, VD=2, AF=0.2222, HIAF=1.0000, HICNT=2, HICOV=2`; `PASS`
+    //   under `v1.3` -> `v4` under `only_switch(60)`/`COMPAT_OFF` with `--vcf-min-vd 4`).
     // - Switch #62 (`sw62_20398`): verbatim GRCh38 `chr21:20398400-20399400 + 20449100-20449700`
     //   (`1602 bp`, `span=1029 > 3*250=750`) + 6 verbatim `HG002.GRCh38.2x250.bam` split reads
-    //   (`chr21:20398634 -> 20449362`, `VD=6 >= 5, SPANPAIR=0`), plus 2 real GRCh38 revcomp-junction
-    //   `3S` reciprocal clips (`recip_3s`).
+    //   (`chr21:20398634 -> 20449362`, `VD=6 >= 5, SPANPAIR=0`). `SW62_20398_RECIP_3S` (`recip_3s`)
+    //   is a chimeric real-read derivation from `HG002.GRCh38.2x250.bam`
+    //   `HISEQ1:93:H2YHMBCXX:1:1113:5910:81019` (`chr21:20398419`, `216M4I30M`, clamped `mpos`) and
+    //   `HISEQ1:93:H2YHMBCXX:2:2109:20966:6052` (`chr21:20398431`, `222M4I20M4S`): retains verbatim
+    //   216/204-bp aligned prefixes and 250-bp quals with `_rc` suffix, rewritten CIGARs
+    //   `216M34S`/`204M46S`, and `revcomp(GRCh38 chr21:20449329-20449362)` /
+    //   `revcomp(chr21:20449317-20449362)` spliced into the 34/46-bp 3' soft-clips to model a
+    //   reciprocal inversion junction.
     // - Switch #62 (`sw62_22445`): verbatim GRCh38 `chr21:22444780-22445780 + 22461380-22461980`
     //   (`1602 bp`, `span=1015 > 750`) + 6 verbatim `HG002.GRCh38.2x250.bam` split reads
-    //   (`chr21:22445027 -> 22461641`) + 4 verbatim `HG002 chr21:22445022` poly-A/low-complexity clips.
+    //   (`chr21:22445027 -> 22461641`, `mpos` clamped on 3/6 reads) + 4 verbatim
+    //   `HG002 chr21:22445022` poly-A/low-complexity clips.
     // - Switch #62 (`sw62_hg008`): verbatim GRCh38 `chr16:35610000-35610600 + 35611450-35611750`
-    //   (`902 bp`, `span=615 > 3*151=453`) + 6 verbatim `HG008-T.slice.bam` & 6 `HG008-N.slice.bam`
-    //   split reads (`chr16:35610163 -> 35611627`, `SPANPAIR=0`) + 3 ref reads each.
+    //   (`902 bp`, `span=615 > 3*151=453`, relabeled `chr16` -> `chr21` for the test contig) +
+    //   6 verbatim `HG008-T.slice.bam` & 6 `HG008-N.slice.bam` split reads
+    //   (`chr16:35610163 -> 35611627`, `SPANPAIR=0`, `mpos` clamped on 6/6 T & 6/6 N clips + 3/3 T ref)
+    //   + 3 ref reads each.
     #[allow(clippy::type_complexity)]
     pub(super) type RawReadTuple = (
         &'static str,

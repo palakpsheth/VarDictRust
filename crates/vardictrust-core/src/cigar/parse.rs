@@ -951,9 +951,6 @@ impl<'a> CigarParser<'a> {
         {
             return Ok(());
         }
-        if (record.flags & 0x1) != 0 {
-            self.has_paired_reads = true;
-        }
         let read_start_u64 = record.alignment_start.map_or(0u64, |p| u64::from(p.0));
         let mut ref_span_u64 = 0u64;
         let mut query_len_u64 = 0u64;
@@ -1001,6 +998,9 @@ impl<'a> CigarParser<'a> {
         let region_end = i32::try_from(self.region.end.0).unwrap_or(i32::MAX);
         if read_start > region_end || read_end <= region_start {
             return Ok(());
+        }
+        if (record.flags & 0x1) != 0 {
+            self.has_paired_reads = true;
         }
 
         let direction = (record.flags & 0x10) != 0;

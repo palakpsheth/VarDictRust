@@ -1909,6 +1909,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 "activates `59` `CompatProfile` switches",
                 "activates `60` `CompatProfile` switches",
                 "activates `61` `CompatProfile` switches",
+                "60 shipped `CompatProfile` switches",
+                "1..=60",
+                "54..=60",
             ):
                 (td_p / "docs" / "migration.md").write_text(
                     migration + f"\n\n<!-- regression probe: {stale_snippet} -->\n",

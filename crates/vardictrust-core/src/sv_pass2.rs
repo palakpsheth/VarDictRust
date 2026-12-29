@@ -1481,6 +1481,37 @@ fn match_record_dp_to_cluster(
         && p2.0.abs_diff(cand.bp2_est.0) <= radius
 }
 
+/// Checks whether a single CRAM path exceeds the CRAI collapsed-repeat hard-skip
+/// threshold (`SinkGuardConfig::crai_sv_rescan_hard_skip_slices_1kb` = `64`) on `[win_start, win_end]`.
+pub(crate) fn single_bam_trips_crai_sink(
+    single_bam: &Path,
+    chr: &str,
+    win_start: Pos1,
+    win_end: Pos1,
+    sink_cfg: &SinkGuardConfig,
+    config: &Config,
+) -> bool {
+    if chr.is_empty() || win_end < win_start {
+        return false;
+    }
+    let Some((ov_slices, _ov_bytes)) =
+        cram_slice_density_in_window(single_bam, chr, win_start, win_end, config)
+    else {
+        return false;
+    };
+    let span_bp = win_end.0.saturating_sub(win_start.0).saturating_add(1);
+    let base_window_bp = PASS2_WINDOW_FLANK_BP.saturating_mul(2).saturating_add(1);
+    let norm_slices = if span_bp <= base_window_bp {
+        u32::try_from(ov_slices).unwrap_or(u32::MAX)
+    } else {
+        let scaled = (ov_slices as u128)
+            .saturating_mul(u128::from(base_window_bp))
+            .div_ceil(u128::from(span_bp));
+        u32::try_from(scaled).unwrap_or(u32::MAX)
+    };
+    should_hard_skip_sv_rescan(sink_cfg, norm_slices)
+}
+
 /// Checks whether ANY `:`-separated CRAM in `bam_spec` exceeds the CRAI collapsed-repeat hard-skip
 /// threshold (`SinkGuardConfig::crai_sv_rescan_hard_skip_slices_1kb` = `64`) on `[win_start, win_end]`.
 fn window_trips_crai_sink(
@@ -1494,27 +1525,16 @@ fn window_trips_crai_sink(
     if bam_spec.is_empty() || chr.is_empty() || win_end < win_start {
         return false;
     }
-    let span_bp = win_end.0.saturating_sub(win_start.0).saturating_add(1);
-    let base_window_bp = PASS2_WINDOW_FLANK_BP.saturating_mul(2).saturating_add(1);
-    for raw_sub in split_colon_bam_paths(bam_spec) {
-        let Some((ov_slices, _ov_bytes)) =
-            cram_slice_density_in_window(Path::new(raw_sub), chr, win_start, win_end, config)
-        else {
-            continue;
-        };
-        let norm_slices = if span_bp <= base_window_bp {
-            u32::try_from(ov_slices).unwrap_or(u32::MAX)
-        } else {
-            let scaled = (ov_slices as u128)
-                .saturating_mul(u128::from(base_window_bp))
-                .div_ceil(u128::from(span_bp));
-            u32::try_from(scaled).unwrap_or(u32::MAX)
-        };
-        if should_hard_skip_sv_rescan(sink_cfg, norm_slices) {
-            return true;
-        }
-    }
-    false
+    split_colon_bam_paths(bam_spec).into_iter().any(|raw_sub| {
+        single_bam_trips_crai_sink(
+            Path::new(raw_sub),
+            chr,
+            win_start,
+            win_end,
+            sink_cfg,
+            config,
+        )
+    })
 }
 
 /// Ensures `reference` holds ONLY `chr` (evicting any prior contig so at most one contig is

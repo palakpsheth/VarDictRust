@@ -850,7 +850,7 @@ fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>, pil
 
 /// Region-level post-normalization passes for `Switch 36` (cross-position / cross-class
 /// split-allele reconciliation), `Ruling 3` (same-sample-class collision deduplication),
-/// and `Switch 60` (`sv_filter_weak_unpaired_split_inv` solo weak `<INV>` suppression).
+/// and Switches #60/#62 (`sv_filter_weak_unpaired_split_inv` & `sv_filter_long_unpaired_split_inv` solo weak/long unpaired `<INV>` suppression).
 #[cfg(test)]
 pub(crate) fn finalize_somatic_post_passes(
     config: &Config,

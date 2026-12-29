@@ -7628,15 +7628,14 @@ pub fn adjust_mnp(
                         &adaptor_reverse,
                         config.compat.sclip_majority_count_first,
                     );
-                    let (eff_seq, span_ok): (&[u8], bool) =
-                        if config.compat.adjust_mnp_sclip_min_span_support {
-                            let keep = sclip_majority_prefix_len(sc3v, seq.len());
-                            (seq.as_slice(), mnt_len > 0 && keep >= mnt_len)
-                        } else {
-                            (seq.as_slice(), true)
-                        };
-                    if span_ok && eff_seq.starts_with(mnt_bytes) {
-                        let tail_matches = match eff_seq.get(mnt_len..) {
+                    let span_ok = if config.compat.adjust_mnp_sclip_min_span_support {
+                        let keep = sclip_majority_prefix_len(sc3v, seq.len());
+                        mnt_len > 0 && keep >= mnt_len
+                    } else {
+                        true
+                    };
+                    if span_ok && seq.starts_with(mnt_bytes) {
+                        let tail_matches = match seq.get(mnt_len..) {
                             Some([]) => true,
                             Some(tail) => is_match_ref(
                                 tail,
@@ -17195,6 +17194,74 @@ mod tests {
         assert!(
             !vd4.soft_clips_3_end[&215_924_619].used,
             "HG008 chr1:215924619: adjust_mnp must validate full seq tail against ref"
+        );
+
+        // 7) JAK2 V617F (GRCh38 chr9:5073765-5073780 = TATGTGTCTGTGGAGA, C06-D4 SRR15461539):
+        //    positive minority-tail fallback + exact pmean (5.0 * cnt) & tail (< 20%) boundaries.
+        //    Uses tail=3 (>2 so `find_conseq_with` does not break at pos=3, yielding `seq.len()=6 > 5`):
+        //    cnt=16 -> 3/16 = 18.75% < 20% folds; cnt=15 -> 3/15 = 20% rejects.
+        let mk_jak2_fb = |cnt: i32, pmean: f64| {
+            let mut sc = Sclip::new();
+            sc.variation.cnt = cnt;
+            sc.variation.pmean = pmean;
+            sc.variation.qmean = 30.0 * f64::from(cnt);
+            add_nt(&mut sc, 0, b'T', cnt, 30.0);
+            add_nt(&mut sc, 1, b'T', cnt, 30.0);
+            add_nt(&mut sc, 2, b'C', 3, 30.0);
+            add_nt(&mut sc, 3, b'T', 3, 30.0);
+            add_nt(&mut sc, 4, b'G', 3, 30.0);
+            add_nt(&mut sc, 5, b'T', 3, 30.0);
+            sc
+        };
+        let ref_jak2 = mk_ref("chr9", 165, b"TATGTGTCTGTGGAGA");
+        let mut cfg_v13 = crate::config::Config::default();
+        cfg_v13.compat = crate::config::COMPAT_V1_3;
+
+        // Positive fallback: seq.len=6 > 5, keep=2, tail=3/16 < 20%, pmean=18.0 <= 80.0
+        let mut vd_fb_off = crate::variations::VariationData::new();
+        vd_fb_off.soft_clips_3_end.insert(170, mk_jak2_fb(16, 18.0));
+        crate::variations::get_variation(&mut vd_fb_off.non_insertion_variants, 170, "T").cnt = 2;
+        adj_snv(&ref_jak2, "chr9", &cfg, &mut vd_fb_off);
+        assert!(
+            vd_fb_off.soft_clips_3_end[&170].used,
+            "Switch #58 fallback must fold keep=2, tail=3/16<20%, pmean=18<=80 under COMPAT_OFF"
+        );
+        let mut vd_fb_v13 = crate::variations::VariationData::new();
+        vd_fb_v13.soft_clips_3_end.insert(170, mk_jak2_fb(16, 18.0));
+        crate::variations::get_variation(&mut vd_fb_v13.non_insertion_variants, 170, "T").cnt = 2;
+        adj_snv(&ref_jak2, "chr9", &cfg_v13, &mut vd_fb_v13);
+        assert!(
+            !vd_fb_v13.soft_clips_3_end[&170].used,
+            "COMPAT_V1_3 must not apply Switch #58 fallback when seq.len=6 > 5"
+        );
+
+        // Exact pmean boundary: 5.0 * 16 = 80.0 folds; 80.1 rejected.
+        let mut vd_pm_eq = crate::variations::VariationData::new();
+        vd_pm_eq.soft_clips_3_end.insert(170, mk_jak2_fb(16, 80.0));
+        crate::variations::get_variation(&mut vd_pm_eq.non_insertion_variants, 170, "T").cnt = 2;
+        adj_snv(&ref_jak2, "chr9", &cfg, &mut vd_pm_eq);
+        assert!(
+            vd_pm_eq.soft_clips_3_end[&170].used,
+            "pmean == 5.0*cnt must fold"
+        );
+
+        let mut vd_pm_hi = crate::variations::VariationData::new();
+        vd_pm_hi.soft_clips_3_end.insert(170, mk_jak2_fb(16, 80.1));
+        crate::variations::get_variation(&mut vd_pm_hi.non_insertion_variants, 170, "T").cnt = 2;
+        adj_snv(&ref_jak2, "chr9", &cfg, &mut vd_pm_hi);
+        assert!(
+            !vd_pm_hi.soft_clips_3_end[&170].used,
+            "pmean > 5.0*cnt must reject"
+        );
+
+        // Exact 20% tail boundary: 3/15 (tail*5 == cnt) rejected; 3/16 (tail*5 < cnt) folds.
+        let mut vd_t_eq = crate::variations::VariationData::new();
+        vd_t_eq.soft_clips_3_end.insert(170, mk_jak2_fb(15, 10.0));
+        crate::variations::get_variation(&mut vd_t_eq.non_insertion_variants, 170, "T").cnt = 2;
+        adj_snv(&ref_jak2, "chr9", &cfg, &mut vd_t_eq);
+        assert!(
+            !vd_t_eq.soft_clips_3_end[&170].used,
+            "3/15 (20%) tail must reject"
         );
     }
 }

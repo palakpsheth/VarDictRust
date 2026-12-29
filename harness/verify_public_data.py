@@ -12260,7 +12260,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=60`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=62`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -12969,7 +12969,7 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
     // + 17. GIAB HG008-T|N chr3:194680000-194685000 paired somatic SV slice (Switches 59–60 sv_filter_proper_pair_and_dovetail_dup & sv_filter_weak_unpaired_split_inv)
-    // + 18. GIAB HG002.GRCh38.2x250 chr21:16373400-16374000 single-sample VCF slice with vcf_min_vd=4 (Switch 61 hi_check_bounded_by_af)
+    // + 18. GIAB HG002.GRCh38.2x250 chr21:16373400-16374000 single-sample VCF slice with min_reads=2, vcf_min_vd=4, vcf_min_depth=3 (Switch 61 hi_check_bounded_by_af)
     // + 19. GIAB HG002.GRCh38.2x250 chr21:20395000-20460000 single-sample long-span unpaired INV slice (Switch 62 sv_filter_long_unpaired_split_inv)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
     let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 19] = [
@@ -13540,7 +13540,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 17 cases "
+        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 19 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "

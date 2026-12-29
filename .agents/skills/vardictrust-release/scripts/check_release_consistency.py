@@ -624,11 +624,12 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         r"(?:`?(?:41|42|48|49|50|51|52|53|54|55|56|58|59|60|61)`?|`?(?:43|44|45|46|47)`?)"
     )
     stale_41_switch_re = (
-        rf"(?<![=0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
+        rf"(?<![=0-9–-]){stale_switch_tok}\s+(?:(?:shipped|independent)\s+)?`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
         rf"|(?<![=0-9–-]){stale_switch_tok}-switch\b"
         rf"|\ball\s+\*{{0,2}}{stale_switch_tok}\*{{0,2}}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy|`?--compat=off`?)"
         rf"|\bactivates\s+{stale_switch_tok}\s+(?:verified|accuracy|correctness)"
         rf"|(?<![=0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
+        rf"|(?<![=0-9–-])(?:1|54)\.\.=(?:58|59|60|61)\b"
     )
     for compat_doc in (
         "ROADMAP.md",
