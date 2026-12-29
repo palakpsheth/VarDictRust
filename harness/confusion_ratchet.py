@@ -7,8 +7,8 @@ for VarDictRust (Python 3 stdlib-only, zero PyPI dependencies).
 
 Enforces strict 4-quadrant monotonicity (TP >= floor, FP <= ceiling, FN <= ceiling,
 TN >= floor) per `(cohort, mode, compat_tier)` with SHA-256-pinned `input_sha256`:
-  - Frozen tiers (`vardictjava`, `v1.1`, `v1.2`) enforce exact `==` on all quadrants.
-  - Active tiers (`v1.3`, `off`, `--preset *`) enforce monotonic improvement (`TP ↑=`,
+  - Frozen tiers (`vardictjava`, `v1.1`, `v1.2`, `v1.3`) enforce exact `==` on all quadrants.
+  - Active tiers (`off`, `--preset *`) enforce monotonic improvement (`TP ↑=`,
     `FP ↓=`, `FN ↓=`, `TN ↑=`, `fp_hotspot_wt == 0`, `phased_tp ↑=`).
 
 CLI modes:
@@ -43,8 +43,8 @@ import tempfile
 from typing import Any
 
 SCHEMA_VERSION = 1
-FROZEN_TIERS = frozenset({"vardictjava", "v1.1", "v1.2"})
-ACTIVE_TIERS = frozenset({"v1.3", "off"})
+FROZEN_TIERS = frozenset({"vardictjava", "v1.1", "v1.2", "v1.3"})
+ACTIVE_TIERS = frozenset({"off"})
 ALL_TIERS = FROZEN_TIERS | ACTIVE_TIERS
 VALID_CELL_KINDS = frozenset({"truth", "wt_negative_control"})
 VALID_LOCK_POLICIES = frozenset({"exact", "monotonic"})
@@ -1093,7 +1093,7 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
             **_eval_portable_truth_cell(rna_comb, {(chr_npe, pos_npe, "C", "G")}, 182),
         }
 
-        # 10-11. Portable NA24385 chr1 germline (frozen vardictjava vs active v1.3)
+        # 10-11. Portable NA24385 chr1 germline (frozen vardictjava vs frozen v1.3)
         fa_b37 = str(fa_dir / "GRCh37.fa")
         na_truth = {
             ("1", 246981261, "A", "G"),
@@ -1124,7 +1124,7 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
                 **_eval_portable_truth_cell(na_pass, na_truth, 561),
             }
 
-        # 12-13. Portable StrongLOH chr21 (frozen v1.2 vs active v1.3)
+        # 12-13. Portable StrongLOH chr21 (frozen v1.2 vs frozen v1.3)
         fa_hg1k = str(fa_dir / "hg1k.fa")
         for cid, tier in (
             ("portable_strongloh_chr21_v1_2", "v1.2"),

@@ -11,14 +11,15 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 57 [`config::CompatProfile`] accuracy switches while
-//!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) pins `1..=57` (with immutable pins
+//!   ([`config::CompatTarget::Off`]) enables all 58 [`config::CompatProfile`] accuracy switches while
+//!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) permanently freezes `1..=57` (alongside immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
 //!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `BND` VCFv4.2/v4.3 interop), `=`/`X` (`--eqx`) CIGAR,
 //!   UMI consensus BAM (`consensus_bam_compat` & `consensus_n_exempt_with_include_n`), Wave-8 (`Issue #160`),
-//!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), and `Issue #199`
-//!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`) calling/statistical
+//!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), `Issue #199`
+//!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`), `Issue #220`
+//!   (`paired_pstd_respects_vcf_filter`), and `Issue #240` (`adjust_mnp_sclip_min_span_support`) calling/statistical
 //!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.

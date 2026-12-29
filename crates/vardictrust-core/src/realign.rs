@@ -4275,6 +4275,7 @@ fn realignlgdel_with_split_origin(
             }
         }
 
+        sc3_variation.invalidate_exact_moments();
         sc3_variation.pmean += (dellen as f64) * (sc3_variation.cnt as f64);
         {
             let tv = crate::variations::get_variation(non_insertion_variants, bp, &gt_str);
@@ -4283,6 +4284,7 @@ fn realignlgdel_with_split_origin(
 
         if let Some(sc) = soft_clips_3_end.get_mut(&p) {
             sc.used = p.saturating_add(dellen) != 0;
+            sc.variation.invalidate_exact_moments();
             sc.variation.pmean = sc3_variation.pmean;
         }
 
@@ -6356,6 +6358,7 @@ fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
     if factor_f < -1.0 {
         return;
     }
+    vref.invalidate_exact_moments();
     vref.cnt = vref.cnt.saturating_add((factor_f * vref.cnt as f64) as i32);
     vref.hicnt = vref
         .hicnt
@@ -7613,6 +7616,7 @@ pub fn adjust_mnp(
         let mnt_len_i32 = i32::try_from(mnt_len).unwrap_or(i32::MAX);
 
         // --- SOFTCLIPS3END CHECK ---
+        // ports VariationRealigner.java:346-359
         let mut sc3_vars_to_add = None;
         {
             if let Some(sc3v) = var_data.soft_clips_3_end.get_mut(&position) {
@@ -7624,8 +7628,16 @@ pub fn adjust_mnp(
                         &adaptor_reverse,
                         config.compat.sclip_majority_count_first,
                     );
-                    if seq.starts_with(mnt_bytes) {
-                        let tail_matches = match seq.get(mnt_len..) {
+                    let (eff_seq, span_ok): (&[u8], bool) =
+                        if config.compat.adjust_mnp_sclip_min_span_support {
+                            let keep = sclip_majority_prefix_len(sc3v, seq.len());
+                            let eff = seq.get(..keep).unwrap_or(&[]);
+                            (eff, mnt_len > 0 && eff.len() >= mnt_len)
+                        } else {
+                            (seq.as_slice(), true)
+                        };
+                    if span_ok && eff_seq.starts_with(mnt_bytes) {
+                        let tail_matches = match eff_seq.get(mnt_len..) {
                             Some([]) => true,
                             Some(tail) => is_match_ref(
                                 tail,
@@ -7658,6 +7670,7 @@ pub fn adjust_mnp(
         }
 
         // --- SOFTCLIPS5END CHECK ---
+        // ports VariationRealigner.java:360-374
         let right_pos = position.saturating_add(mnt_len_i32);
         let mut sc5_vars_to_add = None;
         {
@@ -7670,8 +7683,18 @@ pub fn adjust_mnp(
                         &adaptor_reverse,
                         config.compat.sclip_majority_count_first,
                     );
-                    if !seq.is_empty() && seq.len() >= mnt_len {
+                    let (mut seq_rev, span_ok) = if config.compat.adjust_mnp_sclip_min_span_support
+                    {
+                        let keep = sclip_majority_prefix_len(sc5v, seq.len());
                         let mut seq_rev = seq;
+                        seq_rev.truncate(keep);
+                        let ok = mnt_len > 0 && seq_rev.len() >= mnt_len;
+                        (seq_rev, ok)
+                    } else {
+                        let ok = !seq.is_empty() && seq.len() >= mnt_len;
+                        (seq, ok)
+                    };
+                    if span_ok {
                         seq_rev.reverse();
                         if seq_rev.ends_with(mnt_bytes) {
                             let prefix_len = seq_rev.len().saturating_sub(mnt_len);
@@ -7711,6 +7734,35 @@ pub fn adjust_mnp(
     var_data.mnp_obs = Default::default();
 }
 
+/// Longest contiguous prefix `0..=max_len` of `sclip`'s consensus supported by >= 50%
+/// of reads in `sclip` (`sum(sclip.nt[k]) * 2 >= sclip.variation.cnt`, `Issue #240`, Switch #58).
+///
+/// Opt-in Switch `#58` (`CompatProfile::adjust_mnp_sclip_min_span_support`) guard applied to
+/// `adjust_mnp` (`VariationRealigner.java:346-374`) and `adj_snv`
+/// (`StructuralVariantsProcessor.java:1977-2027`); not present in upstream VarDictJava v1.8.3.
+#[inline]
+fn sclip_majority_prefix_len(sclip: &crate::variations::Sclip, max_len: usize) -> usize {
+    let total_cnt = sclip.variation.cnt;
+    if total_cnt <= 0 {
+        return 0;
+    }
+    let mut keep = 0usize;
+    for k in 0..max_len {
+        let Ok(ki) = i32::try_from(k) else {
+            break;
+        };
+        let span_cnt: i64 = sclip.nt.get(&ki).map_or(0, |bases| {
+            bases.values().map(|&c| i64::from(c.max(0))).sum()
+        });
+        if span_cnt.saturating_mul(2) >= i64::from(total_cnt) {
+            keep = k + 1;
+        } else {
+            break;
+        }
+    }
+    keep
+}
+
 /// Rescue some SNVs that are softly clipped due to being at the end of the read.
 /// Ports `StructuralVariantsProcessor.java:1977-2027`.
 pub fn adj_snv(
@@ -7743,10 +7795,19 @@ pub fn adj_snv(
             &adaptor_reverse,
             config.compat.sclip_majority_count_first,
         );
-        if (full_sclip_match && seq.len() < 2) || seq.len() > 5 {
+        let eff_seq: &[u8] = if config.compat.adjust_mnp_sclip_min_span_support {
+            let keep = sclip_majority_prefix_len(sc5v, seq.len());
+            seq.get(..keep).unwrap_or(&[])
+        } else {
+            seq.as_slice()
+        };
+        if ((full_sclip_match || config.compat.adjust_mnp_sclip_min_span_support)
+            && eff_seq.len() < 2)
+            || eff_seq.len() > 5
+        {
             continue;
         }
-        let bp_bytes = substr(&seq, 0, 1);
+        let bp_bytes = substr(eff_seq, 0, 1);
         let bp_lossy;
         let bp: &str = match std::str::from_utf8(bp_bytes) {
             Ok(s) => s,
@@ -7763,7 +7824,7 @@ pub fn adj_snv(
             if vars_on_prev.map.contains_key(bp) {
                 should_adj = true;
                 if full_sclip_match {
-                    for (k, &expected_base) in seq.iter().enumerate().skip(1) {
+                    for (k, &expected_base) in eff_seq.iter().enumerate().skip(1) {
                         let ref_base = i32::try_from(k)
                             .ok()
                             .and_then(|ki| position.checked_sub(1)?.checked_sub(ki))
@@ -7774,10 +7835,10 @@ pub fn adj_snv(
                             break;
                         }
                     }
-                } else if seq.len() > 1 {
+                } else if eff_seq.len() > 1 {
                     if let Some(pos_sub_2) = position.checked_sub(2) {
                         let ref_base = reference.get_base(chr, pos_sub_2 as u32);
-                        if ref_base.is_none() || ref_base != seq.get(1).copied() {
+                        if ref_base.is_none() || ref_base != eff_seq.get(1).copied() {
                             should_adj = false;
                         }
                     } else {
@@ -7812,10 +7873,19 @@ pub fn adj_snv(
             &adaptor_reverse,
             config.compat.sclip_majority_count_first,
         );
-        if (full_sclip_match && seq.len() < 2) || seq.len() > 5 {
+        let eff_seq: &[u8] = if config.compat.adjust_mnp_sclip_min_span_support {
+            let keep = sclip_majority_prefix_len(sc3v, seq.len());
+            seq.get(..keep).unwrap_or(&[])
+        } else {
+            seq.as_slice()
+        };
+        if ((full_sclip_match || config.compat.adjust_mnp_sclip_min_span_support)
+            && eff_seq.len() < 2)
+            || eff_seq.len() > 5
+        {
             continue;
         }
-        let bp_bytes = substr(&seq, 0, 1);
+        let bp_bytes = substr(eff_seq, 0, 1);
         let bp_lossy;
         let bp: &str = match std::str::from_utf8(bp_bytes) {
             Ok(s) => s,
@@ -7831,7 +7901,7 @@ pub fn adj_snv(
             if vars_on_pos.map.contains_key(bp) {
                 should_adj = true;
                 if full_sclip_match {
-                    for (k, &expected_base) in seq.iter().enumerate().skip(1) {
+                    for (k, &expected_base) in eff_seq.iter().enumerate().skip(1) {
                         let ref_base = i32::try_from(k)
                             .ok()
                             .and_then(|ki| position.checked_add(ki))
@@ -7842,10 +7912,10 @@ pub fn adj_snv(
                             break;
                         }
                     }
-                } else if seq.len() > 1 {
+                } else if eff_seq.len() > 1 {
                     if let Some(pos_add_1) = position.checked_add(1) {
                         let ref_base = reference.get_base(chr, pos_add_1 as u32);
-                        if ref_base.is_none() || ref_base != seq.get(1).copied() {
+                        if ref_base.is_none() || ref_base != eff_seq.get(1).copied() {
                             should_adj = false;
                         }
                     } else {
@@ -8436,13 +8506,24 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
             .min(fold_meth_cnt.saturating_mul(255))
     };
 
+    let total_p_m2 = if total.is_p_exact_valid() {
+        Variation::exact_m2_f64(total.cnt, total.p_sum_int, total.p_sq_u128())
+    } else {
+        total.p_m2
+    };
+    let total_q_m2 = if total.is_q_exact_valid() {
+        Variation::exact_m2_f64(total.cnt, total.q_sum_int, u128::from(total.q_sq_int))
+    } else {
+        total.q_m2
+    };
+
     let frac = (fold_c as f64) / (total_cnt as f64);
     let fp_mean = total.pmean * frac;
     let fq_mean = total.qmean * frac;
     let fmq_mean = total.mqmean * frac;
     let fnm = total.nm * frac;
-    let fp_m2 = (total.p_m2 * frac).max(0.0);
-    let fq_m2 = (total.q_m2 * frac).max(0.0);
+    let fp_m2 = (total_p_m2 * frac).max(0.0);
+    let fq_m2 = (total_q_m2 * frac).max(0.0);
 
     let fold_part = Variation {
         cnt: fold_c,
@@ -8463,10 +8544,18 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         pq: total.pq,
         pre_anchored_dup: total.pre_anchored_dup,
         tile_planted: total.tile_planted,
+        p_int_exact: false,
+        q_int_exact: false,
         overlap_agreed_pairs: fold_ov,
         f1r2: fold_f1r2,
         f2r1: fold_f2r1,
         duplex_cnt: fold_dup,
+        p_exact_cnt: 0,
+        q_exact_cnt: 0,
+        p_sum_int: 0,
+        p_sq_int: [0, 0],
+        q_sum_int: 0,
+        q_sq_int: 0,
         hp1: fold_hp1,
         hp2: fold_hp2,
         ps: fold_ps,
@@ -8489,18 +8578,26 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         qmean: (total.qmean - fq_mean).max(0.0),
         mqmean: (total.mqmean - fmq_mean).max(0.0),
         nm: (total.nm - fnm).max(0.0),
-        p_m2: (total.p_m2 - fp_m2).max(0.0),
-        q_m2: (total.q_m2 - fq_m2).max(0.0),
+        p_m2: (total_p_m2 - fp_m2).max(0.0),
+        q_m2: (total_q_m2 - fq_m2).max(0.0),
         pstd: total.pstd && rem_c > 1,
         qstd: total.qstd && rem_c > 1,
         pp: total.pp,
         pq: total.pq,
         pre_anchored_dup: total.pre_anchored_dup,
         tile_planted: total.tile_planted,
+        p_int_exact: false,
+        q_int_exact: false,
         overlap_agreed_pairs: total.overlap_agreed_pairs.saturating_sub(fold_ov),
         f1r2: total.f1r2.saturating_sub(fold_f1r2),
         f2r1: total.f2r1.saturating_sub(fold_f2r1),
         duplex_cnt: total.duplex_cnt.saturating_sub(fold_dup),
+        p_exact_cnt: 0,
+        q_exact_cnt: 0,
+        p_sum_int: 0,
+        p_sq_int: [0, 0],
+        q_sum_int: 0,
+        q_sq_int: 0,
         hp1: total.hp1.saturating_sub(fold_hp1),
         hp2: total.hp2.saturating_sub(fold_hp2),
         ps: rem_ps,
