@@ -124,9 +124,47 @@ def _run_checked(
         check=False,
     )
     if int(res.returncode) != 0:
-        err_tail = (res.stderr or res.stdout or "").strip()[-400:]
-        raise RuntimeError(f"{label} failed (rc={res.returncode}): {err_tail} | argv={argv}")
+        err_src = (res.stderr or "").strip() or (res.stdout or "").strip()
+        err_tail = err_src[-1200:]
+        cmd_short = " ".join(argv[:6]) + (" ..." if len(argv) > 6 else "")
+        raise RuntimeError(f"{label} failed (rc={res.returncode}) | cmd={cmd_short} | stderr={err_tail}")
     return res
+
+
+def _ensure_fasta_dict(
+    ref_p: Path,
+    *,
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> Path:
+    """Ensure a FASTA sequence dictionary (`.dict`) exists alongside `ref_p` for GATK Mutect2."""
+    dict_p = ref_p.with_suffix(".dict")
+    alt_dict = Path(f"{ref_p}.dict")
+    for cand in (dict_p, alt_dict):
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    resolved_target_dict = ref_p.resolve().with_suffix(".dict")
+    if resolved_target_dict.is_file() and resolved_target_dict.stat().st_size > 0 and resolved_target_dict != dict_p:
+        try:
+            dict_p.symlink_to(resolved_target_dict)
+        except OSError:
+            shutil.copy2(resolved_target_dict, dict_p)
+        return dict_p
+    tmp_dict = dict_p.with_name(f".{dict_p.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        _run_checked(
+            [_resolve_tool("samtools", env), "dict", str(ref_p), "-o", str(tmp_dict)],
+            runner=runner,
+            env=env,
+            label="samtools dict",
+        )
+        if tmp_dict.is_file() and tmp_dict.stat().st_size > 0:
+            os.replace(tmp_dict, dict_p)
+        elif runner is subprocess.run:
+            raise RuntimeError(f"samtools dict produced missing/empty dictionary: {tmp_dict}")
+    finally:
+        tmp_dict.unlink(missing_ok=True)
+    return dict_p
 
 
 def _write_stats_json(stats_json_path: Path | str | None, payload: Mapping[str, Any]) -> None:
@@ -611,6 +649,7 @@ def run_mutect2_pipeline(
     tmp_root = _resolve_tmpdir(tmpdir, tool_env)
     gatk_bin = _resolve_tool("gatk", tool_env)
     ref_p = Path(ref_fa)
+    _ensure_fasta_dict(ref_p, env=tool_env, runner=runner)
     out_p = Path(out_vcf_gz)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     bed_p = Path(bed_path) if bed_path is not None else None
@@ -734,6 +773,7 @@ def run_lofreq_pipeline(
     lofreq_bin = _resolve_tool("lofreq", tool_env)
     samtools_bin = _resolve_tool("samtools", tool_env)
     ref_p = Path(ref_fa)
+    _ensure_fasta_dict(ref_p, env=tool_env, runner=runner)
     out_p = Path(out_vcf_gz)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     bed_p = Path(bed_path) if bed_path is not None else None
@@ -804,6 +844,7 @@ def run_filt3r_pipeline(
     tmp_root = _resolve_tmpdir(tmpdir, tool_env)
     filt3r_bin = _resolve_tool("filt3r", tool_env)
     ref_p = Path(ref_fa)
+    _ensure_fasta_dict(ref_p, env=tool_env, runner=runner)
     out_p = Path(out_vcf_gz)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     bed_p = Path(bed_path) if bed_path is not None else None

@@ -2429,6 +2429,64 @@ def test_mutect2_duplicate_sm_reheaders_distinct_tumor_normal_samples(tmp_path):
     assert m2_call2[m2_call.index("-normal") + 1] == "MPM659_N"
 
 
+def test_run_checked_preserves_stderr_tail_after_long_argv():
+    from lib.soc_local_wrappers import _run_checked
+
+    long_argv = ["gatk", "Mutect2"] + [f"--arg{i}={'x' * 60}" for i in range(25)]
+    sentinel_err = "USER ERROR: Missing FASTA sequence dictionary for GRCh38.d1.vd1.fa"
+
+    def fake_fail(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", f"{'noise ' * 300}\n{sentinel_err}\n")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _run_checked(long_argv, runner=fake_fail, env={}, label="gatk Mutect2")
+
+    msg = str(exc_info.value)
+    assert sentinel_err in msg
+    assert sentinel_err in msg[-600:]
+    assert "cmd=gatk Mutect2" in msg and "..." in msg
+
+
+def test_ensure_fasta_dict_symlinks_target_or_generates(tmp_path):
+    from lib.soc_local_wrappers import _ensure_fasta_dict
+
+    # Case 1: symlinked FASTA whose target dir has .dict -> symlink .dict alongside link
+    target_dir = tmp_path / "real_ref"
+    link_dir = tmp_path / "link_ref"
+    target_dir.mkdir()
+    link_dir.mkdir()
+    real_fa = target_dir / "ref.fa"
+    real_dict = target_dir / "ref.dict"
+    real_fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+    real_dict.write_text("@HD\tVN:1.6\n", encoding="utf-8")
+    link_fa = link_dir / "ref.fa"
+    link_fa.symlink_to(real_fa)
+
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd, **kwargs):
+        calls.append([str(x) for x in cmd])
+        out_idx = calls[-1].index("-o") + 1
+        pathlib.Path(calls[-1][out_idx]).write_text("@HD\tVN:1.6\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    got_sym = _ensure_fasta_dict(link_fa, env={}, runner=fake_runner)
+    assert got_sym == link_dir / "ref.dict"
+    assert got_sym.is_symlink() and got_sym.resolve() == real_dict.resolve()
+    assert calls == []
+
+    # Case 2: standalone FASTA with no .dict anywhere -> invoke samtools dict atomically
+    bare_dir = tmp_path / "bare_ref"
+    bare_dir.mkdir()
+    bare_fa = bare_dir / "bare.fa"
+    bare_fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+    with mock.patch("lib.soc_local_wrappers._resolve_tool", return_value="samtools"):
+        got_gen = _ensure_fasta_dict(bare_fa, env={}, runner=fake_runner)
+    assert got_gen == bare_dir / "bare.dict"
+    assert got_gen.is_file() and got_gen.read_text(encoding="utf-8").startswith("@HD")
+    assert len(calls) == 1 and calls[0][:3] == ["samtools", "dict", str(bare_fa)]
+
+
 
 
 
