@@ -4820,6 +4820,94 @@ def test_plane1_concurrent_fail_fast_cancellation_drain_and_oom_timeout_receipts
         )
 
 
+def test_compute_pod_datasets_filter_and_force_rerun_isolates_selected_dataset(
+    oci_tmp_dir: Path,
+) -> None:
+    """Scoped `--datasets` + `--force-rerun` cleans only selected dataset and never overwrites full-pod summary or ledger."""
+    from lib.oci_colocated_orchestrator import _resolve_plane1_summary_path
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    p3_mf = oci_tmp_dir / "p3_scoped_rerun.json"
+    p3_obj = _write_verbatim_manifest_slice(p3_mf, {"P3_C12D2_NA12878_1000G_cram"})
+    for it in p3_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    plan_full = build_colocated_pod_execution_plan(
+        "P3",
+        manifest_path=p3_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        vardictrust_bin=Path("/bin/true"),
+        include_unseen_soc=False,
+    )
+    assert len(plan_full.arm_invocations) >= 1
+    target_ds = plan_full.arm_invocations[0].dataset_id
+    other_invs = [inv for inv in plan_full.arm_invocations if inv.dataset_id != target_ds]
+
+    # Mark P3 completed and plant sentinel summary + untouched sibling file
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "scoped_ledger.jsonl")
+    ledger.record({"key": "pod:P3:completed", "pod_id": "P3", "phase": "COMPLETED", "status": "COMPLETED"})
+    full_summary = plan_full.results_dir / "pod_P3_plane1_summary.json"
+    full_summary.parent.mkdir(parents=True, exist_ok=True)
+    full_summary.write_text('{"sentinel": "keep"}\n', encoding="utf-8")
+
+    # Plant stale target output that force-rerun MUST unlink
+    stale_inv = next(inv for inv in plan_full.arm_invocations if inv.dataset_id == target_ds)
+    stale_inv.out_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_inv.out_path.write_text("stale\n", encoding="utf-8")
+    stale_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_inv.stats_json_path.write_text("{}\n", encoding="utf-8")
+
+    sibling_sentinel = None
+    if other_invs:
+        sib = other_invs[0]
+        sib.out_path.parent.mkdir(parents=True, exist_ok=True)
+        sib.out_path.write_text("sibling_keep\n", encoding="utf-8")
+        sibling_sentinel = sib.out_path
+
+    plan_scoped = build_colocated_pod_execution_plan(
+        "P3",
+        manifest_path=p3_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        vardictrust_bin=Path("/bin/true"),
+        include_unseen_soc=False,
+        datasets_filter=target_ds,
+        force_rerun=True,
+    )
+    assert plan_scoped.datasets_filter == (target_ds,)
+    assert plan_scoped.force_rerun is True
+    assert all(inv.dataset_id == target_ds for inv in plan_scoped.arm_invocations)
+    assert _resolve_plane1_summary_path(plan_scoped) != full_summary
+
+    ran_invs: list[str] = []
+
+    def _fake_runner(inv):
+        ran_invs.append(inv.dataset_id)
+        inv.out_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_real_golden_vcf_gz(inv.out_path, max_records=1, chrom_override="chr1")
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text('{"exceptions_caught": 0}\n', encoding="utf-8")
+        return 0
+
+    run_pod_compute_and_harvest_live(
+        plan_scoped,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=_fake_runner,
+        compute_only=True,
+    )
+    assert ran_invs and all(ds == target_ds for ds in ran_invs)
+    assert full_summary.read_text(encoding="utf-8") == '{"sentinel": "keep"}\n'
+    if sibling_sentinel is not None:
+        assert sibling_sentinel.read_text(encoding="utf-8") == "sibling_keep\n"
+
+
+
 
 
 

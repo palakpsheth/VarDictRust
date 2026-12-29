@@ -4351,6 +4351,45 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertIn("dead-PID orphan tmp dir(s)", log_txt)
         self.assertIn(f"item_P6_C03D3_COLO829T_ERR2752450_{dead_pid}", log_txt)
 
+    def test_should_mark_duplicates_and_build_sra_align_steps_markdup(self) -> None:
+        # Eligible non-Tier-3 shotgun/WES/FFPE/WGS/short-read-RNA recipes
+        self.assertTrue(self.mod.should_mark_duplicates("C04-D4", "SRA_STREAM_BWA_CRAM", "WES_CAPTURE"))
+        self.assertTrue(self.mod.should_mark_duplicates("C14-D4", "SRA_STREAM_BWA_CRAM", "FFPE_WES"))
+        self.assertTrue(self.mod.should_mark_duplicates("C13-D4", "SRA_STREAM_BWA_CRAM", "DUPLEX_UMI_CAPTURE"))
+        self.assertTrue(self.mod.should_mark_duplicates("C03-D3", "SRA_STREAM_BWA_CRAM", "PCR_FREE_WGS"))
+        self.assertTrue(self.mod.should_mark_duplicates("C17-D4", "SRA_HISAT2_CRAM", "MRNA_POLY_A"))
+        self.assertTrue(self.mod.should_mark_duplicates("C02-D4", "BAM_REHEADER_COLLATE_BWA_CRAM", "WES_CAPTURE"))
+        # Excluded amplicons, CRISPR, UMI fgumi, long reads, static/symlink
+        self.assertFalse(self.mod.should_mark_duplicates("C05-D1", "SRA_STREAM_BWA_CRAM", "TWO_PRIMER_AMPLICON"))
+        self.assertFalse(self.mod.should_mark_duplicates("C06-D4", "SRA_STREAM_BWA_CRAM", "TWO_PRIMER_AMPLICON"))
+        self.assertFalse(self.mod.should_mark_duplicates("C09-D1", "SRA_STREAM_BWA_CRAM", "CRISPR_AMPLICON"))
+        self.assertFalse(self.mod.should_mark_duplicates("HPC-7", "SRA_STREAM_BWA_CRAM", "CRISPR_AMPLICON"))
+        self.assertFalse(self.mod.should_mark_duplicates("C13-D4", "SRA_FGUMI_DUPLEX_CRAM", "DUPLEX_UMI_CAPTURE"))
+        self.assertFalse(self.mod.should_mark_duplicates("C10-D4", "SRA_MINIMAP2_SPLICE_CRAM", "KINNEX_ISO_SEQ"))
+        self.assertFalse(self.mod.should_mark_duplicates("C03-D4", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+
+        with tempfile.TemporaryDirectory() as td:
+            wd = pathlib.Path(td)
+            steps = self.mod.build_sra_align_steps(
+                recipe="SRA_STREAM_BWA_CRAM",
+                sra_path=wd / "in.sra",
+                work_dir=wd / "work",
+                ref_fasta=wd / "ref.fa",
+                align_index=wd / "ref.fa",
+                out_cram=wd / "out.cram",
+                sample_name="S1",
+                library_id="L1",
+                mark_duplicates=True,
+            )
+            self.assertEqual([s.label for s in steps], ["sra_bwa_stream_align", "samtools_fixmate_sort_markdup_cram31"])
+            cmd = steps[1].shell_cmd or ""
+            self.assertIn("fixmate", cmd)
+            self.assertIn(" -m ", cmd)
+            self.assertIn("markdup", cmd)
+            self.assertIn(" -S ", cmd)
+            self.assertNotIn(" -r ", cmd)
+            self.assertIn("cram,version=3.1,use_tok=0", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -467,6 +467,8 @@ class ColocatedPodExecutionPlan:
     evaluation_units: tuple[EvaluationUnitSpec, ...] = ()
     required_retained_item_ids: tuple[str, ...] = ()
     arms_filter: tuple[str, ...] | None = None
+    datasets_filter: tuple[str, ...] | None = None
+    force_rerun: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2525,6 +2527,8 @@ def build_colocated_pod_execution_plan(
     include_unseen_soc: bool = True,
     vardictrust_bin: Path | str | None = None,
     arms_filter: Sequence[str] | str | None = None,
+    datasets_filter: Sequence[str] | str | None = None,
+    force_rerun: bool = False,
     baseline_results_dir: Path | str | None = None,
     claims_matrix_path: Path | str = DEFAULT_CLAIMS_MATRIX,
     unseen_soc_mode: Literal["auto-canary", "full_autosome_oci", "stratum_320mb_oci"] = "stratum_320mb_oci",
@@ -2594,7 +2598,26 @@ def build_colocated_pod_execution_plan(
     required_retained_ids: list[str] = []
     seen_retained_ids: set[str] = set()
 
+    datasets_filter_tuple: tuple[str, ...] | None = None
+    if datasets_filter is not None:
+        raw_ds_tokens = (
+            [t.strip() for t in datasets_filter.split(",")]
+            if isinstance(datasets_filter, str)
+            else [str(t).strip() for t in datasets_filter]
+        )
+        clean_ds_tokens = tuple(dict.fromkeys(t for t in raw_ds_tokens if t))
+        datasets_filter_tuple = clean_ds_tokens or None
+
+    if datasets_filter_tuple is not None:
+        matched_cohorts = [c for c in cohorts if c.dataset_id in datasets_filter_tuple]
+        allowed_manifest_ds = {c.dataset_id for c in matched_cohorts} | {
+            c.manifest_dataset_id for c in matched_cohorts
+        }
+        pod_items = tuple(it for it in pod_items if str(it.get("dataset_id") or "") in allowed_manifest_ds)
+
     for cohort in cohorts:
+        if datasets_filter_tuple is not None and cohort.dataset_id not in datasets_filter_tuple:
+            continue
         if pod_id not in cohort.pod_ids and pod_id not in cohort.retain_until_pods:
             continue
         resolved_items = resolve_cohort_items(cohort, active_manifest_for_pod)
@@ -2720,7 +2743,8 @@ def build_colocated_pod_execution_plan(
     unseen_soc_enabled = bool(include_unseen_soc and pod_id in UNSEEN_SOC_PODS and soc_requested_by_filter)
     unseen_soc_invocations = (
         tuple(
-            _build_unseen_soc_invocations_for_pod(
+            inv
+            for inv in _build_unseen_soc_invocations_for_pod(
                 pod_id,
                 manifest_items=all_items,
                 prestage_dir=prestage_dir,
@@ -2729,6 +2753,7 @@ def build_colocated_pod_execution_plan(
                 references=remapped_refs,
                 unseen_soc_mode=unseen_soc_mode,
             )
+            if datasets_filter_tuple is None or inv.dataset_id in datasets_filter_tuple
         )
         if unseen_soc_enabled
         else ()
@@ -2862,6 +2887,8 @@ def build_colocated_pod_execution_plan(
         evaluation_units=evaluation_units,
         required_retained_item_ids=tuple(required_retained_ids),
         arms_filter=arms_filter_tuple,
+        datasets_filter=datasets_filter_tuple,
+        force_rerun=bool(force_rerun),
     )
 
 
@@ -3760,13 +3787,67 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
 
 
 def _resolve_plane1_summary_path(plan: ColocatedPodExecutionPlan) -> Path:
-    """Isolate scoped `--arms` receipts so partial workers never overwrite full-pod summaries."""
-    if plan.arms_filter is None:
+    """Isolate scoped `--arms` / `--datasets` receipts so partial workers never overwrite full-pod summaries."""
+    if plan.arms_filter is None and plan.datasets_filter is None:
         return plan.results_dir / f"pod_{plan.pod_id}_plane1_summary.json"
-    arms_slug = "_".join(re.sub(r"[^A-Za-z0-9]+", "", a) for a in plan.arms_filter) or "scoped"
+    slug_parts: list[str] = []
+    if plan.arms_filter is not None:
+        slug_parts.append("_".join(re.sub(r"[^A-Za-z0-9]+", "", a) for a in plan.arms_filter) or "arms")
+    if plan.datasets_filter is not None:
+        slug_parts.append("ds_" + "_".join(re.sub(r"[^A-Za-z0-9]+", "", d) for d in plan.datasets_filter))
+    arms_slug = "_".join(slug_parts) or "scoped"
     items_joined = ",".join(sorted(str(it.get("id") or "") for it in plan.pod_items))
     items_sha8 = hashlib.sha256(items_joined.encode("utf-8")).hexdigest()[:8]
     return plan.results_dir / f"pod_{plan.pod_id}_scoped_{arms_slug}_{items_sha8}_plane1_summary.json"
+
+
+def _cleanup_dataset_scoped_outputs(plan: ColocatedPodExecutionPlan) -> int:
+    """
+    Remove stale pre-rerun VCF/stats/result files strictly for invocations and evaluation
+    units in `plan` (enforcing `plan.datasets_filter` containment when set).
+    """
+    allowed_ds = set(plan.datasets_filter) if plan.datasets_filter is not None else None
+    removed = 0
+
+    def _unlink_file(path: Path) -> None:
+        nonlocal removed
+        try:
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+
+    for inv in (*plan.arm_invocations, *plan.unseen_soc_invocations):
+        if allowed_ds is not None and inv.dataset_id not in allowed_ds:
+            continue
+        targets = [inv, *inv.contig_shards]
+        for target in targets:
+            for cand in (
+                target.out_path,
+                Path(f"{target.out_path}.tmp"),
+                Path(f"{target.out_path}.tbi"),
+                Path(f"{target.out_path}.csi"),
+                target.stats_json_path,
+            ):
+                _unlink_file(cand)
+
+    for ev in plan.evaluation_units:
+        if allowed_ds is not None and ev.dataset_id not in allowed_ds:
+            continue
+        claim_dir = plan.results_dir / ev.claim_id
+        if claim_dir.is_dir():
+            prefix = f"{ev.dataset_id}.{ev.item_id}."
+            for p in claim_dir.iterdir():
+                if p.name.startswith(prefix) and (p.is_file() or p.is_symlink()):
+                    _unlink_file(p)
+            av_dir = claim_dir / "aardvark"
+            if av_dir.is_dir():
+                for d in av_dir.iterdir():
+                    if d.name.startswith(prefix) and d.is_dir():
+                        shutil.rmtree(d, ignore_errors=True)
+                        removed += 1
+    return removed
 
 
 def _intersect_bed_files(a_bed: Path, b_bed: Path, dst_bed: Path) -> Path:
@@ -5147,6 +5228,8 @@ def run_pod_compute_and_harvest_live(
 
     if (
         not harvest_only
+        and not plan.force_rerun
+        and plan.datasets_filter is None
         and arm_runner is None
         and eval_subprocess_runner is None
         and _is_pod_completed_in_ledger(ledger, plan.pod_id)
@@ -5169,6 +5252,13 @@ def run_pod_compute_and_harvest_live(
         except (OSError, ValueError):
             pass
     elif not harvest_only:
+        if plan.force_rerun:
+            purged = _cleanup_dataset_scoped_outputs(plan)
+            print(
+                f"[compute-pod] FORCE-RERUN purged {purged} stale output(s) "
+                f"pod={plan.pod_id} datasets={list(plan.datasets_filter) if plan.datasets_filter else 'ALL'}",
+                flush=True,
+            )
         expected_staged = [
             _resolve_dest_under_prestage(str(it["dest"]), prestage_dir)
             for it in plan.pod_items
@@ -6241,7 +6331,8 @@ def run_pod_compute_and_harvest_live(
             "plane2a_executed": False,
         }
         summary_path.write_text(json.dumps(summary_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        record_pod_completed(ledger, plan.pod_id)
+        if plan.datasets_filter is None:
+            record_pod_completed(ledger, plan.pod_id)
 
     harvest_manifest_path: str | None = None
     harvest_mf_file = plan.goldens_out_dir / "harvest_manifest.json"
@@ -6652,6 +6743,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--engine-tag", default="v1.3.x-baseline")
     p_comp.add_argument("--vardictrust-bin", default=None)
     p_comp.add_argument("--arms", default=None)
+    p_comp.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter for scoped reruns.")
+    p_comp.add_argument(
+        "--force-rerun",
+        action="store_true",
+        help="Clean stale outputs for selected invocations/datasets and bypass pod COMPLETED resume-skip.",
+    )
     p_comp.add_argument("--baseline-results-dir", default=None)
     p_comp.add_argument("--drive-archive", default="off", choices=sorted(VALID_DRIVE_ARCHIVE_MODES))
     p_comp.add_argument("--rclone-remote", default=DEFAULT_RCLONE_REMOTE)
@@ -6705,6 +6802,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_unseen_soc=not bool(args.no_unseen_soc),
             vardictrust_bin=args.vardictrust_bin,
             arms_filter=args.arms,
+            datasets_filter=args.datasets,
+            force_rerun=bool(args.force_rerun),
             baseline_results_dir=args.baseline_results_dir,
             unseen_soc_mode=args.unseen_soc_mode,
             drive_archive=args.drive_archive,

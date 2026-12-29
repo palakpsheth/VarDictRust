@@ -1804,6 +1804,87 @@ class TestPlane0ChunkedBwa(unittest.TestCase):
                     self.assertEqual(calls[0][-1], "-")
                     self.assertFalse(bm2_log.exists())
 
+    def test_run_chunked_sra_bwa_cram_mark_duplicates_pipes_fixmate_and_markdup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            resume_dir = root / "resume"
+            chunks_dir = resume_dir / "chunks"
+            chunks_dir.mkdir(parents=True)
+            chunk_fq = chunks_dir / "chunk_000.fq.gz"
+            chunk_fq.write_bytes(b"gz")
+            (chunks_dir / ".split_done").write_text(
+                json.dumps({"chunk_count": 1, "pair_count": 1, "chunks": ["chunk_000"]}),
+                encoding="utf-8",
+            )
+            ref_fa = root / "ref.fa"
+            ref_fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+            out_cram = root / "out.cram"
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cmd_log = root / "cmds.jsonl"
+            for tool in ("bwa", "samtools", "pigz"):
+                sh = bin_dir / tool
+                sh.write_text(
+                    f"""#!/usr/bin/env python3
+import json, pathlib, sys
+with open({str(cmd_log)!r}, "a") as fh:
+    fh.write(json.dumps([{tool!r}, *sys.argv[1:]]) + "\\n")
+args = sys.argv[1:]
+if {tool!r} == "samtools" and args and args[0] == "sort":
+    out = args[args.index("-o") + 1]
+    pathlib.Path(out).write_bytes(b"CRAM")
+elif {tool!r} == "samtools" and args and args[0] == "markdup":
+    out = args[-1]
+    pathlib.Path(out).write_bytes(b"CRAM_MD")
+    pathlib.Path(out + ".crai").write_bytes(b"CRAI")
+    if "-f" in args:
+        pathlib.Path(args[args.index("-f") + 1]).write_text("DUPLICATE TOTAL: 0\\n")
+elif {tool!r} == "samtools" and args and args[0] in ("quickcheck", "view", "idxstats"):
+    if args[0] == "view" and "-H" in args:
+        print("@SQ\\tSN:chr1\\tLN:4")
+    elif args[0] == "idxstats":
+        print("chr1\\t4\\t10\\t0")
+""",
+                    encoding="utf-8",
+                )
+                sh.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            with (
+                mock.patch.object(
+                    self.mod,
+                    "validate_cram_or_bam",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch.object(
+                    self.mod,
+                    "wait_for_media_qos_clear",
+                    return_value=None,
+                ),
+            ):
+                ok, msg, sz = self.mod.run_chunked_sra_bwa_cram(
+                    sra_path=None,
+                    resume_dir=resume_dir,
+                    ref_fasta=ref_fa,
+                    align_index=ref_fa,
+                    out_cram=out_cram,
+                    sample_name="S1",
+                    library_id="L1",
+                    env=env,
+                    ignore_blackout=True,
+                    mark_duplicates=True,
+                )
+            self.assertTrue(ok, msg)
+            self.assertGreater(sz, 0)
+            self.assertTrue(out_cram.is_file())
+            calls = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            subcmds = [(c[0], c[1] if len(c) > 1 else "") for c in calls]
+            self.assertIn(("samtools", "fixmate"), subcmds)
+            self.assertIn(("samtools", "markdup"), subcmds)
+            md_calls = [c for c in calls if c[0] == "samtools" and "markdup" in c]
+            self.assertIn("-S", md_calls[0])
+            self.assertNotIn("-r", md_calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

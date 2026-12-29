@@ -2227,6 +2227,62 @@ def build_fgumi_serialized_steps(
     return [dump_step, *tail_steps]
 
 
+_MARKDUP_ELIGIBLE_RECIPES: frozenset[str] = frozenset(
+    {
+        "SRA_STREAM_BWA_CRAM",
+        "SRA_STREAM_MINIMAP2_SR_CRAM",
+        "SRA_HISAT2_CRAM",
+        "SRA_SAMDUMP_RX_CRAM",
+        "BAM_REHEADER_COLLATE_BWA_CRAM",
+    }
+)
+_MARKDUP_EXCLUDED_LIBRARY_PREPS: frozenset[str] = frozenset(
+    {
+        "TWO_PRIMER_AMPLICON",
+        "CRISPR_AMPLICON",
+        "HIFI_SMRTBELL",
+        "ONT_LSK114_UL",
+    }
+)
+_MARKDUP_EXCLUDED_DATASETS: frozenset[str] = frozenset(
+    {
+        "C06-D1",
+        "C06-D2",
+        "C06-D3",
+        "C06-D4",
+        "C13-D1",
+        "C13-D2",
+        "C13-D3",
+        "C18-D1",
+        "C18-D2",
+        "HPC-7",
+    }
+)
+
+
+def should_mark_duplicates(
+    dataset_id: str,
+    recipe: str,
+    library_prep: str | None = None,
+) -> bool:
+    """
+    Return True iff an alignment produced by `recipe` for `dataset_id` should receive
+    lossless flag-only `samtools fixmate -m` + `samtools markdup -S` (NO `-r`).
+    Excludes PCR/CRISPR amplicons, UMI-collapsed `fgumi` recipes, long reads, and
+    direct/static/symlinked upstream alignments.
+    """
+    rec = (recipe or "").strip().upper()
+    if rec not in _MARKDUP_ELIGIBLE_RECIPES:
+        return False
+    prep = (library_prep or "").strip().upper()
+    if prep in _MARKDUP_EXCLUDED_LIBRARY_PREPS:
+        return False
+    ds = (dataset_id or "").strip().upper()
+    if ds.startswith(("C05-", "C09-")) or ds in _MARKDUP_EXCLUDED_DATASETS:
+        return False
+    return True
+
+
 def build_sra_align_steps(
     *,
     recipe: str,
@@ -2240,6 +2296,7 @@ def build_sra_align_steps(
     paired: bool = True,
     env: Mapping[str, str] | None = None,
     thread_plan: RecipeThreadPlan | None = None,
+    mark_duplicates: bool = False,
 ) -> list[PipelineStep]:
     """
     Build zero-uncompressed-FASTQ streaming SRA -> aligner -> unsorted.bam (+ .sra unlink)
@@ -2388,30 +2445,50 @@ def build_sra_align_steps(
     else:
         raise ValueError(f"Unsupported SRA alignment recipe: {recipe}")
 
-    steps.append(
-        PipelineStep(
-            label="samtools_sort_cram31",
-            argv=(
-                samtools,
-                "sort",
-                "-@",
-                str(plan.sort_threads),
-                "-m",
-                f"{plan.sort_mem_mib}M",
-                "-T",
-                str(sort_tmp),
-                "-O",
-                "cram,version=3.1,use_tok=0",
-                "--reference",
-                str(ref_fasta),
-                "--write-index",
-                "-o",
-                str(out_cram),
-                str(unsorted_bam),
-            ),
-            unlink_paths=(unsorted_bam,),
+    if mark_duplicates:
+        md_stats = pathlib.Path(f"{out_cram}.markdup.stats.txt")
+        md_tmp = work_dir / "markdup_tmp"
+        markdup_shell = (
+            f"set -euo pipefail; "
+            f"{shlex.quote(samtools)} fixmate -@ {plan.view_threads} -m -u {shlex.quote(str(unsorted_bam))} - | "
+            f"{shlex.quote(samtools)} sort -@ {plan.sort_threads} -m {plan.sort_mem_mib}M "
+            f"-u -T {shlex.quote(str(sort_tmp))} - | "
+            f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S -f {shlex.quote(str(md_stats))} "
+            f"-T {shlex.quote(str(md_tmp))} --reference {shlex.quote(str(ref_fasta))} "
+            f"-O cram,version=3.1,use_tok=0 --write-index - {shlex.quote(str(out_cram))}"
         )
-    )
+        steps.append(
+            PipelineStep(
+                label="samtools_fixmate_sort_markdup_cram31",
+                shell_cmd=markdup_shell,
+                unlink_paths=(unsorted_bam,),
+            )
+        )
+    else:
+        steps.append(
+            PipelineStep(
+                label="samtools_sort_cram31",
+                argv=(
+                    samtools,
+                    "sort",
+                    "-@",
+                    str(plan.sort_threads),
+                    "-m",
+                    f"{plan.sort_mem_mib}M",
+                    "-T",
+                    str(sort_tmp),
+                    "-O",
+                    "cram,version=3.1,use_tok=0",
+                    "--reference",
+                    str(ref_fasta),
+                    "--write-index",
+                    "-o",
+                    str(out_cram),
+                    str(unsorted_bam),
+                ),
+                unlink_paths=(unsorted_bam,),
+            )
+        )
     return steps
 
 
@@ -3193,6 +3270,7 @@ def run_chunked_sra_bwa_cram(
     qos_sleep_fn: Callable[[float], None] | None = None,
     on_qos_pause: Callable[[str, StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
     ignore_blackout: bool = False,
+    mark_duplicates: bool = False,
 ) -> tuple[bool, str, int]:
     """
     Execute Spot-preemption-resilient, disk-bounded chunked paired-end `SRA_STREAM_BWA_CRAM`
@@ -3451,11 +3529,17 @@ def run_chunked_sra_bwa_cram(
             ignore_blackout=ignore_blackout,
         )
 
+        fixmate_pipe = (
+            f"{shlex.quote(samtools)} fixmate -@ {plan.view_threads} -m -u - - | "
+            if mark_duplicates
+            else ""
+        )
         chunk_shell = (
             f"set -euo pipefail; "
             f"{decomp_cmd} {shlex.quote(str(chunk_fq))} | "
             f"{shlex.quote(aligner_bin)} mem -t {plan.align_threads} -p {bwa_c_flag}{bwa_k_flag}-Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(effective_align_index))} - | "
+            f"{fixmate_pipe}"
             f"{shlex.quote(samtools)} sort -@ {plan.sort_threads} -m {plan.sort_mem_mib}M "
             f"-T {shlex.quote(str(chunk_sort_tmp))} -O cram,version=3.1,use_tok=0 "
             f"--reference {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(chunk_cram_tmp))} -"
@@ -3506,7 +3590,7 @@ def run_chunked_sra_bwa_cram(
         ignore_blackout=ignore_blackout,
     )
 
-    if len(chunk_crams) == 1:
+    if len(chunk_crams) == 1 and not mark_duplicates:
         only_cram = chunk_crams[0]
         only_crai = pathlib.Path(f"{only_cram}.crai")
         _remove_path_and_aria2(only_crai)
@@ -3552,46 +3636,95 @@ def run_chunked_sra_bwa_cram(
     out_cram_tmp = resume_dir / f"{out_cram.name}.tmp"
     out_crai_tmp = pathlib.Path(f"{out_cram_tmp}.crai")
     _remove_path_and_aria2(out_cram_tmp)
-    merge_argv = [
-        samtools,
-        "merge",
-        "-c",
-        "-p",
-        "-@",
-        str(plan.sort_threads),
-        "-O",
-        "cram,version=3.1,use_tok=0",
-        "--reference",
-        str(ref_fasta),
-        "--write-index",
-        "-o",
-        str(out_cram_tmp),
-        *(str(c) for c in chunk_crams),
-    ]
-    t_c0 = time.monotonic()
-    sup.register_temp_path(out_cram_tmp)
-    try:
-        merge_res = sup.run(_wrap_low_priority_cmd(merge_argv, env=env), env=env)
-        if merge_res.returncode == 0 and (not out_crai_tmp.is_file() or out_crai_tmp.stat().st_size <= 0):
-            idx_res = sup.run(
-                _wrap_low_priority_cmd(
-                    [samtools, "index", "-@", str(plan.sort_threads), str(out_cram_tmp), str(out_crai_tmp)],
-                    env=env,
-                ),
-                env=env,
+    if mark_duplicates:
+        md_stats = pathlib.Path(f"{out_cram}.markdup.stats.txt")
+        md_tmp = resume_dir / "markdup_tmp"
+        if len(chunk_crams) == 1:
+            md_shell = (
+                f"set -euo pipefail; "
+                f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S "
+                f"-f {shlex.quote(str(md_stats))} -T {shlex.quote(str(md_tmp))} "
+                f"--reference {shlex.quote(str(ref_fasta))} -O cram,version=3.1,use_tok=0 "
+                f"--write-index {shlex.quote(str(chunk_crams[0]))} {shlex.quote(str(out_cram_tmp))}"
             )
-            if idx_res.returncode != 0:
-                _remove_path_and_aria2(out_cram_tmp)
-                return (
-                    False,
-                    f"samtools index fallback after merge failed: {idx_res.stderr.strip()[-300:]}",
-                    0,
+            c_evt = "sra_bwa_chunk_markdup_single"
+        else:
+            quoted_chunks = " ".join(shlex.quote(str(c)) for c in chunk_crams)
+            md_shell = (
+                f"set -euo pipefail; "
+                f"{shlex.quote(samtools)} merge -c -p -@ {plan.sort_threads} -u -o - "
+                f"--reference {shlex.quote(str(ref_fasta))} {quoted_chunks} | "
+                f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S "
+                f"-f {shlex.quote(str(md_stats))} -T {shlex.quote(str(md_tmp))} "
+                f"--reference {shlex.quote(str(ref_fasta))} -O cram,version=3.1,use_tok=0 "
+                f"--write-index - {shlex.quote(str(out_cram_tmp))}"
+            )
+            c_evt = "sra_bwa_chunk_merge_markdup_cram31"
+        t_c0 = time.monotonic()
+        sup.register_temp_path(out_cram_tmp)
+        try:
+            merge_res = sup.run(_wrap_low_priority_cmd(["bash", "-c", md_shell], env=env), env=env)
+            if merge_res.returncode == 0 and (not out_crai_tmp.is_file() or out_crai_tmp.stat().st_size <= 0):
+                idx_res = sup.run(
+                    _wrap_low_priority_cmd(
+                        [samtools, "index", "-@", str(plan.sort_threads), str(out_cram_tmp), str(out_crai_tmp)],
+                        env=env,
+                    ),
+                    env=env,
                 )
-    finally:
-        sup.unregister_temp_path(out_cram_tmp)
-    t_c1 = time.monotonic()
-    if event_log is not None:
-        event_log.append(("sra_bwa_chunk_merge_cram31", t_c0, t_c1))
+                if idx_res.returncode != 0:
+                    _remove_path_and_aria2(out_cram_tmp)
+                    return (
+                        False,
+                        f"samtools index fallback after markdup failed: {idx_res.stderr.strip()[-300:]}",
+                        0,
+                    )
+        finally:
+            sup.unregister_temp_path(out_cram_tmp)
+        t_c1 = time.monotonic()
+        if event_log is not None:
+            event_log.append((c_evt, t_c0, t_c1))
+    else:
+        merge_argv = [
+            samtools,
+            "merge",
+            "-c",
+            "-p",
+            "-@",
+            str(plan.sort_threads),
+            "-O",
+            "cram,version=3.1,use_tok=0",
+            "--reference",
+            str(ref_fasta),
+            "--write-index",
+            "-o",
+            str(out_cram_tmp),
+            *(str(c) for c in chunk_crams),
+        ]
+        t_c0 = time.monotonic()
+        sup.register_temp_path(out_cram_tmp)
+        try:
+            merge_res = sup.run(_wrap_low_priority_cmd(merge_argv, env=env), env=env)
+            if merge_res.returncode == 0 and (not out_crai_tmp.is_file() or out_crai_tmp.stat().st_size <= 0):
+                idx_res = sup.run(
+                    _wrap_low_priority_cmd(
+                        [samtools, "index", "-@", str(plan.sort_threads), str(out_cram_tmp), str(out_crai_tmp)],
+                        env=env,
+                    ),
+                    env=env,
+                )
+                if idx_res.returncode != 0:
+                    _remove_path_and_aria2(out_cram_tmp)
+                    return (
+                        False,
+                        f"samtools index fallback after merge failed: {idx_res.stderr.strip()[-300:]}",
+                        0,
+                    )
+        finally:
+            sup.unregister_temp_path(out_cram_tmp)
+        t_c1 = time.monotonic()
+        if event_log is not None:
+            event_log.append(("sra_bwa_chunk_merge_cram31", t_c0, t_c1))
 
     if merge_res.returncode != 0 or not out_cram_tmp.is_file() or not out_crai_tmp.is_file():
         _remove_path_and_aria2(out_cram_tmp)
@@ -6324,6 +6457,24 @@ def _execute_item(
                     unlink_paths=(fq_gz,),
                 ),
                 PipelineStep(
+                    label="sort_markdup_realigned_cram31"
+                    if should_mark_duplicates(str(item.get("dataset_id") or ""), recipe, item.get("library_prep"))
+                    else "sort_realigned_cram31",
+                    shell_cmd=(
+                        f"set -euo pipefail; "
+                        f"{shlex.quote(samtools)} fixmate -@ {c_plan.view_threads} -m -u {shlex.quote(str(unsorted_bam))} - | "
+                        f"{shlex.quote(samtools)} sort -@ {c_plan.sort_threads} -m {c_plan.sort_mem_mib}M "
+                        f"-u -T {shlex.quote(str(work_dir / 'sort'))} - | "
+                        f"{shlex.quote(samtools)} markdup -@ {c_plan.sort_threads} -S "
+                        f"-f {shlex.quote(str(dest_path) + '.markdup.stats.txt')} "
+                        f"-T {shlex.quote(str(work_dir / 'markdup_tmp'))} "
+                        f"--reference {shlex.quote(str(ref_fa))} -O cram,version=3.1,use_tok=0 "
+                        f"--write-index - {shlex.quote(str(part_cram))}"
+                    ),
+                    unlink_paths=(unsorted_bam,),
+                )
+                if should_mark_duplicates(str(item.get("dataset_id") or ""), recipe, item.get("library_prep"))
+                else PipelineStep(
                     label="sort_realigned_cram31",
                     argv=(
                         samtools,
@@ -6539,6 +6690,11 @@ def _execute_item(
 
             if use_chunked_bwa:
                 assert bwa_prefix is not None
+                do_markdup = should_mark_duplicates(
+                    str(item.get("dataset_id") or ""),
+                    recipe,
+                    item.get("library_prep"),
+                )
                 if len(accessions) == 1:
                     return run_chunked_sra_bwa_cram(
                         sra_path=sra_local,
@@ -6557,6 +6713,7 @@ def _execute_item(
                         qos_sleep_fn=qos_sleep_fn,
                         on_qos_pause=on_qos_pause,
                         ignore_blackout=ignore_blackout,
+                        mark_duplicates=do_markdup,
                     )
 
                 # Multi-run item: persist any earlier legacy small-run CRAMs into item_resume_dir
@@ -6594,6 +6751,7 @@ def _execute_item(
                     qos_sleep_fn=qos_sleep_fn,
                     on_qos_pause=on_qos_pause,
                     ignore_blackout=ignore_blackout,
+                    mark_duplicates=do_markdup,
                 )
                 if not ok_ch:
                     return False, msg_ch, 0
@@ -6638,6 +6796,11 @@ def _execute_item(
                     paired=paired,
                     env=env,
                     thread_plan=thread_plan,
+                    mark_duplicates=should_mark_duplicates(
+                        str(item.get("dataset_id") or ""),
+                        recipe,
+                        item.get("library_prep"),
+                    ),
                 )
 
             ok_run, msg_run = execute_serialized_steps(
