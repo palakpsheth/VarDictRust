@@ -5038,6 +5038,12 @@ def run_pod_compute_and_harvest_live(
     for d in (plan.run_root, plan.calls_dir, plan.stats_dir, plan.results_dir, plan.soc_dir, plan.goldens_out_dir):
         validate_media_backups_path(d, label="worker_output_dir").mkdir(parents=True, exist_ok=True)
 
+    def _safe_is_dir(path: Path) -> bool:
+        try:
+            return path.is_dir()
+        except OSError:
+            return False
+
     tool_env = _build_tool_env({"STUDY_CACHE_DIR": str(study_root), **os.environ})
     extra_bins = [
         str(p)
@@ -5049,7 +5055,7 @@ def run_pod_compute_and_harvest_live(
             Path(DEFAULT_CACHE_DIR) / "conda-clair3" / "bin",
             Path("/home/palak/miniconda3/envs/g4-tools/bin"),
         )
-        if p.is_dir()
+        if _safe_is_dir(p)
     ]
     existing_path = [p for p in tool_env.get("PATH", "").split(os.pathsep) if p and p not in extra_bins]
     tool_env["PATH"] = os.pathsep.join(extra_bins + existing_path)

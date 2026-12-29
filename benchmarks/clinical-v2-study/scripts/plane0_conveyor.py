@@ -1504,8 +1504,11 @@ def _resolve_tool(tool_name: str, env: Mapping[str, str] | None = None) -> str:
         pathlib.Path("/home/palak/google-cloud-sdk/bin"),
     ):
         cand = fallback_dir / tool_name
-        if cand.exists():
-            return str(cand)
+        try:
+            if cand.exists():
+                return str(cand)
+        except OSError:
+            continue
     return tool_name
 
 

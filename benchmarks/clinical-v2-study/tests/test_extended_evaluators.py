@@ -795,3 +795,44 @@ def test_08_sv_bnd_stratification_ucsc_and_encode_tracks(media_tmp_dir: pathlib.
     assert res["strata"]["ENCODE_Blacklist"]["truth_non_bnd_breakpoint_in"] == 1
     assert res["strata"]["GC_Extreme_Low_lt25"]["query_non_bnd_in"] == 1
     assert res["strata"]["GC_Extreme_High_gt65"]["query_bnd_partner_in"] == 1
+
+
+def test_extended_tool_env_and_resolve_truvari_ignore_permission_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+    from lib.extended_evaluators import _extended_tool_env, resolve_truvari_bin
+    from scripts.plane0_conveyor import _resolve_tool
+
+    orig_is_dir = Path.is_dir
+    orig_is_file = Path.is_file
+    orig_exists = Path.exists
+
+    def _guarded_is_dir(self: Path) -> bool:
+        if str(self).startswith("/home/palak/"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_is_dir(self)
+
+    def _guarded_is_file(self: Path) -> bool:
+        if str(self).startswith("/home/palak/"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_is_file(self)
+
+    def _guarded_exists(self: Path) -> bool:
+        if str(self).startswith("/home/palak/"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "is_dir", _guarded_is_dir)
+    monkeypatch.setattr(Path, "is_file", _guarded_is_file)
+    monkeypatch.setattr(Path, "exists", _guarded_exists)
+
+    env = _extended_tool_env({"PATH": "/usr/bin:/bin"})
+    assert "/home/palak/miniconda3/envs/truvari-env/bin" not in env["PATH"].split(":")
+
+    try:
+        resolve_truvari_bin({"PATH": ""})
+    except FileNotFoundError:
+        pass
+
+    assert _resolve_tool("nonexistent_vt_tool_xyz", {"PATH": ""}) == "nonexistent_vt_tool_xyz"

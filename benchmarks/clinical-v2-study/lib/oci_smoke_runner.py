@@ -513,8 +513,11 @@ def _resolve_local_samtools_bin(samtools_bin: Path | str | None = None) -> Path:
     if which_st:
         candidates.append(Path(which_st))
     for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            continue
     raise FileNotFoundError("samtools executable not found in study conda-cli, g4-tools, or PATH")
 
 

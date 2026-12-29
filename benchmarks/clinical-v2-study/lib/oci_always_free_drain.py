@@ -1060,8 +1060,13 @@ def _resolve_zstd_bin(zstd_bin: str | None = None) -> str:
         "/usr/bin/zstd",
     ]
     for cand in candidates:
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            return str(cand)
+        if not cand:
+            continue
+        try:
+            if Path(cand).is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
     raise FileNotFoundError("zstd executable not found; required to build Priority-0 .tar.zst Object Storage bundle")
 
 

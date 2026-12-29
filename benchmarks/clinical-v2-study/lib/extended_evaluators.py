@@ -140,6 +140,20 @@ DEFAULT_MET_EX14_GRCH38: dict[str, Any] = {
 }
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _extended_tool_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     merged = _build_tool_env(env)
     cache_root = Path(merged.get("STUDY_CACHE_DIR", str(DEFAULT_CACHE_DIR)))
@@ -152,7 +166,7 @@ def _extended_tool_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
         "/home/palak/miniconda3/bin",
     ]
     existing = [p for p in merged.get("PATH", "").split(os.pathsep) if p and p not in extra]
-    merged["PATH"] = os.pathsep.join([p for p in extra if Path(p).is_dir()] + existing)
+    merged["PATH"] = os.pathsep.join([p for p in extra if _safe_is_dir(Path(p))] + existing)
     return merged
 
 
@@ -752,7 +766,7 @@ def resolve_truvari_bin(env: Mapping[str, str] | None = None) -> str:
         DEFAULT_CACHE_DIR / "conda-truvari" / "bin" / "truvari",
         Path("/home/palak/miniconda3/envs/truvari-env/bin/truvari"),
     ):
-        if cand.is_file():
+        if _safe_is_file(cand):
             return str(cand)
     raise FileNotFoundError("truvari binary not found in PATH or truvari-env")
 
