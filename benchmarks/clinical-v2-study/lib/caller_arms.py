@@ -47,7 +47,10 @@ from lib.cohort_stager import (
     C06D4_MOESM10_BED,
     C06D4_PRJNA754686_DEST_PREFIX,
     CohortRow,
+    PAIRED_SOMATIC_DATASETS,
     _extract_tn_pair_key,
+    _is_normal_alignment_item_id,
+    _match_tumor_normal_pairs,
 )
 from lib.soc_local_wrappers import build_local_soc_wrapper_argv, local_soc_output_path
 
@@ -213,36 +216,6 @@ USECASE_TUNING_GRIDS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
 }
 
 HEME_DATASETS: frozenset[str] = frozenset({"C06-D2", "C06-D4", "C08-D3"})
-PAIRED_SOMATIC_DATASETS: frozenset[str] = frozenset(
-    {
-        "C03-D1",
-        "C03-D2",
-        "C03-D3",
-        "C03-D4",
-        "C04-D1",
-        "C04-D2",
-        "C04-D4",
-        "C05-D3",
-        "C07-D4",
-        "C08-D1",
-        "C11-D1",
-        "C11-D2",
-        "C11-D3",
-        "C12-D4",
-        "C14-D1",
-        "C14-D2",
-        "C15-D3",
-        "C15-D4",
-        "C16-D2",
-        "C16-D4",
-        "C17-D3",
-        "HPC-2",
-        "HPC-8a",
-        "HPC-8b",
-        "HPC-9a",
-        "HPC-9b",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -1208,27 +1181,18 @@ def _pair_or_singleton_units(
         normals: list[tuple[Mapping[str, Any], Path]] = []
         for it, p in aln_items:
             iid = str(it.get("id") or "")
-            if any(tok in iid for tok in ("_N_", "_N-", "Normal", "BL_", "HCC1395BL", "COLO829R", "_NP_")) or iid.endswith(("_N", "Normal")):
+            if _is_normal_alignment_item_id(iid):
                 normals.append((it, p))
             else:
                 tumors.append((it, p))
         if tumors and normals:
             units: list[dict[str, Any]] = []
             default_ref = cohort.ref_fasta_ids[0] if len(cohort.ref_fasta_ids) == 1 else ""
-            for idx, (t_it, t_p) in enumerate(tumors):
-                t_ref = str(t_it.get("ref_fasta_id") or default_ref).strip()
-                matching_n = [
-                    n
-                    for n in normals
-                    if (n_ref := str(n[0].get("ref_fasta_id") or default_ref).strip())
-                    and t_ref
-                    and n_ref == t_ref
-                ]
-                eff_ref = t_ref or cohort.ref_fasta_ids[0]
-                if matching_n:
-                    t_key = _extract_tn_pair_key(str(t_it.get("id") or ""))
-                    keyed_n = [n for n in matching_n if _extract_tn_pair_key(str(n[0].get("id") or "")) == t_key]
-                    n_it, n_p = keyed_n[0] if keyed_n else matching_n[min(idx, len(matching_n) - 1)]
+            for t_it, t_p, n_it, n_p, eff_ref in _match_tumor_normal_pairs(
+                tumors, normals, default_ref
+            ):
+                eff_ref = eff_ref or cohort.ref_fasta_ids[0]
+                if n_it is not None and n_p is not None:
                     units.append(
                         {
                             "item_id": f"{t_it.get('id', 'T')}_vs_{n_it.get('id', 'N')}",

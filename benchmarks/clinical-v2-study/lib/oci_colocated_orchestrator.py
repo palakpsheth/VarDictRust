@@ -106,6 +106,7 @@ from lib.cohort_stager import (  # noqa: E402
     materialize_pod,
     record_pod_completed,
     record_pod_harvested,
+    resolve_cohort_calling_items,
     resolve_cohort_items,
     validate_sq_m5_preflight,
 )
@@ -2620,9 +2621,12 @@ def build_colocated_pod_execution_plan(
             continue
         if pod_id not in cohort.pod_ids and pod_id not in cohort.retain_until_pods:
             continue
-        resolved_items = resolve_cohort_items(cohort, active_manifest_for_pod)
-        if not any(str(it.get("pod_id") or "") == pod_id for it in resolved_items):
+        owned_items = resolve_cohort_items(cohort, active_manifest_for_pod)
+        if not any(str(it.get("pod_id") or "") == pod_id for it in owned_items):
             continue
+        resolved_items = resolve_cohort_calling_items(
+            cohort, active_manifest_for_pod, partner_source_items=all_items
+        )
         for it in resolved_items:
             it_id = str(it.get("id") or "").strip()
             it_pod = str(it.get("pod_id") or "").strip()

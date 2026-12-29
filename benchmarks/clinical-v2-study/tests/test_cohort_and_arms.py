@@ -2267,6 +2267,110 @@ def test_tn_pairing_matches_patient_and_mass_across_manifest():
         assert _extract_tn_pair_key(t_id) == _extract_tn_pair_key(n_id), uid
 
 
+def test_tn_pairing_c14_c08d2_and_hpc6_tin():
+    from lib.caller_arms import _pair_or_singleton_units
+    from lib.cohort_stager import (
+        assess_pod_cohort_readiness,
+        load_claims_matrix,
+        resolve_cohort_calling_items,
+    )
+    from lib.oci_colocated_orchestrator import build_colocated_pod_execution_plan
+
+    manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
+    cohorts = {c.dataset_id: c for c in load_claims_matrix(STUDY_DIR / "config" / "claims_72_matrix.tsv")}
+    fake_ps = pathlib.Path("/mnt/media_backups/vardictrust-clinical-v2-study-cache/nonexistent_fake_stager_tn")
+
+    # C14-D1: 4 paired fixation-timepoint units (T1h->N2h, T2h->N2h, T6h->N6h, T24h->N24h)
+    c14d1_items = resolve_cohort_calling_items(cohorts["C14-D1"], manifest)
+    c14d1_units = _pair_or_singleton_units(cohorts["C14-D1"], c14d1_items, fake_ps)
+    assert len(c14d1_units) == 4 and all(u["paired"] for u in c14d1_units)
+    assert {u["item_id"] for u in c14d1_units} == {
+        "P1_C14D1_FFX_IL_T1h_vs_P1_C14D1_FFX_IL_N2h",
+        "P1_C14D1_FFX_IL_T2h_vs_P1_C14D1_FFX_IL_N2h",
+        "P1_C14D1_FFX_IL_T6h_vs_P1_C14D1_FFX_IL_N6h",
+        "P1_C14D1_FFX_IL_T24h_vs_P1_C14D1_FFX_IL_N24h",
+    }
+
+    # C14-D2: 1 paired unit (T24h->N24h)
+    c14d2_items = resolve_cohort_calling_items(cohorts["C14-D2"], manifest)
+    c14d2_units = _pair_or_singleton_units(cohorts["C14-D2"], c14d2_items, fake_ps)
+    assert [u["item_id"] for u in c14d2_units] == ["P1_C14D2_FFX_GZ_T24h_vs_P1_C14D2_FFX_GZ_N24h"]
+    assert c14d2_units[0]["paired"] is True
+
+    # C08-D2: paired with cross-cohort COLO829R normal
+    c08d2_items = resolve_cohort_calling_items(cohorts["C08-D2"], manifest)
+    c08d2_units = _pair_or_singleton_units(cohorts["C08-D2"], c08d2_items, fake_ps)
+    assert [u["item_id"] for u in c08d2_units] == [
+        "P6_C08D2_COLO829_75pct_ERR4093259_vs_P6_C03D3_COLO829R_ERR2752449"
+    ]
+    assert c08d2_units[0]["paired"] is True
+
+    # HPC-6a & HPC-6b: 1 tumor x 2 contaminated TiN normals each
+    hpc6a_items = resolve_cohort_calling_items(cohorts["HPC-6a"], manifest)
+    hpc6a_units = _pair_or_singleton_units(cohorts["HPC-6a"], hpc6a_items, fake_ps)
+    assert len(hpc6a_units) == 2 and all(u["paired"] for u in hpc6a_units)
+    assert {u["item_id"] for u in hpc6a_units} == {
+        "P5_C03D2_HCC1395_WGS_IL_T_1_vs_P5_HPC6a_HCC1395_TiN_1xT_33xN",
+        "P5_C03D2_HCC1395_WGS_IL_T_1_vs_P5_HPC6a_HCC1395_TiN_3xT_31xN",
+    }
+
+    hpc6b_items = resolve_cohort_calling_items(cohorts["HPC-6b"], manifest)
+    hpc6b_units = _pair_or_singleton_units(cohorts["HPC-6b"], hpc6b_items, fake_ps)
+    assert len(hpc6b_units) == 2 and all(u["paired"] for u in hpc6b_units)
+    assert {u["item_id"] for u in hpc6b_units} == {
+        "P7_C03D4_Hs578_Tumor_Illumina_vs_P7_HPC6b_Hs578_TiN_1xT_33xN",
+        "P7_C03D4_Hs578_Tumor_Illumina_vs_P7_HPC6b_Hs578_TiN_3xT_31xN",
+    }
+
+    # Sub-cohort prefix guard: HPC-9c never cross-pairs with HPC-9b normal
+    mixed_hpc9 = [
+        it for it in manifest["items"]
+        if it.get("id") in ("P7_HPC9c_ClinONT_barcode01_cram", "P7_HPC9b_Hs578_Normal_ONT")
+    ]
+    hpc9c_units = _pair_or_singleton_units(cohorts["HPC-9c"], mixed_hpc9, fake_ps)
+    assert all(not u["paired"] for u in hpc9c_units)
+
+    # assess_pod_cohort_readiness agrees 1-to-1 on P1, P5b, P6b, P7
+    rep_p1 = assess_pod_cohort_readiness("P1", fake_ps, manifest, claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv")
+    assert {u["item_id"] for u in c14d1_units}.issubset(set(rep_p1["missing_unit_ids"]))
+    assert "P1_C14D2_FFX_GZ_T24h_vs_P1_C14D2_FFX_GZ_N24h" in rep_p1["missing_unit_ids"]
+
+    rep_p5b = assess_pod_cohort_readiness("P5b", fake_ps, manifest, claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv")
+    assert {u["item_id"] for u in hpc6a_units}.issubset(set(rep_p5b["missing_unit_ids"]))
+
+    rep_p6b = assess_pod_cohort_readiness("P6b", fake_ps, manifest, claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv")
+    assert "P6_C08D2_COLO829_75pct_ERR4093259_vs_P6_C03D3_COLO829R_ERR2752449" in rep_p6b["missing_unit_ids"]
+
+    rep_p7 = assess_pod_cohort_readiness("P7", fake_ps, manifest, claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv")
+    assert {u["item_id"] for u in hpc6b_units}.issubset(set(rep_p7["missing_unit_ids"]))
+
+    # Orchestrator plan: P6a must NOT include C08-D2; P6b emits somatic paired C08-D2 invocations
+    plan_p6a = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=STUDY_DIR / "config" / "plane0_pods_manifest.json",
+        cache_dir=fake_ps.parent,
+        claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv",
+        drive_archive="off",
+        unseen_soc_mode="auto-canary",
+    )
+    assert all(inv.dataset_id != "C08-D2" for inv in plan_p6a.arm_invocations)
+
+    plan_p6b = build_colocated_pod_execution_plan(
+        "P6b",
+        manifest_path=STUDY_DIR / "config" / "plane0_pods_manifest.json",
+        cache_dir=fake_ps.parent,
+        claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv",
+        drive_archive="off",
+        unseen_soc_mode="auto-canary",
+    )
+    c08d2_invs = [inv for inv in plan_p6b.arm_invocations if inv.dataset_id == "C08-D2" and inv.arm_id == "Arm_A"]
+    assert len(c08d2_invs) == 1
+    assert c08d2_invs[0].mode == "somatic"
+    b_val = c08d2_invs[0].argv[c08d2_invs[0].argv.index("-b") + 1]
+    assert "COLO829_75pct_ERR4093259" in b_val and "COLO829R_ERR2752449" in b_val and "|" in b_val
+    assert "P6_C03D3_COLO829R_ERR2752449" in plan_p6b.required_retained_item_ids
+
+
 def test_mutect2_duplicate_sm_reheaders_distinct_tumor_normal_samples(tmp_path):
     from lib.soc_local_wrappers import run_mutect2_pipeline
 

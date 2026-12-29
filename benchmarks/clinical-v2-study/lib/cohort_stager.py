@@ -63,17 +63,22 @@ SIDECAR_SUFFIXES: tuple[str, ...] = (".crai", ".bai", ".tbi", ".csi")
 
 _TN_ACCESSION_SUFFIX_RE = re.compile(r"_(?:ERR|SRR|DRR)\d+$", re.IGNORECASE)
 _TN_ROLE_TOKEN_RE = re.compile(r"_(?:Tumor|Normal|T|N|NP)(?=_|$)", re.IGNORECASE)
+_TN_TIMEPOINT_ROLE_RE = re.compile(r"_[TN](\d+h)(?=_|$)", re.IGNORECASE)
+_NORMAL_TIMEPOINT_RE = re.compile(r"_N\d+h(?=_|$)", re.IGNORECASE)
+_TIN_NORMAL_RE = re.compile(r"_TiN(?:_|$)", re.IGNORECASE)
+_HPC_SUBCOHORT_RE = re.compile(r"(?:^|_)(HPC-?\d+[a-z])(?=_|$)", re.IGNORECASE)
 
 
 def _extract_tn_pair_key(item_id: str) -> str:
     """
-    Canonicalize a somatic tumor/normal item ID for matched pairing so multi-patient
-    or multi-mass cohorts (e.g. C04-D4 MPM659..MPM716, C07-D4 1ng..250ng) never mispair
-    by manifest order.
+    Canonicalize a somatic tumor/normal item ID for matched pairing so multi-patient,
+    multi-mass, or fixation-timepoint cohorts (e.g. C04-D4 MPM659..MPM716, C07-D4
+    1ng..250ng, C14-D1/D2 T2h/N2h..T24h/N24h) never mispair by manifest order.
     """
     key = _TN_ACCESSION_SUFFIX_RE.sub("", item_id.strip())
     key = re.sub(r"COLO829[TR](?=_|$)", "COLO829_ROLE", key, flags=re.IGNORECASE)
     key = re.sub(r"HCC1395BL(?=_|$)", "HCC1395_ROLE", key, flags=re.IGNORECASE)
+    key = _TN_TIMEPOINT_ROLE_RE.sub(r"_ROLE_\1", key)
     key = _TN_ROLE_TOKEN_RE.sub("_ROLE", key)
     return key.lower()
 
@@ -143,6 +148,7 @@ _PAIRED_SOMATIC_DATASETS: frozenset[str] = frozenset(
         "C05-D3",
         "C07-D4",
         "C08-D1",
+        "C08-D2",
         "C11-D1",
         "C11-D2",
         "C11-D3",
@@ -155,12 +161,20 @@ _PAIRED_SOMATIC_DATASETS: frozenset[str] = frozenset(
         "C16-D4",
         "C17-D3",
         "HPC-2",
+        "HPC-6a",
+        "HPC-6b",
         "HPC-8a",
         "HPC-8b",
         "HPC-9a",
         "HPC-9b",
     }
 )
+PAIRED_SOMATIC_DATASETS: frozenset[str] = _PAIRED_SOMATIC_DATASETS
+CROSS_COHORT_PAIRING_PARTNERS: dict[str, tuple[str, ...]] = {
+    "C08-D2": ("P6_C03D3_COLO829R_ERR2752449",),
+    "HPC-6a": ("P5_C03D2_HCC1395_WGS_IL_T_1",),
+    "HPC-6b": ("P7_C03D4_Hs578_Tumor_Illumina",),
+}
 _NORMAL_ITEM_TOKENS: tuple[str, ...] = (
     "_N_",
     "_N-",
@@ -386,6 +400,34 @@ def resolve_cohort_items(
         return resolved
 
     return matched
+
+
+def resolve_cohort_calling_items(
+    cohort: CohortRow | str,
+    manifest: Mapping[str, Any],
+    *,
+    partner_source_items: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Resolve owned manifest items for a cohort plus any cross-cohort Tumor/Normal pairing
+    partner(s) declared in `CROSS_COHORT_PAIRING_PARTNERS` (e.g. C08-D2 -> COLO829R,
+    HPC-6a -> HCC1395_T, HPC-6b -> Hs578_Tumor). Keeps `resolve_cohort_items()` strictly
+    owned-items-only for manifest reconciliation and partition checks.
+    """
+    items = resolve_cohort_items(cohort, manifest)
+    ds_id = cohort.dataset_id if isinstance(cohort, CohortRow) else str(cohort)
+    partner_ids = CROSS_COHORT_PAIRING_PARTNERS.get(ds_id)
+    if not partner_ids:
+        return items
+
+    seen_ids = {str(it.get("id") or "") for it in items}
+    source = partner_source_items if partner_source_items is not None else (manifest.get("items") or [])
+    by_id = {str(it.get("id") or ""): it for it in source if str(it.get("id") or "")}
+    for pid in partner_ids:
+        if pid not in seen_ids and pid in by_id:
+            items.append(dict(by_id[pid]))
+            seen_ids.add(pid)
+    return items
 
 
 def compute_pod_footprint_bytes(manifest: Mapping[str, Any], pod_id: str) -> int:
@@ -723,8 +765,109 @@ def _is_staged_dest_ready(dest_path: Path) -> bool:
         return False
 
 
+def _extract_hpc_subcohort_token(item_id: str) -> str | None:
+    m = _HPC_SUBCOHORT_RE.search(item_id.strip())
+    return m.group(1).replace("-", "").lower() if m else None
+
+
 def _is_normal_alignment_item_id(item_id: str) -> bool:
-    return any(tok in item_id for tok in _NORMAL_ITEM_TOKENS) or item_id.endswith(("_N", "Normal"))
+    return (
+        any(tok in item_id for tok in _NORMAL_ITEM_TOKENS)
+        or item_id.endswith(("_N", "Normal"))
+        or bool(_NORMAL_TIMEPOINT_RE.search(item_id))
+        or bool(_TIN_NORMAL_RE.search(item_id))
+    )
+
+
+def _match_tumor_normal_pairs(
+    tumors: Sequence[tuple[Mapping[str, Any], Path]],
+    normals: Sequence[tuple[Mapping[str, Any], Path]],
+    default_ref: str,
+) -> list[tuple[Mapping[str, Any], Path, Mapping[str, Any] | None, Path | None, str]]:
+    """
+    Shared deterministic Tumor/Normal pairing matcher used by both `cohort_stager`
+    and `caller_arms`:
+    - Case 1 (1 tumor x >=2 same-ref normals, e.g. HPC-6a / HPC-6b TiN): pair the
+      tumor against EVERY matching normal ordered deterministically by normal ID.
+    - Case 2 (standard 1:1 or N:M cohorts): match by `_extract_tn_pair_key()`, map
+      unpaired `_T1h` fixation timepoints (C14-D1) deterministically to `_N2h`, and
+      block cross-subcohort positional fallback (`HPC-9c` vs `HPC-9b`).
+    """
+    pairs: list[tuple[Mapping[str, Any], Path, Mapping[str, Any] | None, Path | None, str]] = []
+    if len(tumors) == 1:
+        t_it, t_p = tumors[0]
+        t_id = str(t_it.get("id") or "")
+        t_ref = str(t_it.get("ref_fasta_id") or default_ref).strip()
+        matching_n = [
+            n
+            for n in normals
+            if (n_ref := str(n[0].get("ref_fasta_id") or default_ref).strip())
+            and t_ref
+            and n_ref == t_ref
+        ]
+        t_hpc = _extract_hpc_subcohort_token(t_id)
+        if t_hpc is not None:
+            matching_n = [
+                n
+                for n in matching_n
+                if (n_hpc := _extract_hpc_subcohort_token(str(n[0].get("id") or ""))) is None
+                or n_hpc == t_hpc
+            ]
+        eff_ref = t_ref or default_ref
+        if len(matching_n) >= 2:
+            for n_it, n_p in sorted(matching_n, key=lambda n: str(n[0].get("id") or "")):
+                pairs.append((t_it, t_p, n_it, n_p, eff_ref))
+            return pairs
+
+    for idx, (t_it, t_p) in enumerate(tumors):
+        t_id = str(t_it.get("id") or "")
+        t_ref = str(t_it.get("ref_fasta_id") or default_ref).strip()
+        matching_n = [
+            n
+            for n in normals
+            if (n_ref := str(n[0].get("ref_fasta_id") or default_ref).strip())
+            and t_ref
+            and n_ref == t_ref
+        ]
+        eff_ref = t_ref or default_ref
+        if not matching_n:
+            pairs.append((t_it, t_p, None, None, eff_ref))
+            continue
+
+        t_key = _extract_tn_pair_key(t_id)
+        keyed_n = [n for n in matching_n if _extract_tn_pair_key(str(n[0].get("id") or "")) == t_key]
+        if keyed_n:
+            n_it, n_p = keyed_n[0]
+            pairs.append((t_it, t_p, n_it, n_p, eff_ref))
+            continue
+
+        if re.search(r"_T1h(?=_|$)", t_id, re.IGNORECASE):
+            fallback_key = t_key.replace("_role_1h", "_role_2h")
+            keyed_2h = [
+                n for n in matching_n if _extract_tn_pair_key(str(n[0].get("id") or "")) == fallback_key
+            ]
+            if keyed_2h:
+                n_it, n_p = keyed_2h[0]
+                pairs.append((t_it, t_p, n_it, n_p, eff_ref))
+                continue
+
+        t_hpc = _extract_hpc_subcohort_token(t_id)
+        guarded_n = (
+            [
+                n
+                for n in matching_n
+                if (n_hpc := _extract_hpc_subcohort_token(str(n[0].get("id") or ""))) is None
+                or n_hpc == t_hpc
+            ]
+            if t_hpc is not None
+            else matching_n
+        )
+        if guarded_n:
+            n_it, n_p = guarded_n[min(idx, len(guarded_n) - 1)]
+            pairs.append((t_it, t_p, n_it, n_p, eff_ref))
+        else:
+            pairs.append((t_it, t_p, None, None, eff_ref))
+    return pairs
 
 
 def assess_pod_cohort_readiness(
@@ -787,10 +930,13 @@ def assess_pod_cohort_readiness(
         for cohort in load_claims_matrix(matrix_p):
             if pod_id not in cohort.pod_ids and pod_id not in cohort.retain_until_pods:
                 continue
-            resolved = resolve_cohort_items(cohort, active_mf)
-            if not any(str(it.get("pod_id") or "") == pod_id for it in resolved):
+            owned = resolve_cohort_items(cohort, active_mf)
+            if not any(str(it.get("pod_id") or "") == pod_id for it in owned):
                 continue
-            for it in resolved:
+            resolved = resolve_cohort_calling_items(
+                cohort, active_mf, partner_source_items=all_items
+            )
+            for it in owned:
                 if str(it.get("pod_id") or "") == pod_id and it.get("id"):
                     covered_pod_item_ids.add(str(it["id"]))
             cohort_groups.append((cohort.dataset_id, cohort.ref_fasta_ids, resolved))
@@ -841,19 +987,10 @@ def assess_pod_cohort_readiness(
             normals = [(it, p) for it, p in aln_entries if _is_normal_alignment_item_id(str(it.get("id") or ""))]
             if tumors and normals:
                 default_ref = ref_ids[0] if len(ref_ids) == 1 else ""
-                for idx, (t_it, t_p) in enumerate(tumors):
-                    t_ref = str(t_it.get("ref_fasta_id") or default_ref).strip()
-                    matching_n = [
-                        n
-                        for n in normals
-                        if (n_ref := str(n[0].get("ref_fasta_id") or default_ref).strip())
-                        and t_ref
-                        and n_ref == t_ref
-                    ]
-                    if matching_n:
-                        t_key = _extract_tn_pair_key(str(t_it.get("id") or ""))
-                        keyed_n = [n for n in matching_n if _extract_tn_pair_key(str(n[0].get("id") or "")) == t_key]
-                        n_it, n_p = keyed_n[0] if keyed_n else matching_n[min(idx, len(matching_n) - 1)]
+                for t_it, t_p, n_it, n_p, _eff_ref in _match_tumor_normal_pairs(
+                    tumors, normals, default_ref
+                ):
+                    if n_it is not None and n_p is not None:
                         uid = f"{t_it.get('id', 'T')}_vs_{n_it.get('id', 'N')}"
                         if _is_staged_dest_ready(t_p) and _is_staged_dest_ready(n_p):
                             cohort_ready_units.append(uid)
