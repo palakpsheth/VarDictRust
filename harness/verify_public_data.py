@@ -6409,6 +6409,9 @@ def run_suite_wave6(
     vj_subst_shift3 = 0
     off_indel_shift3 = 0
     multi_end_dups = 0
+    v13_dup_count = 0
+    off_dup_count = 0
+    off_multi_end_dups = 0
     for cname, ckind, rfa, bspec, cextra in w6_cohorts:
         cgz = cache.run_vcf_gz(
             f"w6_{cname}",
@@ -6439,14 +6442,15 @@ def run_suite_wave6(
                         kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
                         if int(kv.get("SHIFT3", "0")) > 0:
                             vj_subst_shift3 += 1
-        dup_ends: dict[tuple[str, int, str], set[int]] = {}
+        dup_ends_off: dict[tuple[str, int, str], set[int]] = {}
         with gzip.open(cgz, "rt", encoding="utf-8") as fh:
             for ln in fh:
                 if not ln.startswith("#") and ln.strip():
                     sp = ln.rstrip("\n").split("\t")
                     kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
                     if cname == "GIAB_HG002_1_5M" and sp[4] == "<DUP>":
-                        dup_ends.setdefault((sp[0], int(sp[1]), sp[3]), set()).add(
+                        off_dup_count += 1
+                        dup_ends_off.setdefault((sp[0], int(sp[1]), sp[3]), set()).add(
                             int(kv["END"])
                         )
                     for sa in sp[4].split(","):
@@ -6458,10 +6462,44 @@ def run_suite_wave6(
                         ):
                             off_indel_shift3 += 1
         if cname == "GIAB_HG002_1_5M":
-            multi_end_dups = sum(1 for ends in dup_ends.values() if len(ends) > 1)
-    if vj_subst_shift3 <= 0 or off_indel_shift3 <= 0 or multi_end_dups < 20:
+            off_multi_end_dups = sum(
+                1 for ends in dup_ends_off.values() if len(ends) > 1
+            )
+            # Run distinct-END <DUP> dedup regression against frozen --compat=v1.3
+            # (Switch #35 on, Switch #59 off) and verify --compat=off (Switch #59 on)
+            # suppresses those proper-pair <DUP> FPs.
+            v13_gz = cache.run_vcf_gz(
+                f"w6_v13_{cname}",
+                rfa,
+                bspec,
+                ["--compat=v1.3", "--vcf-all-alleles", *cextra],
+                kind=ckind,
+            )
+            dup_ends_v13: dict[tuple[str, int, str], set[int]] = {}
+            with gzip.open(v13_gz, "rt", encoding="utf-8") as fh:
+                for ln in fh:
+                    if not ln.startswith("#") and ln.strip():
+                        sp = ln.rstrip("\n").split("\t")
+                        if sp[4] == "<DUP>":
+                            v13_dup_count += 1
+                            kv = dict(
+                                x.split("=", 1) for x in sp[7].split(";") if "=" in x
+                            )
+                            dup_ends_v13.setdefault(
+                                (sp[0], int(sp[1]), sp[3]), set()
+                            ).add(int(kv["END"]))
+            multi_end_dups = sum(1 for ends in dup_ends_v13.values() if len(ends) > 1)
+    if (
+        vj_subst_shift3 <= 0
+        or off_indel_shift3 <= 0
+        or multi_end_dups < 20
+        or off_dup_count >= v13_dup_count
+        or off_multi_end_dups >= multi_end_dups
+    ):
         raise AssertionError(
-            f"Wave-6 Gate 1/2 failed: vj_subst_shift3={vj_subst_shift3}, off_indel_shift3={off_indel_shift3}, multi_end_dups={multi_end_dups}"
+            f"Wave-6 Gate 1/2 failed: vj_subst_shift3={vj_subst_shift3}, off_indel_shift3={off_indel_shift3}, "
+            f"multi_end_dups(v1.3)={multi_end_dups}, off_multi_end_dups={off_multi_end_dups}, "
+            f"v13_dup_count={v13_dup_count}, off_dup_count={off_dup_count}"
         )
 
     # Gate 3: Switch 34 (-u --compat=off mate-overlap bidirectional ALD balance)
@@ -11629,7 +11667,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (58 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (60 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -12189,7 +12227,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=58`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=60`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -12338,7 +12376,7 @@ def run_suite_v120(
     } ^ {ln for ln in seqc2_v13_untiled_txt.splitlines() if not ln.startswith("#")}
     if v13_tu_diff != v12_tu_diff or s_v13_m == s_off_m:
         raise AssertionError(
-            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or frozen v1.3 != off (Sw58 active) check failed: diff={v13_tu_diff ^ v12_tu_diff}"
+            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or frozen v1.3 != off (Sw58-60 active) check failed: diff={v13_tu_diff ^ v12_tu_diff}"
         )
     sw54_tile_bed = os.path.join(p.work_tmp, "i199_sw54_tile20k.bed")
     with open(sw54_tile_bed, "w", encoding="utf-8") as fh:
@@ -13178,7 +13216,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) {
+        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) || sw_num == 59 || sw_num == 60 {
             assert!(
                 o_hash != ref_o_hash && l_hash != ref_l_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -13268,11 +13306,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 58
+        ab_data["switches"] != 60
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"58-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"60-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
