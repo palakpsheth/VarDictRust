@@ -3362,37 +3362,45 @@ def run_suite_wave5(
         )
 
     # Gate 5: Bounded -L (--min-sv-len) materialization, discordant suppression, & -L 1000000 32,768 bp ceiling
-    for sname, rfa, sbam, sreg in (
+    for sname, rfa, sbam, sreg, compat_flag, expect_off_suppressed in (
         (
             "Colo829_DUP843",
             p.fa_hg19,
             f"{p.vj_bams}/Colo829.chr20.DUPDiscSV.bam",
             "chr20:47124929-47131802",
+            "--compat=off",
+            False,
         ),
         (
             "Colo829_MarkingDUP",
             p.fa_hg19,
             f"{p.vj_bams}/Colo829.chr20.MarkingDUPSV.bam",
             "chr20:47131954-47132045",
+            "--compat=off",
+            False,
         ),
         (
             "NA12878_INVSimple",
             p.fa_hs38dh,
             f"{p.vj_bams}/NA12878.chrom20.INVSimpleSV.bam",
             "20:1961100-1961400",
+            "--compat=v1.3",
+            True,
         ),
         (
             "NA12878_INVFull",
             p.fa_hs38dh,
             f"{p.vj_bams}/NA12878.chrom20.INVFullSV.bam",
             "20:5926940-5927179",
+            "--compat=v1.3",
+            True,
         ),
     ):
         mgz = cache.run_vcf_gz(
             f"w5_mat_{sname}",
             rfa,
             sbam,
-            ["-R", sreg, "-f", "0.001", "--compat=off", "--vcf-all-alleles"],
+            ["-R", sreg, "-f", "0.001", compat_flag, "--vcf-all-alleles"],
         )
         with gzip.open(mgz, "rt", encoding="utf-8") as fh:
             mrows = [
@@ -3403,7 +3411,32 @@ def run_suite_wave5(
         if any("<" in r[4] for r in mrows) or not any(
             max(len(r[3]), len(r[4])) >= 20 and DNA_RE.match(r[4]) for r in mrows
         ):
-            raise AssertionError(f"{sname}: sub-1kb SV materialization check failed")
+            raise AssertionError(
+                f"{sname}: sub-1kb SV materialization check failed under {compat_flag}"
+            )
+        if expect_off_suppressed:
+            # Switch #60 (`sv_filter_weak_unpaired_split_inv`) suppresses VD=2 unpaired
+            # split-only <INV> artifacts under --compat=off while frozen --compat=v1.3 preserves them.
+            off_mgz = cache.run_vcf_gz(
+                f"w5_mat_{sname}_off",
+                rfa,
+                sbam,
+                ["-R", sreg, "-f", "0.001", "--compat=off", "--vcf-all-alleles"],
+            )
+            with gzip.open(off_mgz, "rt", encoding="utf-8") as fh:
+                off_rows = [
+                    ln.rstrip("\n").split("\t")
+                    for ln in fh
+                    if not ln.startswith("#") and ln.strip()
+                ]
+            if any(
+                "<" in r[4]
+                or (max(len(r[3]), len(r[4])) >= 20 and DNA_RE.match(r[4]))
+                for r in off_rows
+            ):
+                raise AssertionError(
+                    f"{sname}: expected Switch #60 under --compat=off to suppress weak unpaired <INV>, got {off_rows!r}"
+                )
 
     for dname, rfa, dbam, dreg, sup_l, res_l in (
         (
@@ -12884,7 +12917,7 @@ def run_suite_ablation(
     metrics_lock: threading.Lock,
 ) -> None:
     print(
-        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 16 cases..."
+        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 17 cases..."
     )
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
@@ -13079,6 +13112,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             grch37_full.as_str(),
             format!("{g4}/multimodal/colo829_s1a_tumor.bam|{g4}/multimodal/colo829_s1a_normal.bam"),
             Some("1:10026000-10026100"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            giab,
+            format!("{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"),
+            Some("chr3:194680000-194685000"),
             None,
             false,
             false,
@@ -13471,7 +13513,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 16 cases "
+        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 17 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "
