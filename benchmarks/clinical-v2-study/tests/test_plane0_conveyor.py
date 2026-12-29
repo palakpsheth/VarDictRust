@@ -4357,7 +4357,8 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertTrue(self.mod.should_mark_duplicates("C14-D4", "SRA_STREAM_BWA_CRAM", "FFPE_WES"))
         self.assertTrue(self.mod.should_mark_duplicates("C13-D4", "SRA_STREAM_BWA_CRAM", "DUPLEX_UMI_CAPTURE"))
         self.assertTrue(self.mod.should_mark_duplicates("C03-D3", "SRA_STREAM_BWA_CRAM", "PCR_FREE_WGS"))
-        self.assertTrue(self.mod.should_mark_duplicates("C17-D4", "SRA_HISAT2_CRAM", "MRNA_POLY_A"))
+        self.assertTrue(self.mod.should_mark_duplicates("C17-D3", "SRA_HISAT2_CRAM", "MRNA_POLY_A"))
+        self.assertFalse(self.mod.should_mark_duplicates("C17-D4", "SRA_HISAT2_CRAM", "MRNA_POLY_A"))
         self.assertTrue(self.mod.should_mark_duplicates("C02-D4", "BAM_REHEADER_COLLATE_BWA_CRAM", "WES_CAPTURE"))
         # Excluded amplicons, CRISPR, UMI fgumi, long reads, static/symlink
         self.assertFalse(self.mod.should_mark_duplicates("C05-D1", "SRA_STREAM_BWA_CRAM", "TWO_PRIMER_AMPLICON"))
@@ -4387,12 +4388,16 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertIn(" -m ", cmd)
             self.assertIn("markdup", cmd)
             self.assertIn(" -S ", cmd)
+            self.assertIn(" -d 2500 ", cmd)
             self.assertNotIn(" -r ", cmd)
             self.assertIn("cram,version=3.1,use_tok=0", cmd)
 
     def test_should_auto_markdup_external_and_probe_helper(self) -> None:
         self.assertTrue(self.mod.should_auto_markdup_external("C03-D4", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
-        self.assertTrue(self.mod.should_auto_markdup_external("C01-D1", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+        self.assertTrue(self.mod.should_auto_markdup_external("C03-D1", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C01-D1", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C11-D3", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C17-D4", "DIRECT_CRAM", "MRNA_POLY_A"))
         self.assertTrue(self.mod.should_auto_markdup_external("HPC-2", "HTTP_RANGE_EXOME_CRAM_M", "WES_CAPTURE"))
         self.assertTrue(self.mod.should_auto_markdup_external("C12-D2", "DIRECT_CRAM", "PCR_FREE_WGS"))
         self.assertFalse(self.mod.should_auto_markdup_external("C15-D4", "PER_CONTIG_HTTPS_CRAM", "HIFI_SMRTBELL"))
@@ -4458,6 +4463,8 @@ elif args and args[0] == "markdup":
             md_calls = [c for c in calls if c and c[0] == "markdup"]
             self.assertEqual(len(md_calls), 1)
             self.assertIn("-S", md_calls[0])
+            self.assertIn("-d", md_calls[0])
+            self.assertIn("2500", md_calls[0])
             self.assertNotIn("-r", md_calls[0])
 
 

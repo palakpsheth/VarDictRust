@@ -1883,6 +1883,8 @@ elif {tool!r} == "samtools" and args and args[0] in ("quickcheck", "view", "idxs
             self.assertIn(("samtools", "markdup"), subcmds)
             md_calls = [c for c in calls if c[0] == "samtools" and "markdup" in c]
             self.assertIn("-S", md_calls[0])
+            self.assertIn("-d", md_calls[0])
+            self.assertIn("2500", md_calls[0])
             self.assertNotIn("-r", md_calls[0])
 
 

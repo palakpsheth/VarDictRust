@@ -2253,9 +2253,21 @@ _MARKDUP_EXCLUDED_DATASETS: frozenset[str] = frozenset(
         "C13-D1",
         "C13-D2",
         "C13-D3",
+        "C17-D4",  # Single-end RNA-seq (PE=0.00): 78.7% natural transcripts (Bansal het test), 99.4% ACTB wipeout.
         "C18-D1",
         "C18-D2",
         "HPC-7",
+    }
+)
+
+# <0.5% dup Element AVITI PCR-free WGS (~100% natural collisions); skip auto-markdup to avoid wasted compute.
+_LOW_DUP_AVITI_DATASETS: frozenset[str] = frozenset(
+    {
+        "C01-D1",
+        "C01-D2",
+        "C01-D4",
+        "C12-D3",
+        "C11-D3",
     }
 )
 
@@ -2276,9 +2288,10 @@ def should_auto_markdup_external(
 ) -> bool:
     """
     Return True iff an external upstream-aligned CRAM from `recipe` for `dataset_id`
-    should be probed for `0x400` and losslessly duplicate-marked (`samtools markdup -S`,
+    should be probed for `0x400` and losslessly duplicate-marked (`samtools markdup -S -d 2500`,
     NO `-r`) whenever `0x400 == 0`. Excludes Tier-3 long reads, PCR/CRISPR amplicons,
-    and UMI-collapsed cohorts.
+    UMI-collapsed cohorts, single-end RNA-seq (`C17-D4`), and `<0.5%`-dup Element AVITI
+    PCR-free WGS (`C01-D1/D2/D4`, `C12-D3`, `C11-D3`).
     """
     rec = (recipe or "").strip().upper()
     if rec not in _EXTERNAL_AUTO_MARKDUP_RECIPES:
@@ -2287,7 +2300,7 @@ def should_auto_markdup_external(
     if prep in _MARKDUP_EXCLUDED_LIBRARY_PREPS:
         return False
     ds = (dataset_id or "").strip().upper()
-    if ds.startswith(("C05-", "C09-")) or ds in _MARKDUP_EXCLUDED_DATASETS:
+    if ds.startswith(("C05-", "C09-")) or ds in _MARKDUP_EXCLUDED_DATASETS or ds in _LOW_DUP_AVITI_DATASETS:
         return False
     return True
 
@@ -2382,7 +2395,7 @@ def _probe_and_markdup_cram_if_unmarked(
         f"{st_q} collate -@ {threads} -u -O --reference {ref_q} {in_q} {shlex.quote(str(tmp_col))} | "
         f"{st_q} fixmate -@ {threads} -m -u - - | "
         f"{st_q} sort -@ {threads} -m {sort_mem_mib}M -u -T {shlex.quote(str(tmp_sort))} - | "
-        f"{st_q} markdup -@ {threads} -S -f {shlex.quote(str(md_stats))} "
+        f"{st_q} markdup -@ {threads} -S -d 2500 -f {shlex.quote(str(md_stats))} "
         f"-T {shlex.quote(str(tmp_md))} --reference {ref_q} "
         f"-O cram,version=3.1,use_tok=0 --write-index - {out_q}"
     )
@@ -2621,7 +2634,7 @@ def build_sra_align_steps(
             f"{shlex.quote(samtools)} fixmate -@ {plan.view_threads} -m -u {shlex.quote(str(unsorted_bam))} - | "
             f"{shlex.quote(samtools)} sort -@ {plan.sort_threads} -m {plan.sort_mem_mib}M "
             f"-u -T {shlex.quote(str(sort_tmp))} - | "
-            f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S -f {shlex.quote(str(md_stats))} "
+            f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S -d 2500 -f {shlex.quote(str(md_stats))} "
             f"-T {shlex.quote(str(md_tmp))} --reference {shlex.quote(str(ref_fasta))} "
             f"-O cram,version=3.1,use_tok=0 --write-index - {shlex.quote(str(out_cram))}"
         )
@@ -3810,7 +3823,7 @@ def run_chunked_sra_bwa_cram(
         if len(chunk_crams) == 1:
             md_shell = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S "
+                f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S -d 2500 "
                 f"-f {shlex.quote(str(md_stats))} -T {shlex.quote(str(md_tmp))} "
                 f"--reference {shlex.quote(str(ref_fasta))} -O cram,version=3.1,use_tok=0 "
                 f"--write-index {shlex.quote(str(chunk_crams[0]))} {shlex.quote(str(out_cram_tmp))}"
@@ -3822,7 +3835,7 @@ def run_chunked_sra_bwa_cram(
                 f"set -euo pipefail; "
                 f"{shlex.quote(samtools)} merge -c -p -@ {plan.sort_threads} -u -o - "
                 f"--reference {shlex.quote(str(ref_fasta))} {quoted_chunks} | "
-                f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S "
+                f"{shlex.quote(samtools)} markdup -@ {plan.sort_threads} -S -d 2500 "
                 f"-f {shlex.quote(str(md_stats))} -T {shlex.quote(str(md_tmp))} "
                 f"--reference {shlex.quote(str(ref_fasta))} -O cram,version=3.1,use_tok=0 "
                 f"--write-index - {shlex.quote(str(out_cram_tmp))}"
@@ -6686,7 +6699,7 @@ def _execute_item(
                         f"{shlex.quote(samtools)} fixmate -@ {c_plan.view_threads} -m -u {shlex.quote(str(unsorted_bam))} - | "
                         f"{shlex.quote(samtools)} sort -@ {c_plan.sort_threads} -m {c_plan.sort_mem_mib}M "
                         f"-u -T {shlex.quote(str(work_dir / 'sort'))} - | "
-                        f"{shlex.quote(samtools)} markdup -@ {c_plan.sort_threads} -S "
+                        f"{shlex.quote(samtools)} markdup -@ {c_plan.sort_threads} -S -d 2500 "
                         f"-f {shlex.quote(str(dest_path) + '.markdup.stats.txt')} "
                         f"-T {shlex.quote(str(work_dir / 'markdup_tmp'))} "
                         f"--reference {shlex.quote(str(ref_fa))} -O cram,version=3.1,use_tok=0 "
