@@ -7631,8 +7631,7 @@ pub fn adjust_mnp(
                     let (eff_seq, span_ok): (&[u8], bool) =
                         if config.compat.adjust_mnp_sclip_min_span_support {
                             let keep = sclip_majority_prefix_len(sc3v, seq.len());
-                            let eff = seq.get(..keep).unwrap_or(&[]);
-                            (eff, mnt_len > 0 && eff.len() >= mnt_len)
+                            (seq.as_slice(), mnt_len > 0 && keep >= mnt_len)
                         } else {
                             (seq.as_slice(), true)
                         };
@@ -7686,10 +7685,8 @@ pub fn adjust_mnp(
                     let (mut seq_rev, span_ok) = if config.compat.adjust_mnp_sclip_min_span_support
                     {
                         let keep = sclip_majority_prefix_len(sc5v, seq.len());
-                        let mut seq_rev = seq;
-                        seq_rev.truncate(keep);
-                        let ok = mnt_len > 0 && seq_rev.len() >= mnt_len;
-                        (seq_rev, ok)
+                        let ok = mnt_len > 0 && keep >= mnt_len;
+                        (seq, ok)
                     } else {
                         let ok = !seq.is_empty() && seq.len() >= mnt_len;
                         (seq, ok)
@@ -7734,12 +7731,23 @@ pub fn adjust_mnp(
     var_data.mnp_obs = Default::default();
 }
 
+/// Total non-negative read observations covering offset `k` of `sclip.nt`.
+#[inline]
+fn sclip_pos_count(sclip: &crate::variations::Sclip, pos: usize) -> i64 {
+    i32::try_from(pos).ok().map_or(0, |ki| {
+        sclip.nt.get(&ki).map_or(0, |bases| {
+            bases.values().map(|&c| i64::from(c.max(0))).sum()
+        })
+    })
+}
+
 /// Longest contiguous prefix `0..=max_len` of `sclip`'s consensus supported by >= 50%
 /// of reads in `sclip` (`sum(sclip.nt[k]) * 2 >= sclip.variation.cnt`, `Issue #240`, Switch #58).
 ///
 /// Opt-in Switch `#58` (`CompatProfile::adjust_mnp_sclip_min_span_support`) guard applied to
-/// `adjust_mnp` (`VariationRealigner.java:346-374`) and `adj_snv`
-/// (`StructuralVariantsProcessor.java:1977-2027`); not present in upstream VarDictJava v1.8.3.
+/// `adjust_mnp` (`VariationRealigner.java:346-374`) as a span-only check and as a minority-tail
+/// (`< 20%`, `pmean <= 5.0 * cnt`) fallback in `adj_snv` (`StructuralVariantsProcessor.java:1977-2027`);
+/// not present in upstream VarDictJava v1.8.3.
 #[inline]
 fn sclip_majority_prefix_len(sclip: &crate::variations::Sclip, max_len: usize) -> usize {
     let total_cnt = sclip.variation.cnt;
@@ -7748,12 +7756,7 @@ fn sclip_majority_prefix_len(sclip: &crate::variations::Sclip, max_len: usize) -
     }
     let mut keep = 0usize;
     for k in 0..max_len {
-        let Ok(ki) = i32::try_from(k) else {
-            break;
-        };
-        let span_cnt: i64 = sclip.nt.get(&ki).map_or(0, |bases| {
-            bases.values().map(|&c| i64::from(c.max(0))).sum()
-        });
+        let span_cnt = sclip_pos_count(sclip, k);
         if span_cnt.saturating_mul(2) >= i64::from(total_cnt) {
             keep = k + 1;
         } else {
@@ -7761,6 +7764,95 @@ fn sclip_majority_prefix_len(sclip: &crate::variations::Sclip, max_len: usize) -
         }
     }
     keep
+}
+
+/// Check reference bases for `adj_snv` starting at `target_pos` in direction `dir` (`-1` for 5'-end, `+1` for 3'-end).
+#[inline]
+fn adj_snv_matches_ref(
+    seq: &[u8],
+    target_pos: i32,
+    dir: i32,
+    full_match: bool,
+    reference: &Reference,
+    chr: &str,
+) -> bool {
+    if full_match {
+        for (k, &expected_base) in seq.iter().enumerate().skip(1) {
+            let ref_base = i32::try_from(k)
+                .ok()
+                .and_then(|ki| {
+                    if dir < 0 {
+                        target_pos.checked_sub(ki)
+                    } else {
+                        target_pos.checked_add(ki)
+                    }
+                })
+                .and_then(|p| u32::try_from(p).ok())
+                .and_then(|pos_u32| reference.get_base(chr, pos_u32));
+            if ref_base != Some(expected_base) {
+                return false;
+            }
+        }
+        true
+    } else if seq.len() > 1 {
+        let next_pos = if dir < 0 {
+            target_pos.checked_sub(1)
+        } else {
+            target_pos.checked_add(1)
+        };
+        if let Some(p) = next_pos {
+            let ref_base = u32::try_from(p)
+                .ok()
+                .and_then(|pos_u32| reference.get_base(chr, pos_u32));
+            ref_base.is_some() && ref_base == seq.get(1).copied()
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+/// Evaluate whether `sc` should fold into the SNV at `target_pos` under the unmodified primary
+/// check or, on miss under Switch `#58` (`Issue #246`), the `< 20%` minority-tail fallback.
+#[inline]
+fn adj_snv_should_fold(
+    seq: &[u8],
+    sc: &crate::variations::Sclip,
+    target_pos: i32,
+    dir: i32,
+    config: &crate::config::Config,
+    reference: &Reference,
+    chr: &str,
+) -> bool {
+    let full_sclip_match = config.compat.adj_snv_full_sclip_match;
+    let primary_len_ok = (!full_sclip_match || seq.len() >= 2) && seq.len() <= 5;
+    if primary_len_ok && adj_snv_matches_ref(seq, target_pos, dir, full_sclip_match, reference, chr)
+    {
+        return true;
+    }
+    if !config.compat.adjust_mnp_sclip_min_span_support {
+        return false;
+    }
+    let cnt = sc.variation.cnt;
+    if cnt <= 0
+        || !sc.variation.pmean.is_finite()
+        || sc.variation.pmean < 0.0
+        || sc.variation.pmean > 5.0 * f64::from(cnt)
+    {
+        return false;
+    }
+    let keep = sclip_majority_prefix_len(sc, seq.len());
+    if !(2..=5).contains(&keep) || keep >= seq.len() {
+        return false;
+    }
+    if sclip_pos_count(sc, keep).saturating_mul(5) >= i64::from(cnt) {
+        return false;
+    }
+    let Some(prefix) = seq.get(..keep) else {
+        return false;
+    };
+    adj_snv_matches_ref(prefix, target_pos, dir, true, reference, chr)
 }
 
 /// Rescue some SNVs that are softly clipped due to being at the end of the read.
@@ -7782,8 +7874,6 @@ pub fn adj_snv(
         (0, 0)
     };
 
-    let full_sclip_match = config.compat.adj_snv_full_sclip_match;
-
     for (&position, sc5v) in &mut var_data.soft_clips_5_end {
         if sc5v.used {
             continue;
@@ -7795,19 +7885,10 @@ pub fn adj_snv(
             &adaptor_reverse,
             config.compat.sclip_majority_count_first,
         );
-        let eff_seq: &[u8] = if config.compat.adjust_mnp_sclip_min_span_support {
-            let keep = sclip_majority_prefix_len(sc5v, seq.len());
-            seq.get(..keep).unwrap_or(&[])
-        } else {
-            seq.as_slice()
-        };
-        if ((full_sclip_match || config.compat.adjust_mnp_sclip_min_span_support)
-            && eff_seq.len() < 2)
-            || eff_seq.len() > 5
-        {
+        if seq.is_empty() {
             continue;
         }
-        let bp_bytes = substr(eff_seq, 0, 1);
+        let bp_bytes = substr(&seq, 0, 1);
         let bp_lossy;
         let bp: &str = match std::str::from_utf8(bp_bytes) {
             Ok(s) => s,
@@ -7822,29 +7903,8 @@ pub fn adj_snv(
 
         if let Some(vars_on_prev) = var_data.non_insertion_variants.get_mut(&previous_position) {
             if vars_on_prev.map.contains_key(bp) {
-                should_adj = true;
-                if full_sclip_match {
-                    for (k, &expected_base) in eff_seq.iter().enumerate().skip(1) {
-                        let ref_base = i32::try_from(k)
-                            .ok()
-                            .and_then(|ki| position.checked_sub(1)?.checked_sub(ki))
-                            .and_then(|p| u32::try_from(p).ok())
-                            .and_then(|pos_u32| reference.get_base(chr, pos_u32));
-                        if ref_base != Some(expected_base) {
-                            should_adj = false;
-                            break;
-                        }
-                    }
-                } else if eff_seq.len() > 1 {
-                    if let Some(pos_sub_2) = position.checked_sub(2) {
-                        let ref_base = reference.get_base(chr, pos_sub_2 as u32);
-                        if ref_base.is_none() || ref_base != eff_seq.get(1).copied() {
-                            should_adj = false;
-                        }
-                    } else {
-                        should_adj = false;
-                    }
-                }
+                should_adj =
+                    adj_snv_should_fold(&seq, sc5v, previous_position, -1, config, reference, chr);
                 if should_adj {
                     if let Some(vref_mut) = vars_on_prev.map.get_mut(bp) {
                         crate::variations::util::adj_cnt(vref_mut, &sc5v.variation, None);
@@ -7873,19 +7933,10 @@ pub fn adj_snv(
             &adaptor_reverse,
             config.compat.sclip_majority_count_first,
         );
-        let eff_seq: &[u8] = if config.compat.adjust_mnp_sclip_min_span_support {
-            let keep = sclip_majority_prefix_len(sc3v, seq.len());
-            seq.get(..keep).unwrap_or(&[])
-        } else {
-            seq.as_slice()
-        };
-        if ((full_sclip_match || config.compat.adjust_mnp_sclip_min_span_support)
-            && eff_seq.len() < 2)
-            || eff_seq.len() > 5
-        {
+        if seq.is_empty() {
             continue;
         }
-        let bp_bytes = substr(eff_seq, 0, 1);
+        let bp_bytes = substr(&seq, 0, 1);
         let bp_lossy;
         let bp: &str = match std::str::from_utf8(bp_bytes) {
             Ok(s) => s,
@@ -7899,29 +7950,7 @@ pub fn adj_snv(
 
         if let Some(vars_on_pos) = var_data.non_insertion_variants.get_mut(&position) {
             if vars_on_pos.map.contains_key(bp) {
-                should_adj = true;
-                if full_sclip_match {
-                    for (k, &expected_base) in eff_seq.iter().enumerate().skip(1) {
-                        let ref_base = i32::try_from(k)
-                            .ok()
-                            .and_then(|ki| position.checked_add(ki))
-                            .and_then(|p| u32::try_from(p).ok())
-                            .and_then(|pos_u32| reference.get_base(chr, pos_u32));
-                        if ref_base != Some(expected_base) {
-                            should_adj = false;
-                            break;
-                        }
-                    }
-                } else if eff_seq.len() > 1 {
-                    if let Some(pos_add_1) = position.checked_add(1) {
-                        let ref_base = reference.get_base(chr, pos_add_1 as u32);
-                        if ref_base.is_none() || ref_base != eff_seq.get(1).copied() {
-                            should_adj = false;
-                        }
-                    } else {
-                        should_adj = false;
-                    }
-                }
+                should_adj = adj_snv_should_fold(&seq, sc3v, position, 1, config, reference, chr);
                 if should_adj {
                     if let Some(vref_mut) = vars_on_pos.map.get_mut(bp) {
                         crate::variations::util::adj_cnt(vref_mut, &sc3v.variation, None);
@@ -16993,6 +17022,177 @@ mod tests {
         assert!(
             non_ins.get(&p3).is_none_or(|e| e.sv.is_none()),
             "svcov must reset before the 3' loop: weak 3' clip must remove the SV entry at {p3}"
+        );
+    }
+
+    /// Real-data provenance (Issue #246, Switch #58):
+    /// 1) `HG002.chr20.bam` `chr20:10020969` (`GRCh38_GIABv3.fasta` `chr20:10020964-10020972 = GGATTCTTT`):
+    ///    `D00360:96:H2YLYBCXX:1:1108:2120:43490` (`2x 1S248M "A"`) + `HISEQ1:93:H2YHMBCXX:1:1110:9946:2834`
+    ///    (`1x 4S246M "ATTA"`, `pmean = 6 <= 5*3`) -> preserved by v1.3-first primary pass.
+    /// 2) `SEQC2 HCC1395.bam` `chr12:7156875` (`GRCh38.d1.vd1.fa` `chr12:7156872-7156885 = TCCCGGAGCCCCAA`):
+    ///    `SRR7890879.16926032` (`147M3S "AGC"`, discordant `'C'` vs ref `'G'` at `+2`) in a `1/3` (`33.3% >= 20%`)
+    ///    tail cluster -> rejected by Switch #58 `< 20%` minority-tail gate.
+    /// 3) `HG008-T.slice.bam` `chr1:173328578` (`GRCh38_GIABv3.fasta` `chr1:173328575-173328588 = AAACCCTAGATGAT`):
+    ///    low-Q homopolymer clips `130M21S`, `126M25S`, `7S130M14S`, `37M114S` (`pmean = 174 > 5*4`) ->
+    ///    rejected by Switch #58 `pmean <= 5.0 * cnt` gate even when `sclip.nt` shrinks to `<= 5 bp`.
+    /// 4) `HG008-T.slice.bam` `chr1:215924619` (`GRCh38_GIABv3.fasta` `chr1:215924616-215924630 = TTTAAGCTTAAAGTT`):
+    ///    `adjust_mnp` keeps full `seq` for `is_match_ref` (never truncating to `eff_seq`), rejecting
+    ///    a discordant tail past `mnt_len = 3` (`AAG>TAA`).
+    #[test]
+    fn issue246_switch58_four_real_loci_regression() {
+        let mk_ref = |chr: &str, start_1: u32, seq: &[u8]| -> Reference {
+            let mut r = Reference::new();
+            r.loaded_regions.push(LoadedRegion {
+                chr: chr.to_string(),
+                sequence_start: start_1,
+                sequence_end: start_1 + seq.len() as u32 - 1,
+            });
+            r.region_sequences.push(seq.to_vec());
+            r
+        };
+        let add_nt = |sc: &mut Sclip, pos: i32, base: u8, cnt: i32, q: f64| {
+            let mut v = Variation::new();
+            v.cnt = cnt;
+            v.qmean = q * f64::from(cnt);
+            sc.seq.entry(pos).or_default().insert(base, v);
+            sc.nt.entry(pos).or_default().insert(base, cnt);
+        };
+        let mut cfg = crate::config::Config::default();
+        cfg.compat = crate::config::COMPAT_OFF;
+
+        // 1) HG002 chr20:10020969 C>A: 2x 1S "A" + 1x 4S "ATTA" (5'-end at 10020970)
+        let ref_hg002 = mk_ref("chr20", 10_020_964, b"GGATTCTTT");
+        let mut sc5 = Sclip::new();
+        sc5.variation.cnt = 3;
+        sc5.variation.pmean = 6.0;
+        sc5.variation.qmean = 99.0;
+        add_nt(&mut sc5, 0, b'A', 3, 33.0);
+        add_nt(&mut sc5, 1, b'T', 1, 35.0);
+        add_nt(&mut sc5, 2, b'T', 1, 35.0);
+        add_nt(&mut sc5, 3, b'A', 1, 35.0);
+        let mut vd1 = crate::variations::VariationData::new();
+        vd1.soft_clips_5_end.insert(10_020_970, sc5);
+        crate::variations::get_variation(&mut vd1.non_insertion_variants, 10_020_969, "A").cnt = 2;
+        adj_snv(&ref_hg002, "chr20", &cfg, &mut vd1);
+        assert!(
+            vd1.soft_clips_5_end[&10_020_970].used,
+            "HG002 chr20:10020969: valid v1.3 2x1S+1x4S ATTA must remain rescued"
+        );
+
+        // 2) SEQC2 chr12:7156875 C>A: 2x 2S "AG" + 1x 3S "AGC" (33.3% tail >= 20%)
+        let ref_seqc2 = mk_ref("chr12", 7_156_872, b"TCCCGGAGCCCCAA");
+        let mut sc3_seqc2 = Sclip::new();
+        sc3_seqc2.variation.cnt = 3;
+        sc3_seqc2.variation.pmean = 7.0;
+        sc3_seqc2.variation.qmean = 96.0;
+        add_nt(&mut sc3_seqc2, 0, b'A', 3, 32.0);
+        add_nt(&mut sc3_seqc2, 1, b'G', 3, 32.0);
+        add_nt(&mut sc3_seqc2, 2, b'C', 1, 32.0);
+        let mut vd2 = crate::variations::VariationData::new();
+        vd2.soft_clips_3_end.insert(7_156_875, sc3_seqc2);
+        crate::variations::get_variation(&mut vd2.non_insertion_variants, 7_156_875, "A").cnt = 2;
+        adj_snv(&ref_seqc2, "chr12", &cfg, &mut vd2);
+        assert!(
+            !vd2.soft_clips_3_end[&7_156_875].used,
+            "SEQC2 chr12:7156875: 33.3% discordant tail must be rejected"
+        );
+
+        // 3) HG008 chr1:173328578 C>A: seq.len() = 8 > 5 misses v1.3 primary pass, passes <20% tail
+        //    (1/6 = 16.7%) and keep = 3, rejected specifically by pmean = 174 > 5*6 in Switch #58 fallback.
+        let ref_hg008_a = mk_ref("chr1", 173_328_575, b"AAACCCTAGATGAT");
+        let mut sc3_hp = Sclip::new();
+        sc3_hp.variation.cnt = 6;
+        sc3_hp.variation.pmean = 174.0;
+        sc3_hp.variation.qmean = 150.0;
+        add_nt(&mut sc3_hp, 0, b'A', 6, 25.0);
+        add_nt(&mut sc3_hp, 1, b'C', 6, 25.0);
+        add_nt(&mut sc3_hp, 2, b'C', 6, 25.0);
+        add_nt(&mut sc3_hp, 3, b'T', 1, 25.0);
+        add_nt(&mut sc3_hp, 4, b'A', 1, 25.0);
+        add_nt(&mut sc3_hp, 5, b'G', 1, 25.0);
+        add_nt(&mut sc3_hp, 6, b'A', 1, 25.0);
+        add_nt(&mut sc3_hp, 7, b'T', 1, 25.0);
+        let mut vd3 = crate::variations::VariationData::new();
+        vd3.soft_clips_3_end.insert(173_328_578, sc3_hp);
+        crate::variations::get_variation(&mut vd3.non_insertion_variants, 173_328_578, "A").cnt = 2;
+        adj_snv(&ref_hg008_a, "chr1", &cfg, &mut vd3);
+        assert!(
+            !vd3.soft_clips_3_end[&173_328_578].used,
+            "HG008 chr1:173328578: low-Q long clip (seq.len=8, pmean=174 > 5*6) must be rejected by fallback"
+        );
+
+        // 5) Fallback keep = 1 < 2 rejection: 6x 1S "T" + 1x 6S "TTCTGT" (seq.len = 6 > 5 misses primary pass,
+        //    pmean = 12 <= 5*7, tail = 1/7 < 20%, rejected specifically by !(2..=5).contains(&keep)).
+        let ref_keep1 = mk_ref("chr9", 165, b"ATGTGTCTGTGGAGA");
+        let mut sc3_k1 = Sclip::new();
+        sc3_k1.variation.cnt = 7;
+        sc3_k1.variation.pmean = 12.0;
+        sc3_k1.variation.qmean = 210.0;
+        add_nt(&mut sc3_k1, 0, b'T', 7, 30.0);
+        add_nt(&mut sc3_k1, 1, b'T', 1, 30.0);
+        add_nt(&mut sc3_k1, 2, b'C', 1, 30.0);
+        add_nt(&mut sc3_k1, 3, b'T', 1, 30.0);
+        add_nt(&mut sc3_k1, 4, b'G', 1, 30.0);
+        add_nt(&mut sc3_k1, 5, b'T', 1, 30.0);
+        let mut vd5 = crate::variations::VariationData::new();
+        vd5.soft_clips_3_end.insert(170, sc3_k1);
+        crate::variations::get_variation(&mut vd5.non_insertion_variants, 170, "T").cnt = 2;
+        adj_snv(&ref_keep1, "chr9", &cfg, &mut vd5);
+        assert!(
+            !vd5.soft_clips_3_end[&170].used,
+            "Switch #58 fallback must reject keep = 1 < 2 when seq.len() > 5"
+        );
+
+        // 6) HG002 chr20:10452734 T>C primary-pass preservation: valid seq.len = 3 <= 5 matching ref
+        //    stays rescued by unmodified v1.3 primary pass even when pmean = 150 > 5*2.
+        let ref_10452734 = mk_ref("chr20", 10_452_733, b"ATGCTAGG");
+        let mut sc3_p = Sclip::new();
+        sc3_p.variation.cnt = 2;
+        sc3_p.variation.pmean = 150.0;
+        sc3_p.variation.qmean = 60.0;
+        add_nt(&mut sc3_p, 0, b'C', 2, 30.0);
+        add_nt(&mut sc3_p, 1, b'G', 2, 30.0);
+        add_nt(&mut sc3_p, 2, b'C', 2, 30.0);
+        let mut vd6 = crate::variations::VariationData::new();
+        vd6.soft_clips_3_end.insert(10_452_734, sc3_p);
+        crate::variations::get_variation(&mut vd6.non_insertion_variants, 10_452_734, "C").cnt = 40;
+        adj_snv(&ref_10452734, "chr20", &cfg, &mut vd6);
+        assert!(
+            vd6.soft_clips_3_end[&10_452_734].used,
+            "HG002 chr20:10452734: valid v1.3 seq.len=3 matching ref must remain rescued despite pmean > 5*cnt"
+        );
+
+        // 4) HG008 chr1:215924619 AAG>TAA: adjust_mnp keeps full seq for is_match_ref
+        let ref_hg008_b = mk_ref("chr1", 215_924_616, b"TTTAAGCTTAAAGTT");
+        let mut sc3_mnp = Sclip::new();
+        sc3_mnp.variation.cnt = 5;
+        sc3_mnp.variation.pmean = 20.0;
+        sc3_mnp.variation.qmean = 150.0;
+        add_nt(&mut sc3_mnp, 0, b'T', 5, 30.0);
+        add_nt(&mut sc3_mnp, 1, b'A', 5, 30.0);
+        add_nt(&mut sc3_mnp, 2, b'A', 5, 30.0);
+        add_nt(&mut sc3_mnp, 3, b'G', 1, 30.0);
+        add_nt(&mut sc3_mnp, 4, b'C', 1, 30.0);
+        let mut vd4 = crate::variations::VariationData::new();
+        vd4.soft_clips_3_end.insert(215_924_619, sc3_mnp);
+        let vn = "TAA".to_string();
+        let mnp_v =
+            crate::variations::get_variation(&mut vd4.non_insertion_variants, 215_924_619, &vn);
+        mnp_v.cnt = 2;
+        mnp_v.pmean = 40.0;
+        mnp_v.qmean = 60.0;
+        mnp_v.mqmean = 120.0;
+        let reg = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: Pos1(215_924_600),
+            end: Pos1(215_924_640),
+            gene: String::new(),
+            amplicon: None,
+        };
+        adjust_mnp(&ref_hg008_b, "chr1", 215_924_640, &reg, &cfg, &mut vd4);
+        assert!(
+            !vd4.soft_clips_3_end[&215_924_619].used,
+            "HG008 chr1:215924619: adjust_mnp must validate full seq tail against ref"
         );
     }
 }

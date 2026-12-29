@@ -14261,22 +14261,64 @@ mod vcf_all_alleles_and_compat_off {
                 b"FHHGHGHHFHFFGHHFHGGHHHFFFHGF4B?BGGGEHHHG1HHFHHFGGHHHFFHEFHFFHFFGFHHBGEFFGGHBHHFEHHHHHHHHGGEFHHHGHHHEHHFHHHFHFGFHHGFBFFFCFHGHFFHHDFFGGGEDFGFBFFFFFFBBBBB".as_slice(),
             );
 
-            // 1) Primary 4-Law matrix BAM (`bam58`): 3 majority `2S` ("TT") R1s + 2 minority
-            //    `5S` ("TTCCG") R1s + 5 V617F spanning R2s + 1 `GTCT>TTCC` MNP R2 + WT pairs.
+            // 1) Primary 4-Law matrix BAM (`bam58`): 9 distinct verbatim `SRR15461539` majority `2S`
+            //    ("TT") R1s + 2 minority `5S` ("TTCCG") R1s (`2/11 = 18.2% < 20%`) + 5 V617F
+            //    spanning R2s + 1 `GTCT>TTCC` MNP R2 + WT pairs.
             let bam58 = dir.join("m_w58.bam");
             {
                 let mut recs = Vec::new();
                 for (qn, fl, st, cg, sq, ql) in wt_reads {
                     recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
                 }
-                recs.push(mk_ascii_rec(
-                    "SRR15461539.2157_r1",
-                    163,
-                    24,
-                    &[(148, Kind::Match)],
-                    r2157_r1.0,
-                    r2157_r1.1,
-                ));
+                let maj_2s_r1s: [(&str, u16, &[u8], &[u8]); 9] = [
+                    ("SRR15461539.2157_r1", 163, r2157_r1.0, r2157_r1.1),
+                    ("SRR15461539.4115_r1", 163, r4115_r1.0, r4115_r1.1),
+                    (
+                        "SRR15461539.4616_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCCTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"DCCCEDDFECFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIIGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHGHHGHHHHHHHHHGHHHHH",
+                    ),
+                    (
+                        "SRR15461539.5077_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCCCCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIHIHGGGGGFGHHHHHHHHHHHHHHHHHHHHHHHHHHGGHHHHHHHHGHHHHHHHHHHHHGGHHHHHGHHGHHHHHHHGHHHHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.5820_r1",
+                        99,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCCABFCBFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIHGGGGGHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHGHHHHHHHHHHHHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.6438_r1",
+                        99,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"DEDDDBCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIIGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHGHHHHHHHHHHHHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.7776_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"BBBBBBBFBBFFGGGGGGFFGGGGHGHGHGGHHHHHHHHHHHGHHHHHHHHHHHGHHHHHHHHGGGGGGFHHHFGHHHHFHHHHFHEGHGHGHGHGHHHHHEHHHGHHHHHHDGHHHHGGCHGHGFGHHGGFFHHHHGGHGHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.11929_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCCBAFBCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGGGGGGGHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHGHHHHHHHHGHHHHGGHHHHFHHHGHHHHHHHGHGGHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.12632_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGGTGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCDCCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIGGGGGHHHHHFHHHHHHHHHHHHHGHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHGHGHHHGHHHHGGGHHHHHHHGHHHHHHHH",
+                    ),
+                ];
+                for (qn, fl, sq, ql) in maj_2s_r1s {
+                    recs.push(mk_ascii_rec(qn, fl, 24, &[(148, Kind::Match)], sq, ql));
+                }
                 recs.push(mk_ascii_rec(
                     "SRR15461539.2157_r2",
                     83,
@@ -14286,28 +14328,12 @@ mod vcf_all_alleles_and_compat_off {
                     r2157_r2.1,
                 ));
                 recs.push(mk_ascii_rec(
-                    "SRR15461539.4115_r1",
-                    163,
-                    24,
-                    &[(148, Kind::Match)],
-                    r4115_r1.0,
-                    r4115_r1.1,
-                ));
-                recs.push(mk_ascii_rec(
                     "SRR15461539.4115_r2",
                     83,
                     108,
                     &[(151, Kind::Match)],
                     r4115_r2.0,
                     r4115_r2.1,
-                ));
-                recs.push(mk_ascii_rec(
-                    "SRR15461538.5357_r1",
-                    99,
-                    24,
-                    &[(148, Kind::Match)],
-                    r5357_r1.0,
-                    r5357_r1.1,
                 ));
                 recs.push(mk_ascii_rec(
                     "SRR15461538.5357_r2",
@@ -14509,10 +14535,10 @@ mod vcf_all_alleles_and_compat_off {
                     .expect("m_w58_neg_mnp5");
             }
 
-            // 4) Negative control (b): `1S` cluster (`6 x 146M1S "T"` from `2157`/`4115`/`5357` R1s)
-            //    + `2 x 3S` reads (`146M3S "TTC"` from `SRR15461538.173851` R1) + `2` spanning V617F R2s:
-            //    `keep = 1 < 2` -> STILL rejected under BOTH `only_switch(57)` (even with Switch 37 off!)
-            //    and `COMPAT_OFF` (`VD=2`), whereas `COMPAT_VARDICTJAVA_1_8_3` and `COMPAT_V1_3` rescue to `VD=10`.
+            // 4) Switch #58 v1.3-first preservation check (`bam58_neg_1s`): `1S` cluster (`6 x 146M1S "T"`)
+            //    + `2 x 3S` reads (`146M3S "TTC"`, `pmean = 12 <= 5 * 8`, full `1..3` ref match)
+            //    + `2` spanning V617F R2s mirrors `HG002 chr20:10020969` (`2x 1S + 1x 4S "ATTA"`) and
+            //    is preserved (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
             let bam58_neg_1s = dir.join("m_w58_neg_1s.bam");
             {
                 let mut recs = Vec::new();
@@ -16145,12 +16171,13 @@ mod vcf_all_alleles_and_compat_off {
                     57 => {
                         // Switch 58 blocks minority 5S tail `"TTCCG"` from hijacking the
                         // majority 2S `"TT"` *JAK2* V617F soft-clip cluster into `GTCT>TTCC`
-                        // and allows `adj_snv` to rescue all 5 `sc3v` reads into `chr9:170 G>T` (`VD=10`).
+                        // and allows `adj_snv` minority-tail fallback (< 20%, pmean <= 5*cnt)
+                        // to rescue all 11 `sc3v` reads (9x 2S + 2x 5S) into `chr9:170 G>T` (`VD=16`).
                         !rows
                             .iter()
                             .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t"))
                             && rows.iter().any(|r| {
-                                r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")
+                                r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=16;")
                             })
                     }
                     58 => {
@@ -16335,8 +16362,8 @@ mod vcf_all_alleles_and_compat_off {
                         && !target_holds(&var_v13, &vcf_v13)
                         && extract_variants(&vcf_v13)
                             .iter()
-                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=6;")),
-                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy MNP sclip hijack (VD=6), got:\n{vcf_v13}"
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=12;")),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy MNP sclip hijack (VD=12), got:\n{vcf_v13}"
                 );
 
                 // Verify `SOFTCLIPS5END` (`right_pos = 174`) hijack suppression under `only_switch(57)`
@@ -16385,29 +16412,25 @@ mod vcf_all_alleles_and_compat_off {
                     );
                 }
 
-                // Negative control (b): `1S` cluster (`6 x 1S`) + `2 x 3S` reads STILL rejected
-                // under BOTH `only_switch(57)` (even with Switch 37 off!) and `COMPAT_OFF`:
+                // v1.3-first preservation (`bam58_neg_1s`, mirrors `HG002 chr20:10020969`
+                // `2x 1S + 1x 4S "ATTA"`): valid full-ref-matching `1S+3S` cluster stays rescued
+                // (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
                 let vcf_1s_v13 =
                     run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_V1_3)).expect("1s v1.3");
                 let vcf_1s_only =
                     run_core_vcf(&mk_w58_sub(&bam58_neg_1s, only_i)).expect("1s only_57");
                 let vcf_1s_off =
                     run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_OFF)).expect("1s off");
-                assert!(
-                    extract_variants(&vcf_1s_v13)
-                        .iter()
-                        .any(|r| r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")),
-                    "{sw_label} negative control (b) baseline: frozen COMPAT_V1_3 rescues 6x1S+2x3S to VD=10:\n{vcf_1s_v13}"
-                );
                 for (lbl, vcf_s) in [
+                    ("COMPAT_V1_3", &vcf_1s_v13),
                     ("only_switch(57)", &vcf_1s_only),
                     ("COMPAT_OFF", &vcf_1s_off),
                 ] {
                     assert!(
                         extract_variants(vcf_s)
                             .iter()
-                            .any(|r| r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=2;")),
-                        "{sw_label} negative control (b) {lbl}: 1S cluster + 2x3S reads must STILL be rejected (VD=2), got:\n{vcf_s}"
+                            .any(|r| r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")),
+                        "{sw_label} v1.3-first preservation {lbl}: valid full-ref-matching 6x1S+2x3S must remain rescued (VD=10), got:\n{vcf_s}"
                     );
                 }
             }
