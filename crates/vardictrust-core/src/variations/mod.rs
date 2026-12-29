@@ -472,6 +472,10 @@ pub struct Variation {
     /// `sv` or `realign` on the current tile (preserving it across unowned `merge_planted`
     /// mate-window pileups while filtering incidental mate-window SNVs/indels).
     pub tile_planted: bool,
+    /// True when a paired-somatic split-read `<INV>` candidate in `find_sv_paths` fell below
+    /// `min_reads + 3` without discordant-pair, existing-anchor, or short-span reciprocal-clip
+    /// backing (`Switch 60`, `CompatProfile::sv_filter_weak_unpaired_split_inv`).
+    pub(crate) weak_unpaired_split_inv: bool,
     /// True while read-position exact integer accumulators (`p_exact_cnt`, `p_sum_int`, `p_sq_int`) remain valid.
     pub(crate) p_int_exact: bool,
     /// True while base-quality exact integer accumulators (`q_exact_cnt`, `q_sum_int`, `q_sq_int`) remain valid.
@@ -694,6 +698,7 @@ impl Variation {
             extracnt: 0,
             pre_anchored_dup: false,
             tile_planted: false,
+            weak_unpaired_split_inv: false,
             p_int_exact: true,
             q_int_exact: true,
             overlap_agreed_pairs: 0,
@@ -1065,6 +1070,7 @@ impl Variation {
     #[inline]
     pub fn reset_counts_compat(&mut self, clear_aux: bool) {
         self.cnt = 0;
+        self.weak_unpaired_split_inv = false;
         if clear_aux {
             self.fwd = 0;
             self.rev = 0;
@@ -1362,6 +1368,12 @@ pub struct Variant {
     /// Internal reserved exemption hook for recurrent hotspot loci (default: `false`);
     /// when `true`, exempts the candidate from `FILTER=PolymerNoise`.
     pub is_hotspot: bool,
+    /// Paired-somatic `Switch 60` (`CompatProfile::sv_filter_weak_unpaired_split_inv`) marker
+    /// suppressing single-sample-only `StrongSomatic`/`StrongLOH` weak unpaired split-read `<INV>`s
+    /// while preserving matched `Germline` calls (`#[doc(hidden)] pub` preserves external
+    /// `Variant { ..Variant::default() }` struct-update initializers).
+    #[doc(hidden)]
+    pub weak_unpaired_split_inv: bool,
     /// Pre-`Switch 25` refresh metadata populated only when `Switch 52`
     /// (`CompatProfile::complex_non_conflicting_ref_depth`) is active on Complex/MNV
     /// origin candidates (`None` = 8 bytes elsewhere; `#[doc(hidden)] pub` preserves
@@ -1760,6 +1772,7 @@ impl Variant {
             ref_meth_sum: 0,
             ref_meth_cnt: 0,
             is_hotspot: false,
+            weak_unpaired_split_inv: false,
             complex_ref_meta: None,
         }
     }
@@ -1822,6 +1835,7 @@ impl Variant {
             ref_meth_sum: 0,
             ref_meth_cnt: 0,
             is_hotspot: false,
+            weak_unpaired_split_inv: false,
             complex_ref_meta: None,
         }
     }
@@ -3834,6 +3848,7 @@ mod tests {
             extracnt: 3,
             pre_anchored_dup: true,
             tile_planted: true,
+            weak_unpaired_split_inv: true,
             p_int_exact: true,
             q_int_exact: true,
             overlap_agreed_pairs: 6,
@@ -3877,6 +3892,7 @@ mod tests {
         assert_eq!(vj_var.pp, 18);
         assert_eq!(vj_var.pq, 36.0);
         assert!(vj_var.pre_anchored_dup);
+        assert!(!vj_var.weak_unpaired_split_inv);
         assert!(!vj_var.p_int_exact);
         assert!(!vj_var.q_int_exact);
 
@@ -3904,6 +3920,7 @@ mod tests {
         assert_eq!(compat_var.pp, 18);
         assert_eq!(compat_var.pq, 36.0);
         assert!(compat_var.pre_anchored_dup);
+        assert!(!compat_var.weak_unpaired_split_inv);
 
         // Verify VariationData::finalize_overlap_strand_rebalance idempotency while preserving overlap_agreed_pairs:
         let mut vd_reb = VariationData::new();

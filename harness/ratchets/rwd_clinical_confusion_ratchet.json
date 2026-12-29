@@ -145,7 +145,7 @@
       "cohort": "SEQC2_FFX_24h_FFPE",
       "compat_tier": "off",
       "eval_bed_bases": 2446100,
-      "fp_ref_span": 3389,
+      "fp_ref_span": 2018,
       "input_sha256": {
         "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b",
         "scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam": "b530fa32f6987d0a202170f788183413cf4aac3b7aa8ee5fe0e1ac292d471f03",
@@ -156,9 +156,9 @@
       "mode": "preset:wes+learn-ob",
       "quadrants": {
         "fn": 49,
-        "fp": 146,
-        "tn_bases": 2442620,
-        "tn_sites": 2445863,
+        "fp": 142,
+        "tn_bases": 2443991,
+        "tn_sites": 2445867,
         "tp_baseline": 42,
         "tp_call": 42
       },

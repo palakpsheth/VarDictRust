@@ -378,6 +378,156 @@ impl std::fmt::Debug for SanitizedBytes<'_> {
     }
 }
 
+/// Multi-platform `>= 16 bp` universal sequencing adapter cores (checked forward + revcomp
+/// against BND `consensus_tail`, `ins_side1`, and overlapping `<DUP>` read-through soft-clips).
+pub(crate) const MULTI_PLATFORM_ADAPTER_CORES: &[&[u8]] = &[
+    // Illumina / AVITI / Ultima:
+    b"AGATCGGAAGAGCACA",
+    b"AGATCGGAAGAGCGTC",
+    b"CTGTCTCTTATACACATCT",
+    b"TGGAATTCTCGGGTGCCAAGG",
+    b"AATGATACGGCGACCACCGA",
+    b"CAAGCAGAAGACGGCATACG",
+    // MGI / BGISEQ / DNBSEQ:
+    b"AAGTCGGAGGCCAAGC",
+    b"AAGTCGGATCGTAGCC",
+    // PacBio Onso SBB:
+    b"ATCGATTCGTGCTCGATG",
+    b"GTTGCTGAGTCGGAGACACG",
+    // PacBio HiFi SMRTbell:
+    b"ATCTCTCTCAACAACA",
+    b"GGAGGAGGAAAAGAGA",
+    // ONT LSK / Rapid:
+    b"ACTTCGTTCAGTTACGTATT",
+    b"GTTTTCGCATTTATCGTGAA",
+    // Ion Torrent:
+    b"CCATCTCATCCCTGCGTG",
+    b"CCTCTCTATGGGCAGTCG",
+];
+
+/// Minimum boundary-anchored adapter prefix/suffix match length (`12 bp`, matching
+/// `Configuration.SEED_2`) used when soft-clip tails are shorter than a full adapter motif.
+pub(crate) const MIN_ADAPTER_PREFIX_LEN: usize = 12;
+
+#[inline]
+pub(crate) fn find_ascii_ci_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|win| win.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+pub(crate) fn rfind_ascii_ci_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .rposition(|win| win.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+pub(crate) fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+pub(crate) fn ends_with_ascii_ci(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|start| haystack.get(start..))
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(suffix))
+}
+
+/// Checks whether a soft-clip `tail` (`clip_is_right = true` for trailing 3' clip, `false` for
+/// leading 5' clip) matches any universal [`MULTI_PLATFORM_ADAPTER_CORES`] motif or user `-x`
+/// `adaptors` motif (forward + reverse-complement, ASCII case-insensitive), including
+/// boundary-anchored prefix/suffix matching down to `Configuration.SEED_2`
+/// ([`MIN_ADAPTER_PREFIX_LEN`], `12 bp`) when `12 <= tail.len() < motif.len()`.
+pub(crate) fn clip_tail_matches_any_adapter(
+    tail: &[u8],
+    clip_is_right: bool,
+    adaptors: &[String],
+) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    let tail_matches_long_motif = |motif: &[u8]| -> bool {
+        if tail.len() >= motif.len() {
+            return find_ascii_ci_subslice(tail, motif).is_some();
+        }
+        if tail.len() >= MIN_ADAPTER_PREFIX_LEN {
+            if clip_is_right {
+                if let Some(prefix) = motif.get(..tail.len()) {
+                    return starts_with_ascii_ci(tail, prefix);
+                }
+            } else if let Some(suffix) = motif
+                .len()
+                .checked_sub(tail.len())
+                .and_then(|s| motif.get(s..))
+            {
+                return ends_with_ascii_ci(tail, suffix);
+            }
+        }
+        false
+    };
+
+    let mut rc_stack = [0u8; 64];
+    for &core in MULTI_PLATFORM_ADAPTER_CORES {
+        if tail_matches_long_motif(core) {
+            return true;
+        }
+        if let Some(buf) = rc_stack.get_mut(..core.len()) {
+            buf.copy_from_slice(core);
+            reverse_complement(buf);
+            if tail_matches_long_motif(buf) {
+                return true;
+            }
+        } else {
+            let mut rc = core.to_vec();
+            reverse_complement(&mut rc);
+            if tail_matches_long_motif(&rc) {
+                return true;
+            }
+        }
+    }
+
+    for raw_ad in adaptors {
+        let ad = raw_ad.trim().as_bytes();
+        if ad.is_empty() {
+            continue;
+        }
+        let mut rc_heap = Vec::new();
+        let rc: &[u8] = if let Some(buf) = rc_stack.get_mut(..ad.len()) {
+            buf.copy_from_slice(ad);
+            reverse_complement(buf);
+            buf
+        } else {
+            rc_heap.extend_from_slice(ad);
+            reverse_complement(&mut rc_heap);
+            rc_heap.as_slice()
+        };
+        if ad.len() >= MIN_ADAPTER_PREFIX_LEN {
+            if tail_matches_long_motif(ad) || tail_matches_long_motif(rc) {
+                return true;
+            }
+        } else if clip_is_right {
+            if starts_with_ascii_ci(tail, ad) || starts_with_ascii_ci(tail, rc) {
+                return true;
+            }
+        } else if ends_with_ascii_ci(tail, ad) || ends_with_ascii_ci(tail, rc) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,5 +875,129 @@ mod tests {
             elapsed_vec < std::time::Duration::from_secs(10),
             "ref_bases across 200 Mbp unloaded gap hung: {elapsed_vec:?}"
         );
+    }
+
+    #[test]
+    fn clip_tail_matches_any_adapter_covers_cores_boundary_prefixes_and_user_adaptors() {
+        let empty_ad: &[String] = &[];
+
+        // Empty and < 12 bp universal adapter fragments must NOT match.
+        assert!(!clip_tail_matches_any_adapter(b"", true, empty_ad));
+        assert!(!clip_tail_matches_any_adapter(b"", false, empty_ad));
+        assert!(!clip_tail_matches_any_adapter(
+            b"AGATCGGAAGA",
+            true,
+            empty_ad
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"CTCTTCCGATC",
+            false,
+            empty_ad
+        ));
+
+        // Full >= 16 bp universal adapter subslices match forward + revcomp (case-insensitive)
+        // regardless of surrounding read-through poly-A/index bases.
+        assert!(clip_tail_matches_any_adapter(
+            b"agatcggaagagcacacgtctgaactccagtcac",
+            true,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"TTTTTTTTAATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
+            false,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"CTGTCTCTTATACACATCTCCGAGCCCACGAGAC",
+            true,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA",
+            true,
+            empty_ad
+        ));
+
+        // Boundary-anchored 12..core.len() prefixes (3' right clip) and suffixes (5' left clip):
+        // revcomp("AGATCGGAAGAGCGTC") == "GACGCTCTTCCGATCT".
+        assert!(clip_tail_matches_any_adapter(
+            b"AGATCGGAAGAG",
+            true,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"AGATCGGAAGAGC",
+            true,
+            empty_ad
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"TCGGAAGAGCACA",
+            true,
+            empty_ad
+        ));
+
+        assert!(clip_tail_matches_any_adapter(
+            b"CTCTTCCGATCT",
+            false,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"GCTCTTCCGATCT",
+            false,
+            empty_ad
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"GACGCTCTTCCGA",
+            false,
+            empty_ad
+        ));
+
+        // User `-x` (`adaptors`) custom motifs (>= 12 bp and < 12 bp, fwd + revcomp, lowercase-safe).
+        let custom_long = vec!["cgatcgatcgatcgat".to_string()]; // palindrome
+        assert!(clip_tail_matches_any_adapter(
+            b"AAACCGATCGATCGATCGATTT",
+            true,
+            &custom_long
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"CGATCGATCGAT",
+            true,
+            &custom_long
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"ATCGATCGATCG",
+            false,
+            &custom_long
+        ));
+
+        let custom_short = vec!["tgaccagt".to_string()]; // revcomp = "actggtca"
+        assert!(clip_tail_matches_any_adapter(
+            b"TGACCAGTTTTT",
+            true,
+            &custom_short
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"AAAAACTGGTCA",
+            false,
+            &custom_short
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"ACTGGTCAAAAA",
+            false,
+            &custom_short
+        ));
+
+        // Real-data provenance: GIAB HG002 `GRCh38` `chr21:17606640-17606725` non-adapter genomic sequence.
+        let grch38_non_adapter =
+            b"CTATGCTTCAACAAAATCTGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTC";
+        for win in [
+            &grch38_non_adapter[..12],
+            &grch38_non_adapter[..13],
+            &grch38_non_adapter[..30],
+            &grch38_non_adapter[..],
+        ] {
+            assert!(!clip_tail_matches_any_adapter(win, true, empty_ad));
+            assert!(!clip_tail_matches_any_adapter(win, false, empty_ad));
+        }
     }
 }

@@ -48,6 +48,6 @@ Every PR modifying variant calling, pileup, or realignment logic must verify per
 - [ ] Zero `Co-Authored-By` commit trailers per commit policy.
 - [ ] Engine fingerprint verified (`bash harness/engine_fingerprint.sh`).
 - [ ] Multi-skill review completed and findings fixed (`/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines` per [AGENTS.md §15.8](../AGENTS.md#15-definition-of-done-every-change)).
-- [ ] Waited for `copilot-pull-request-reviewer[bot]` review to finish; every review comment refuted or fixed with an inline reply and every review thread resolved (`resolveReviewThread`).
+- [ ] Completed an independent review (e.g. external model/CLI review via `opencode-go/muse-ember-1.1` or `opencode-go/subq-savant-1.5`, human reviewer, or `copilot-pull-request-reviewer[bot]` when available); every finding is addressed or refuted, and every GitHub PR review comment has an inline reply with all threads resolved (`resolveReviewThread`).
 - [ ] Scholarly, specification, and dataset citations synchronized and DOI-verified across `README.md`, `CITATION.cff`, `docs/`, and `paper/`, preserving `Lai et al. 2016` (`doi:10.1093/nar/gkw227`) attribution primacy ([AGENTS.md §15.10](../AGENTS.md#15-definition-of-done-every-change); `N/A` with a one-line justification if no algorithms, models, specs, catalogs, or datasets were added or modified).
 - [ ] Security disclosures follow [SECURITY.md](SECURITY.md) (contact: `palakpsheth@gmail.com`).

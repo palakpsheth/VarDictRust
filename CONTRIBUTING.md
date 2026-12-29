@@ -222,7 +222,7 @@ Before opening a pull request, run the 6-stage PR validation suite in [`harness/
 bash harness/pr_check.sh
 ```
 This suite completes in `<25s` using the pinned golden baseline store and automatically verifies:
-1. **Stage 1 (Hygiene & Unit Tests):** Formatting, Clippy lints, and all 1249 workspace unit and integration tests ([Level 1](docs/testing/test-matrix-and-ci-audit.md#level-1)).
+1. **Stage 1 (Hygiene & Unit Tests):** Formatting, Clippy lints, and all 1257 workspace unit and integration tests ([Level 1](docs/testing/test-matrix-and-ci-audit.md#level-1)).
 2. **Stage 2 (Crash Robustness):** PR #402, missing index #187, and Issue #341 family fixtures (executed within the workspace test run).
 3. **Stage 3 (Upstream Integration Corpus):** 92 fixtures ([Level 2](docs/testing/test-matrix-and-ci-audit.md#level-2-upstream-integration-regression-corpus-92-fixtures)) across 8 parallel workers, asserting `91 PASS / 1 XFAIL` ([UB-4](docs/upstream-bugs.md#ub-4) upstream fixture defect).
 4. **Stage 4 (Dual-Engine Differential Parity & Portable Invariants):** Micro differential fixture, all 10 standard slices (`s1a..s9`), 17-modality extended coverage (`--no-record`), zero-JVM portable invariants ([`harness/run_portable_invariants.sh`](harness/run_portable_invariants.sh)), and 18-slice multimodal suite (`--no-record`) against the VarDictJava oracle ([Level 3](docs/testing/test-matrix-and-ci-audit.md#level-3-dual-engine-differential-parity-testing)).
@@ -261,17 +261,17 @@ When opening a pull request (see the [`vardictrust-pr` skill](.agents/skills/var
 - [ ] No regression against the 5-target performance budget (`Rust <= Java` wall time and peak RSS; when comparing against `--baseline`, runtime and peak RSS within the `10%` default `--tolerance` across HG008, SEQC2, HG002, Amplicon, and HG008 CRAM twin $\le 2.50\times$).
 - [ ] No secrets or credentials in git history (`gitleaks`).
 - [ ] Multi-skill review completed and findings fixed through `/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`.
-- [ ] Waited for `copilot-pull-request-reviewer[bot]` review to finish; every review comment refuted or fixed with an inline reply and every review thread resolved (`resolveReviewThread`).
+- [ ] Completed an independent review (e.g. external model/CLI review via `opencode-go/muse-ember-1.1` or `opencode-go/subq-savant-1.5`, human reviewer, or `copilot-pull-request-reviewer[bot]` when available); every finding is addressed or refuted, and every GitHub PR review comment has an inline reply with all threads resolved (`resolveReviewThread`).
 
 ### 6.3 Mandatory Multi-Skill & Automated PR Review Resolution Gate ([AGENTS.md §15.8](AGENTS.md#15-definition-of-done-every-change))
 Before merging any pull request into `main`:
 1. **Multi-Skill Audit & Fix:** Run `/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines` on the PR diff (`git diff origin/main...HEAD`) and fix all identified correctness, ownership/mutability, error-handling, performance, and idiomatic Rust issues via Red/Green TDD.
-2. **Wait for Copilot PR Review Completion:** Never merge a PR solely because GitHub Actions CI checks are green while `copilot-pull-request-reviewer[bot]` is still pending in `requested_reviewers` or has not posted its review for the latest commit. Poll until the Copilot review is posted:
+2. **Complete & Wait for Independent PR Review:** Every PR must receive at least one independent review — for example, an external model/CLI review (`opencode-go/muse-ember-1.1` or `opencode-go/subq-savant-1.5`), a human reviewer, or `copilot-pull-request-reviewer[bot]` when enabled on the account/repository. Never merge a PR solely because GitHub Actions CI checks are green while any requested PR reviewer is still pending in `requested_reviewers` or has not posted its review for the latest commit. When GitHub reviewers are requested, poll until reviews are posted (and for CLI/external-model reviews without GitHub inline threads, record findings and fix commits in the PR body or a PR comment):
    ```bash
    gh api --paginate repos/palakpsheth/VarDictRust/pulls/<PR>/reviews \
      --jq '.[] | {id: .id, user: .user.login, state: .state, commit_id: .commit_id}'
    ```
-3. **Refute or Fix, Reply Inline, and Resolve Every Thread:** For every inline comment posted by `copilot-pull-request-reviewer[bot]` or any other automated/human reviewer:
+3. **Refute or Fix, Reply Inline, and Resolve Every Thread:** For every inline comment posted by any automated or human reviewer (e.g. `copilot-pull-request-reviewer[bot]` when active, or human peers):
    - Evaluate the finding technically; push a surgical fix commit (or prepare a technical refutation with code/oracle evidence if the suggestion is invalid) and re-run `bash harness/pr_check.sh`.
    - Reply inline to each comment (`repos/palakpsheth/VarDictRust/pulls/<PR>/comments/<COMMENT_ID>/replies`).
    - Resolve every review thread via the GitHub GraphQL `resolveReviewThread` mutation before running `gh pr merge <PR> --squash --delete-branch`.
@@ -404,7 +404,7 @@ Push `release/vX.Y.Z` and open a pull request to `main` via `gh pr create`, comp
    NFCORE_MODULES_DIR=/path/to/nf-core-modules bash packaging/nf-core/prepare_nfcore_pr.sh X.Y.Z
    python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --version X.Y.Z --phase post-nfcore
    ```
-   Once the upstream `nf-core/modules` PR passes all CI checks (`conda`, `docker`, `singularity`, `nf-core lint`, `pre-commit`) and `copilot-pull-request-reviewer[bot]` review, **do NOT** mass-ping `@nf-core/maintainers` or request `"team_reviewers":["maintainers"]` on routine `nf-core/modules` version-bump PRs (per `@famosab` on `nf-core/modules#13830`). Instead: (1) apply the `"Ready for Review"` and `"update module"` labels (`gh api repos/nf-core/modules/issues/<nfcore-pr>/labels -X POST --input - <<< '{"labels":["Ready for Review","update module"]}'`), and (2) request review in the `nf-core` Slack `#request-review` channel (or request a specific prior module maintainer such as `@nvnieuwk` or `@SPPearce` individually only when appropriate, without `@nf-core/maintainers`), then enqueue into the merge queue once approved (`gh api graphql -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { id state position } } }' -f id="$(gh api repos/nf-core/modules/pulls/<nfcore-pr> --jq '.node_id')"`).
+   Once the upstream `nf-core/modules` PR passes all CI checks (`conda`, `docker`, `singularity`, `nf-core lint`, `pre-commit`) and any automated/human review (e.g. `copilot-pull-request-reviewer[bot]` when active), **do NOT** mass-ping `@nf-core/maintainers` or request `"team_reviewers":["maintainers"]` on routine `nf-core/modules` version-bump PRs (per `@famosab` on `nf-core/modules#13830`). Instead: (1) apply the `"Ready for Review"` and `"update module"` labels (`gh api repos/nf-core/modules/issues/<nfcore-pr>/labels -X POST --input - <<< '{"labels":["Ready for Review","update module"]}'`), and (2) request review in the `nf-core` Slack `#request-review` channel (or request a specific prior module maintainer such as `@nvnieuwk` or `@SPPearce` individually only when appropriate, without `@nf-core/maintainers`), then enqueue into the merge queue once approved (`gh api graphql -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { id state position } } }' -f id="$(gh api repos/nf-core/modules/pulls/<nfcore-pr> --jq '.node_id')"`).
 3. **Sync ReadTheDocs Tags & Trigger `stable` + `latest` Documentation Builds:**
    ```bash
    bash harness/trigger_rtd.sh sync vardictrust vX.Y.Z

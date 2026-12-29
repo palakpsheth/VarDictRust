@@ -1655,11 +1655,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 98 CLI flags across 7 groups, 58 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --sv, --preset hifi|ont, and fgumi docs."""
+        """Verify 98 CLI flags across 7 groups, 60 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --sv, --preset hifi|ont, and fgumi docs."""
         cfg_src = (
             REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs"
         ).read_text(encoding="utf-8")
-        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 58;", cfg_src)
+        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 60;", cfg_src)
         self.assertIn('"consensus_bam_compat"', cfg_src)
         self.assertIn('"continuous_pstd_qstd"', cfg_src)
         self.assertIn('"sv_downstream_vcf_interop"', cfg_src)
@@ -1670,6 +1670,10 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertIn('"cigar_rescue_anchored_dual_sclip"', cfg_src)
         self.assertIn('"cigar_mnv_no_plus5_qcliff"', cfg_src)
         self.assertIn('"somatic_is_noise_indel_strong"', cfg_src)
+        self.assertIn('"paired_pstd_respects_vcf_filter"', cfg_src)
+        self.assertIn('"adjust_mnp_sclip_min_span_support"', cfg_src)
+        self.assertIn('"sv_filter_proper_pair_and_dovetail_dup"', cfg_src)
+        self.assertIn('"sv_filter_weak_unpaired_split_inv"', cfg_src)
 
         cli_doc = (REPO_ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
         cli_sec_start = cli_doc.index("## CLI Parameter Reference")
@@ -1732,7 +1736,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             ("docs/migration.md", migration),
         ):
             self.assertIn(
-                "58", doc_text, f"{rel_name} missing 58 CompatProfile switch count"
+                "60", doc_text, f"{rel_name} missing 60 CompatProfile switch count"
             )
             self.assertIn(
                 "consensus_bam_compat",
@@ -1783,6 +1787,26 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 f"{rel_name} missing somatic_is_noise_indel_strong",
             )
             self.assertIn(
+                "paired_pstd_respects_vcf_filter",
+                doc_text,
+                f"{rel_name} missing paired_pstd_respects_vcf_filter",
+            )
+            self.assertIn(
+                "adjust_mnp_sclip_min_span_support",
+                doc_text,
+                f"{rel_name} missing adjust_mnp_sclip_min_span_support",
+            )
+            self.assertIn(
+                "sv_filter_proper_pair_and_dovetail_dup",
+                doc_text,
+                f"{rel_name} missing sv_filter_proper_pair_and_dovetail_dup",
+            )
+            self.assertIn(
+                "sv_filter_weak_unpaired_split_inv",
+                doc_text,
+                f"{rel_name} missing sv_filter_weak_unpaired_split_inv",
+            )
+            self.assertIn(
                 "--orientation-bias", doc_text, f"{rel_name} missing --orientation-bias"
             )
             self.assertIn(
@@ -1798,7 +1822,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 f"{rel_name} must not mention ##VarDictRustUmi",
             )
 
-        # Verify check_release_consistency.py rejects backticked `41`–`55` switch-count regressions
+        # Verify check_release_consistency.py rejects backticked `41`–`56`/`58`–`59` switch-count regressions
         crc_path = (
             REPO_ROOT
             / ".agents"
@@ -1816,7 +1840,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         assert spec.loader is not None
         spec.loader.exec_module(crc_mod)
         crc_src = crc_path.read_text(encoding="utf-8")
-        self.assertIn("`?(?:41|42|48|49|50|51|52|53|54|55|56)`?", crc_src)
+        self.assertIn("`?(?:41|42|48|49|50|51|52|53|54|55|56|58|59)`?", crc_src)
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)
             for rel_copy in (
@@ -1875,6 +1899,10 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 "`54` correctness switches",
                 "`55` correctness switches",
                 "`56` correctness switches",
+                "`58` correctness switches",
+                "`59` correctness switches",
+                "activates `58` `CompatProfile` switches",
+                "activates `59` `CompatProfile` switches",
             ):
                 (td_p / "docs" / "migration.md").write_text(
                     migration + f"\n\n<!-- regression probe: {stale_snippet} -->\n",
@@ -1884,7 +1912,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 crc_mod.check_cli_and_migration_surfaces(td_p, probe_errs)
                 self.assertTrue(
                     any(
-                        "stale 41–56 CompatProfile switch count" in e
+                        "stale 41–56/58–59 CompatProfile switch count" in e
                         for e in probe_errs
                     ),
                     f"Expected `{stale_snippet}` to be rejected, got {probe_errs}",
@@ -1902,7 +1930,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             self.assertTrue(
                 any(
                     "crates/vardictrust-core/src/lib.rs" in e
-                    and "stale 41–56 CompatProfile switch count" in e
+                    and "stale 41–56/58–59 CompatProfile switch count" in e
                     for e in lib_probe_errs
                 ),
                 f"Expected lib.rs stale 42 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
@@ -1914,7 +1942,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             orig_cff = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
             (td_p / "CITATION.cff").write_text(
                 orig_cff.replace(
-                    "58 CompatProfile switches", "42 CompatProfile switches"
+                    "60 CompatProfile switches", "42 CompatProfile switches"
                 ),
                 encoding="utf-8",
             )
@@ -1922,7 +1950,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             crc_mod.check_cli_and_migration_surfaces(td_p, cff_probe_errs)
             self.assertTrue(
                 any(
-                    "CITATION.cff" in e and "58 CompatProfile switches" in e
+                    "CITATION.cff" in e and "60 CompatProfile switches" in e
                     for e in cff_probe_errs
                 ),
                 f"Expected stale 42 CompatProfile switches in CITATION.cff to be rejected, got {cff_probe_errs}",

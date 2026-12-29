@@ -3362,37 +3362,45 @@ def run_suite_wave5(
         )
 
     # Gate 5: Bounded -L (--min-sv-len) materialization, discordant suppression, & -L 1000000 32,768 bp ceiling
-    for sname, rfa, sbam, sreg in (
+    for sname, rfa, sbam, sreg, compat_flag, expect_off_suppressed in (
         (
             "Colo829_DUP843",
             p.fa_hg19,
             f"{p.vj_bams}/Colo829.chr20.DUPDiscSV.bam",
             "chr20:47124929-47131802",
+            "--compat=off",
+            False,
         ),
         (
             "Colo829_MarkingDUP",
             p.fa_hg19,
             f"{p.vj_bams}/Colo829.chr20.MarkingDUPSV.bam",
             "chr20:47131954-47132045",
+            "--compat=off",
+            False,
         ),
         (
             "NA12878_INVSimple",
             p.fa_hs38dh,
             f"{p.vj_bams}/NA12878.chrom20.INVSimpleSV.bam",
             "20:1961100-1961400",
+            "--compat=v1.3",
+            True,
         ),
         (
             "NA12878_INVFull",
             p.fa_hs38dh,
             f"{p.vj_bams}/NA12878.chrom20.INVFullSV.bam",
             "20:5926940-5927179",
+            "--compat=v1.3",
+            True,
         ),
     ):
         mgz = cache.run_vcf_gz(
             f"w5_mat_{sname}",
             rfa,
             sbam,
-            ["-R", sreg, "-f", "0.001", "--compat=off", "--vcf-all-alleles"],
+            ["-R", sreg, "-f", "0.001", compat_flag, "--vcf-all-alleles"],
         )
         with gzip.open(mgz, "rt", encoding="utf-8") as fh:
             mrows = [
@@ -3403,7 +3411,32 @@ def run_suite_wave5(
         if any("<" in r[4] for r in mrows) or not any(
             max(len(r[3]), len(r[4])) >= 20 and DNA_RE.match(r[4]) for r in mrows
         ):
-            raise AssertionError(f"{sname}: sub-1kb SV materialization check failed")
+            raise AssertionError(
+                f"{sname}: sub-1kb SV materialization check failed under {compat_flag}"
+            )
+        if expect_off_suppressed:
+            # Switch #60 (`sv_filter_weak_unpaired_split_inv`) suppresses VD=2 unpaired
+            # split-only <INV> artifacts under --compat=off while frozen --compat=v1.3 preserves them.
+            off_mgz = cache.run_vcf_gz(
+                f"w5_mat_{sname}_off",
+                rfa,
+                sbam,
+                ["-R", sreg, "-f", "0.001", "--compat=off", "--vcf-all-alleles"],
+            )
+            with gzip.open(off_mgz, "rt", encoding="utf-8") as fh:
+                off_rows = [
+                    ln.rstrip("\n").split("\t")
+                    for ln in fh
+                    if not ln.startswith("#") and ln.strip()
+                ]
+            if any(
+                "<" in r[4]
+                or (max(len(r[3]), len(r[4])) >= 20 and DNA_RE.match(r[4]))
+                for r in off_rows
+            ):
+                raise AssertionError(
+                    f"{sname}: expected Switch #60 under --compat=off to suppress weak unpaired <INV>, got {off_rows!r}"
+                )
 
     for dname, rfa, dbam, dreg, sup_l, res_l in (
         (
@@ -6409,6 +6442,9 @@ def run_suite_wave6(
     vj_subst_shift3 = 0
     off_indel_shift3 = 0
     multi_end_dups = 0
+    v13_dup_count = 0
+    off_dup_count = 0
+    off_multi_end_dups = 0
     for cname, ckind, rfa, bspec, cextra in w6_cohorts:
         cgz = cache.run_vcf_gz(
             f"w6_{cname}",
@@ -6439,14 +6475,15 @@ def run_suite_wave6(
                         kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
                         if int(kv.get("SHIFT3", "0")) > 0:
                             vj_subst_shift3 += 1
-        dup_ends: dict[tuple[str, int, str], set[int]] = {}
+        dup_ends_off: dict[tuple[str, int, str], set[int]] = {}
         with gzip.open(cgz, "rt", encoding="utf-8") as fh:
             for ln in fh:
                 if not ln.startswith("#") and ln.strip():
                     sp = ln.rstrip("\n").split("\t")
                     kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
                     if cname == "GIAB_HG002_1_5M" and sp[4] == "<DUP>":
-                        dup_ends.setdefault((sp[0], int(sp[1]), sp[3]), set()).add(
+                        off_dup_count += 1
+                        dup_ends_off.setdefault((sp[0], int(sp[1]), sp[3]), set()).add(
                             int(kv["END"])
                         )
                     for sa in sp[4].split(","):
@@ -6458,10 +6495,44 @@ def run_suite_wave6(
                         ):
                             off_indel_shift3 += 1
         if cname == "GIAB_HG002_1_5M":
-            multi_end_dups = sum(1 for ends in dup_ends.values() if len(ends) > 1)
-    if vj_subst_shift3 <= 0 or off_indel_shift3 <= 0 or multi_end_dups < 20:
+            off_multi_end_dups = sum(
+                1 for ends in dup_ends_off.values() if len(ends) > 1
+            )
+            # Run distinct-END <DUP> dedup regression against frozen --compat=v1.3
+            # (Switch #35 on, Switch #59 off) and verify --compat=off (Switch #59 on)
+            # suppresses those proper-pair <DUP> FPs.
+            v13_gz = cache.run_vcf_gz(
+                f"w6_v13_{cname}",
+                rfa,
+                bspec,
+                ["--compat=v1.3", "--vcf-all-alleles", *cextra],
+                kind=ckind,
+            )
+            dup_ends_v13: dict[tuple[str, int, str], set[int]] = {}
+            with gzip.open(v13_gz, "rt", encoding="utf-8") as fh:
+                for ln in fh:
+                    if not ln.startswith("#") and ln.strip():
+                        sp = ln.rstrip("\n").split("\t")
+                        if sp[4] == "<DUP>":
+                            v13_dup_count += 1
+                            kv = dict(
+                                x.split("=", 1) for x in sp[7].split(";") if "=" in x
+                            )
+                            dup_ends_v13.setdefault(
+                                (sp[0], int(sp[1]), sp[3]), set()
+                            ).add(int(kv["END"]))
+            multi_end_dups = sum(1 for ends in dup_ends_v13.values() if len(ends) > 1)
+    if (
+        vj_subst_shift3 <= 0
+        or off_indel_shift3 <= 0
+        or multi_end_dups < 20
+        or off_dup_count >= v13_dup_count
+        or off_multi_end_dups >= multi_end_dups
+    ):
         raise AssertionError(
-            f"Wave-6 Gate 1/2 failed: vj_subst_shift3={vj_subst_shift3}, off_indel_shift3={off_indel_shift3}, multi_end_dups={multi_end_dups}"
+            f"Wave-6 Gate 1/2 failed: vj_subst_shift3={vj_subst_shift3}, off_indel_shift3={off_indel_shift3}, "
+            f"multi_end_dups(v1.3)={multi_end_dups}, off_multi_end_dups={off_multi_end_dups}, "
+            f"v13_dup_count={v13_dup_count}, off_dup_count={off_dup_count}"
         )
 
     # Gate 3: Switch 34 (-u --compat=off mate-overlap bidirectional ALD balance)
@@ -11629,7 +11700,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (58 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (60 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -12189,7 +12260,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=58`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=60`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -12338,7 +12409,7 @@ def run_suite_v120(
     } ^ {ln for ln in seqc2_v13_untiled_txt.splitlines() if not ln.startswith("#")}
     if v13_tu_diff != v12_tu_diff or s_v13_m == s_off_m:
         raise AssertionError(
-            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or frozen v1.3 != off (Sw58 active) check failed: diff={v13_tu_diff ^ v12_tu_diff}"
+            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or frozen v1.3 != off (Sw58-60 active) check failed: diff={v13_tu_diff ^ v12_tu_diff}"
         )
     sw54_tile_bed = os.path.join(p.work_tmp, "i199_sw54_tile20k.bed")
     with open(sw54_tile_bed, "w", encoding="utf-8") as fh:
@@ -12846,7 +12917,7 @@ def run_suite_ablation(
     metrics_lock: threading.Lock,
 ) -> None:
     print(
-        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 16 cases..."
+        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 17 cases..."
     )
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
@@ -12897,8 +12968,9 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 14. SRR6109255 fgumi TP53 duplex -K slice (Switch 51 consensus_n_exempt_with_include_n)
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
+    // + 17. GIAB HG008-T|N chr3:194680000-194685000 paired somatic SV slice (Switches 59–60 sv_filter_proper_pair_and_dovetail_dup & sv_filter_weak_unpaired_split_inv)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 16] = [
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 17] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -13046,6 +13118,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            giab,
+            format!("{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"),
+            Some("chr3:194680000-194685000"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
@@ -13178,7 +13259,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) {
+        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) || sw_num == 59 || sw_num == 60 {
             assert!(
                 o_hash != ref_o_hash && l_hash != ref_l_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -13268,11 +13349,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 58
+        ab_data["switches"] != 60
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"58-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"60-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
@@ -13433,7 +13514,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 16 cases "
+        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 17 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "

@@ -212,6 +212,7 @@ struct CommonFieldFlags {
     reconcile_strand_hq: bool,
     nonnegative_subtracted_means: bool,
     is_ref_allele: bool,
+    weak_split_inv_floor: i32,
 }
 
 /// Fill the fields shared by every create_variant/create_insertion record
@@ -352,6 +353,9 @@ fn fill_common_fields(
         tvref.alt_meth_sum = cnt.meth_prob_sum;
         tvref.alt_meth_cnt = cnt.meth_cnt;
     }
+    tvref.weak_unpaired_split_inv = !flags.is_ref_allele
+        && cnt.weak_unpaired_split_inv
+        && tvref.pos_coverage < flags.weak_split_inv_floor;
 }
 
 enum SortedKeySlice<'a> {
@@ -1688,6 +1692,7 @@ impl<'a> ToVarsBuilder<'a> {
                 reconcile_strand_hq,
                 nonnegative_subtracted_means: self.config.compat.nonnegative_subtracted_means,
                 is_ref_allele,
+                weak_split_inv_floor: self.config.weak_split_inv_floor(),
             },
         );
         tvref
@@ -2120,6 +2125,7 @@ impl<'a> ToVarsBuilder<'a> {
                                 .compat
                                 .nonnegative_subtracted_means,
                             is_ref_allele: false,
+                            weak_split_inv_floor: self.config.weak_split_inv_floor(),
                         },
                     );
                     if local_amp && !reconcile_dp {

@@ -698,6 +698,11 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
 /// and Welford `(p_m2, q_m2)` via [`combine_pos_qual_moments`] **before** `cnt.saturating_add`.
 #[inline]
 pub(crate) fn merge_variation_accum(dst: &mut Variation, src: &Variation) {
+    if dst.cnt <= 0 {
+        dst.weak_unpaired_split_inv = src.cnt > 0 && src.weak_unpaired_split_inv;
+    } else if src.cnt > 0 {
+        dst.weak_unpaired_split_inv &= src.weak_unpaired_split_inv;
+    }
     combine_pos_qual_moments(dst, src);
     dst.cnt = dst.cnt.saturating_add(src.cnt);
     dst.fwd = dst.fwd.saturating_add(src.fwd);
@@ -777,6 +782,11 @@ pub fn adj_cnt(
     variant: &Variation,
     reference_var: Option<&mut Variation>,
 ) {
+    if var_to_add.cnt <= 0 {
+        var_to_add.weak_unpaired_split_inv = variant.cnt > 0 && variant.weak_unpaired_split_inv;
+    } else if variant.cnt > 0 {
+        var_to_add.weak_unpaired_split_inv &= variant.weak_unpaired_split_inv;
+    }
     combine_pos_qual_moments(var_to_add, variant);
     var_to_add.cnt = var_to_add.cnt.saturating_add(variant.cnt);
     var_to_add.extracnt = var_to_add.extracnt.saturating_add(variant.cnt);

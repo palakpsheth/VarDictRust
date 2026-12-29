@@ -110,7 +110,7 @@ replacements = [
 
 if ver_tuple >= (1, 2, 0):
     n_switches = (
-        58
+        60
         if ver_tuple >= (1, 4, 0)
         else (
             57
