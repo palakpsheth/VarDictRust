@@ -2985,6 +2985,12 @@ fn determinate_type(
     let vtc = variant_to_compare;
     let vartype = &standard_variant.var_type;
 
+    let likely_somatic_allowed = !config.compat.somatic_likely_requires_tumor_af_gt_normal
+        || (standard_variant.frequency.is_finite()
+            && vtc.frequency.is_finite()
+            && (standard_variant.frequency > vtc.frequency
+                || (vtc.pos_coverage <= 1 && vtc.frequency < 0.5)));
+
     let type_str = if vtc.is_good_var(v2_ref_variant, vartype, splice, config) {
         let t_freq = standard_variant.frequency;
         let n_het = vtc.frequency < 0.8 && vtc.frequency > 0.2;
@@ -2996,12 +3002,13 @@ fn determinate_type(
                     && somatic_fisher_loh_passes(standard_variant, vtc)))
         {
             LIKELY_LOH
-        } else if vtc.frequency < config.lofreq || vtc.pos_coverage <= 1 {
+        } else if (vtc.frequency < config.lofreq || vtc.pos_coverage <= 1) && likely_somatic_allowed
+        {
             LIKELY_SOMATIC
         } else {
             GERMLINE
         }
-    } else if vtc.frequency < config.lofreq || vtc.pos_coverage <= 1 {
+    } else if (vtc.frequency < config.lofreq || vtc.pos_coverage <= 1) && likely_somatic_allowed {
         LIKELY_SOMATIC
     } else {
         AF_DIFF
@@ -8419,6 +8426,169 @@ mod tests {
         assert!(
             comparisons <= 4 * ALLELES as u64,
             "description comparisons must stay linear in allele count, got {comparisons} for {ALLELES} alleles"
+        );
+    }
+
+    /// Switch #63 (`somatic_likely_requires_tumor_af_gt_normal`): real-data cases from
+    /// SEQC2 FFX_24h FFPE (`chr22:50220864 G>A`, `chr7:151312681 G>T`) and GIAB HG008
+    /// (`chr8:133541080`), plus boundary tie, 1x normal error, high-VAF vs 1/2 normal,
+    /// `is_noise` `StrongSomatic` preservation, and `NaN` fail-closed guards.
+    #[test]
+    fn test_switch63_somatic_likely_requires_tumor_af_gt_normal() {
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_var = |vt: &str,
+                      ref_a: &str,
+                      alt_a: &str,
+                      dp: i32,
+                      vd: i32,
+                      af: f64,
+                      qmean: f64,
+                      good_extras: bool| {
+            let mut v = Variant::new();
+            v.var_type = vt.to_string();
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = alt_a.to_string();
+            v.total_pos_cov = dp;
+            v.pos_coverage = vd;
+            v.hicnt = if good_extras { vd } else { 0 };
+            v.fwd = (vd + 1) / 2;
+            v.rev = vd - v.fwd;
+            v.ref_fwd_cov = (dp - vd).max(0) / 2;
+            v.ref_rev_cov = (dp - vd).max(0) - v.ref_fwd_cov;
+            v.frequency = af;
+            v.mean_position = if good_extras { 24.0 } else { 2.0 };
+            v.mean_quality = qmean;
+            v.mean_mapping_quality = if good_extras { 60.0 } else { 5.0 };
+            v.hq_lq_ratio = if good_extras { 10.0 } else { 0.1 };
+            v.pstd = good_extras;
+            v.qstd = good_extras;
+            v
+        };
+
+        let mut cfg_vj = test_config();
+        cfg_vj.compat = crate::config::COMPAT_VARDICTJAVA_1_8_3;
+        let mut cfg_v13 = test_config();
+        cfg_v13.compat = crate::config::COMPAT_V1_3;
+        let mut cfg_only = test_config();
+        cfg_only.compat = crate::config::CompatProfile::only_switch(62).unwrap();
+        let mut cfg_off = test_config();
+        cfg_off.compat = crate::config::COMPAT_OFF;
+
+        // 1. FFX_24h chr22:50220864 G>A (T=19/861=0.0221, N=6/270=0.0222):
+        //    good normal -> Germline; bad normal -> AFDiff.
+        let t_ffx = mk_var("SNV", "G", "A", 861, 19, 0.0221, 35.0, true);
+        let n_ffx_good = mk_var("SNV", "G", "A", 270, 6, 0.0222, 35.0, true);
+        let n_ffx_bad = mk_var("SNV", "G", "A", 270, 6, 0.0222, 35.0, false);
+        for (lbl, cfg) in [("vj", &cfg_vj), ("v1.3", &cfg_v13)] {
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_good.clone(), &splice),
+                LIKELY_SOMATIC,
+                "{lbl} good normal chr22:50220864"
+            );
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_bad.clone(), &splice),
+                LIKELY_SOMATIC,
+                "{lbl} bad normal chr22:50220864"
+            );
+        }
+        for (lbl, cfg) in [("only_62", &cfg_only), ("off", &cfg_off)] {
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_good.clone(), &splice),
+                GERMLINE,
+                "{lbl} good normal chr22:50220864"
+            );
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_bad.clone(), &splice),
+                AF_DIFF,
+                "{lbl} bad normal chr22:50220864"
+            );
+        }
+
+        // 2. Exact tie (T=0.04, N=0.04, N_VD=3) -> Germline / AFDiff under COMPAT_OFF.
+        let t_tie = mk_var("SNV", "G", "A", 75, 3, 0.04, 35.0, true);
+        let n_tie_good = mk_var("SNV", "G", "A", 75, 3, 0.04, 35.0, true);
+        let n_tie_bad = mk_var("SNV", "G", "A", 75, 3, 0.04, 35.0, false);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_tie_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_tie_bad.clone(), &splice),
+            AF_DIFF
+        );
+
+        // 3. 1x normal homozygous germline (FFX_24h chr7:151312681 G>T, T=23/23=1.0, N=1/1=1.0).
+        let t_hom = mk_var("SNV", "G", "T", 23, 23, 1.0, 35.0, true);
+        let n_hom_good = mk_var("SNV", "G", "T", 1, 1, 1.0, 35.0, true);
+        let n_hom_bad = mk_var("SNV", "G", "T", 1, 1, 1.0, 35.0, false);
+        assert_eq!(
+            determinate_type(&cfg_v13, None, &t_hom, &mut n_hom_good.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+        // With min_reads=2, 1x normal fails is_good_var -> AFDiff; with min_reads=1 -> Germline.
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_hom, &mut n_hom_good.clone(), &splice),
+            AF_DIFF
+        );
+        let mut cfg_off_mr1 = cfg_off.clone();
+        cfg_off_mr1.min_reads = 1;
+        assert_eq!(
+            determinate_type(&cfg_off_mr1, None, &t_hom, &mut n_hom_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_hom, &mut n_hom_bad.clone(), &splice),
+            AF_DIFF
+        );
+
+        // 4. Single normal error read at normal depth >= 3 (T=3/100=0.03, N=1/20=0.05 < 0.5).
+        let t_err1 = mk_var("SNV", "G", "A", 100, 3, 0.03, 35.0, true);
+        let n_err1 = mk_var("SNV", "G", "A", 20, 1, 0.05, 35.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_err1, &mut n_err1.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+
+        // 5. High-VAF tumor vs 1/2 normal (T=15/20=0.75, N=1/2=0.50 -> T > N).
+        let t_hi = mk_var("SNV", "G", "A", 20, 15, 0.75, 35.0, true);
+        let n_half = mk_var("SNV", "G", "A", 2, 1, 0.50, 35.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_hi, &mut n_half.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+
+        // 6. Real somatic TP with TiN (HG008 chr8:133541080, T=11/69=0.1594, N=4/88=0.0455).
+        let t_h8 = mk_var("Complex", "GACAT", "TAAAC", 69, 11, 0.1594, 35.0, true);
+        let n_h8 = mk_var("Complex", "GACAT", "TAAAC", 88, 4, 0.0455, 35.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_h8, &mut n_h8.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+
+        // 7. Noisy normal (qmean=4.0, N_VD=2, T=0.03, N=0.04): is_noise still promotes to StrongSomatic.
+        let t_noise = mk_var("SNV", "G", "A", 100, 3, 0.03, 35.0, true);
+        let mut n_noise = mk_var("SNV", "G", "A", 50, 2, 0.04, 4.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_noise, &mut n_noise, &splice),
+            STRONG_SOMATIC
+        );
+        assert_eq!(n_noise.pos_coverage, 0);
+
+        // 8. Non-finite (NaN) frequency in tumor or normal fails closed to Germline / AFDiff.
+        let t_nan = mk_var("SNV", "G", "A", 100, 5, f64::NAN, 35.0, true);
+        let n_nan_good = mk_var("SNV", "G", "A", 100, 3, f64::NAN, 35.0, true);
+        let n_nan_bad = mk_var("SNV", "G", "A", 100, 3, f64::NAN, 35.0, false);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_nan, &mut n_tie_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_nan_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_nan_bad.clone(), &splice),
+            AF_DIFF
         );
     }
 }

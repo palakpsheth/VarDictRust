@@ -241,7 +241,7 @@ fuzz_target!(|data: &[u8]| {
 
     // Pass 3: Structured bilateral soft-clip (`Switch 54` `cigar_rescue_anchored_dual_sclip`,
     // anchored `>= 25 bp` & `>= 50%`) + low-Q *cis*-MNV (`Switch 55` `cigar_mnv_no_plus5_qcliff`)
-    // across `COMPAT_V1_3` and arbitrary 62-bit `CompatProfile::from_mask`.
+    // across `COMPAT_V1_3` and arbitrary 63-bit `CompatProfile::from_mask`.
     let mid_m = (usize::from(data[0] % 35) + 20).min(ref_seq.len().max(1)); // 20..=54 bp
     let sc_l = usize::from(data[1] % 18) + 2;
     let sc_r = usize::from(data[2] % 18) + 2;

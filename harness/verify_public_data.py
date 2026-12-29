@@ -10879,7 +10879,9 @@ def run_suite_v120(
         if cols[6] == "PASS"
         and ("STATUS=StrongSomatic" in cols[7] or "STATUS=LikelySomatic" in cols[7])
     )
-    if len(s42_dup_map) * 5 >= len(raw_dup_map) or dup_som_pass * 5 >= raw_som_pass:
+    # Switch #63 already suppresses 102/111 recurrent T_AF<=N_AF raw somatic FPs (111->9),
+    # so assert >=5x total-call suppression (11 vs 441 = 40x) and strict duplex somatic cleanliness (5 < 9).
+    if len(s42_dup_map) * 5 >= len(raw_dup_map) or dup_som_pass >= raw_som_pass:
         raise AssertionError(
             f"Modality 13 duplex consensus error suppression check failed: duplex={len(s42_dup_map)} ({dup_som_pass} som PASS) "
             f"vs raw={len(raw_dup_map)} ({raw_som_pass} som PASS)"
@@ -11700,7 +11702,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (62 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (63 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -11743,7 +11745,9 @@ def run_suite_v120(
         int(fmt_v13["VD"]),
         int(fmt_off["VD"]),
     )
-    # Assert full 5-tier ladder headers & distinct transitions: vardictjava != v1.1 != v1.2 != v1.3 != off
+    # Assert full 5-tier ladder headers & distinct transitions on TP53 R248Q duplex:
+    # vardictjava != v1.1 != v1.2, and v1.3 == off after #246 restored Switch #58 parity
+    # (full v1.3 != off separation is verified on `gap8_4tier_ladder_hg008.bed` below).
     if (
         "##VarDictRustCompat=" in dup_vj_txt
         or "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
@@ -11758,19 +11762,21 @@ def run_suite_v120(
         or float(fmt_v12["PSTD"]) <= 1.0
         or float(fmt_v13["PSTD"]) <= 1.0
         or float(fmt_off["PSTD"]) <= 1.0
-        or m_v13 == m_off_lrn
+        or m_v13 != m_off_lrn
         or vj_dup_map == m_v11
         or m_v11 == m_v12
     ):
         raise AssertionError(
-            f"Falsification 5 (5-tier --compat ladder vardictjava!=v1.1!=v1.2!=v1.3!=off) failed: "
+            f"Falsification 5 (5-tier --compat ladder vardictjava!=v1.1!=v1.2, v1.3==off on clean TP53 R248Q duplex) failed: "
             f"fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12}, fmt_v13={fmt_v13}, fmt_off={fmt_off} (exp VD={vd_r248q_s42})"
         )
-    # Complete the 5-tier strict clinical ladder (`vardictjava != v1.1 != v1.2 != v1.3 != off`) on real GIAB HG008 Sw55/56 window
+    # Complete the 5-tier strict clinical ladder (`vardictjava != v1.1 != v1.2 != v1.3 != off`) on real GIAB HG008 Sw55/56/59/60 window
     lad_bed = os.path.join(p.work_tmp, "gap8_4tier_ladder_hg008.bed")
     with open(lad_bed, "w", encoding="utf-8") as fh:
         fh.write(
-            "chr1\t235466100\t235466220\tladder_sw55\nchr10\t90209350\t90209450\tladder_sw56\n"
+            "chr1\t235466100\t235466220\tladder_sw55\n"
+            "chr10\t90209350\t90209450\tladder_sw56\n"
+            "chr3\t194680000\t194685000\tladder_sw59_60\n"
         )
     h8_lad_pair = f"{p.g4_dir / 'hg008' / 'HG008-T.slice.bam'}|{p.g4_dir / 'hg008' / 'HG008-N.slice.bam'}"
     h8_lad_base = [
@@ -11838,7 +11844,7 @@ def run_suite_v120(
         or lad_m[3] == lad_m[4]
     ):
         raise AssertionError(
-            "Gap 8 5-tier clinical ladder on HG008 Sw55/56 window failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 != off)"
+            "Gap 8 5-tier clinical ladder on HG008 Sw55/56/59/60 window failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 != off)"
         )
 
     # -------------------------------------------------------------------------
@@ -12260,7 +12266,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=62`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=63`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -12917,7 +12923,7 @@ def run_suite_ablation(
     metrics_lock: threading.Lock,
 ) -> None:
     print(
-        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 19 cases..."
+        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 22 cases..."
     )
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
@@ -12969,10 +12975,13 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
     // + 17. GIAB HG008-T|N chr3:194680000-194685000 paired somatic SV slice (Switches 59–60 sv_filter_proper_pair_and_dovetail_dup & sv_filter_weak_unpaired_split_inv)
-    // + 18. GIAB HG002.GRCh38.2x250 chr21:16373400-16374000 single-sample VCF slice with min_reads=2, vcf_min_vd=4, vcf_min_depth=3 (Switch 61 hi_check_bounded_by_af)
+    // + 18. GIAB HG002.GRCh38.2x250 chr21:16859150-16859450 single-sample VCF slice with min_reads=2, vcf_min_vd=4, vcf_min_depth=3 (Switch 61 hi_check_bounded_by_af: chr21:16859316 G>GC DP=26 VD=2 AF=0.0769 HICNT=2 HICOV=2 HIAF=1.0000, present in both vardictjava and off)
     // + 19. GIAB HG002.GRCh38.2x250 chr21:20395000-20460000 single-sample long-span unpaired INV slice (Switch 62 sv_filter_long_unpaired_split_inv)
+    // + 20. GIAB HG002.GRCh38.2x250 chr22:25317800-25318100 single-sample MNP slice (Switch 58 adjust_mnp_sclip_min_span_support live only_58 & loo_58)
+    // + 21. SEQC2 FFX_24h chr9:137102260-137102320 paired somatic slice (Switch 63 somatic_likely_requires_tumor_af_gt_normal live only_63 & loo_63)
+    // + 22. SEQC2 FFX_24h chr9:137228300-137229000 short-span (252 bp <= 3*125) weak unpaired <INV> slice (Switch 60 live loo_60 independent of Switch 62)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 19] = [
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 22] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -13132,7 +13141,7 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
         (
             giab,
             format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
-            Some("chr21:16373400-16374000"),
+            Some("chr21:16859150-16859450"),
             None,
             false,
             false,
@@ -13142,6 +13151,33 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             giab,
             format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
             Some("chr21:20395000-20460000"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
+            Some("chr22:25317800-25318100"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            grch38,
+            format!("{g4}/v120/ffpe/FFX_IL_T_24h_1.slice.bam|{g4}/v120/ffpe/FFX_IL_N_24h_2.slice.bam"),
+            Some("chr9:137102260-137102320"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            grch38,
+            format!("{g4}/v120/ffpe/FFX_IL_T_24h_1.slice.bam"),
+            Some("chr9:137228300-137229000"),
             None,
             false,
             false,
@@ -13285,7 +13321,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=62).contains(&sw_num) {
+        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=63).contains(&sw_num) {
             assert!(
                 o_hash != ref_o_hash && l_hash != ref_l_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -13375,11 +13411,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 62
+        ab_data["switches"] != 63
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"62-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"63-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
@@ -13540,7 +13576,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 19 cases "
+        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 22 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "

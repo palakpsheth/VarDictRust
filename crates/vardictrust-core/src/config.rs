@@ -53,11 +53,11 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=62` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=63` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=62` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=63` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=62`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=63`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -87,7 +87,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (62 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, and `Issue #231` Parts 1–2 flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (63 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, and `Issue #231` Parts 1–2 flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -217,9 +217,16 @@ pub struct CompatProfile {
     pub hi_check_bounded_by_af: bool,
     /// Issue #231 Part 2 (`Switch 62`): Suppress long-span (`> 3 * eff_max_rl`) split-only `<INV>` candidates of any read count on paired short-read non-amplicon runs lacking discordant-pair, anchor, and reciprocal opposite-breakpoint soft-clip backing (preserving paired-somatic `Germline` calls via a dedicated `long_unpaired_split_inv` flag).
     pub sv_filter_long_unpaired_split_inv: bool,
+    /// `SomaticPostProcessModule.java:346-363` / `palakpsheth/VarDictRust#246`, `#231` (`Switch 63`):
+    /// Require tumor AF strictly greater than matched-normal AF (or single-read normal artifact
+    /// `pos_coverage <= 1 && frequency < 0.5`) before assigning `LikelySomatic` in
+    /// `determinate_type`, reclassifying `T_AF <= N_AF` variants (and 1x homozygous germline
+    /// normal alleles) to `Germline` or `AFDiff` without altering `is_noise` `StrongSomatic`
+    /// promotion.
+    pub somatic_likely_requires_tumor_af_gt_normal: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 62 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 63 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -284,10 +291,11 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     sv_filter_weak_unpaired_split_inv: false,
     hi_check_bounded_by_af: false,
     sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=62` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=63` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -352,10 +360,11 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     sv_filter_weak_unpaired_split_inv: false,
     hi_check_bounded_by_af: false,
     sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
 /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
-/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=62` disabled.
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=63` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     sanitize_sample_info: true,
@@ -420,10 +429,11 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     sv_filter_weak_unpaired_split_inv: false,
     hi_check_bounded_by_af: false,
     sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
 /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`) permanently freezing switches
-/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=62` disabled.
+/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=63` disabled.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
     sanitize_sample_info: true,
@@ -488,9 +498,10 @@ pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     sv_filter_weak_unpaired_split_inv: false,
     hi_check_bounded_by_af: false,
     sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 62 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 63 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -555,6 +566,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     sv_filter_weak_unpaired_split_inv: true,
     hi_check_bounded_by_af: true,
     sv_filter_long_unpaired_split_inv: true,
+    somatic_likely_requires_tumor_af_gt_normal: true,
 };
 
 impl Default for CompatProfile {
@@ -564,8 +576,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=62`).
-pub const COMPAT_SWITCH_COUNT: usize = 62;
+/// Canonical count of [`CompatProfile`] switches (`1..=63`).
+pub const COMPAT_SWITCH_COUNT: usize = 63;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -596,7 +608,7 @@ impl CompatProfile {
         COMPAT_V1_3
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=62` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=63` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -666,6 +678,7 @@ impl CompatProfile {
             sv_filter_weak_unpaired_split_inv: _,
             hi_check_bounded_by_af: _,
             sv_filter_long_unpaired_split_inv: _,
+            somatic_likely_requires_tumor_af_gt_normal: _,
         } = COMPAT_OFF;
 
         [
@@ -1040,6 +1053,12 @@ impl CompatProfile {
                 name: "sv_filter_long_unpaired_split_inv",
                 get: |p| p.sv_filter_long_unpaired_split_inv,
                 set: |p, v| p.sv_filter_long_unpaired_split_inv = v,
+            },
+            CompatSwitchSpec {
+                index: 62,
+                name: "somatic_likely_requires_tumor_af_gt_normal",
+                get: |p| p.somatic_likely_requires_tumor_af_gt_normal,
+                set: |p, v| p.somatic_likely_requires_tumor_af_gt_normal = v,
             },
         ]
     }
@@ -3022,9 +3041,10 @@ mod tests {
             sv_filter_weak_unpaired_split_inv,
             hi_check_bounded_by_af,
             sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 62] = [
+        let vj_switches: [bool; 63] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3087,6 +3107,7 @@ mod tests {
             sv_filter_weak_unpaired_split_inv,
             hi_check_bounded_by_af,
             sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -3155,9 +3176,10 @@ mod tests {
             sv_filter_weak_unpaired_split_inv,
             hi_check_bounded_by_af,
             sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 62] = [
+        let off_switches: [bool; 63] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3220,6 +3242,7 @@ mod tests {
             sv_filter_weak_unpaired_split_inv,
             hi_check_bounded_by_af,
             sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -4022,9 +4045,10 @@ mod tests {
                 sv_filter_weak_unpaired_split_inv,
                 hi_check_bounded_by_af,
                 sv_filter_long_unpaired_split_inv,
+                somatic_likely_requires_tumor_af_gt_normal,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 62] = [
+            let preset_switches: [bool; 63] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -4087,10 +4111,11 @@ mod tests {
                 sv_filter_weak_unpaired_split_inv,
                 hi_check_bounded_by_af,
                 sv_filter_long_unpaired_split_inv,
+                somatic_likely_requires_tumor_af_gt_normal,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 62 CompatProfile switches enabled for preset {preset}"
+                "expected all 63 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -4162,7 +4187,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 62);
+        assert_eq!(COMPAT_SWITCH_COUNT, 63);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -4185,9 +4210,10 @@ mod tests {
         assert_eq!(specs[58].name, "sv_filter_proper_pair_and_dovetail_dup");
         assert_eq!(specs[59].name, "sv_filter_weak_unpaired_split_inv");
         assert_eq!(specs[60].name, "hi_check_bounded_by_af");
+        assert_eq!(specs[61].name, "sv_filter_long_unpaired_split_inv");
         assert_eq!(
             specs[COMPAT_SWITCH_COUNT - 1].name,
-            "sv_filter_long_unpaired_split_inv"
+            "somatic_likely_requires_tumor_af_gt_normal"
         );
 
         let mut seen_names = std::collections::HashSet::new();
@@ -4228,7 +4254,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..62) and without_switch(0..62) + out-of-range None
+        // only_switch(0..63) and without_switch(0..63) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -4631,6 +4657,10 @@ mod tests {
         assert_eq!(switches[59].name, "sv_filter_weak_unpaired_split_inv");
         assert_eq!(switches[60].name, "hi_check_bounded_by_af");
         assert_eq!(switches[61].name, "sv_filter_long_unpaired_split_inv");
+        assert_eq!(
+            switches[62].name,
+            "somatic_likely_requires_tumor_af_gt_normal"
+        );
         const {
             assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
             assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
@@ -4638,12 +4668,14 @@ mod tests {
             assert!(!COMPAT_V1_3.sv_filter_weak_unpaired_split_inv);
             assert!(!COMPAT_V1_3.hi_check_bounded_by_af);
             assert!(!COMPAT_V1_3.sv_filter_long_unpaired_split_inv);
+            assert!(!COMPAT_V1_3.somatic_likely_requires_tumor_af_gt_normal);
             assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
             assert!(COMPAT_OFF.adjust_mnp_sclip_min_span_support);
             assert!(COMPAT_OFF.sv_filter_proper_pair_and_dovetail_dup);
             assert!(COMPAT_OFF.sv_filter_weak_unpaired_split_inv);
             assert!(COMPAT_OFF.hi_check_bounded_by_af);
             assert!(COMPAT_OFF.sv_filter_long_unpaired_split_inv);
+            assert!(COMPAT_OFF.somatic_likely_requires_tumor_af_gt_normal);
         }
 
         for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
@@ -4677,8 +4709,8 @@ mod tests {
     fn sv_mode_parse_and_validation_contract() {
         assert_eq!(SvMode::default(), SvMode::Legacy);
         assert_eq!(Config::default().sv_mode, SvMode::Legacy);
-        assert_eq!(COMPAT_SWITCH_COUNT, 62);
-        assert_eq!(CompatProfile::all_switches().len(), 62);
+        assert_eq!(COMPAT_SWITCH_COUNT, 63);
+        assert_eq!(CompatProfile::all_switches().len(), 63);
 
         for (raw, expected) in [
             ("local", SvMode::Local),

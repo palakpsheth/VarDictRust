@@ -11204,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 62);
+        assert_eq!(COMPAT_SWITCH_COUNT, 63);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -15176,8 +15176,64 @@ mod vcf_all_alleles_and_compat_off {
             false,
         );
 
+        // Switch 63 (index 62, `somatic_likely_requires_tumor_af_gt_normal`):
+        // Verbatim GRCh38.d1.vd1.fa chr22:50220810-50220920 (len 111), G>A at offset 54 (1-based pos 55).
+        // Provenance QNAMEs from SEQC2 FFX_IL_T_24h_1.slice.bam / FFX_IL_N_24h_2.slice.bam:
+        // K00169R:81:HNH35BBXX:2:2218:22810:45097 (tumor) & K00169R:81:HNH35BBXX:6:2208:29873:1103 (normal).
+        let (fa63, bam63_t, bam63_n) = {
+            let ref63: &[u8] = b"TGGCCGGGCGGGAGCCATGTCTGACACAGACTCCCCCAAGCTGATGCTGGCATCGGACACGTGTCCATGGGTGTTCCACCGTGGCCGGGTGGGAGCCACGTCCGACACGTT";
+            let mut alt63 = ref63.to_vec();
+            alt63[54] = b'A';
+            let fa63 = write_multi_contig_fasta(dir.path(), "m_w63_ffx", &[("chr22", ref63)]);
+            let mk_r = |name: &str, rev: bool, alt: bool| {
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    1,
+                    &[(ref63.len(), Kind::Match)],
+                    if alt { alt63.clone() } else { ref63.to_vec() },
+                    vec![35u8; ref63.len()],
+                    None,
+                )
+            };
+            let mut t_recs = Vec::with_capacity(100);
+            let mut n_recs = Vec::with_capacity(100);
+            for k in 0..100usize {
+                t_recs.push(mk_r(
+                    &if k == 0 {
+                        "K00169R:81:HNH35BBXX:2:2218:22810:45097".to_string()
+                    } else {
+                        format!("w63_t_{k}")
+                    },
+                    k % 2 == 1,
+                    k < 2,
+                ));
+                n_recs.push(mk_r(
+                    &if k == 0 {
+                        "K00169R:81:HNH35BBXX:6:2208:29873:1103".to_string()
+                    } else {
+                        format!("w63_n_{k}")
+                    },
+                    k % 2 == 1,
+                    k < 3,
+                ));
+            }
+            let bam63_t = dir.path().join("m_w63_ffx_t.bam");
+            let bam63_n = dir.path().join("m_w63_ffx_n.bam");
+            write_multi_contig_bam(&bam63_t, &[("chr22", ref63.len())], t_recs)
+                .expect("write m_w63_ffx_t.bam");
+            write_multi_contig_bam(&bam63_n, &[("chr22", ref63.len())], n_recs)
+                .expect("write m_w63_ffx_n.bam");
+            (fa63, bam63_t, bam63_n)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 62 switches across the 4 laws!
+        // Exhaustively execute all 63 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -15870,6 +15926,18 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                62 => Config {
+                    reference: fa63.to_string_lossy().into_owned(),
+                    bam: format!("{}|{}", bam63_t.display(), bam63_n.display()),
+                    sample: "W63_T|W63_N".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr22:20-90".to_string()),
+                    fisher: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -16267,6 +16335,15 @@ mod vcf_all_alleles_and_compat_off {
                                 .lines()
                                 .any(|l| l.contains("<inv") || l.contains("\t<INV>\t"))
                     }
+                    62 => {
+                        // Switch 63 reclassifies T_AF <= N_AF (`chr22:55 G>A`, T=2/100=0.02 vs N=3/100=0.03)
+                        // from `LikelySomatic` to `Germline` under `COMPAT_OFF` / `only_switch(62)`.
+                        rows.iter().any(|r| {
+                            r.starts_with("chr22\t55\t.\tG\tA\t")
+                                && r.contains("STATUS=Germline;")
+                                && !r.contains("STATUS=LikelySomatic;")
+                        })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -16641,6 +16718,18 @@ mod vcf_all_alleles_and_compat_off {
                     vcf_v13.contains("##VarDictRustCompat=v1.3\n")
                         && !target_holds(&var_v13, &vcf_v13),
                     "{sw_label}: frozen COMPAT_V1_3 must retain legacy long unpaired split <INV>, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 62 {
+                const {
+                    assert!(!COMPAT_V1_3.somatic_likely_requires_tumor_af_gt_normal);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy T_AF<=N_AF LikelySomatic, got:\n{vcf_v13}"
                 );
             }
         }
@@ -26290,7 +26379,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`, permanently frozen at `1..=57`) and
-        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=62`) must produce identical variant rows
+        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=63`) must produce identical variant rows
         // on this Switch 54/55 locus AND exact `Tiled == Untiled` parity!
         let vcf_v13_untiled = run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 0)).expect("v1.3 untiled");
         let vcf_v13_tiled =
@@ -26306,7 +26395,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=62) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
+            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=63) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(
@@ -28656,7 +28745,7 @@ mod issue231_switches_59_60 {
     /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.INVSV.bam`
     ///   (`VarDictJava/testdata/fastas/hg19.fa`, `chr20:46841555-46845755`) and
     ///   `NA21144.chrom11.INV5Disc.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`, `11:57970876-57971275`),
-    ///   verifying real `<INV>` calls remain 100% intact under 62-switch `COMPAT_OFF`.
+    ///   verifying real `<INV>` calls remain 100% intact under 63-switch `COMPAT_OFF`.
     #[test]
     fn switch60_preserves_colo829_invsv_and_na21144_inv5disc_real_bams_under_compat_off() {
         use vardictrust_core::config::{CompatProfile, COMPAT_OFF, COMPAT_SWITCH_COUNT};
@@ -28724,7 +28813,7 @@ mod issue231_switches_59_60 {
             assert_eq!(
                 rows_off,
                 extract_variants(&vcf_pre),
-                "{lbl} VCF calls under 62-switch COMPAT_OFF must remain 100% intact"
+                "{lbl} VCF calls under 63-switch COMPAT_OFF must remain 100% intact"
             );
         }
     }
