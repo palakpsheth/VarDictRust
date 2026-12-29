@@ -2487,6 +2487,49 @@ def test_ensure_fasta_dict_symlinks_target_or_generates(tmp_path):
     assert len(calls) == 1 and calls[0][:3] == ["samtools", "dict", str(bare_fa)]
 
 
+def test_arm_a_stratum3_override_and_roc1_keep_dup_subarm(
+    live_manifest: dict,
+    media_tmp_cache: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    refs = live_manifest["references"]
+
+    # 1. Default unset keeps 22-autosome Arm_A on C03-D4; VARDICTRUST_ARM_A_STRATUM3=1 forces 3-contig stratum
+    monkeypatch.delenv("VARDICTRUST_ARM_A_STRATUM3", raising=False)
+    c03d4_items = resolve_cohort_items(rows["C03-D4"], live_manifest)
+    invs_full = build_arm_invocations(
+        rows["C03-D4"], c03d4_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A",)
+    )
+    assert len(invs_full) == 1
+    assert len(invs_full[0].contig_shards) == 22
+
+    monkeypatch.setenv("VARDICTRUST_ARM_A_STRATUM3", "1")
+    invs_s3 = build_arm_invocations(
+        rows["C03-D4"], c03d4_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A",)
+    )
+    assert len(invs_s3) == 1
+    assert [s.contig for s in invs_s3[0].contig_shards] == ["chr1", "chr21", "chr22"]
+
+    # 2. C04-D3 and C07-D2 emit SubArm_keep_dup_F0x104 with --preset ctdna -F 0x104; non-ROC1 does not
+    for roc_ds in ("C04-D3", "C07-D2"):
+        r_items = [it for it in resolve_cohort_items(rows[roc_ds], live_manifest) if str(it.get("dest", "")).endswith(".cram")][:1]
+        invs_r = build_arm_invocations(
+            rows[roc_ds], r_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=True, available_presets={"ctdna"}
+        )
+        hits = [i for i in invs_r if i.arm_id == "SubArm_keep_dup_F0x104"]
+        assert len(hits) == 1, f"{roc_ds} must emit SubArm_keep_dup_F0x104"
+        argv = hits[0].argv
+        assert "--preset" in argv and argv[argv.index("--preset") + 1] == "ctdna"
+        assert "-F" in argv and argv[argv.index("-F") + 1] == "0x104"
+
+    non_roc_items = resolve_cohort_items(rows["C08-D3"], live_manifest)[:1]
+    invs_nr = build_arm_invocations(
+        rows["C08-D3"], non_roc_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=True, available_presets={"ctdna", "wes"}
+    )
+    assert not any(i.arm_id == "SubArm_keep_dup_F0x104" for i in invs_nr)
+
+
 
 
 

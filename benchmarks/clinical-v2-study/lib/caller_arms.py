@@ -1465,9 +1465,16 @@ def build_arm_invocations(
                 # Restrict 24-contig expansion STRICTLY to is_wgs, deriving naming from ref_fasta_id
                 wgs_modern_spans = get_contig_spans_for_ref(ref_id, mode="primary24", fasta_path=fasta_path)
                 wgs_stratum3_spans = get_contig_spans_for_ref(ref_id, mode="stratum3", fasta_path=fasta_path)
-                # Pin 5-dataset selective full-autosome Arm A, enforcing ref_fasta_id equality on C03-D1
+                # Pin 5-dataset selective full-autosome Arm A, enforcing ref_fasta_id equality on C03-D1;
+                # allow VARDICTRUST_ARM_A_STRATUM3=1 to run the fast 3-contig stratum instead.
+                force_stratum3_arm_a = os.environ.get("VARDICTRUST_ARM_A_STRATUM3", "").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
                 is_selective_arm_a = (
-                    cohort.dataset_id in SELECTIVE_FULL_AUTOSOME_ARM_A_DATASETS
+                    not force_stratum3_arm_a
+                    and cohort.dataset_id in SELECTIVE_FULL_AUTOSOME_ARM_A_DATASETS
                     and (cohort.dataset_id != "C03-D1" or (is_paired and ref_id == "GRCh38_GIABv3"))
                 )
                 wgs_arm_a_spans = (
@@ -1847,6 +1854,15 @@ def build_arm_invocations(
                 )
             if cohort.claim_id == "C13":
                 subarm_specs.append({"id": "SubArm_switch51_K", "extra": ["-K"], "note": "Switch 51 consensus-N -K audit"})
+            if cohort.dataset_id in ("C04-D3", "C07-D2"):
+                subarm_specs.append(
+                    {
+                        "id": "SubArm_keep_dup_F0x104",
+                        "extra": ["-F", "0x104"],
+                        "preset": b2_preset,
+                        "note": "ROC1 non-UMI cfDNA lossless 0x400 sensitivity ablation (-F 0x104 vs -F 0x504 on --preset ctdna)",
+                    }
+                )
             if cohort.claim_id == "C12":
                 # lib.rs:6335-6351: --pileup-sort is supported ONLY in Simple pileup mode
                 # (single BAM, no -a/-sp/8-col amplicon BED, no -i/--splice). Never emit
@@ -1895,7 +1911,8 @@ def build_arm_invocations(
                         exec_bin=bin_p,
                         out_file=out_base / f"{item_id}.{sa_id}{sa_ext}",
                         stats_file=stats_base / f"{item_id}.{sa_id}.stats.json",
-                        compat="off",
+                        compat=None if sa.get("preset") is not None else "off",
+                        preset=sa.get("preset"),
                         amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
                         single_primer=is_spe and bed8_valid,
                         splice_mode=is_splice,
