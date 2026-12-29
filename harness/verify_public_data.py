@@ -12969,7 +12969,7 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 16] = [
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 17] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
