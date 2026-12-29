@@ -1515,7 +1515,9 @@ class TestRepoAgentSkills(unittest.TestCase):
             "/ponytail-review",
             "/rust-router",
             "/pragmatic-rust-guidelines",
-            "copilot-pull-request-reviewer[bot]",
+            "independent review",
+            "opencode-go/muse-ember-1.1",
+            "opencode-go/subq-savant-1.5",
             "resolveReviewThread",
         )
         for surface in surfaces:

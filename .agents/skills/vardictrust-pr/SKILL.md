@@ -65,12 +65,12 @@ GH_PROMPT_DISABLED=1 GH_PAGER=cat gh pr create --repo palakpsheth/VarDictRust \
   --body-file /tmp/pr_body.md
 ```
 
-### 4. Mandatory Multi-Skill Review, Copilot Review Wait & Thread Resolution (`AGENTS.md` §15.8)
-Every PR in `VarDictRust` **must** complete both the multi-skill review gate and the Copilot review thread-resolution gate before merging:
+### 4. Mandatory Multi-Skill Review, Independent Review & Thread Resolution (`AGENTS.md` §15.8)
+Every PR in `VarDictRust` **must** complete both the multi-skill review gate and an **independent review** gate before merging:
 1. **Run Multi-Skill Review (`/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`):**
    Audit `git diff origin/main...HEAD` through all three skills (`/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`) and fix all findings using Red/Green TDD before merging.
-2. **Wait for `copilot-pull-request-reviewer[bot]` Review Completion:**
-   **Never** merge a PR solely because CI checks are green while `copilot-pull-request-reviewer[bot]` review is still pending. Poll non-interactively (`GH_PROMPT_DISABLED=1 GH_PAGER=cat`, never `gh pr view` or `gh pr checks --watch`) until `requested_reviewers` clears and `copilot-pull-request-reviewer[bot]` posts its review on the PR:
+2. **Complete & Wait for Independent Review (e.g. `opencode-go/muse-ember-1.1`, `opencode-go/subq-savant-1.5`, Human Reviewer, or `copilot-pull-request-reviewer[bot]` When Available):**
+   Run at least one independent external review — for example via `opencode-go/muse-ember-1.1`, `opencode-go/subq-savant-1.5`, a human reviewer, or `copilot-pull-request-reviewer[bot]` when enabled on the account/repository. **Never** merge a PR solely because CI checks are green while any requested PR reviewer is still pending. For CLI/external-model reviews without GitHub inline threads, record findings and fix commits in the PR body or a PR comment. When GitHub reviewers are requested, poll non-interactively (`GH_PROMPT_DISABLED=1 GH_PAGER=cat`, never `gh pr view` or `gh pr checks --watch`) until `requested_reviewers` clears and reviews post:
    ```bash
    gh api repos/palakpsheth/VarDictRust/pulls/<PR>/requested_reviewers \
      --jq '.users[].login'
@@ -132,7 +132,7 @@ Every PR in `VarDictRust` **must** complete both the multi-skill review gate and
 | "Only a comment or variable name changed in `crates/`; I'll manually update `engine_fingerprint` in `benchmarks/evidence/*.json`." | **Class-0 Integrity Violation (`AGENTS.md` §0b).** Never hand-edit `benchmarks/evidence/*.json`. Routine feature/bugfix PRs run `bash harness/pr_check.sh` (`<25s`, `--no-record`) without touching `benchmarks/evidence/*.json`; release certification PRs (`release/vX.Y.Z`) run `bash harness/recertify.sh`. |
 | "I only bumped `Cargo.toml` and `harness/tests/*`, so I'll mark the engine checkboxes `N/A` in the PR body." | `.githooks/pre-push` classifies `Cargo.*` and `harness/` as `CODE_CHANGES`. Run `bash harness/pr_check.sh` (6/6) and check `[x]` the Tier A engine checkboxes (marking the Tier B Release Recertification checkbox `N/A — deferred to release cut per two-tier testing policy` on routine PRs, or running `recertify.sh` + `acceptance.sh` on `release/vX.Y.Z` PRs). |
 | "I'll post one top-level PR comment instead of replying to each inline review comment." | Reply directly to each inline review thread (`/pulls/<PR>/comments/<id>/replies`) and resolve every review thread via `resolveReviewThread` so reviewers and auditors can trace every resolution. |
-| "All GitHub Actions CI checks are green, so I can merge right away without waiting for Copilot or running the review skills." | **Forbidden (`AGENTS.md` §15.8).** Every PR must run `/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`, wait for `copilot-pull-request-reviewer[bot]` to complete its review, refute/fix + reply inline to every comment, and resolve all review threads (`resolveReviewThread`) before squash-merging. |
+| "All GitHub Actions CI checks are green, so I can merge right away without waiting for an independent review or running the review skills." | **Forbidden (`AGENTS.md` §15.8).** Every PR must run `/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`, complete an independent review (e.g. `opencode-go/muse-ember-1.1`, `opencode-go/subq-savant-1.5`, human reviewer, or `copilot-pull-request-reviewer[bot]` when available), refute/fix + reply inline to every GitHub PR comment, and resolve all review threads (`resolveReviewThread`) before squash-merging. |
 | "I cited the paper in a Rust doc-comment, so `CITATION.cff`, `README.md`, `docs/`, and `paper/` can wait until the next release." | **Forbidden (`AGENTS.md` §15.10).** Every PR introducing or modifying algorithms, models, specifications, curated catalogs, or benchmark datasets must synchronize DOI-verified citations across `README.md`, `CITATION.cff` (`abstract:` switch count + `references:`), `docs/`, and `paper/` before merge, preserving `Lai et al. 2016` (`doi:10.1093/nar/gkw227`) attribution primacy. |
 
 ## Red Flags — STOP Immediately If You Catch Yourself
