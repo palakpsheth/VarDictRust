@@ -1979,6 +1979,16 @@ impl Config {
         )
     }
 
+    /// Minimum split-read count (`min_reads + 3`) required for an unpaired split-read `<INV>`
+    /// candidate without discordant-pair, backed-anchor, or short-span reciprocal-clip support
+    /// under `CompatProfile::sv_filter_weak_unpaired_split_inv` (`Switch 60`).
+    #[inline]
+    pub fn weak_split_inv_floor(&self) -> i32 {
+        i32::try_from(self.min_reads)
+            .unwrap_or(i32::MAX)
+            .saturating_add(3)
+    }
+
     /// True when consensus-masked query `'N'`/`'n'` bases on a consensus-depth read
     /// (`has_consensus_depth`: `cD >= 1` or `DRAGEN` `XV + XW >= 1`) are exempted from `-m` (`NM`)
     /// mismatch drops and `CigarModifier` terminal-mismatch soft-clipping (`Switch 42`

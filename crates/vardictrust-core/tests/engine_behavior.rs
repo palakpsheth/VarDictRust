@@ -14598,15 +14598,16 @@ mod vcf_all_alleles_and_compat_off {
         // `HISEQ1:93:H2YHMBCXX:1:2203:7386:60885` `147/99` at `chr22:20007105/20007106`,
         // `D00360:97:H2YVMBCXX:2:2204:15615:66832` unflagged `81/161` at `chr21:23610331`,
         // `D00360:94:H2YT5BCXX:2:1101:10702:13815` mis-signed `81/161` at `chr22:19726969/19726966`,
-        // plus unflagged `145/97` `13S` boundary-anchored adapter dovetails like `chr22:22585810`).
-        #[allow(clippy::type_complexity)]
-        fn build_switch59_hg002_dup_fixtures(
-            dir: &Path,
-        ) -> (
+        // plus `HISEQ1:93:H2YHMBCXX:2:1105:1863:26249` at `chr21:15031928` — `83/163` same-start
+        // `12S238M`/`238M12S` in HG002 with `0x0002` cleared and 1 bp trimmed/shifted to unflagged
+        // `81/161` `12S238M`/`237M12S` at `chr21:15031928/15031929` to isolate `12 == SEED_2`
+        // boundary-anchored adapter dovetails).
+        type Switch59DupFixtures = (
             PathBuf,
             PathBuf,
             [(&'static str, PathBuf, PathBuf, &'static str); 4],
-        ) {
+        );
+        fn build_switch59_hg002_dup_fixtures(dir: &Path) -> Switch59DupFixtures {
             let mk_pe_ascii = |qname: &str,
                                flag: u16,
                                start_1: usize,
@@ -14729,10 +14730,12 @@ mod vcf_all_alleles_and_compat_off {
             }
 
             // Species E: `chr21:15031889-15032238` (`350 bp`), `HISEQ1:93:H2YHMBCXX:2:1105:1863:26249`
-            // (`12S238M` `CTCTTCCGATCT...` at local `40` == `chr21:15031928` and `237M12S` `...AGATCGGAAGAG`
-            // at local `41` == `chr21:15031929`, unflagged `81/161`), strictly isolating
-            // `is_overlapping_adapter_dovetail` (`0x0002 == 0`, `start != mate_start`,
-            // `read_dir_num * (start - mate_start) == +1 > 0`, `12 == SEED_2 < 16` boundary-anchored core match).
+            // (`83/163` same-start `12S238M`/`238M12S` in HG002 at `chr21:15031928`, with `0x0002`
+            // cleared to unflagged `81/161` and the forward mate 1 bp trimmed/shifted to `237M12S`
+            // `...AGATCGGAAGAG` at local `41` == `chr21:15031929` vs `12S238M` `CTCTTCCGATCT...`
+            // at local `40` == `chr21:15031928`), strictly isolating `is_overlapping_adapter_dovetail`
+            // (`0x0002 == 0`, `start != mate_start`, `read_dir_num * (start - mate_start) == +1 > 0`,
+            // `12 == SEED_2 < 16` boundary-anchored core match).
             let ref59_e: &[u8] = b"GGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTTTTGATTTTTAGCTCAAAGCCAAGCCATTAATAACAAAGCCAGAACTATGACTATCCAAAACAAGAACTCTTC";
             assert_eq!(ref59_e.len(), 350);
             let fa59_e = write_multi_contig_fasta(dir, "m_w59_e", &[("chr21", ref59_e)]);
@@ -14883,14 +14886,12 @@ mod vcf_all_alleles_and_compat_off {
 
         // Switch 60 (index 59, `sv_filter_weak_unpaired_split_inv` — Issue #231 Part 1 / #214 Group 2):
         // Real-data provenance: NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa`
-        // `chr21:17628771-17628920` + `chr21:17661275-17661554` symbolic `<INV>` at `chr21:17628803`
-        // via `D00360:96:H2YLYBCXX:1:1204:9812:23393`, plus `chr21:19959931-19960230` explicit-`<INV>`
+        // `chr21:17628701-17628920` + `chr21:17661275-17661554` symbolic `<INV>` at `chr21:17628803`
+        // via `D00360:96:H2YLYBCXX:1:1204:9812:23393`, plus `chr21:19959901-19960230` explicit-`<INV>`
         // `TYPE=Complex` at `chr21:19959975` via `D00360:97:H2YVMBCXX:1:2105:14554:66103` and
         // `find_inv_sub_paths` `scv.cnt == 1` singleton soft-clip rescue suppression).
-        #[allow(clippy::type_complexity)]
-        fn build_switch60_hg002_inv_fixtures(
-            dir: &Path,
-        ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        type Switch60InvFixtures = (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf);
+        fn build_switch60_hg002_inv_fixtures(dir: &Path) -> Switch60InvFixtures {
             let mk_pe_ascii = |qname: &str,
                                flag: u16,
                                start_1: usize,
@@ -15123,7 +15124,7 @@ mod vcf_all_alleles_and_compat_off {
             build_switch60_hg002_inv_fixtures(dir.path());
 
         // -----------------------------------------------------------------
-        // Exhaustively execute all 58 switches across the 4 laws!
+        // Exhaustively execute all 60 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -26174,7 +26175,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`, permanently frozen at `1..=57`) and
-        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=58`) must produce identical variant rows
+        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=60`) must produce identical variant rows
         // on this Switch 54/55 locus AND exact `Tiled == Untiled` parity!
         let vcf_v13_untiled = run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 0)).expect("v1.3 untiled");
         let vcf_v13_tiled =
@@ -26190,7 +26191,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=58) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
+            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=60) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(
@@ -27221,6 +27222,148 @@ mod issue231_switches_59_60 {
                 .any(|r| r.contains("SVTYPE=DUP") && r.contains("\t<DUP>\t")),
             "expected disjoint outward 0x0002 <DUP> call, got:\n{vcf_off}"
         );
+
+        // Regression: touching 1-bp half-open `bwa mem pes[RF]` `0x0002` pair with soft-clipped
+        // reverse mate (`MC:Z:60S190M` at `start = 300 -> end = 490`, forward mate `230M20S` at
+        // `start = 490 -> end = 720`, touching at half-open `490` with `0 bp` overlap). Without
+        // deriving `mate_end` from `record.mc` (`490` instead of `300 + 250 = 550 > 490`) and
+        // half-open `<=`, the forward mate at `490` would be asymmetrically dropped!
+        {
+            use noodles::sam::alignment::record::data::field::Tag;
+            use noodles::sam::alignment::record_buf::data::field::Value as AuxValue;
+            let bam_touch = dir.path().join("pes_rf_touch_mc.bam");
+            let mut touch_recs = Vec::with_capacity(8);
+            for rep in 0..4usize {
+                let mut rev_seq = ref_chr21[900..960].to_vec();
+                rev_seq.extend_from_slice(&ref_chr21[299..489]);
+                let mut r83 = mk_contig_rec(
+                    &format!("pes_rf_touch_mc_{rep}"),
+                    0,
+                    Flags::from(83u16),
+                    300,
+                    &[(60, Kind::SoftClip), (190, Kind::Match)],
+                    rev_seq,
+                    [39u8; 250].to_vec(),
+                    Some((0, 490, 420)),
+                );
+                r83.data_mut()
+                    .insert(Tag::MATE_CIGAR, AuxValue::String("230M20S".into()));
+                touch_recs.push(r83);
+
+                let mut fwd_seq = ref_chr21[489..719].to_vec();
+                fwd_seq.extend_from_slice(&ref_chr21[299..319]);
+                let mut r163 = mk_contig_rec(
+                    &format!("pes_rf_touch_mc_{rep}"),
+                    0,
+                    Flags::from(163u16),
+                    490,
+                    &[(230, Kind::Match), (20, Kind::SoftClip)],
+                    fwd_seq,
+                    [39u8; 250].to_vec(),
+                    Some((0, 300, -420)),
+                );
+                r163.data_mut()
+                    .insert(Tag::MATE_CIGAR, AuxValue::String("60S190M".into()));
+                touch_recs.push(r163);
+            }
+            write_multi_contig_bam(&bam_touch, &[("chr21", ref_chr21.len())], touch_recs)
+                .expect("pes_rf_touch_mc");
+            let run_touch = |compat: CompatProfile| -> Vec<String> {
+                let mut c = mk_cfg(compat);
+                c.bam = bam_touch.to_string_lossy().into_owned();
+                extract_variants(&run_core_vcf(&c).expect("run_touch"))
+            };
+            let touch_off = run_touch(COMPAT_OFF);
+            assert_eq!(
+                touch_off,
+                run_touch(CompatProfile::without_switch(58).unwrap()),
+                "touching half-open bwa mem pes[RF] 0x0002 pair with MC:Z:60S190M must preserve both mates symmetrically"
+            );
+            assert!(
+                touch_off
+                    .iter()
+                    .any(|r| r.contains("SVTYPE=DUP") && r.contains("\t<DUP>\t")),
+                "expected touching half-open pes[RF] <DUP> call, got: {touch_off:?}"
+            );
+        }
+
+        // Regression: `CigarModifier`-trimmed adapter dovetail fallback (`16S -> 14S` losing leading `AG` prefix)
+        // on verbatim `GRCh38` `chr21:15031889-15032238` (`350 bp`, where `ref_trim[266..276] == b"AGTCAAAGGG"`).
+        // Unflagged `161` forward reads (`start = 41`, `226M16S`, `pnext = 40`, `tlen = -227`, `0x0002 == 0`)
+        // carry a 16 bp TruSeq Universal clip `AGATCGGAAGAGCACA` right at `idx0 = 266` (`AG`), so
+        // `CigarModifier` absorbs the 2 matching `AG` bases into `M` (`228M14S`), leaving shifted 14 bp
+        // `ATCGGAAGAGCACA` (`>= 12`) in `cigar_elements` while `&record.cigar` retains the intact `16S`
+        // TruSeq core. Paired with `81` reverse mates carrying `12S` `CTCTTCCGATCT` (`svrdup` empty, so
+        // `svfdup` alone would emit `<DUP>` unless `161` hits the raw `&record.cigar` fallback), the
+        // fallback MUST fire and suppress the false `<DUP>`.
+        let ref_trim: &[u8] = b"GGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTTTTGATTTTTAGCTCAAAGCCAAGCCATTAATAACAAAGCCAGAACTATGACTATCCAAAACAAGAACTCTTC";
+        assert_eq!(&ref_trim[266..272], b"AGTCAA");
+        let fa_trim =
+            write_multi_contig_fasta(dir.path(), "trim16_14s_dup59", &[("chr21", ref_trim)]);
+        let bam_trim = dir.path().join("trim16_14s_dup59.bam");
+        let mut fwd_seq = ref_trim[40..266].to_vec();
+        fwd_seq.extend_from_slice(b"AGATCGGAAGAGCACA");
+        assert_eq!(fwd_seq.len(), 242);
+        let mut rev_seq = b"CTCTTCCGATCT".to_vec();
+        rev_seq.extend_from_slice(&ref_trim[39..265]);
+        assert_eq!(rev_seq.len(), 238);
+        let mut trim_recs = Vec::with_capacity(12);
+        for rep in 0..6usize {
+            trim_recs.push(mk_contig_rec(
+                &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_trim_{rep}"),
+                0,
+                Flags::from(81u16),
+                40,
+                &[(12, Kind::SoftClip), (226, Kind::Match)],
+                rev_seq.clone(),
+                [38u8; 238].to_vec(),
+                Some((0, 41, 227)),
+            ));
+            trim_recs.push(mk_contig_rec(
+                &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_trim_{rep}"),
+                0,
+                Flags::from(161u16),
+                41,
+                &[(226, Kind::Match), (16, Kind::SoftClip)],
+                fwd_seq.clone(),
+                [38u8; 242].to_vec(),
+                Some((0, 40, -227)),
+            ));
+        }
+        write_multi_contig_bam(&bam_trim, &[("chr21", ref_trim.len())], trim_recs)
+            .expect("trim16_14s_dup59");
+        let run_trim = |compat: CompatProfile| -> Vec<String> {
+            let vcf = run_core_vcf(&Config {
+                reference: fa_trim.to_string_lossy().into_owned(),
+                bam: bam_trim.to_string_lossy().into_owned(),
+                sample: "HG002_TRIM_16_14S".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-350".to_string()),
+                min_reads: 1,
+                sv_min_len: 100,
+                vcf_min_splitreads: 0,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            })
+            .expect("trim16_14s run");
+            extract_variants(&vcf)
+        };
+        assert!(
+            run_trim(CompatProfile::without_switch(58).unwrap())
+                .iter()
+                .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t")),
+            "baseline without_switch(58) must emit false <DUP> on 16S->14S trimmed adapter dovetail"
+        );
+        for prof in [CompatProfile::only_switch(58).unwrap(), COMPAT_OFF] {
+            let rows = run_trim(prof);
+            assert!(
+                rows.iter()
+                    .all(|r| !r.contains("SVTYPE=DUP") && !r.contains("\t<DUP>\t")),
+                "Switch 59 &record.cigar fallback must suppress 16S->14S modify_cigar-trimmed adapter dovetail <DUP>, got: {rows:?}"
+            );
+        }
     }
 
     /// Real-data provenance:
@@ -27457,11 +27600,15 @@ mod issue231_switches_59_60 {
 
     /// Real-data provenance:
     /// - NIST GIAB `HG002.GRCh38.2x250.bam` `D00360:96:H2YLYBCXX:1:1204:9812:23393` symbolic `<INV>`
-    ///   on concatenated verbatim `GRCh38` `chr21:17628771-17628920` (`150 bp`) +
-    ///   `chr21:17661275-17661554` (`280 bp`) (`430 bp` total), verifying paired somatic symmetry
-    ///   under `COMPAT_OFF` (`min_reads = 2`, `weak_split_inv_floor = 5`):
+    ///   on concatenated verbatim `GRCh38` `chr21:17628701-17628920` (`220 bp`) +
+    ///   `chr21:17661275-17661554` (`280 bp`) (`500 bp` total), plus `chr21:19959901-19960230`
+    ///   (`330 bp`, `D00360:97:H2YVMBCXX:1:2105:14554:66103` explicit short `<INV>`), verifying
+    ///   paired somatic symmetry and edge guards under `COMPAT_OFF` (`min_reads = 2`,
+    ///   `weak_split_inv_floor = 5`):
     ///   `(T=6, N=3)` -> `Germline`; `(T=3, N=3)` -> `Germline`; `(T=3, N=6)` -> `Germline`;
-    ///   `(T=3, N=0)` -> suppressed; `(T=0, N=3)` -> suppressed.
+    ///   `(T=3, N=0)` / `(T=0, N=3)` -> suppressed; `(T=3, N=empty)` / `(T=empty, N=3)`
+    ///   (`calling_for_one_sample`) -> suppressed; multi-clip `anchor_has_inv` (`cnt=2+2=4 < 5`
+    ///   shared anchor) -> suppressed; `is_noise` + `Switch 56` low-Q normal explicit `<INV>` -> suppressed.
     #[test]
     fn switch60_paired_somatic_symmetry_preserves_germline_and_suppresses_weak_solo_calls() {
         use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
@@ -27590,6 +27737,471 @@ mod issue231_switches_59_60 {
                 .all(|r| !r.contains("\t<INV>\t")),
             "COMPAT_OFF must suppress weak unpaired solo normal (T=0, N=3) StrongLOH <INV>"
         );
+
+        // Regression 1: `calling_for_one_sample` (`SampleSpecific` when counterpart BAM has `DP == 0`
+        // `(T=3, N=empty)` and `Deletion` `(T=empty, N=3)`):
+        let bam_empty = dir.path().join("som_empty.bam");
+        write_multi_contig_bam(&bam_empty, &[("chr21", ref_sym.len())], Vec::new())
+            .expect("som_empty");
+        assert!(
+            run_paired(&bam3, &bam_empty, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=SampleSpecific;")),
+            "baseline without_switch(59) must emit SampleSpecific <INV> for (T=3, N=empty)"
+        );
+        assert!(
+            run_paired(&bam_empty, &bam3, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Deletion;")),
+            "baseline without_switch(59) must emit Deletion <INV> for (T=empty, N=3)"
+        );
+        for prof in [CompatProfile::only_switch(59).unwrap(), COMPAT_OFF] {
+            assert!(
+                run_paired(&bam3, &bam_empty, prof)
+                    .iter()
+                    .all(|r| !r.contains("\t<INV>\t")),
+                "Switch 60 must suppress SampleSpecific weak <INV> when normal DP==0 (T=3, N=empty)"
+            );
+            assert!(
+                run_paired(&bam_empty, &bam3, prof)
+                    .iter()
+                    .all(|r| !r.contains("\t<INV>\t")),
+                "Switch 60 must suppress Deletion weak <INV> when tumor DP==0 (T=empty, N=3)"
+            );
+        }
+
+        // Regression 2: Paired-somatic multi-clip `anchor_has_inv` self-poisoning:
+        // Two weak `cnt = 2` split-read clips sharing anchor `p_adj = 103` (both (a) two distinct
+        // 3' clips at `p3 = 480` and `p3 = 486` anchoring at `103` with `VD = 2` each, and (b)
+        // `p5 = 103` `cnt = 2` + `p3 = 480` `cnt = 2` on `read_len = 110` where `span = 377 > 3 * 110 = 330`
+        // merges into the same `vn` with combined `cnt = 4 < weak_split_inv_floor = 5`) MUST stay suppressed!
+        let rc_sym = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => other,
+                })
+                .collect()
+        };
+        let build_multiclip_bam = |stem: &str, same_vn_5_and_3: bool| -> PathBuf {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 30, 55, 290, 340, 380].into_iter().enumerate() {
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_wt_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(110, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 110].to_vec(),
+                    [39u8; 110].to_vec(),
+                    None,
+                ));
+            }
+            for k in 0..2usize {
+                let slen = 35;
+                let mlen = 110 - slen;
+                let st_a = 480 - mlen;
+                let mut seq_a = ref_sym[st_a - 1..479].to_vec();
+                seq_a.extend_from_slice(&rc_sym(&ref_sym[102..102 + slen]));
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_p3_480_{k}"),
+                    0,
+                    if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    st_a,
+                    &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                    seq_a,
+                    [38u8 + (k as u8); 110].to_vec(),
+                    None,
+                ));
+                if same_vn_5_and_3 {
+                    let mut seq_5 = rc_sym(&ref_sym[479 - slen..479]);
+                    seq_5.extend_from_slice(&ref_sym[102..102 + mlen]);
+                    recs.push(mk_contig_rec(
+                        &format!("{stem}_p5_103_{k}"),
+                        0,
+                        if k % 2 == 1 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        103,
+                        &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                        seq_5,
+                        [38u8 + (k as u8); 110].to_vec(),
+                        None,
+                    ));
+                } else {
+                    let st_b = 486 - mlen;
+                    let mut seq_b = ref_sym[st_b - 1..485].to_vec();
+                    seq_b.extend_from_slice(&rc_sym(&ref_sym[102..102 + slen]));
+                    recs.push(mk_contig_rec(
+                        &format!("{stem}_p3_486_{k}"),
+                        0,
+                        if k % 2 == 1 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st_b,
+                        &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                        seq_b,
+                        [38u8 + (k as u8); 110].to_vec(),
+                        None,
+                    ));
+                }
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect(stem);
+            p
+        };
+        let bam_wt110 = {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 30, 55, 290, 340, 380].into_iter().enumerate() {
+                recs.push(mk_contig_rec(
+                    &format!("wt110_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(110, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 110].to_vec(),
+                    [39u8; 110].to_vec(),
+                    None,
+                ));
+            }
+            let p = dir.path().join("som_wt110.bam");
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect("som_wt110");
+            p
+        };
+        for (lbl, mc_bam) in [
+            (
+                "distinct_vn_cnt2_plus_cnt2",
+                build_multiclip_bam("mc_distinct", false),
+            ),
+            (
+                "merged_vn_cnt2_plus_cnt2_eq_4",
+                build_multiclip_bam("mc_merged4", true),
+            ),
+        ] {
+            assert!(
+                run_paired(&mc_bam, &bam_wt110, wo60)
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=StrongSomatic;")),
+                "baseline without_switch(59) must emit StrongSomatic <INV> on {lbl}"
+            );
+            let off_t = run_paired(&mc_bam, &bam_wt110, COMPAT_OFF);
+            assert!(
+                off_t.iter().all(|r| !r.contains("\t<INV>\t")),
+                "COMPAT_OFF must suppress multi-clip anchor_has_inv weak <INV> in tumor ({lbl}), got: {off_t:?}"
+            );
+            let off_n = run_paired(&bam_wt110, &mc_bam, COMPAT_OFF);
+            assert!(
+                off_n.iter().all(|r| !r.contains("\t<INV>\t")),
+                "COMPAT_OFF must suppress multi-clip anchor_has_inv weak <INV> in normal ({lbl}), got: {off_n:?}"
+            );
+        }
+
+        // Regression 3: Paired-somatic `is_noise` + `Switch 56` (`somatic_is_noise_indel_strong`)
+        // on explicit `<INV>` (`!var_allele.contains('<')`, `TYPE=Complex`, `span = 377 < sv_min_len = 500`
+        // on the same verbatim `GRCh38` `chr21` `ref_sym` + `D00360:96:H2YLYBCXX:1:1204:9812:23393`):
+        // At `min_reads = 1` (`weak_split_inv_floor = 4`, `base_qual = 22.5`), Tumor has `cnt = 3 < 4`
+        // HQ explicit `<INV>` reads (`39S/39S/38S`, consensus `39S`); Normal has `cnt = 1` low-quality
+        // (`Phred = 15`: `> 12` so `CigarParser` records all `39S` bases, `< 22.5` with `AF < 2 * lofreq`
+        // and `VD == 1` so `v2nt.is_noise()` zeroes Normal and `Switch 56` returns `STRONG_SOMATIC`).
+        let build_explicit_inv_bam = |stem: &str, inv_cnt: usize, low_q_clip: bool| -> PathBuf {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 20, 25, 30, 40, 50, 275, 282, 290]
+                .into_iter()
+                .enumerate()
+            {
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_wt_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(180, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 180].to_vec(),
+                    [39u8; 180].to_vec(),
+                    None,
+                ));
+            }
+            for k in 0..inv_cnt {
+                let trim = usize::from(k == 2);
+                let st = 271 + trim;
+                let mlen = 209 - trim;
+                let slen = 39 - trim;
+                let fl = if k % 2 == 0 { 83u16 } else { 99u16 };
+                let phred: Vec<u8> = if low_q_clip {
+                    let mut q = vec![39u8; mlen];
+                    q.extend(std::iter::repeat_n(15u8, slen));
+                    q
+                } else {
+                    let ql = if k % 2 == 0 {
+                        &q83_23393[trim..248 - trim]
+                    } else {
+                        &q99_23393[trim..248 - trim]
+                    };
+                    ql.iter().map(|b| b.saturating_sub(33)).collect()
+                };
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_exp_inv_{k}"),
+                    0,
+                    Flags::from(fl),
+                    st,
+                    &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                    seq_23393[trim..248 - trim].to_vec(),
+                    phred,
+                    Some((0, 238, -242)),
+                ));
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect(stem);
+            p
+        };
+        let bam_exp_t3 = build_explicit_inv_bam("exp_t3_hq", 3, false);
+        let bam_exp_n1_noise = build_explicit_inv_bam("exp_n1_noise", 1, true);
+        let bam_exp_n3_hq = build_explicit_inv_bam("exp_n3_hq", 3, false);
+        let run_exp_paired = |n_bam: &Path, compat: CompatProfile| -> Vec<String> {
+            let vcf = run_core_vcf(&Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", bam_exp_t3.display(), n_bam.display()),
+                sample: "TUMOR|NORMAL".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-500".to_string()),
+                min_reads: 1,
+                sv_min_len: 500,
+                lofreq: 0.20,
+                fisher: true,
+                vcf_all_alleles: true,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            })
+            .expect("exp paired run");
+            extract_variants(&vcf)
+        };
+        let wo60_noise_rows = run_exp_paired(&bam_exp_n1_noise, wo60);
+        assert!(
+            wo60_noise_rows
+                .iter()
+                .any(|r| r.contains(";TYPE=Complex;") && r.contains("STATUS=StrongSomatic;")),
+            "baseline without_switch(59) (Switch 56 active) must promote is_noise-zeroed normal explicit <INV> to StrongSomatic, got: {wo60_noise_rows:?}"
+        );
+        let off_noise_rows = run_exp_paired(&bam_exp_n1_noise, COMPAT_OFF);
+        assert!(
+            !off_noise_rows.iter().any(|r| r.contains(";TYPE=Complex;")),
+            "COMPAT_OFF must suppress weak explicit <INV> promoted to StrongSomatic via normal is_noise + Switch 56, got: {off_noise_rows:?}"
+        );
+        let off_hq_rows = run_exp_paired(&bam_exp_n3_hq, COMPAT_OFF);
+        assert!(
+            off_hq_rows
+                .iter()
+                .any(|r| r.contains(";TYPE=Complex;") && r.contains("STATUS=Germline;")),
+            "COMPAT_OFF must preserve matched HQ (T=3, N=3) explicit <INV> as Germline, got: {off_hq_rows:?}"
+        );
+
+        // Regression 4: Direct `somatic_post_process_at` invariants:
+        // (a) `Switch 36` split-anchor `Germline` preservation: weak `T=3` (`weak_unpaired_split_inv = true`)
+        //     at pileup pos `103` + backed `N=6` at shifted pileup pos `104` normalizing to `(105, TGTCC, GGACA)`
+        //     must reconcile to `Germline` under `COMPAT_OFF` instead of prematurely dropping `T=3` into `StrongLOH`;
+        // (b) `only_switch(59)` (`!run_trailing_v2`) `entry_passes`: a solo-suppressed tumor weak `<INV>` at `103`
+        //     must NOT block a co-located normal `StrongLOH` SNV at `103`;
+        // (c) `WorkflowPreset::Hifi` (`is_long_read_preset()`) exempts `weak_unpaired_split_inv` in `somatic_post_process_at`.
+        {
+            use vardictrust_core::config::WorkflowPreset;
+            use vardictrust_core::javamap::JavaHashMap;
+            use vardictrust_core::postprocess::somatic::somatic_post_process_at;
+            use vardictrust_core::regions::Region;
+            use vardictrust_core::types::Pos1;
+            use vardictrust_core::variations::{Variant, Vars};
+
+            let mk_v = |pos: i32,
+                        end: i32,
+                        desc: &str,
+                        r_al: &str,
+                        v_al: &str,
+                        vt: &str,
+                        vd: i32,
+                        dp: i32,
+                        weak: bool|
+             -> Variant {
+                let mut v = Variant::default();
+                v.start_pos = pos;
+                v.end_pos = end;
+                v.description = desc.to_string();
+                v.ref_allele = r_al.to_string();
+                v.var_allele = v_al.to_string();
+                v.var_type = vt.to_string();
+                v.pos_coverage = vd;
+                v.hicnt = vd;
+                v.total_pos_cov = dp;
+                v.hicov = dp;
+                v.fwd = vd / 2;
+                v.rev = vd - v.fwd;
+                v.ref_fwd_cov = (dp - vd) / 2;
+                v.ref_rev_cov = (dp - vd) - v.ref_fwd_cov;
+                v.frequency = (vd as f64) / (dp as f64);
+                v.hi_freq = v.frequency;
+                v.mean_position = 25.0;
+                v.mean_quality = 38.0;
+                v.mean_mapping_quality = 60.0;
+                v.hq_lq_ratio = 20.0;
+                v.pstd = true;
+                v.qstd = true;
+                v.weak_unpaired_split_inv = weak;
+                v
+            };
+
+            let reg = Region {
+                chr: "chr21".to_string(),
+                start: Pos1(1),
+                end: Pos1(500),
+                gene: String::new(),
+                amplicon: None,
+            };
+            let splice = rustc_hash::FxHashSet::default();
+
+            // (a) Split-anchor `Switch 36` + `Switch 60` (both `SampleSpecific + Deletion` when
+            //     counterpart lacks locus coverage AND `StrongSomatic + StrongLOH` when both loci
+            //     have WT reference depth, plus solo `SampleSpecific` explicit `<INV>` suppression):
+            let mut m1 = JavaHashMap::default();
+            let mut v1_103 = Vars::default();
+            v1_103.variants.push(mk_v(
+                103,
+                109,
+                "-7^AAGGACA",
+                "AATGTCC",
+                "AAGGACA",
+                "Complex",
+                3,
+                10,
+                true,
+            ));
+            m1.insert(103, v1_103);
+            let mut m2 = JavaHashMap::default();
+            let mut v2_104 = Vars::default();
+            v2_104.variants.push(mk_v(
+                104,
+                109,
+                "-6^AGGACA",
+                "ATGTCC",
+                "AGGACA",
+                "Complex",
+                6,
+                12,
+                false,
+            ));
+            m2.insert(104, v2_104);
+            let split_cfg = Config {
+                min_reads: 2,
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let empty_m2 = JavaHashMap::default();
+            assert!(
+                somatic_post_process_at(&split_cfg, &reg, &m1, &empty_m2, &splice, None, 150)
+                    .is_empty(),
+                "unmatched solo SampleSpecific weak explicit <INV> must still be suppressed post-Switch 36"
+            );
+            let split_out_one =
+                somatic_post_process_at(&split_cfg, &reg, &m1, &m2, &splice, None, 150);
+            assert_eq!(split_out_one.len(), 1);
+            assert_eq!(
+                split_out_one[0].status, "Germline",
+                "Switch 36 must reconcile split-anchor SampleSpecific T=3 + Deletion N=6 explicit <INV> to Germline"
+            );
+            m1.insert(
+                104,
+                Vars {
+                    ref_variant: Some(mk_v(104, 104, "A", "A", "A", "", 0, 10, false)),
+                    ..Vars::default()
+                },
+            );
+            m2.insert(
+                103,
+                Vars {
+                    ref_variant: Some(mk_v(103, 103, "A", "A", "A", "", 0, 12, false)),
+                    ..Vars::default()
+                },
+            );
+            let split_out_both =
+                somatic_post_process_at(&split_cfg, &reg, &m1, &m2, &splice, None, 150);
+            assert_eq!(split_out_both.len(), 1);
+            assert_eq!(
+                split_out_both[0].status, "Germline",
+                "Switch 36 must reconcile split-anchor StrongSomatic T=3 + StrongLOH N=6 explicit <INV> to Germline before Switch 60 filtering"
+            );
+
+            // (b) `only_switch(59)` (`!run_trailing_v2`) `entry_passes` + (c) `Hifi` preset exemption:
+            let mut b1 = JavaHashMap::default();
+            let mut tv = Vars::default();
+            tv.variants.push(mk_v(
+                103,
+                479,
+                "-377^A<inv277>T",
+                "A",
+                "<INV>",
+                "INV",
+                3,
+                10,
+                true,
+            ));
+            b1.insert(103, tv);
+            let mut b2 = JavaHashMap::default();
+            let mut nv = Vars::default();
+            nv.variants
+                .push(mk_v(103, 103, "G", "A", "G", "SNV", 5, 10, false));
+            b2.insert(103, nv);
+
+            let only60_cfg = Config {
+                min_reads: 2,
+                compat: CompatProfile::only_switch(59).unwrap(),
+                ..Config::default()
+            };
+            let only60_out =
+                somatic_post_process_at(&only60_cfg, &reg, &b1, &b2, &splice, None, 150);
+            assert!(
+                only60_out
+                    .iter()
+                    .any(|s| s.status == "StrongLOH" && s.variant1.var_allele == "G")
+                    && only60_out.iter().all(|s| s.variant1.var_allele != "<INV>"),
+                "only_switch(59) must suppress solo tumor weak <INV> without blocking co-located normal StrongLOH SNV, got: {only60_out:?}"
+            );
+
+            let hifi_cfg = Config {
+                min_reads: 2,
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let hifi_out = somatic_post_process_at(&hifi_cfg, &reg, &b1, &b2, &splice, None, 150);
+            assert!(
+                hifi_out
+                    .iter()
+                    .any(|s| s.status == "StrongSomatic" && s.variant1.var_allele == "<INV>"),
+                "WorkflowPreset::Hifi must exempt weak_unpaired_split_inv in somatic_post_process_at"
+            );
+        }
     }
 
     /// Real-data provenance:
@@ -27749,6 +28361,55 @@ mod issue231_switches_59_60 {
             ));
         }
 
+        // 4) Seam-adjacent consumed opposite soft-clip (`realign_indels` sets `soft_clips_3_end[1365].used = true`):
+        //    On Tile 4 (`1351..1800`, `14 bp` inside the `1350 | 1351` seam so `[1365 - probe_pad, 1365 + probe_pad]`
+        //    crosses into Tile 3), `3` 3'-clipped overhang reads (`105M25S` ending at `1364`) realign into the
+        //    real `18 bp` deletion `1365..=1382`, marking `soft_clips_3_end[1365].used = true`. A weak `cnt = 3`
+        //    short-span (`span = 286 <= 390`) 5'-clipped `<INV>` at `p5 = 1651` targeting `opp_bp = 1365` MUST
+        //    respect the authoritative in-tile `.used = true` state and stay suppressed in BOTH tiled and untiled!
+        for k in 0..3usize {
+            let mlen = 105 - k;
+            let slen = 25 + k;
+            let st = 1365 - mlen;
+            let mut del_seq = ref_2400[st - 1..1364].to_vec();
+            del_seq.extend_from_slice(&ref_2400[1382..1382 + slen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_consumed_del18_p3_1365_{k}"),
+                0,
+                Flags::from(fl),
+                st,
+                &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                del_seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, st, tlen)),
+            ));
+        }
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[1364..1364 + slen]);
+            seq.extend_from_slice(&ref_2400[1650..1650 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_consumed_weak_inv_p5_1651_{k}"),
+                0,
+                Flags::from(fl),
+                1651,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 1651, tlen)),
+            ));
+        }
+
         write_multi_contig_bam(&bam, &[("chr21", ref_2400.len())], recs).expect("seam_sw60");
 
         let untiled_cfg = Config {
@@ -27790,7 +28451,67 @@ mod issue231_switches_59_60 {
             .collect();
         assert!(
             inv_starts.len() == 2 && inv_starts.iter().all(|&p| p < 1_000),
-            "expected exactly the 2 supported cross-tile <INV> calls (<1000) and zero unsupported 1381..2280 <INV>, got {inv_starts:?}:\n{vcf_tiled}"
+            "expected exactly the 2 supported cross-tile <INV> calls (<1000) and zero unsupported 1241..1590 / consumed-clip 1365..1650 <INV>s, got {inv_starts:?}:\n{vcf_tiled}"
+        );
+        assert!(
+            extract_variants(&vcf_tiled)
+                .iter()
+                .any(|r| r.contains(";TYPE=Deletion;")),
+            "expected realigned 18 bp deletion from consumed 3' clip at 1365 to be emitted:\n{vcf_tiled}"
+        );
+
+        // Paired-somatic split-tile `Tiled == Untiled` conservation (`seam_sw60.bam|seam_sw60_norm.bam`):
+        let bam_norm = dir.path().join("seam_sw60_norm.bam");
+        let mut norm_recs = Vec::new();
+        for (wi, ws) in [290usize, 310, 760, 780, 1100, 1200, 1300, 1320, 1550, 1580]
+            .into_iter()
+            .enumerate()
+        {
+            let (fl, tlen) = if wi % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            norm_recs.push(mk_contig_rec(
+                &format!("seam_norm_wt_{wi}"),
+                0,
+                Flags::from(fl),
+                ws,
+                &[(130, Kind::Match)],
+                ref_2400[ws - 1..ws - 1 + 130].to_vec(),
+                [39u8; 130].to_vec(),
+                Some((0, ws, tlen)),
+            ));
+        }
+        write_multi_contig_bam(&bam_norm, &[("chr21", ref_2400.len())], norm_recs)
+            .expect("seam_sw60_norm");
+        let mut som_u_cfg = untiled_cfg.clone();
+        som_u_cfg.bam = format!("{}|{}", bam.display(), bam_norm.display());
+        som_u_cfg.sample = "SEAM_T|SEAM_N".to_string();
+        som_u_cfg.fisher = true;
+        let mut som_t_cfg = som_u_cfg.clone();
+        som_t_cfg.tile_size = Some(450);
+        som_t_cfg.threads = 2;
+        let som_var_u = run_core_var(&som_u_cfg).expect("paired seam untiled .var");
+        let som_var_t = run_core_var(&som_t_cfg).expect("paired seam tiled .var");
+        let som_vcf_u = run_core_vcf(&som_u_cfg).expect("paired seam untiled .vcf");
+        let som_vcf_t = run_core_vcf(&som_t_cfg).expect("paired seam tiled .vcf");
+        assert_eq!(
+            som_var_t, som_var_u,
+            "Paired-somatic Switch 60 split-tile seam .var must match untiled byte-for-byte"
+        );
+        assert_eq!(
+            som_vcf_t, som_vcf_u,
+            "Paired-somatic Switch 60 split-tile seam .vcf must match untiled byte-for-byte"
+        );
+        let som_inv_starts: Vec<i32> = extract_variants(&som_vcf_t)
+            .into_iter()
+            .filter(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t"))
+            .map(|r| r.split('\t').nth(1).unwrap().parse::<i32>().unwrap())
+            .collect();
+        assert_eq!(
+            som_inv_starts, inv_starts,
+            "Paired-somatic Switch 60 split-tile seam must preserve the 2 supported <INV>s and suppress both unsupported & consumed-clip <INV>s"
         );
 
         // Out-of-BED far breakpoint (`bp = 1140 > orig_end = 1000`) with reciprocal 5' clips at

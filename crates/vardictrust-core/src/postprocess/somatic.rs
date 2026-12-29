@@ -52,6 +52,26 @@ const AF_DIFF: &str = "AFDiff";
 const COMPLEX: &str = "Complex";
 const SNV: &str = "SNV";
 
+#[inline]
+fn is_suppressed_weak_split_inv(config: &Config, v: &Variant) -> bool {
+    config.compat.sv_filter_weak_unpaired_split_inv
+        && !config.is_long_read_preset()
+        && v.weak_unpaired_split_inv
+        && v.pos_coverage < config.weak_split_inv_floor()
+}
+
+#[inline]
+fn is_suppressed_somatic_weak_split_inv(config: &Config, sv: &SomaticVariant) -> bool {
+    match sv.status.as_str() {
+        STRONG_SOMATIC | SAMPLE_SPECIFIC => is_suppressed_weak_split_inv(config, &sv.variant1),
+        STRONG_LOH | DELETION => sv
+            .variant2
+            .as_ref()
+            .is_some_and(|v2| is_suppressed_weak_split_inv(config, v2)),
+        _ => false,
+    }
+}
+
 /// Output of somatic post-processing: a paired variant with its STATUS.
 #[derive(Debug, Clone)]
 pub struct SomaticVariant {
@@ -824,15 +844,21 @@ fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>, pil
 }
 
 /// Region-level post-normalization passes for `Switch 36` (cross-position / cross-class
-/// split-allele reconciliation) and `Ruling 3` (same-sample-class collision deduplication).
+/// split-allele reconciliation), `Ruling 3` (same-sample-class collision deduplication),
+/// and `Switch 60` (`sv_filter_weak_unpaired_split_inv` solo weak `<INV>` suppression).
 #[cfg(test)]
 pub(crate) fn finalize_somatic_post_passes(
     config: &Config,
     splice: &rustc_hash::FxHashSet<String>,
     results: &mut Vec<SomaticVariant>,
 ) {
+    if results.is_empty() {
+        return;
+    }
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
-    if results.len() <= 1 || !pileup_left_align_ok {
+    let filter_weak_inv =
+        config.compat.sv_filter_weak_unpaired_split_inv && !config.is_long_read_preset();
+    if (results.len() <= 1 || !pileup_left_align_ok) && !filter_weak_inv {
         return;
     }
     let old = std::mem::take(results);
@@ -1066,8 +1092,16 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
     splice: &rustc_hash::FxHashSet<String>,
     results: &mut Vec<(i32, SomaticVariant)>,
 ) {
+    if results.is_empty() {
+        return;
+    }
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    let filter_weak_inv =
+        config.compat.sv_filter_weak_unpaired_split_inv && !config.is_long_read_preset();
     if results.len() <= 1 || !pileup_left_align_ok {
+        if filter_weak_inv {
+            results.retain(|(_, sv)| !is_suppressed_somatic_weak_split_inv(config, sv));
+        }
         return;
     }
 
@@ -1293,7 +1327,11 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
         }
     }
 
-    if do_left_align && config.compat.coordinate_sorted_vars {
+    if filter_weak_inv {
+        results.retain(|(_, sv)| !is_suppressed_somatic_weak_split_inv(config, sv));
+    }
+
+    if do_left_align && config.compat.coordinate_sorted_vars && results.len() > 1 {
         results.sort_by_key(|&(orig, ref sv)| sv.variant1.effective_sort_pos(orig));
     }
 }
@@ -1376,6 +1414,11 @@ fn calling_for_one_sample(
         }
         let vtype = variant_cow.var_type_cow();
         if !variant_cow.is_good_var(ref_var_cow.as_deref(), &vtype, splice, config) {
+            continue;
+        }
+        if (!reconcile_split || config.pileup || variant_cow.var_allele.contains('<'))
+            && is_suppressed_weak_split_inv(config, variant_cow.as_ref())
+        {
             continue;
         }
         let mut v = variant_cow.into_owned();
@@ -1646,9 +1689,6 @@ fn emit_v2_loh_fallback_with_ref<'a>(
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
     let reconcile_split = config.compat.somatic_reconcile_split_alleles;
-    let weak_split_inv_floor = i32::try_from(config.min_reads)
-        .unwrap_or(i32::MAX)
-        .saturating_add(3);
     let (v2_ref_cow, v2_iter, sv2_cow) = super::unpack_cow_vars(v2);
     for v2var_cow in v2_iter {
         if skip_eq_non_pileup && v2var_cow.ref_allele == v2var_cow.var_allele {
@@ -1784,12 +1824,6 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                     });
                     continue;
                 }
-            }
-            if config.compat.sv_filter_weak_unpaired_split_inv
-                && v2var_out.weak_unpaired_split_inv
-                && v2var_out.pos_coverage < weak_split_inv_floor
-            {
-                continue;
             }
             // Build a placeholder variant1 from sample1's reference info
             let mut var_for_print = build_var_for_print_from_v1_compat(
@@ -1979,9 +2013,15 @@ fn print_variations_from_first_sample_inner_with_ref(
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
-    let weak_split_inv_floor = i32::try_from(config.min_reads)
-        .unwrap_or(i32::MAX)
-        .saturating_add(3);
+    let run_trailing_v2 = rescue_trailing_v2 && !v2.variants.is_empty();
+    let v2_desc_index = build_desc_index(&v2);
+    let is_solo_suppressed_v1_weak_inv = |cand: &Variant, v2_vars: &Vars| -> bool {
+        !run_trailing_v2
+            && is_suppressed_weak_split_inv(config, cand)
+            && (!reconcile_split || cand.var_allele.contains('<'))
+            && (pipeline.is_none() || cand.description.contains('<'))
+            && lookup_v2_by_desc(v2_vars, v2_desc_index.as_ref(), &cand.description).is_none()
+    };
     let mut called_norm_keys: Vec<NormAlleleKey> = Vec::new();
     // Keep `v1` unconsumed until `entry_passes` succeeds so the LOH-only early return
     // preserves `v1.variant_by_desc`, `v1.variants.first()`, `v1.ref_variant`, and `v1.sv`.
@@ -1991,15 +2031,20 @@ fn print_variations_from_first_sample_inner_with_ref(
     // `REF == ALT` candidates upfront so normal-only `StrongLOH` and subsequent alleles fall through cleanly.
     let entry_passes = if continue_after_bad {
         v1.variants.iter().any(|cand| {
-            (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele) && {
-                let vt = cand.var_type_cow();
-                cand.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config)
-            }
+            (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+                && !is_solo_suppressed_v1_weak_inv(cand, &v2)
+                && {
+                    let vt = cand.var_type_cow();
+                    cand.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config)
+                }
         })
     } else {
         v1.variants
             .iter()
-            .find(|cand| !skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+            .find(|cand| {
+                (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+                    && !is_solo_suppressed_v1_weak_inv(cand, &v2)
+            })
             .is_some_and(|first_v| {
                 let vt = first_v.var_type_cow();
                 first_v.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config)
@@ -2029,8 +2074,6 @@ fn print_variations_from_first_sample_inner_with_ref(
     // When `run_trailing_v2` is true (`joachimwolff/VarDictJava#4`), keep `v1` borrowed
     // across the `v1` loop so `emit_v2_loh_fallback` still has `v1.variant_by_desc` and
     // `v1.ref_variant` (`build_var_for_print_from_v1_compat`).
-    let run_trailing_v2 = rescue_trailing_v2 && !v2.variants.is_empty();
-    let v2_desc_index = build_desc_index(&v2);
     let mut v1_slot = Some(v1);
     let start_idx = results.len();
     {
@@ -2052,8 +2095,11 @@ fn print_variations_from_first_sample_inner_with_ref(
             if skip_eq_non_pileup && vref_cow.ref_allele == vref_cow.var_allele {
                 continue;
             }
+            if is_solo_suppressed_v1_weak_inv(vref_cow.as_ref(), &v2) {
+                continue;
+            }
             let vartype_check = vref_cow.var_type_cow();
-            let need_good_check = if skip_eq_non_pileup {
+            let need_good_check = if skip_eq_non_pileup || !run_trailing_v2 {
                 continue_after_bad || checked_non_eq
             } else {
                 continue_after_bad || idx > 0
@@ -2258,16 +2304,9 @@ fn print_variations_from_first_sample_inner_with_ref(
                     }
                 }
 
-                if config.compat.sv_filter_weak_unpaired_split_inv
-                    && type_str == STRONG_SOMATIC
-                    && vref.weak_unpaired_split_inv
-                    && vref.pos_coverage < weak_split_inv_floor
-                {
-                    continue;
-                }
-
                 if reconcile_split
                     && run_trailing_v2
+                    && !(type_str == STRONG_SOMATIC && is_suppressed_weak_split_inv(config, &vref))
                     && !norm_keys_contains_variant(&called_norm_keys, &vref)
                 {
                     called_norm_keys.push(norm_allele_key_from_variant(&vref));
@@ -2398,9 +2437,6 @@ fn print_variations_from_second_sample(
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
     let reconcile_split = config.compat.somatic_reconcile_split_alleles;
-    let weak_split_inv_floor = i32::try_from(config.min_reads)
-        .unwrap_or(i32::MAX)
-        .saturating_add(3);
     let (mut v1_ref_cow, v1_complex_spans) = match v1 {
         std::borrow::Cow::Borrowed(vars) => (
             vars.ref_variant.as_ref().map(std::borrow::Cow::Borrowed),
@@ -2465,14 +2501,6 @@ fn print_variations_from_second_sample(
                     CombineVerdict::Keep => {} // "" keeps StrongLOH
                 }
             }
-        }
-
-        if config.compat.sv_filter_weak_unpaired_split_inv
-            && type_str == STRONG_LOH
-            && v2var.weak_unpaired_split_inv
-            && v2var.pos_coverage < weak_split_inv_floor
-        {
-            continue;
         }
 
         v2var.normalize_postprocess(

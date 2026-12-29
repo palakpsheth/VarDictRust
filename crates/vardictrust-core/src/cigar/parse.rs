@@ -5273,10 +5273,15 @@ impl<'a> CigarParser<'a> {
                     return;
                 }
                 if !self.config.no_sv && self.config.compat.sv_filter_proper_pair_and_dovetail_dup {
+                    let mate_end = record
+                        .mc
+                        .as_deref()
+                        .and_then(|mc| compute_mc_aligned_end(mate_start, mc))
+                        .unwrap_or(mend);
                     let is_disjoint_outward = mate_start > 0
-                        && ((read_dir_num == 1 && mend < start)
-                            || (read_dir_num == -1 && end < mate_start));
-                    let mates_overlap = mate_start > 0 && start <= mend && mate_start <= end;
+                        && ((read_dir_num == 1 && mate_end <= start)
+                            || (read_dir_num == -1 && end <= mate_start));
+                    let mates_overlap = mate_start > 0 && start < mate_end && mate_start < end;
                     let raw_same_start = record.alignment_start.is_some()
                         && record.alignment_start == record.mate_alignment_start;
                     let is_overlapping_missigned_fr = mates_overlap
@@ -5887,6 +5892,44 @@ fn cigar_query_consuming_len(cigar_elements: &[(u32, CigarKind)]) -> usize {
     sum
 }
 
+/// Derives the 1-based half-open mate alignment end (`mate_start + aligned_ref_span`) from a
+/// SAM `MC:Z:` mate CIGAR string when valid and reference-consuming (`M | D | N | = | X`),
+/// returning `None` on empty, `"*"`, or malformed strings so callers fall back to `mend`.
+#[inline]
+fn compute_mc_aligned_end(mate_start: i32, mc: &str) -> Option<i32> {
+    let bytes = mc.as_bytes();
+    if bytes.is_empty() || bytes == b"*" {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut ref_span: i32 = 0;
+    while i < bytes.len() {
+        let mut op_len: u32 = 0;
+        let mut has_digit = false;
+        while let Some(&b) = bytes.get(i) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            has_digit = true;
+            op_len = op_len.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+            i += 1;
+        }
+        if !has_digit || op_len == 0 {
+            return None;
+        }
+        let &op = bytes.get(i)?;
+        i += 1;
+        match op {
+            b'M' | b'D' | b'N' | b'=' | b'X' => {
+                ref_span = ref_span.saturating_add(i32::try_from(op_len).unwrap_or(i32::MAX));
+            }
+            b'I' | b'S' | b'H' | b'P' => {}
+            _ => return None,
+        }
+    }
+    (ref_span > 0).then(|| mate_start.saturating_add(ref_span))
+}
+
 /// Checks whether the 3' read-through soft-clip (`trailing` for `clip_is_right = true` /
 /// forward read, `leading` for `clip_is_right = false` / reverse read, skipping outer hard clips)
 /// has length `>= 12` (or `>= min_user_adaptor_len` when `-x` is shorter than `12`) and matches
@@ -5906,10 +5949,7 @@ fn dup_readthrough_clip_matches_adapter(
         .iter()
         .map(|s| s.trim().len())
         .filter(|&len| len > 0)
-        .fold(crate::sv::MIN_INV_SCLIP_LEN, usize::min);
-    if min_clip_len == 0 {
-        return false;
-    }
+        .fold(crate::util::MIN_ADAPTER_PREFIX_LEN, usize::min);
 
     let slice_clip = |clip_len: usize| -> Option<&[u8]> {
         if clip_is_right {
@@ -5921,19 +5961,33 @@ fn dup_readthrough_clip_matches_adapter(
         }
     };
 
-    if let Some(clip_len) = outer_soft_clip_len_skipping_hard_clips(cigar_elements, clip_is_right) {
-        if clip_len >= min_clip_len && cigar_query_consuming_len(cigar_elements) == seq.len() {
-            if let Some(tail) = slice_clip(clip_len) {
-                return crate::util::clip_tail_matches_any_adapter(tail, clip_is_right, config);
+    let mut checked_mod_clip_len: Option<usize> = None;
+    if let Some(mod_clip_len) =
+        outer_soft_clip_len_skipping_hard_clips(cigar_elements, clip_is_right)
+    {
+        if mod_clip_len >= min_clip_len && cigar_query_consuming_len(cigar_elements) == seq.len() {
+            checked_mod_clip_len = Some(mod_clip_len);
+            if let Some(tail) = slice_clip(mod_clip_len) {
+                if crate::util::clip_tail_matches_any_adapter(tail, clip_is_right, &config.adaptor)
+                {
+                    return true;
+                }
             }
         }
     }
     if let Some(raw_clip_len) =
         outer_soft_clip_len_skipping_hard_clips(&record.cigar, clip_is_right)
     {
-        if raw_clip_len >= min_clip_len && cigar_query_consuming_len(&record.cigar) == seq.len() {
+        if Some(raw_clip_len) != checked_mod_clip_len
+            && raw_clip_len >= min_clip_len
+            && cigar_query_consuming_len(&record.cigar) == seq.len()
+        {
             if let Some(tail) = slice_clip(raw_clip_len) {
-                return crate::util::clip_tail_matches_any_adapter(tail, clip_is_right, config);
+                return crate::util::clip_tail_matches_any_adapter(
+                    tail,
+                    clip_is_right,
+                    &config.adaptor,
+                );
             }
         }
     }

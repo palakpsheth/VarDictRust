@@ -12968,6 +12968,7 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 14. SRR6109255 fgumi TP53 duplex -K slice (Switch 51 consensus_n_exempt_with_include_n)
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
+    // + 17. GIAB HG008-T|N chr3:194680000-194685000 paired somatic SV slice (Switches 59–60 sv_filter_proper_pair_and_dovetail_dup & sv_filter_weak_unpaired_split_inv)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
     let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 17] = [
         (

@@ -405,78 +405,72 @@ pub(crate) const MULTI_PLATFORM_ADAPTER_CORES: &[&[u8]] = &[
     b"CCTCTCTATGGGCAGTCG",
 ];
 
+/// Minimum boundary-anchored adapter prefix/suffix match length (`12 bp`, matching
+/// `Configuration.SEED_2`) used when soft-clip tails are shorter than a full adapter motif.
+pub(crate) const MIN_ADAPTER_PREFIX_LEN: usize = 12;
+
 #[inline]
-pub(crate) fn find_ascii_ci_subslice(haystack: &[u8], needle_upper: &[u8]) -> Option<usize> {
-    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+pub(crate) fn find_ascii_ci_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle_upper.len()).position(|win| {
-        win.iter()
-            .zip(needle_upper.iter())
-            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-    })
+    haystack
+        .windows(needle.len())
+        .position(|win| win.eq_ignore_ascii_case(needle))
 }
 
 #[inline]
-pub(crate) fn rfind_ascii_ci_subslice(haystack: &[u8], needle_upper: &[u8]) -> Option<usize> {
-    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+pub(crate) fn rfind_ascii_ci_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle_upper.len()).rposition(|win| {
-        win.iter()
-            .zip(needle_upper.iter())
-            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-    })
+    haystack
+        .windows(needle.len())
+        .rposition(|win| win.eq_ignore_ascii_case(needle))
 }
 
 #[inline]
-pub(crate) fn starts_with_ascii_ci(haystack: &[u8], prefix_upper: &[u8]) -> bool {
-    haystack.get(..prefix_upper.len()).is_some_and(|sub| {
-        sub.iter()
-            .zip(prefix_upper.iter())
-            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-    })
+pub(crate) fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(prefix))
 }
 
 #[inline]
-pub(crate) fn ends_with_ascii_ci(haystack: &[u8], suffix_upper: &[u8]) -> bool {
+pub(crate) fn ends_with_ascii_ci(haystack: &[u8], suffix: &[u8]) -> bool {
     haystack
         .len()
-        .checked_sub(suffix_upper.len())
+        .checked_sub(suffix.len())
         .and_then(|start| haystack.get(start..))
-        .is_some_and(|sub| {
-            sub.iter()
-                .zip(suffix_upper.iter())
-                .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-        })
+        .is_some_and(|sub| sub.eq_ignore_ascii_case(suffix))
 }
 
 /// Checks whether a soft-clip `tail` (`clip_is_right = true` for trailing 3' clip, `false` for
 /// leading 5' clip) matches any universal [`MULTI_PLATFORM_ADAPTER_CORES`] motif or user `-x`
-/// [`crate::config::Config::adaptor`] motif (forward + reverse-complement, ASCII case-insensitive),
-/// including boundary-anchored prefix/suffix matching down to `Configuration.SEED_2`
-/// ([`crate::sv::MIN_INV_SCLIP_LEN`], `12 bp`) when `12 <= tail.len() < motif.len()`.
+/// `adaptors` motif (forward + reverse-complement, ASCII case-insensitive), including
+/// boundary-anchored prefix/suffix matching down to `Configuration.SEED_2`
+/// ([`MIN_ADAPTER_PREFIX_LEN`], `12 bp`) when `12 <= tail.len() < motif.len()`.
 pub(crate) fn clip_tail_matches_any_adapter(
     tail: &[u8],
     clip_is_right: bool,
-    config: &crate::config::Config,
+    adaptors: &[String],
 ) -> bool {
     if tail.is_empty() {
         return false;
     }
-    let tail_matches_long_motif = |motif_upper: &[u8]| -> bool {
-        if tail.len() >= motif_upper.len() {
-            return find_ascii_ci_subslice(tail, motif_upper).is_some();
+    let tail_matches_long_motif = |motif: &[u8]| -> bool {
+        if tail.len() >= motif.len() {
+            return find_ascii_ci_subslice(tail, motif).is_some();
         }
-        if tail.len() >= crate::sv::MIN_INV_SCLIP_LEN {
+        if tail.len() >= MIN_ADAPTER_PREFIX_LEN {
             if clip_is_right {
-                if let Some(prefix) = motif_upper.get(..tail.len()) {
+                if let Some(prefix) = motif.get(..tail.len()) {
                     return starts_with_ascii_ci(tail, prefix);
                 }
-            } else if let Some(suffix) = motif_upper
+            } else if let Some(suffix) = motif
                 .len()
                 .checked_sub(tail.len())
-                .and_then(|s| motif_upper.get(s..))
+                .and_then(|s| motif.get(s..))
             {
                 return ends_with_ascii_ci(tail, suffix);
             }
@@ -484,7 +478,7 @@ pub(crate) fn clip_tail_matches_any_adapter(
         false
     };
 
-    let mut rc_stack = [0u8; 32];
+    let mut rc_stack = [0u8; 64];
     for &core in MULTI_PLATFORM_ADAPTER_CORES {
         if tail_matches_long_motif(core) {
             return true;
@@ -504,27 +498,30 @@ pub(crate) fn clip_tail_matches_any_adapter(
         }
     }
 
-    for raw_ad in &config.adaptor {
-        let trimmed = raw_ad.trim();
-        if trimmed.is_empty() {
+    for raw_ad in adaptors {
+        let ad = raw_ad.trim().as_bytes();
+        if ad.is_empty() {
             continue;
         }
-        let ad_upper: Vec<u8> = trimmed.bytes().map(|b| b.to_ascii_uppercase()).collect();
-        let mut rc = ad_upper.clone();
-        reverse_complement(&mut rc);
-        if ad_upper.len() >= crate::sv::MIN_INV_SCLIP_LEN {
-            if tail_matches_long_motif(&ad_upper) || tail_matches_long_motif(&rc) {
+        let mut rc_heap = Vec::new();
+        let rc: &[u8] = if let Some(buf) = rc_stack.get_mut(..ad.len()) {
+            buf.copy_from_slice(ad);
+            reverse_complement(buf);
+            buf
+        } else {
+            rc_heap.extend_from_slice(ad);
+            reverse_complement(&mut rc_heap);
+            rc_heap.as_slice()
+        };
+        if ad.len() >= MIN_ADAPTER_PREFIX_LEN {
+            if tail_matches_long_motif(ad) || tail_matches_long_motif(rc) {
                 return true;
             }
         } else if clip_is_right {
-            if starts_with_ascii_ci(tail, &ad_upper) || starts_with_ascii_ci(tail, &rc) {
+            if starts_with_ascii_ci(tail, ad) || starts_with_ascii_ci(tail, rc) {
                 return true;
             }
-        } else if ends_with_ascii_ci(tail, &ad_upper)
-            || ends_with_ascii_ci(tail, &rc)
-            || starts_with_ascii_ci(tail, &ad_upper)
-            || starts_with_ascii_ci(tail, &rc)
-        {
+        } else if ends_with_ascii_ci(tail, ad) || ends_with_ascii_ci(tail, rc) {
             return true;
         }
     }
@@ -882,54 +879,81 @@ mod tests {
 
     #[test]
     fn clip_tail_matches_any_adapter_covers_cores_boundary_prefixes_and_user_adaptors() {
-        let cfg = crate::config::Config::default();
+        let empty_ad: &[String] = &[];
 
         // Empty and < 12 bp universal adapter fragments must NOT match.
-        assert!(!clip_tail_matches_any_adapter(b"", true, &cfg));
-        assert!(!clip_tail_matches_any_adapter(b"", false, &cfg));
-        assert!(!clip_tail_matches_any_adapter(b"AGATCGGAAGA", true, &cfg));
-        assert!(!clip_tail_matches_any_adapter(b"CTCTTCCGATC", false, &cfg));
+        assert!(!clip_tail_matches_any_adapter(b"", true, empty_ad));
+        assert!(!clip_tail_matches_any_adapter(b"", false, empty_ad));
+        assert!(!clip_tail_matches_any_adapter(
+            b"AGATCGGAAGA",
+            true,
+            empty_ad
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"CTCTTCCGATC",
+            false,
+            empty_ad
+        ));
 
         // Full >= 16 bp universal adapter subslices match forward + revcomp (case-insensitive)
         // regardless of surrounding read-through poly-A/index bases.
         assert!(clip_tail_matches_any_adapter(
             b"agatcggaagagcacacgtctgaactccagtcac",
             true,
-            &cfg
+            empty_ad
         ));
         assert!(clip_tail_matches_any_adapter(
             b"TTTTTTTTAATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
             false,
-            &cfg
+            empty_ad
         ));
         assert!(clip_tail_matches_any_adapter(
             b"CTGTCTCTTATACACATCTCCGAGCCCACGAGAC",
             true,
-            &cfg
+            empty_ad
         ));
         assert!(clip_tail_matches_any_adapter(
             b"AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA",
             true,
-            &cfg
+            empty_ad
         ));
 
         // Boundary-anchored 12..core.len() prefixes (3' right clip) and suffixes (5' left clip):
         // revcomp("AGATCGGAAGAGCGTC") == "GACGCTCTTCCGATCT".
-        assert!(clip_tail_matches_any_adapter(b"AGATCGGAAGAG", true, &cfg));
-        assert!(clip_tail_matches_any_adapter(b"AGATCGGAAGAGC", true, &cfg));
-        assert!(!clip_tail_matches_any_adapter(b"TCGGAAGAGCACA", true, &cfg));
+        assert!(clip_tail_matches_any_adapter(
+            b"AGATCGGAAGAG",
+            true,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"AGATCGGAAGAGC",
+            true,
+            empty_ad
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"TCGGAAGAGCACA",
+            true,
+            empty_ad
+        ));
 
-        assert!(clip_tail_matches_any_adapter(b"CTCTTCCGATCT", false, &cfg));
-        assert!(clip_tail_matches_any_adapter(b"GCTCTTCCGATCT", false, &cfg));
+        assert!(clip_tail_matches_any_adapter(
+            b"CTCTTCCGATCT",
+            false,
+            empty_ad
+        ));
+        assert!(clip_tail_matches_any_adapter(
+            b"GCTCTTCCGATCT",
+            false,
+            empty_ad
+        ));
         assert!(!clip_tail_matches_any_adapter(
             b"GACGCTCTTCCGA",
             false,
-            &cfg
+            empty_ad
         ));
 
-        // User `-x` (`config.adaptor`) custom motifs (>= 12 bp and < 12 bp, fwd + revcomp).
-        let mut custom_long = crate::config::Config::default();
-        custom_long.adaptor = vec!["CGATCGATCGATCGAT".to_string()]; // palindrome
+        // User `-x` (`adaptors`) custom motifs (>= 12 bp and < 12 bp, fwd + revcomp, lowercase-safe).
+        let custom_long = vec!["cgatcgatcgatcgat".to_string()]; // palindrome
         assert!(clip_tail_matches_any_adapter(
             b"AAACCGATCGATCGATCGATTT",
             true,
@@ -946,8 +970,7 @@ mod tests {
             &custom_long
         ));
 
-        let mut custom_short = crate::config::Config::default();
-        custom_short.adaptor = vec!["TGACCAGT".to_string()]; // revcomp = "ACTGGTCA"
+        let custom_short = vec!["tgaccagt".to_string()]; // revcomp = "actggtca"
         assert!(clip_tail_matches_any_adapter(
             b"TGACCAGTTTTT",
             true,
@@ -955,6 +978,11 @@ mod tests {
         ));
         assert!(clip_tail_matches_any_adapter(
             b"AAAAACTGGTCA",
+            false,
+            &custom_short
+        ));
+        assert!(!clip_tail_matches_any_adapter(
+            b"ACTGGTCAAAAA",
             false,
             &custom_short
         ));
@@ -968,8 +996,8 @@ mod tests {
             &grch38_non_adapter[..30],
             &grch38_non_adapter[..],
         ] {
-            assert!(!clip_tail_matches_any_adapter(win, true, &cfg));
-            assert!(!clip_tail_matches_any_adapter(win, false, &cfg));
+            assert!(!clip_tail_matches_any_adapter(win, true, empty_ad));
+            assert!(!clip_tail_matches_any_adapter(win, false, empty_ad));
         }
     }
 }

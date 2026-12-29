@@ -1145,7 +1145,7 @@ fn ensure_mate_fasta_loaded(
 /// Minimum soft-clip consensus length (`12 bp`, matching `Configuration.SEED_2` in
 /// `StructuralVariantsProcessor.findMatchRev`) required before `sv_lazy_mate_pileup`
 /// loads or probes an inversion mate window (`M-DOCUMENTED-MAGIC`).
-pub(crate) const MIN_INV_SCLIP_LEN: usize = 12;
+pub(crate) const MIN_INV_SCLIP_LEN: usize = crate::util::MIN_ADAPTER_PREFIX_LEN;
 
 /// Upper ceiling (`32 KiB`) on explicit sequence materialization under
 /// `CompatProfile::sv_respect_min_len` (`AstraZeneca-NGS/VarDictJava#328`,
@@ -3177,13 +3177,14 @@ fn find_sv_paths(
     let mut key_buf = crate::types::StackBuf::<16>::new();
     let mut key_heap = String::new();
     let mut hydrated_anchors: rustc_hash::FxHashSet<i32> = rustc_hash::FxHashSet::default();
-    let weak_split_inv_floor = minr.saturating_add(3);
+    let weak_split_inv_floor = config.weak_split_inv_floor();
     let filter_weak_split_inv =
         config.compat.sv_filter_weak_unpaired_split_inv && !config.is_long_read_preset();
     let is_paired_somatic = config.bam.contains('|');
     let eff_max_rl = config.effective_realign_window(var_data.max_read_length);
     let mut inv_pair_index: Option<InvPairIndex> = None;
     let mut seam_inv_cache: Vec<SeamWindowInvCache> = Vec::new();
+    let mut backed_inv_anchors: rustc_hash::FxHashSet<i32> = rustc_hash::FxHashSet::default();
 
     for tuple5 in tmp5 {
         let p5 = tuple5.position;
@@ -3377,57 +3378,32 @@ fn find_sv_paths(
 
             let span = bp.saturating_sub(p5_adj).saturating_add(1);
             if filter_weak_split_inv && sc5v_variation.cnt < weak_split_inv_floor {
-                let anchor_has_inv = var_data
-                    .non_insertion_variants
-                    .get(&p5_adj)
-                    .and_then(|vm| vm.sv.as_ref())
-                    .is_some_and(|s| s.r#type == "INV");
-                let mut has_support = anchor_has_inv;
-                if !has_support {
-                    let idx = inv_pair_index.get_or_insert_with(|| {
-                        InvPairIndex::from_sv_structures(&var_data.sv_structures, minr)
-                    });
-                    has_support = idx.has_overlap(p5_adj, bp, eff_max_rl);
-                }
-                let short_span = span <= 3i32.saturating_mul(eff_max_rl);
-                let tol = i32::try_from(match_res_rev.matched_sequence.len())
-                    .unwrap_or(i32::MAX)
-                    .saturating_add(complement_walk_shift)
-                    .saturating_add(2);
-                let opp_bp = if swapped { p5_adj } else { bp };
-                let own_adj = if swapped { bp } else { p5_adj };
-                if !has_support && short_span {
-                    has_support = has_reciprocal_opposite_sclip(
-                        &var_data.soft_clips_3_end,
-                        opp_bp,
-                        tol,
-                        p5,
-                        own_adj,
-                        minr,
-                    );
-                }
-                if !has_support {
-                    has_support = seam_endpoint_has_weak_inv_support(
-                        p5_adj,
-                        bp,
-                        opp_bp,
-                        tol,
-                        p5,
-                        own_adj,
-                        true,
-                        short_span,
-                        minr,
-                        eff_max_rl,
-                        bam_paths,
-                        var_data,
-                        reference,
-                        chr,
-                        config,
-                        chromosomes_lengths,
-                        (curseg_start, curseg_end),
-                        &mut seam_inv_cache,
-                    )?;
-                }
+                let cand = WeakInvCandidate::new(
+                    p5_adj,
+                    bp,
+                    span,
+                    swapped,
+                    p5,
+                    match_res_rev.matched_sequence.len(),
+                    complement_walk_shift,
+                    true,
+                    eff_max_rl,
+                );
+                let has_support = has_weak_split_inv_support(
+                    &cand,
+                    minr,
+                    eff_max_rl,
+                    &backed_inv_anchors,
+                    &mut inv_pair_index,
+                    bam_paths,
+                    var_data,
+                    reference,
+                    chr,
+                    config,
+                    chromosomes_lengths,
+                    (curseg_start, curseg_end),
+                    &mut seam_inv_cache,
+                )?;
                 if !has_support {
                     if !is_paired_somatic {
                         continue;
@@ -3521,6 +3497,11 @@ fn find_sv_paths(
             crate::variations::util::adj_cnt(vref_mut, &sc5v_variation, None);
             if vref_mut.cnt >= weak_split_inv_floor {
                 vref_mut.weak_unpaired_split_inv = false;
+            }
+            if filter_weak_split_inv
+                && (!sc5v_variation.weak_unpaired_split_inv || vref_mut.cnt >= weak_split_inv_floor)
+            {
+                backed_inv_anchors.insert(p5_adj);
             }
             let p5_cov = var_data.ref_coverage.get(&p5_adj).copied().unwrap_or(0);
             var_data
@@ -3753,57 +3734,32 @@ fn find_sv_paths(
 
             let span = bp.saturating_sub(p3_adj).saturating_add(1);
             if filter_weak_split_inv && sc3v_variation.cnt < weak_split_inv_floor {
-                let anchor_has_inv = var_data
-                    .non_insertion_variants
-                    .get(&p3_adj)
-                    .and_then(|vm| vm.sv.as_ref())
-                    .is_some_and(|s| s.r#type == "INV");
-                let mut has_support = anchor_has_inv;
-                if !has_support {
-                    let idx = inv_pair_index.get_or_insert_with(|| {
-                        InvPairIndex::from_sv_structures(&var_data.sv_structures, minr)
-                    });
-                    has_support = idx.has_overlap(p3_adj, bp, eff_max_rl);
-                }
-                let short_span = span <= 3i32.saturating_mul(eff_max_rl);
-                let tol = i32::try_from(match_res_rev.matched_sequence.len())
-                    .unwrap_or(i32::MAX)
-                    .saturating_add(complement_walk_shift)
-                    .saturating_add(2);
-                let opp_bp = if swapped { p3_adj } else { bp };
-                let own_adj = if swapped { bp } else { p3_adj };
-                if !has_support && short_span {
-                    has_support = has_reciprocal_opposite_sclip(
-                        &var_data.soft_clips_5_end,
-                        opp_bp,
-                        tol,
-                        p3,
-                        own_adj,
-                        minr,
-                    );
-                }
-                if !has_support {
-                    has_support = seam_endpoint_has_weak_inv_support(
-                        p3_adj,
-                        bp,
-                        opp_bp,
-                        tol,
-                        p3,
-                        own_adj,
-                        false,
-                        short_span,
-                        minr,
-                        eff_max_rl,
-                        bam_paths,
-                        var_data,
-                        reference,
-                        chr,
-                        config,
-                        chromosomes_lengths,
-                        (curseg_start, curseg_end),
-                        &mut seam_inv_cache,
-                    )?;
-                }
+                let cand = WeakInvCandidate::new(
+                    p3_adj,
+                    bp,
+                    span,
+                    swapped,
+                    p3,
+                    match_res_rev.matched_sequence.len(),
+                    complement_walk_shift,
+                    false,
+                    eff_max_rl,
+                );
+                let has_support = has_weak_split_inv_support(
+                    &cand,
+                    minr,
+                    eff_max_rl,
+                    &backed_inv_anchors,
+                    &mut inv_pair_index,
+                    bam_paths,
+                    var_data,
+                    reference,
+                    chr,
+                    config,
+                    chromosomes_lengths,
+                    (curseg_start, curseg_end),
+                    &mut seam_inv_cache,
+                )?;
                 if !has_support {
                     if !is_paired_somatic {
                         continue;
@@ -3896,6 +3852,11 @@ fn find_sv_paths(
             if vref_mut.cnt >= weak_split_inv_floor {
                 vref_mut.weak_unpaired_split_inv = false;
             }
+            if filter_weak_split_inv
+                && (!sc3v_variation.weak_unpaired_split_inv || vref_mut.cnt >= weak_split_inv_floor)
+            {
+                backed_inv_anchors.insert(p3_adj);
+            }
 
             let p3_cov = var_data.ref_coverage.get(&p3_adj).copied().unwrap_or(0);
             var_data
@@ -3920,7 +3881,8 @@ struct InvPairSpan {
 
 /// Lazily constructed read-only interval index over unused discordant inversion clusters
 /// (`svfinv5`, `svrinv5`, `svfinv3`, `svrinv3` with `!svr.used && svr.variation.cnt >= minr`)
-/// supporting `O(log M + k)` [`is_overlap`] queries without mutating `svr.used`.
+/// supporting `O(log M + k)` typical / `O(M)` worst-case (on bounded `~100 kbp` tiles)
+/// [`is_overlap`] queries without mutating `svr.used`.
 struct InvPairIndex {
     spans: Vec<InvPairSpan>,
     prefix_max_hi: Vec<i32>,
@@ -3991,12 +3953,66 @@ impl InvPairIndex {
     }
 }
 
+const MAX_SEAM_INV_CACHE_ENTRIES: usize = 64;
+
 struct SeamWindowInvCache {
     win_lo: i32,
     win_hi: i32,
-    pair_idx: InvPairIndex,
+    pair_idx: Option<InvPairIndex>,
     sclip3_cnts: BTreeMap<i32, i32>,
     sclip5_cnts: BTreeMap<i32, i32>,
+}
+
+#[derive(Clone, Copy)]
+struct WeakInvCandidate {
+    anchor_pos: i32,
+    bp: i32,
+    opp_bp: i32,
+    own_pos: i32,
+    own_adj: i32,
+    tol: i32,
+    opp_is_sclip3: bool,
+    short_span: bool,
+}
+
+impl WeakInvCandidate {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private geometry constructor consolidating 5'/3' split-read <INV> breakpoint coordinates"
+    )]
+    #[inline]
+    fn new(
+        anchor_pos: i32,
+        bp: i32,
+        span: i32,
+        swapped: bool,
+        own_pos: i32,
+        matched_extra_len: usize,
+        complement_walk_shift: i32,
+        opp_is_sclip3: bool,
+        eff_max_rl: i32,
+    ) -> Self {
+        let short_span = span <= 3i32.saturating_mul(eff_max_rl);
+        let tol = i32::try_from(matched_extra_len)
+            .unwrap_or(i32::MAX)
+            .saturating_add(complement_walk_shift)
+            .saturating_add(2);
+        let (opp_bp, own_adj) = if swapped {
+            (anchor_pos, bp)
+        } else {
+            (bp, anchor_pos)
+        };
+        Self {
+            anchor_pos,
+            bp,
+            opp_bp,
+            own_pos,
+            own_adj,
+            tol,
+            opp_is_sclip3,
+            short_span,
+        }
+    }
 }
 
 #[inline]
@@ -4017,17 +4033,96 @@ fn has_reciprocal_opposite_sclip(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "shared 5'/3' Switch 60 weak-INV support evaluator borrowing find_sv_paths indexes and tile state"
+)]
+fn has_weak_split_inv_support(
+    cand: &WeakInvCandidate,
+    minr: i32,
+    eff_max_rl: i32,
+    backed_inv_anchors: &rustc_hash::FxHashSet<i32>,
+    inv_pair_index: &mut Option<InvPairIndex>,
+    bam_paths: &[String],
+    var_data: &crate::variations::VariationData,
+    reference: &Reference,
+    chr: &str,
+    config: &Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    curseg: (i32, i32),
+    seam_cache: &mut Vec<SeamWindowInvCache>,
+) -> Result<bool, VardictError> {
+    let anchor_has_inv = var_data
+        .non_insertion_variants
+        .get(&cand.anchor_pos)
+        .and_then(|vm| vm.sv.as_ref())
+        .is_some_and(|s| {
+            s.r#type == "INV"
+                && (s.pairs > 0 || s.clusters > 0 || backed_inv_anchors.contains(&cand.anchor_pos))
+        });
+    if anchor_has_inv {
+        return Ok(true);
+    }
+    let idx = inv_pair_index
+        .get_or_insert_with(|| InvPairIndex::from_sv_structures(&var_data.sv_structures, minr));
+    if idx.has_overlap(cand.anchor_pos, cand.bp, eff_max_rl) {
+        return Ok(true);
+    }
+    if cand.short_span {
+        let opp_map = if cand.opp_is_sclip3 {
+            &var_data.soft_clips_3_end
+        } else {
+            &var_data.soft_clips_5_end
+        };
+        if has_reciprocal_opposite_sclip(
+            opp_map,
+            cand.opp_bp,
+            cand.tol,
+            cand.own_pos,
+            cand.own_adj,
+            minr,
+        ) {
+            return Ok(true);
+        }
+    }
+    seam_endpoint_has_weak_inv_support(
+        cand,
+        minr,
+        eff_max_rl,
+        bam_paths,
+        var_data,
+        reference,
+        chr,
+        config,
+        chromosomes_lengths,
+        curseg,
+        seam_cache,
+    )
+}
+
+#[inline]
+fn quantize_seam_probe_band(
+    p_lo: i32,
+    p_hi: i32,
+    bucket: i32,
+    bound_lo: i32,
+    bound_hi: i32,
+) -> (i32, i32) {
+    let b = bucket.max(1);
+    let q_lo = ((p_lo.saturating_sub(1)) / b)
+        .saturating_mul(b)
+        .saturating_add(1)
+        .max(bound_lo);
+    let q_hi = (((p_hi.saturating_sub(1)) / b).saturating_add(1))
+        .saturating_mul(b)
+        .min(bound_hi);
+    (q_lo, q_hi)
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "split-tile seam read-only SV support probe shares BAM/FASTA/tile bounds without mutating VariationData"
 )]
 fn seam_endpoint_has_weak_inv_support(
-    anchor_pos: i32,
-    bp: i32,
-    opp_bp: i32,
-    tol: i32,
-    own_pos: i32,
-    own_adj: i32,
-    opp_is_sclip3: bool,
-    check_reciprocal_sclip: bool,
+    cand: &WeakInvCandidate,
     minr: i32,
     eff_max_rl: i32,
     bam_paths: &[String],
@@ -4044,15 +4139,18 @@ fn seam_endpoint_has_weak_inv_support(
     }
     let is_split_tile =
         var_data.split_parent_start.is_some() || var_data.split_parent_end.is_some();
-    let opp_lo = opp_bp.saturating_sub(tol);
-    let opp_hi = opp_bp.saturating_add(tol);
+    let probe_pad = 3i32.saturating_mul(eff_max_rl.max(50)).max(150);
+    let eff_tol = cand.tol.clamp(0, probe_pad);
+    let opp_lo = cand.opp_bp.saturating_sub(eff_tol);
+    let opp_hi = cand.opp_bp.saturating_add(eff_tol);
     let need_oob_sclip =
-        check_reciprocal_sclip && opp_hi >= 1 && (opp_lo < curseg_start || opp_hi > curseg_end);
+        cand.short_span && opp_hi >= 1 && (opp_lo < curseg_start || opp_hi > curseg_end);
     if !is_split_tile && !need_oob_sclip {
         return Ok(false);
     }
     let chr_len_u32 = saturated_chr_len(chromosomes_lengths, chr);
     let chr_len = i32::try_from(chr_len_u32).unwrap_or(i32::MAX);
+    let chr_hi = if chr_len > 0 { chr_len } else { i32::MAX };
     let orig_s = var_data
         .split_parent_start
         .map_or(curseg_start, |p| i32::try_from(p.0).unwrap_or(i32::MAX))
@@ -4060,50 +4158,86 @@ fn seam_endpoint_has_weak_inv_support(
     let orig_e = var_data
         .split_parent_end
         .map_or(curseg_end, |p| i32::try_from(p.0).unwrap_or(i32::MAX));
-    let probe_pad = 3i32.saturating_mul(eff_max_rl.max(50)).max(tol);
-    let q_lo = anchor_pos.min(bp);
-    let q_hi = anchor_pos.max(bp);
+    let q_lo = cand.anchor_pos.min(cand.bp);
+    let q_hi = cand.anchor_pos.max(cand.bp);
 
-    // Build `(w_lo, w_hi, check_pairs, check_sclips)` probe windows:
-    // - On split sub-tiles (`Switch 50`), probe `[ep - probe_pad, ep + probe_pad]` clamped to
-    //   `[orig_s, orig_e]` for `InvPairIndex` (and in-region reciprocal clips) so tiled == untiled.
-    // - When `check_reciprocal_sclip` (`span <= 3 * eff_max_rl`) has `[opp_lo, opp_hi]` extending
-    //   outside `[curseg_start, curseg_end]` (either across a tile seam or into the `REF_EXTENSION`
-    //   out-of-BED halo, e.g. `bp > orig_e`), probe `[opp_lo, opp_hi]` read-only for reciprocal
-    //   soft-clips without hydrating `var_data` (`DP` untouched, `Tiled == Untiled` preserved).
-    let mut probes: [(i32, i32, bool, bool); 3] = [(0, -1, false, false); 3];
+    // Build `(w_lo, w_hi, check_pairs, check_sclips)` out-of-tile quantized probe windows,
+    // subtracting `[curseg_start, curseg_end]` so authoritative in-tile `.used` state in
+    // `var_data` is never overridden by raw re-parsed `sub_vd`:
+    // - On split sub-tiles (`Switch 50`), clamp `[ep - probe_pad, ep + probe_pad]` to
+    //   `[orig_s, orig_e]`, subtract `[curseg_start, curseg_end]`, and quantize to `probe_pad`
+    //   bands for `InvPairIndex` (and in-region reciprocal clips) so `Tiled == Untiled`.
+    // - When `cand.short_span` (`span <= 3 * eff_max_rl`) has `[opp_lo, opp_hi]` extending
+    //   outside `[curseg_start, curseg_end]`, subtract `[curseg_start, curseg_end]` and probe
+    //   read-only (`check_pairs = false`) without hydrating `var_data`.
+    let mut probes: [(i32, i32, bool, bool); 6] = [(0, -1, false, false); 6];
     let mut n_probes = 0usize;
+    let mut push_probe = |q_w_lo: i32, q_w_hi: i32, cp: bool, cs: bool| {
+        if q_w_lo > q_w_hi {
+            return;
+        }
+        for existing in probes.get_mut(..n_probes).unwrap_or(&mut []) {
+            if existing.0 <= q_w_lo && q_w_hi <= existing.1 && (!cp || existing.2) {
+                existing.3 |= cs;
+                return;
+            }
+        }
+        if let Some(slot) = probes.get_mut(n_probes) {
+            *slot = (q_w_lo, q_w_hi, cp, cs);
+            n_probes += 1;
+        }
+    };
+
     if is_split_tile {
-        for ep in [anchor_pos, bp] {
-            if ep <= 0 || ep < orig_s || ep > orig_e {
+        let left_cap = curseg_start.saturating_sub(1).min(orig_e);
+        let right_floor = curseg_end.saturating_add(1).max(orig_s);
+        for ep in [cand.anchor_pos, cand.bp] {
+            if ep <= 0 {
                 continue;
             }
-            let w_lo = ep.saturating_sub(probe_pad).max(orig_s);
-            let w_hi = ep.saturating_add(probe_pad).min(orig_e);
-            if w_lo <= w_hi && !(curseg_start <= w_lo && w_hi <= curseg_end) {
-                if let Some(slot) = probes.get_mut(n_probes) {
-                    *slot = (w_lo, w_hi, true, check_reciprocal_sclip);
-                    n_probes += 1;
+            let raw_lo = ep.saturating_sub(probe_pad).max(orig_s);
+            let raw_hi = ep.saturating_add(probe_pad).min(orig_e);
+            if raw_lo > raw_hi {
+                continue;
+            }
+            if raw_lo <= left_cap {
+                let p_hi = raw_hi.min(left_cap);
+                if raw_lo <= p_hi {
+                    let (b_lo, b_hi) =
+                        quantize_seam_probe_band(raw_lo, p_hi, probe_pad, orig_s, left_cap);
+                    push_probe(b_lo, b_hi, true, cand.short_span);
+                }
+            }
+            if raw_hi >= right_floor {
+                let p_lo = raw_lo.max(right_floor);
+                if p_lo <= raw_hi {
+                    let (b_lo, b_hi) =
+                        quantize_seam_probe_band(p_lo, raw_hi, probe_pad, right_floor, orig_e);
+                    push_probe(b_lo, b_hi, true, cand.short_span);
                 }
             }
         }
     }
     if need_oob_sclip {
         let s_lo = opp_lo.max(1);
-        let s_hi = if chr_len > 0 {
-            opp_hi.min(chr_len)
-        } else {
-            opp_hi
-        };
-        let covered_by_pair_probe = probes
-            .get(..n_probes)
-            .unwrap_or(&[])
-            .iter()
-            .any(|&(p_lo, p_hi, _, p_sc)| p_sc && p_lo <= s_lo && s_hi <= p_hi);
-        if s_lo <= s_hi && !covered_by_pair_probe {
-            if let Some(slot) = probes.get_mut(n_probes) {
-                *slot = (s_lo, s_hi, false, true);
-                n_probes += 1;
+        let s_hi = opp_hi.min(chr_hi);
+        if s_lo <= s_hi {
+            let left_cap = curseg_start.saturating_sub(1).min(chr_hi);
+            if s_lo <= left_cap {
+                let p_hi = s_hi.min(left_cap);
+                if s_lo <= p_hi {
+                    let (b_lo, b_hi) = quantize_seam_probe_band(s_lo, p_hi, probe_pad, 1, left_cap);
+                    push_probe(b_lo, b_hi, false, true);
+                }
+            }
+            let right_floor = curseg_end.saturating_add(1).max(1);
+            if s_hi >= right_floor {
+                let p_lo = s_lo.max(right_floor);
+                if p_lo <= s_hi {
+                    let (b_lo, b_hi) =
+                        quantize_seam_probe_band(p_lo, s_hi, probe_pad, right_floor, chr_hi);
+                    push_probe(b_lo, b_hi, false, true);
+                }
             }
         }
     }
@@ -4113,12 +4247,18 @@ fn seam_endpoint_has_weak_inv_support(
             continue;
         }
 
-        let cached_idx = seam_cache
-            .iter()
-            .position(|c| c.win_lo <= w_lo && w_hi <= c.win_hi);
+        let cached_idx = seam_cache.iter().position(|c| {
+            c.win_lo <= w_lo && w_hi <= c.win_hi && (!check_pairs || c.pair_idx.is_some())
+        });
         let idx = if let Some(existing) = cached_idx {
             existing
         } else {
+            let (Ok(w_lo_u32), Ok(w_hi_u32)) = (u32::try_from(w_lo), u32::try_from(w_hi)) else {
+                continue;
+            };
+            if w_lo_u32 == 0 || w_lo_u32 > w_hi_u32 {
+                continue;
+            }
             let need_lo = w_lo.saturating_sub(eff_max_rl.max(50)).max(1);
             let need_hi = w_hi.saturating_add(eff_max_rl.max(50));
             let (check_lo, check_hi) = if chr_len > 0 && w_lo <= chr_len {
@@ -4130,9 +4270,11 @@ fn seam_endpoint_has_weak_inv_support(
                 let chi = need_hi.max(w_hi).max(clo);
                 (clo, chi)
             };
+            let check_lo_u32 = u32::try_from(check_lo).unwrap_or(1);
+            let check_hi_u32 = u32::try_from(check_hi).unwrap_or(u32::MAX);
             let mut tmp_ref: Option<Reference> = None;
             if !config.reference.is_empty()
-                && !is_loaded(chr, check_lo as u32, check_hi as u32, reference)
+                && !is_loaded(chr, check_lo_u32, check_hi_u32, reference)
             {
                 let mut local_ref = Reference::new();
                 ensure_mate_fasta_loaded(
@@ -4149,12 +4291,14 @@ fn seam_endpoint_has_weak_inv_support(
                 tmp_ref = Some(local_ref);
             }
             let active_ref: &Reference = tmp_ref.as_ref().unwrap_or(reference);
-            let query_start = crate::types::Pos0((w_lo - 1) as u32);
-            let query_end = crate::types::Pos0(w_hi as u32);
+            let start_pos1 = Pos1(w_lo_u32);
+            let end_pos1 = Pos1(w_hi_u32);
+            let query_start = start_pos1.to_zero_based();
+            let query_end = crate::types::Pos0(w_hi_u32);
             let sub_region = crate::regions::Region {
                 chr: chr.to_string(),
-                start: Pos1(w_lo as u32),
-                end: Pos1(w_hi as u32),
+                start: start_pos1,
+                end: end_pos1,
                 gene: String::new(),
                 amplicon: None,
             };
@@ -4170,20 +4314,17 @@ fn seam_endpoint_has_weak_inv_support(
             parser.split_parent_start = var_data.split_parent_start;
             parser.split_parent_end = var_data.split_parent_end;
             let prefilter = crate::bam::BamPreFilter::from_config(config);
-            let mut feeds = Vec::with_capacity(bam_paths.len());
-            for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-                feeds.push(crate::bam::query_region_iter_with_prefilter(
+            let mut preprocessor = crate::bam::RecordPreprocessor::new();
+            let mut r = crate::bam::SamRecord::new();
+            for (b_idx, single_bam) in bam_paths.iter().filter(|s| !s.is_empty()).enumerate() {
+                let mut feed = crate::bam::query_region_iter_with_prefilter(
                     std::path::Path::new(single_bam.as_str()),
                     chr,
                     query_start,
                     query_end,
                     config,
                     prefilter,
-                )?);
-            }
-            let mut preprocessor = crate::bam::RecordPreprocessor::new();
-            let mut r = crate::bam::SamRecord::new();
-            for (b_idx, mut feed) in feeds.into_iter().enumerate() {
+                )?;
                 preprocessor.reset_for_next_bam();
                 parser.reset_for_next_bam();
                 let mut any_passed = false;
@@ -4198,44 +4339,76 @@ fn seam_endpoint_has_weak_inv_support(
                 }
             }
             let mut sub_vd = parser.into_variation_data_unrebalanced();
-            filter_all_sv_structures_bounded(&mut sub_vd, eff_max_rl);
-            let pair_idx = InvPairIndex::from_sv_structures(&sub_vd.sv_structures, minr);
+            let pair_idx = if check_pairs {
+                filter_all_sv_structures_bounded(&mut sub_vd, eff_max_rl);
+                Some(InvPairIndex::from_sv_structures(
+                    &sub_vd.sv_structures,
+                    minr,
+                ))
+            } else {
+                None
+            };
             let sclip3_cnts = sub_vd
                 .soft_clips_3_end
                 .into_iter()
-                .filter(|(_, sc)| !sc.used && sc.variation.cnt >= minr)
+                .filter(|(k, sc)| {
+                    (*k < curseg_start || *k > curseg_end) && !sc.used && sc.variation.cnt >= minr
+                })
                 .map(|(k, sc)| (k, sc.variation.cnt))
                 .collect();
             let sclip5_cnts = sub_vd
                 .soft_clips_5_end
                 .into_iter()
-                .filter(|(_, sc)| !sc.used && sc.variation.cnt >= minr)
+                .filter(|(k, sc)| {
+                    (*k < curseg_start || *k > curseg_end) && !sc.used && sc.variation.cnt >= minr
+                })
                 .map(|(k, sc)| (k, sc.variation.cnt))
                 .collect();
-            seam_cache.push(SeamWindowInvCache {
+            let new_entry = SeamWindowInvCache {
                 win_lo: w_lo,
                 win_hi: w_hi,
                 pair_idx,
                 sclip3_cnts,
                 sclip5_cnts,
-            });
-            seam_cache.len().saturating_sub(1)
+            };
+            if let Some(upgrade_idx) = seam_cache
+                .iter()
+                .position(|c| c.win_lo == w_lo && c.win_hi == w_hi)
+            {
+                if let Some(slot) = seam_cache.get_mut(upgrade_idx) {
+                    *slot = new_entry;
+                }
+                upgrade_idx
+            } else {
+                if seam_cache.len() >= MAX_SEAM_INV_CACHE_ENTRIES {
+                    seam_cache.remove(0);
+                }
+                seam_cache.push(new_entry);
+                seam_cache.len().saturating_sub(1)
+            }
         };
 
         if let Some(entry) = seam_cache.get(idx) {
-            if check_pairs && entry.pair_idx.has_overlap(q_lo, q_hi, eff_max_rl) {
+            if check_pairs
+                && entry
+                    .pair_idx
+                    .as_ref()
+                    .is_some_and(|pidx| pidx.has_overlap(q_lo, q_hi, eff_max_rl))
+            {
                 return Ok(true);
             }
             if check_sclips {
-                let map = if opp_is_sclip3 {
+                let map = if cand.opp_is_sclip3 {
                     &entry.sclip3_cnts
                 } else {
                     &entry.sclip5_cnts
                 };
-                if map
-                    .range(opp_lo..=opp_hi)
-                    .any(|(&k, &c)| k != own_pos && k != own_adj && c >= minr)
-                {
+                if map.range(opp_lo..=opp_hi).any(|(&k, &c)| {
+                    (k < curseg_start || k > curseg_end)
+                        && k != cand.own_pos
+                        && k != cand.own_adj
+                        && c >= minr
+                }) {
                     return Ok(true);
                 }
             }

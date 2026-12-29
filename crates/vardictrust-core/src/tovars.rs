@@ -1692,9 +1692,7 @@ impl<'a> ToVarsBuilder<'a> {
                 reconcile_strand_hq,
                 nonnegative_subtracted_means: self.config.compat.nonnegative_subtracted_means,
                 is_ref_allele,
-                weak_split_inv_floor: i32::try_from(self.config.min_reads)
-                    .unwrap_or(i32::MAX)
-                    .saturating_add(3),
+                weak_split_inv_floor: self.config.weak_split_inv_floor(),
             },
         );
         tvref
@@ -2127,9 +2125,7 @@ impl<'a> ToVarsBuilder<'a> {
                                 .compat
                                 .nonnegative_subtracted_means,
                             is_ref_allele: false,
-                            weak_split_inv_floor: i32::try_from(self.config.min_reads)
-                                .unwrap_or(i32::MAX)
-                                .saturating_add(3),
+                            weak_split_inv_floor: self.config.weak_split_inv_floor(),
                         },
                     );
                     if local_amp && !reconcile_dp {
