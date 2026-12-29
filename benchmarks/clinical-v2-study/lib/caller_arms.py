@@ -47,6 +47,7 @@ from lib.cohort_stager import (
     C06D4_MOESM10_BED,
     C06D4_PRJNA754686_DEST_PREFIX,
     CohortRow,
+    _extract_tn_pair_key,
 )
 from lib.soc_local_wrappers import build_local_soc_wrapper_argv, local_soc_output_path
 
@@ -1225,7 +1226,9 @@ def _pair_or_singleton_units(
                 ]
                 eff_ref = t_ref or cohort.ref_fasta_ids[0]
                 if matching_n:
-                    n_it, n_p = matching_n[min(idx, len(matching_n) - 1)]
+                    t_key = _extract_tn_pair_key(str(t_it.get("id") or ""))
+                    keyed_n = [n for n in matching_n if _extract_tn_pair_key(str(n[0].get("id") or "")) == t_key]
+                    n_it, n_p = keyed_n[0] if keyed_n else matching_n[min(idx, len(matching_n) - 1)]
                     units.append(
                         {
                             "item_id": f"{t_it.get('id', 'T')}_vs_{n_it.get('id', 'N')}",

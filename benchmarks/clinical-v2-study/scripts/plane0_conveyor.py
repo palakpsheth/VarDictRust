@@ -2260,6 +2260,174 @@ _MARKDUP_EXCLUDED_DATASETS: frozenset[str] = frozenset(
 )
 
 
+_EXTERNAL_AUTO_MARKDUP_RECIPES: frozenset[str] = frozenset(
+    {
+        "PER_CONTIG_HTTPS_CRAM",
+        "DIRECT_CRAM",
+        "HTTP_RANGE_EXOME_CRAM_M",
+    }
+)
+
+
+def should_auto_markdup_external(
+    dataset_id: str,
+    recipe: str,
+    library_prep: str | None = None,
+) -> bool:
+    """
+    Return True iff an external upstream-aligned CRAM from `recipe` for `dataset_id`
+    should be probed for `0x400` and losslessly duplicate-marked (`samtools markdup -S`,
+    NO `-r`) whenever `0x400 == 0`. Excludes Tier-3 long reads, PCR/CRISPR amplicons,
+    and UMI-collapsed cohorts.
+    """
+    rec = (recipe or "").strip().upper()
+    if rec not in _EXTERNAL_AUTO_MARKDUP_RECIPES:
+        return False
+    prep = (library_prep or "").strip().upper()
+    if prep in _MARKDUP_EXCLUDED_LIBRARY_PREPS:
+        return False
+    ds = (dataset_id or "").strip().upper()
+    if ds.startswith(("C05-", "C09-")) or ds in _MARKDUP_EXCLUDED_DATASETS:
+        return False
+    return True
+
+
+def _probe_and_markdup_cram_if_unmarked(
+    cram_path: pathlib.Path,
+    *,
+    ref_fasta: pathlib.Path,
+    work_dir: pathlib.Path,
+    env: Mapping[str, str] | None = None,
+    supervisor: ProcessGroupSupervisor | None = None,
+    thread_plan: RecipeThreadPlan | None = None,
+    max_probe_reads: int = 50_000,
+) -> tuple[bool, str]:
+    """
+    Probe up to `max_probe_reads` primary mapped reads (`-F 0x904`) on `cram_path`.
+    If any read already carries `0x400` (or no reads are present), leave `cram_path` untouched.
+    Otherwise run lossless `collate -u -O | fixmate -m -u | sort -u | markdup -S` (NO `-r`),
+    verify `quickcheck`, `.crai > 0`, and `after_total == before_total`, then atomically replace.
+    """
+    samtools = _resolve_tool("samtools", env)
+    probe_cmd = [samtools, "view", "-F", "0x904", "-T", str(ref_fasta), str(cram_path)]
+    run_env = dict(env) if env is not None else os.environ.copy()
+    proc = subprocess.Popen(
+        probe_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=run_env,
+    )
+    tot = 0
+    dup = 0
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            parts = line.split("\t", 2)
+            if len(parts) < 2:
+                continue
+            try:
+                flag = int(parts[1])
+            except ValueError:
+                continue
+            tot += 1
+            if flag & 0x400:
+                dup += 1
+                break
+            if tot >= max_probe_reads:
+                break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+    if tot == 0 or dup > 0:
+        return True, "already_marked_upstream"
+
+    threads = thread_plan.sort_threads if thread_plan is not None else max(1, min(8, os.cpu_count() or 2))
+    sort_mem_mib = thread_plan.sort_mem_mib if thread_plan is not None else 512
+
+    def _run_checked(argv: Sequence[str], *, shell: bool = False) -> subprocess.CompletedProcess[str]:
+        cmd_arg: Any = _wrap_low_priority_cmd(["bash", "-c", argv[0]] if shell else list(argv), env=env)
+        if supervisor is not None:
+            return supervisor.run(cmd_arg, env=env)
+        return subprocess.run(cmd_arg, capture_output=True, text=True, env=run_env, check=False)
+
+    cnt_before = _run_checked([samtools, "view", "-@", str(threads), "-c", "-T", str(ref_fasta), str(cram_path)])
+    if cnt_before.returncode != 0:
+        return False, f"pre-markdup read count failed: {cnt_before.stderr.strip()[-300:]}"
+    try:
+        before_total = int(cnt_before.stdout.strip())
+    except ValueError:
+        return False, f"invalid pre-markdup read count: {cnt_before.stdout.strip()!r}"
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tmp_col = work_dir / "ext_md_col"
+    tmp_sort = work_dir / "ext_md_sort"
+    tmp_md = work_dir / "ext_md_tmp"
+    md_out = work_dir / f"{cram_path.name}.md.cram"
+    md_crai = pathlib.Path(f"{md_out}.crai")
+    md_stats = pathlib.Path(f"{cram_path}.markdup.stats.txt")
+    md_out.unlink(missing_ok=True)
+    md_crai.unlink(missing_ok=True)
+
+    st_q = shlex.quote(samtools)
+    ref_q = shlex.quote(str(ref_fasta))
+    in_q = shlex.quote(str(cram_path))
+    out_q = shlex.quote(str(md_out))
+    md_shell = (
+        f"set -euo pipefail; "
+        f"{st_q} collate -@ {threads} -u -O --reference {ref_q} {in_q} {shlex.quote(str(tmp_col))} | "
+        f"{st_q} fixmate -@ {threads} -m -u - - | "
+        f"{st_q} sort -@ {threads} -m {sort_mem_mib}M -u -T {shlex.quote(str(tmp_sort))} - | "
+        f"{st_q} markdup -@ {threads} -S -f {shlex.quote(str(md_stats))} "
+        f"-T {shlex.quote(str(tmp_md))} --reference {ref_q} "
+        f"-O cram,version=3.1,use_tok=0 --write-index - {out_q}"
+    )
+    md_res = _run_checked([md_shell], shell=True)
+    if md_res.returncode != 0:
+        md_out.unlink(missing_ok=True)
+        md_crai.unlink(missing_ok=True)
+        return False, f"external markdup failed: {md_res.stderr.strip()[-300:]}"
+
+    qc_res = _run_checked([samtools, "quickcheck", str(md_out)])
+    if qc_res.returncode != 0:
+        return False, f"external markdup quickcheck failed: {qc_res.stderr.strip()[-200:]}"
+    if not md_crai.is_file() or md_crai.stat().st_size <= 0:
+        idx_res = _run_checked([samtools, "index", "-@", str(threads), str(md_out), str(md_crai)])
+        if idx_res.returncode != 0 or not md_crai.is_file() or md_crai.stat().st_size <= 0:
+            return False, f"external markdup index failed: {idx_res.stderr.strip()[-200:]}"
+
+    cnt_after = _run_checked([samtools, "view", "-@", str(threads), "-c", "-T", str(ref_fasta), str(md_out)])
+    if cnt_after.returncode != 0:
+        return False, f"post-markdup read count failed: {cnt_after.stderr.strip()[-300:]}"
+    try:
+        after_total = int(cnt_after.stdout.strip())
+    except ValueError:
+        return False, f"invalid post-markdup read count: {cnt_after.stdout.strip()!r}"
+    if after_total != before_total:
+        return False, f"external markdup read count mismatch: before={before_total} != after={after_total}"
+
+    dest_crai = pathlib.Path(f"{cram_path}.crai")
+    if os.stat(md_out).st_dev == os.stat(cram_path.parent).st_dev:
+        os.replace(md_crai, dest_crai)
+        os.replace(md_out, cram_path)
+    else:
+        stage_cram = cram_path.with_name(f".{cram_path.name}.mdstage")
+        stage_crai = pathlib.Path(f"{stage_cram}.crai")
+        stage_cram.unlink(missing_ok=True)
+        stage_crai.unlink(missing_ok=True)
+        shutil.copy2(md_out, stage_cram)
+        shutil.copy2(md_crai, stage_crai)
+        os.replace(stage_crai, dest_crai)
+        os.replace(stage_cram, cram_path)
+        md_out.unlink(missing_ok=True)
+        md_crai.unlink(missing_ok=True)
+    return True, f"external_markdup_ok reads={after_total}"
+
+
 def should_mark_duplicates(
     dataset_id: str,
     recipe: str,
@@ -6358,6 +6526,21 @@ def _execute_item(
                         continue
                 v_ok, v_msg = validate_cram_or_bam(part_cram, expected_sq_md5=expected_sq_md5, min_mapped_reads=1, env=env)
                 if v_ok:
+                    if ref_fa is not None and should_auto_markdup_external(
+                        str(item.get("dataset_id") or ""),
+                        recipe,
+                        item.get("library_prep"),
+                    ):
+                        md_ok, md_msg = _probe_and_markdup_cram_if_unmarked(
+                            part_cram,
+                            ref_fasta=ref_fa,
+                            work_dir=work_dir / "ext_md",
+                            env=env,
+                            supervisor=supervisor,
+                            thread_plan=thread_plan,
+                        )
+                        if not md_ok:
+                            return False, md_msg, 0
                     sz = part_cram.stat().st_size + part_crai.stat().st_size
                     os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
                     os.replace(part_cram, dest_path)
@@ -6369,7 +6552,7 @@ def _execute_item(
             if ref_fa is None or not item.get("bed_path"):
                 return False, f"HTTP_RANGE_EXOME_CRAM_M requires ref_fasta_id and bed_path on {iid}", 0
             bed_path = _resolve_manifest_path(str(item["bed_path"]), sandbox.study_cache_root, sandbox.prestage_dir)
-            return stage_http_range_exome_cram(
+            ok_hr, msg_hr, sz_hr = stage_http_range_exome_cram(
                 item=item,
                 urls=urls,
                 bed_path=bed_path,
@@ -6386,11 +6569,30 @@ def _execute_item(
                 thread_plan=thread_plan,
                 min_free_gb=min_free_gb,
             )
+            if ok_hr and should_auto_markdup_external(
+                str(item.get("dataset_id") or ""),
+                recipe,
+                item.get("library_prep"),
+            ):
+                md_ok, md_msg = _probe_and_markdup_cram_if_unmarked(
+                    dest_path,
+                    ref_fasta=ref_fa,
+                    work_dir=work_dir / "ext_md",
+                    env=env,
+                    supervisor=supervisor,
+                    thread_plan=thread_plan,
+                )
+                if not md_ok:
+                    return False, md_msg, 0
+                crai_p = pathlib.Path(str(dest_path) + ".crai")
+                sz_hr = dest_path.stat().st_size + (crai_p.stat().st_size if crai_p.exists() else 0)
+                msg_hr = f"{msg_hr}; {md_msg}"
+            return ok_hr, msg_hr, sz_hr
 
         if recipe == "PER_CONTIG_HTTPS_CRAM":
             if ref_fa is None:
                 return False, f"PER_CONTIG_HTTPS_CRAM requires ref_fasta_id on {iid}", 0
-            return stage_per_contig_https_cram(
+            ok_pc, msg_pc, sz_pc = stage_per_contig_https_cram(
                 item=item,
                 urls=urls,
                 ref_fa=ref_fa,
@@ -6404,6 +6606,25 @@ def _execute_item(
                 qos_sleep_fn=qos_sleep_fn,
                 ignore_blackout=ignore_blackout,
             )
+            if ok_pc and should_auto_markdup_external(
+                str(item.get("dataset_id") or ""),
+                recipe,
+                item.get("library_prep"),
+            ):
+                md_ok, md_msg = _probe_and_markdup_cram_if_unmarked(
+                    dest_path,
+                    ref_fasta=ref_fa,
+                    work_dir=work_dir / "ext_md",
+                    env=env,
+                    supervisor=supervisor,
+                    thread_plan=thread_plan,
+                )
+                if not md_ok:
+                    return False, md_msg, 0
+                crai_p = pathlib.Path(str(dest_path) + ".crai")
+                sz_pc = dest_path.stat().st_size + (crai_p.stat().st_size if crai_p.exists() else 0)
+                msg_pc = f"{msg_pc}; {md_msg}"
+            return ok_pc, msg_pc, sz_pc
 
         if recipe == "BAM_REHEADER_COLLATE_BWA_CRAM":
             if ref_fa is None or bwa_prefix is None:

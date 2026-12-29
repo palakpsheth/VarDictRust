@@ -2219,6 +2219,113 @@ def test_all_p1_to_p10b_cohorts_bed_and_region_contig_compatibility_against_ref_
     }
 
 
+def test_tn_pairing_matches_patient_and_mass_across_manifest():
+    from lib.caller_arms import _pair_or_singleton_units
+    from lib.cohort_stager import _extract_tn_pair_key, assess_pod_cohort_readiness, load_claims_matrix
+
+    manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
+    cohorts = {c.dataset_id: c for c in load_claims_matrix(STUDY_DIR / "config" / "claims_72_matrix.tsv")}
+
+    # Verify all 7 C04-D4 pairs match patient ID (MPM659..MPM716)
+    c04d4_items = [
+        it for it in manifest["items"]
+        if it.get("dataset_id") == "C04-D4" and str(it.get("dest", "")).endswith(".cram")
+    ]
+    c04d4_units = _pair_or_singleton_units(cohorts["C04-D4"], c04d4_items, pathlib.Path("/tmp/fake_prestage"))
+    assert len(c04d4_units) == 7
+    for u in c04d4_units:
+        t_id, n_id = u["item_id"].split("_vs_", 1)
+        assert _extract_tn_pair_key(t_id) == _extract_tn_pair_key(n_id), u["item_id"]
+
+    # Verify all 7 C07-D4 pairs match library + input mass (LL/IL, 1ng/10ng/100ng/250ng)
+    c07d4_items = [
+        it for it in manifest["items"]
+        if it.get("dataset_id") == "C07-D4" and str(it.get("dest", "")).endswith(".cram")
+    ]
+    c07d4_units = _pair_or_singleton_units(cohorts["C07-D4"], c07d4_items, pathlib.Path("/tmp/fake_prestage"))
+    assert len(c07d4_units) == 7
+    for u in c07d4_units:
+        t_id, n_id = u["item_id"].split("_vs_", 1)
+        assert _extract_tn_pair_key(t_id) == _extract_tn_pair_key(n_id), u["item_id"]
+
+    # Verify single-normal cohorts still pair cleanly via fallback (C04-D1, C03-D3)
+    for ds_id in ("C04-D1", "C03-D3"):
+        ds_items = [
+            it for it in manifest["items"]
+            if it.get("dataset_id") == ds_id and str(it.get("dest", "")).endswith((".cram", ".bam"))
+        ]
+        units = _pair_or_singleton_units(cohorts[ds_id], ds_items, pathlib.Path("/tmp/fake_prestage"))
+        assert len(units) == 1 and units[0]["paired"] is True, (ds_id, units)
+
+    # Verify cohort_stager uses the exact same key matching (0 cross-patient C04-D4 units)
+    fake_ps = pathlib.Path("/mnt/media_backups/vardictrust-clinical-v2-study-cache/nonexistent_fake_stager_p1")
+    rep_p1 = assess_pod_cohort_readiness("P1", fake_ps, manifest, claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv")
+    c04d4_uids = [u for u in rep_p1["missing_unit_ids"] if "C04D4" in u and "_vs_" in u]
+    assert len(c04d4_uids) == 7
+    for uid in c04d4_uids:
+        t_id, n_id = uid.split("_vs_", 1)
+        assert _extract_tn_pair_key(t_id) == _extract_tn_pair_key(n_id), uid
+
+
+def test_mutect2_duplicate_sm_reheaders_distinct_tumor_normal_samples(tmp_path):
+    from lib.soc_local_wrappers import run_mutect2_pipeline
+
+    ref_fa = tmp_path / "ref.fa"
+    ref_fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+    t_bam = tmp_path / "tumor.bam"
+    n_bam = tmp_path / "normal.bam"
+    t_bam.write_bytes(b"BAM")
+    n_bam.write_bytes(b"BAM")
+    out_vcf = tmp_path / "out.vcf.gz"
+    recorded: list[list[str]] = []
+
+    def fake_runner(cmd, **kwargs):
+        cl = [str(x) for x in cmd]
+        recorded.append(cl)
+        if cl[0].endswith("samtools") and len(cl) > 2 and cl[1] == "view" and cl[2] == "-H":
+            return subprocess.CompletedProcess(
+                cl, 0, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4\n@RG\tID:RG1\tSM:C04-D4\n", ""
+            )
+        if cl[0] == "bash" and "reheader" in cl[2]:
+            return subprocess.CompletedProcess(cl, 0, "", "")
+        return subprocess.CompletedProcess(cl, 0, "", "")
+
+    with mock.patch("lib.soc_local_wrappers._detect_bam_sample_name", return_value="C04-D4"), mock.patch(
+        "lib.soc_local_wrappers._resolve_tool", side_effect=lambda name, _env: name
+    ):
+        run_mutect2_pipeline(
+            f"{t_bam}|{n_bam}",
+            ref_fa,
+            out_vcf,
+            tmpdir=tmp_path,
+            runner=fake_runner,
+        )
+
+    assert any(c[0] == "bash" and "reheader" in c[2] for c in recorded), recorded
+    m2_call = next(c for c in recorded if c[0] == "gatk" and c[1] == "Mutect2")
+    assert m2_call[m2_call.index("-tumor") + 1] == "C04-D4_TUMOR"
+    assert m2_call[m2_call.index("-normal") + 1] == "C04-D4_NORMAL"
+
+    # Already-distinct SM values must NOT trigger samtools reheader
+    recorded.clear()
+    with mock.patch(
+        "lib.soc_local_wrappers._detect_bam_sample_name",
+        side_effect=["MPM659_T", "MPM659_N"],
+    ), mock.patch("lib.soc_local_wrappers._resolve_tool", side_effect=lambda name, _env: name):
+        run_mutect2_pipeline(
+            f"{t_bam}|{n_bam}",
+            ref_fa,
+            out_vcf,
+            tmpdir=tmp_path,
+            runner=fake_runner,
+        )
+    assert not any(c[0] == "bash" and "reheader" in c[2] for c in recorded), recorded
+    m2_call2 = next(c for c in recorded if c[0] == "gatk" and c[1] == "Mutect2")
+    assert m2_call2[m2_call.index("-tumor") + 1] == "MPM659_T"
+    assert m2_call2[m2_call.index("-normal") + 1] == "MPM659_N"
+
+
+
 
 
 

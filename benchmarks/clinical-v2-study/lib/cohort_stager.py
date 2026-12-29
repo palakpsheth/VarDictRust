@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
+import re
 import secrets
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -59,6 +60,22 @@ C06D4_PRJNA754686_DEST_PREFIX = "a1_cram/C06-D4_MPN_SRR154615"
 
 MAX_SUBPOD_ACTIVE_BYTES = 506 * (1024**3)
 SIDECAR_SUFFIXES: tuple[str, ...] = (".crai", ".bai", ".tbi", ".csi")
+
+_TN_ACCESSION_SUFFIX_RE = re.compile(r"_(?:ERR|SRR|DRR)\d+$", re.IGNORECASE)
+_TN_ROLE_TOKEN_RE = re.compile(r"_(?:Tumor|Normal|T|N|NP)(?=_|$)", re.IGNORECASE)
+
+
+def _extract_tn_pair_key(item_id: str) -> str:
+    """
+    Canonicalize a somatic tumor/normal item ID for matched pairing so multi-patient
+    or multi-mass cohorts (e.g. C04-D4 MPM659..MPM716, C07-D4 1ng..250ng) never mispair
+    by manifest order.
+    """
+    key = _TN_ACCESSION_SUFFIX_RE.sub("", item_id.strip())
+    key = re.sub(r"COLO829[TR](?=_|$)", "COLO829_ROLE", key, flags=re.IGNORECASE)
+    key = re.sub(r"HCC1395BL(?=_|$)", "HCC1395_ROLE", key, flags=re.IGNORECASE)
+    key = _TN_ROLE_TOKEN_RE.sub("_ROLE", key)
+    return key.lower()
 
 CLAIMS_MATRIX_COLUMNS: tuple[str, ...] = (
     "dataset_id",
@@ -834,7 +851,9 @@ def assess_pod_cohort_readiness(
                         and n_ref == t_ref
                     ]
                     if matching_n:
-                        n_it, n_p = matching_n[min(idx, len(matching_n) - 1)]
+                        t_key = _extract_tn_pair_key(str(t_it.get("id") or ""))
+                        keyed_n = [n for n in matching_n if _extract_tn_pair_key(str(n[0].get("id") or "")) == t_key]
+                        n_it, n_p = keyed_n[0] if keyed_n else matching_n[min(idx, len(matching_n) - 1)]
                         uid = f"{t_it.get('id', 'T')}_vs_{n_it.get('id', 'N')}"
                         if _is_staged_dest_ready(t_p) and _is_staged_dest_ready(n_p):
                             cohort_ready_units.append(uid)

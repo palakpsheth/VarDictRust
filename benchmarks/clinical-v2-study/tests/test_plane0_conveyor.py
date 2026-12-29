@@ -4390,6 +4390,76 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertNotIn(" -r ", cmd)
             self.assertIn("cram,version=3.1,use_tok=0", cmd)
 
+    def test_should_auto_markdup_external_and_probe_helper(self) -> None:
+        self.assertTrue(self.mod.should_auto_markdup_external("C03-D4", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+        self.assertTrue(self.mod.should_auto_markdup_external("C01-D1", "PER_CONTIG_HTTPS_CRAM", "PCR_FREE_WGS"))
+        self.assertTrue(self.mod.should_auto_markdup_external("HPC-2", "HTTP_RANGE_EXOME_CRAM_M", "WES_CAPTURE"))
+        self.assertTrue(self.mod.should_auto_markdup_external("C12-D2", "DIRECT_CRAM", "PCR_FREE_WGS"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C15-D4", "PER_CONTIG_HTTPS_CRAM", "HIFI_SMRTBELL"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C16-D4", "PER_CONTIG_HTTPS_CRAM", "ONT_LSK114_UL"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C05-D3", "DIRECT_CRAM", "TWO_PRIMER_AMPLICON"))
+        self.assertFalse(self.mod.should_auto_markdup_external("C04-D4", "SRA_STREAM_BWA_CRAM", "WES_CAPTURE"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            ref_fa = root / "ref.fa"
+            ref_fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+            cram_p = root / "ext.cram"
+            cram_p.write_bytes(b"ORIG")
+            pathlib.Path(f"{cram_p}.crai").write_bytes(b"ORIG_CRAI")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cmd_log = root / "cmds.jsonl"
+            flag_mode = root / "flag_mode.txt"
+            st_shim = bin_dir / "samtools"
+            st_shim.write_text(
+                f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+with open({str(cmd_log)!r}, "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if args and args[0] == "view" and "-F" in args:
+    fl = pathlib.Path({str(flag_mode)!r}).read_text().strip()
+    print(f"r1\\t{{fl}}\\tchr1\\t1\\t60\\t4M\\t*\\t0\\t0\\tACGT\\tIIII")
+elif args and args[0] == "view" and "-c" in args:
+    print("10")
+elif args and args[0] == "markdup":
+    out = args[-1]
+    pathlib.Path(out).write_bytes(b"MARKED")
+    pathlib.Path(out + ".crai").write_bytes(b"MARKED_CRAI")
+    if "-f" in args:
+        pathlib.Path(args[args.index("-f") + 1]).write_text("DUPLICATE TOTAL: 2\\n")
+""",
+                encoding="utf-8",
+            )
+            st_shim.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+            # Case 1: 0x400 already set -> skip markdup, leave original bytes untouched
+            flag_mode.write_text("1024", encoding="utf-8")
+            ok_skip, msg_skip = self.mod._probe_and_markdup_cram_if_unmarked(
+                cram_p, ref_fasta=ref_fa, work_dir=root / "wd1", env=env
+            )
+            self.assertTrue(ok_skip, msg_skip)
+            self.assertEqual(msg_skip, "already_marked_upstream")
+            self.assertEqual(cram_p.read_bytes(), b"ORIG")
+
+            # Case 2: 0x400 == 0 -> run lossless markdup -S (NO -r) and atomically replace
+            cmd_log.unlink(missing_ok=True)
+            flag_mode.write_text("0", encoding="utf-8")
+            ok_md, msg_md = self.mod._probe_and_markdup_cram_if_unmarked(
+                cram_p, ref_fasta=ref_fa, work_dir=root / "wd2", env=env
+            )
+            self.assertTrue(ok_md, msg_md)
+            self.assertIn("external_markdup_ok", msg_md)
+            self.assertEqual(cram_p.read_bytes(), b"MARKED")
+            self.assertEqual(pathlib.Path(f"{cram_p}.crai").read_bytes(), b"MARKED_CRAI")
+            calls = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines()]
+            md_calls = [c for c in calls if c and c[0] == "markdup"]
+            self.assertEqual(len(md_calls), 1)
+            self.assertIn("-S", md_calls[0])
+            self.assertNotIn("-r", md_calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

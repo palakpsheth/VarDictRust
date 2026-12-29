@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -530,6 +531,65 @@ def _modkit_partition_args(
 # ---------------------------------------------------------------------------
 
 
+def _reheader_bam_sample_name(
+    src_bam: Path,
+    dst_bam: Path,
+    new_sm: str,
+    *,
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """
+    Rewrite `@RG` `SM:` values on `src_bam` to `new_sm` into `dst_bam` (preserving `@RG ID:`
+    so read `RG:Z:` tags remain valid) and index `dst_bam`, without touching `src_bam`.
+    """
+    samtools_bin = _resolve_tool("samtools", env)
+    hdr_res = _run_checked(
+        [samtools_bin, "view", "-H", str(src_bam)],
+        runner=runner,
+        env=env,
+        label="samtools view -H (reheader)",
+    )
+    out_lines: list[str] = []
+    for line in (hdr_res.stdout or "").splitlines():
+        if line.startswith("@RG\t"):
+            fields = line.split("\t")
+            replaced = False
+            new_fields: list[str] = []
+            for f in fields:
+                if f.startswith("SM:"):
+                    new_fields.append(f"SM:{new_sm}")
+                    replaced = True
+                else:
+                    new_fields.append(f)
+            if not replaced:
+                new_fields.append(f"SM:{new_sm}")
+            out_lines.append("\t".join(new_fields))
+        else:
+            out_lines.append(line)
+    hdr_path = dst_bam.with_suffix(".header.sam")
+    hdr_path.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+    try:
+        _run_checked(
+            [
+                "bash",
+                "-c",
+                f"set -euo pipefail; {shlex.quote(samtools_bin)} reheader {shlex.quote(str(hdr_path))} {shlex.quote(str(src_bam))} > {shlex.quote(str(dst_bam))}",
+            ],
+            runner=runner,
+            env=env,
+            label="samtools reheader SM",
+        )
+        _run_checked(
+            [samtools_bin, "index", str(dst_bam)],
+            runner=runner,
+            env=env,
+            label="samtools index (reheadered)",
+        )
+    finally:
+        hdr_path.unlink(missing_ok=True)
+
+
 def run_mutect2_pipeline(
     bam_spec: str,
     ref_fa: Path | str,
@@ -584,14 +644,25 @@ def run_mutect2_pipeline(
             "Mutect2",
             "-R",
             str(ref_p),
-            "-I",
-            str(t_bam),
         ]
-        if tumor_sample:
-            m2_cmd.extend(["-tumor", str(tumor_sample)])
         if n_bam is not None:
-            n_sm = normal_sample or _detect_bam_sample_name(normal_src, ref_p, fallback="NORMAL")
-            m2_cmd.extend(["-I", str(n_bam), "-normal", n_sm])
+            t_sm = tumor_sample or _detect_bam_sample_name(t_bam, ref_p, fallback="TUMOR")
+            n_sm = normal_sample or _detect_bam_sample_name(n_bam, ref_p, fallback="NORMAL")
+            if t_sm == n_sm:
+                base_sm = t_sm
+                t_sm = f"{base_sm}_TUMOR"
+                n_sm = f"{base_sm}_NORMAL"
+                t_rehdr = td / "tumor.sm.bam"
+                n_rehdr = td / "normal.sm.bam"
+                _reheader_bam_sample_name(t_bam, t_rehdr, t_sm, env=tool_env, runner=runner)
+                _reheader_bam_sample_name(n_bam, n_rehdr, n_sm, env=tool_env, runner=runner)
+                t_bam = t_rehdr
+                n_bam = n_rehdr
+            m2_cmd.extend(["-I", str(t_bam), "-tumor", str(t_sm), "-I", str(n_bam), "-normal", str(n_sm)])
+        else:
+            m2_cmd.extend(["-I", str(t_bam)])
+            if tumor_sample:
+                m2_cmd.extend(["-tumor", str(tumor_sample)])
         if bed_p is not None and bed_p.is_file():
             m2_cmd.extend(["-L", str(bed_p)])
         elif region:
