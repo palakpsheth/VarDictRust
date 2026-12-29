@@ -1646,6 +1646,9 @@ fn emit_v2_loh_fallback_with_ref<'a>(
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
     let reconcile_split = config.compat.somatic_reconcile_split_alleles;
+    let weak_split_inv_floor = i32::try_from(config.min_reads)
+        .unwrap_or(i32::MAX)
+        .saturating_add(3);
     let (v2_ref_cow, v2_iter, sv2_cow) = super::unpack_cow_vars(v2);
     for v2var_cow in v2_iter {
         if skip_eq_non_pileup && v2var_cow.ref_allele == v2var_cow.var_allele {
@@ -1781,6 +1784,12 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                     });
                     continue;
                 }
+            }
+            if config.compat.sv_filter_weak_unpaired_split_inv
+                && v2var_out.weak_unpaired_split_inv
+                && v2var_out.pos_coverage < weak_split_inv_floor
+            {
+                continue;
             }
             // Build a placeholder variant1 from sample1's reference info
             let mut var_for_print = build_var_for_print_from_v1_compat(
@@ -1970,6 +1979,9 @@ fn print_variations_from_first_sample_inner_with_ref(
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
+    let weak_split_inv_floor = i32::try_from(config.min_reads)
+        .unwrap_or(i32::MAX)
+        .saturating_add(3);
     let mut called_norm_keys: Vec<NormAlleleKey> = Vec::new();
     // Keep `v1` unconsumed until `entry_passes` succeeds so the LOH-only early return
     // preserves `v1.variant_by_desc`, `v1.variants.first()`, `v1.ref_variant`, and `v1.sv`.
@@ -2246,6 +2258,14 @@ fn print_variations_from_first_sample_inner_with_ref(
                     }
                 }
 
+                if config.compat.sv_filter_weak_unpaired_split_inv
+                    && type_str == STRONG_SOMATIC
+                    && vref.weak_unpaired_split_inv
+                    && vref.pos_coverage < weak_split_inv_floor
+                {
+                    continue;
+                }
+
                 if reconcile_split
                     && run_trailing_v2
                     && !norm_keys_contains_variant(&called_norm_keys, &vref)
@@ -2378,6 +2398,9 @@ fn print_variations_from_second_sample(
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
     let reconcile_split = config.compat.somatic_reconcile_split_alleles;
+    let weak_split_inv_floor = i32::try_from(config.min_reads)
+        .unwrap_or(i32::MAX)
+        .saturating_add(3);
     let (mut v1_ref_cow, v1_complex_spans) = match v1 {
         std::borrow::Cow::Borrowed(vars) => (
             vars.ref_variant.as_ref().map(std::borrow::Cow::Borrowed),
@@ -2442,6 +2465,14 @@ fn print_variations_from_second_sample(
                     CombineVerdict::Keep => {} // "" keeps StrongLOH
                 }
             }
+        }
+
+        if config.compat.sv_filter_weak_unpaired_split_inv
+            && type_str == STRONG_LOH
+            && v2var.weak_unpaired_split_inv
+            && v2var.pos_coverage < weak_split_inv_floor
+        {
+            continue;
         }
 
         v2var.normalize_postprocess(
@@ -4581,8 +4612,10 @@ mod tests {
                 ref_meth_sum,
                 ref_meth_cnt,
                 is_hotspot,
+                weak_unpaired_split_inv,
                 complex_ref_meta: _,
             } = a;
+            assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);

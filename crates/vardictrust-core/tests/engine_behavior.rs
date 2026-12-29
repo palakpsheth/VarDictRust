@@ -2666,6 +2666,9 @@ mod concurrency {
             .into_owned();
         for compat in [
             vardictrust_core::config::COMPAT_VARDICTJAVA_1_8_3,
+            vardictrust_core::config::COMPAT_V1_3,
+            vardictrust_core::config::CompatProfile::without_switch(59)
+                .expect("without_switch(59)"),
             vardictrust_core::config::COMPAT_OFF,
         ] {
             let oob_untiled_cfg = Config {
@@ -2690,14 +2693,24 @@ mod concurrency {
             oob_tiled_cfg.threads = 4;
             let oob_u_vcf = run_core_vcf(&oob_untiled_cfg).expect("out-of-BED INV untiled VCF");
             let oob_t_vcf = run_core_vcf(&oob_tiled_cfg).expect("out-of-BED INV tiled VCF");
-            assert!(
-                oob_u_vcf
-                    .lines()
-                    .any(|l| l.starts_with("20\t196117")
-                        && l.contains(";DP=107;")
-                        && l.contains(";SPLITREAD=2;")),
-                "expected DP=107 (unhydrated out-of-BED bp=1961372) on INV in NA12878.chrom20.INVSimpleSV untiled VCF ({compat:?})"
-            );
+            if compat.sv_filter_weak_unpaired_split_inv {
+                // Switch #60 (`sv_filter_weak_unpaired_split_inv`) suppresses the `VD=2,
+                // SPLITREAD=2, SPANPAIR=0` weak unpaired split-read `<INV>` at `20:1961170`
+                // before `ensure_split_tile_sv_pos_piled`, preserving `Tiled == Untiled`.
+                assert!(
+                    !oob_u_vcf.lines().any(|l| l.starts_with("20\t196117")),
+                    "expected Switch #60 to suppress weak unpaired VD=2 SPLITREAD=2 SPANPAIR=0 INV at 20:1961170 ({compat:?})"
+                );
+            } else {
+                assert!(
+                    oob_u_vcf
+                        .lines()
+                        .any(|l| l.starts_with("20\t196117")
+                            && l.contains(";DP=107;")
+                            && l.contains(";SPLITREAD=2;")),
+                    "expected DP=107 (unhydrated out-of-BED bp=1961372) on INV in NA12878.chrom20.INVSimpleSV untiled VCF ({compat:?})"
+                );
+            }
             assert_eq!(
                 oob_t_vcf, oob_u_vcf,
                 "out-of-BED bp > orig_end must NOT be hydrated on split tiles ({compat:?})"
@@ -3865,7 +3878,11 @@ mod vcf_all_alleles_and_compat_off {
     use std::process::{Command, Stdio};
     use vardictrust_core::config::{VcfThreshold, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-    fn write_multi_contig_fasta(dir: &Path, stem: &str, contigs: &[(&str, &[u8])]) -> PathBuf {
+    pub(super) fn write_multi_contig_fasta(
+        dir: &Path,
+        stem: &str,
+        contigs: &[(&str, &[u8])],
+    ) -> PathBuf {
         let fa_path = dir.join(format!("{stem}.fa"));
         let fai_path = dir.join(format!("{stem}.fa.fai"));
         let mut fa_bytes = Vec::new();
@@ -3888,7 +3905,7 @@ mod vcf_all_alleles_and_compat_off {
         fa_path
     }
 
-    fn write_multi_contig_bam(
+    pub(super) fn write_multi_contig_bam(
         path: &Path,
         contigs: &[(&str, usize)],
         mut recs: Vec<RecordBuf>,
@@ -3931,7 +3948,7 @@ mod vcf_all_alleles_and_compat_off {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mk_contig_rec(
+    pub(super) fn mk_contig_rec(
         name: &str,
         ref_id: usize,
         flags: Flags,
@@ -11187,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 58);
+        assert_eq!(COMPAT_SWITCH_COUNT, 60);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -14572,6 +14589,539 @@ mod vcf_all_alleles_and_compat_off {
         let (fa58, bam58, bam58_neg_mnp3, bam58_neg_mnp5, bam58_sc5_hijack, bam58_neg_1s) =
             build_switch58_mpn_fixtures(dir.path());
 
+        // Switch 59 (index 58, `sv_filter_proper_pair_and_dovetail_dup` — Issue #231 Part 1 / #214 Group 1):
+        // Real-data provenance: NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa`
+        // `chr21:17606601-17606960`, `chr22:20007066-20007415`, `chr21:23610291-23610640`,
+        // `chr22:19726926-19727275`), replaying verbatim proper-pair / same-start / mis-signed FR /
+        // adapter-dovetail read pairs (`D00360:95:H2YWMBCXX:2:1212:10882:53750` `83/163` at
+        // `chr21:17606640`, `D00360:95:H2YWMBCXX:1:2103:3652:31653` `83/163` at `chr21:17606658`,
+        // `HISEQ1:93:H2YHMBCXX:1:2203:7386:60885` `147/99` at `chr22:20007105/20007106`,
+        // `D00360:97:H2YVMBCXX:2:2204:15615:66832` unflagged `81/161` at `chr21:23610331`,
+        // `D00360:94:H2YT5BCXX:2:1101:10702:13815` mis-signed `81/161` at `chr22:19726969/19726966`,
+        // plus unflagged `145/97` `13S` boundary-anchored adapter dovetails like `chr22:22585810`).
+        #[allow(clippy::type_complexity)]
+        fn build_switch59_hg002_dup_fixtures(
+            dir: &Path,
+        ) -> (
+            PathBuf,
+            PathBuf,
+            [(&'static str, PathBuf, PathBuf, &'static str); 4],
+        ) {
+            let mk_pe_ascii = |qname: &str,
+                               flag: u16,
+                               start_1: usize,
+                               cigar_ops: &[(usize, Kind)],
+                               seq: &[u8],
+                               qual_ascii: &[u8],
+                               mate_start_1: usize,
+                               tlen: i32|
+             -> RecordBuf {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qname,
+                    0,
+                    Flags::from(flag),
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    Some((0, mate_start_1, tlen)),
+                )
+            };
+
+            // Species A (primary 4-law matrix BAM): `chr21:17606601-17606960` (`360 bp`),
+            // `83/163` inward proper pairs at `chr21:17606640` (local `40`) & `17606658` (local `58`).
+            let ref59_a: &[u8] = b"CTTACAAATTATATATAAATATAGATGCTTAAACAGAGACTATGCTTCAACAAAATCTGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTCTAGAATAGATTCTTGGGAGACTTACTGTTCAAAAGGTATGAATATTTTTATAGATCTTGATAATATTGCCAAATTGCTCTCTACAAGTATCTT";
+            assert_eq!(ref59_a.len(), 360);
+            let fa59_a = write_multi_contig_fasta(dir, "m_w59_a", &[("chr21", ref59_a)]);
+            let bam59_a = dir.join("m_w59_a.bam");
+            {
+                let seq_53750 = b"CTATGCTTCAACAAAATCTGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTC";
+                let q83_53750 = b"HHHECH?HCIIHGHGIHIIHIHHHHEIIHHEHCHIHIIIHEHIIGHHHIIIIHIHIIIGFHEGIHHHHIIIIIIIIIIHFHGGIIHHHHHHHIIIIIIIHIIHIIIIIHIIHIIIIIIIIIHIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHHIHHGD<<CIIIIIIIIIIIIIIIIIIHHDDDDD";
+                let q163_53750 = b"DDDDDIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIHIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIHEHIIIIIIHIIIIHHIIIIIHIGHIGIIIIIHIIIIIIIIIIIHHHHEHHHIIHIHHIIIIIIIGIIIIHCEHEHIIGEE?@GFHHI0FGHFHIHGHIIIIIIIIIIHHEHIHIFHCHHIIH/C@CHHIHHIHIG";
+                let seq83_31653 = b"TGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTCTAGAATAGATTCTTGGGAGACTTACTGTTCAAAAG";
+                let q83_31653 = b"HEGIIHEFHIHEHHFEEFHEIHIHHHHHGEFIIHFEHIIIHHHIIHHHFHIHIIIIIIHHHGC?HHHIGIIIHHHIHIHHGIIIIIHIIGIIIIHHHGHHIIFHIIIHHIIIIIIIIIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIHIIIIIIIHHC<<<<<IIIIIIIIIHHIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIHIIIIIIIIIIDDDDD";
+                let seq163_31653 = b"TGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTCTAGAATAGATTCTTGGGAGACTTACTGTTCAAAAGAGATT";
+                let q163_31653 = b"DDDDDGHHIIHIGIIHHIIIIIIIIIIIIIIIIIIIIIIIHIIIHIHIIIIIIIHIIIIIHHHIIIIGHGHHGDHHHFHIHIHGHHHHIIIIGHHHHIIIIDGHHIFHIGHEHIGHFHHHHFCHHHHIIG1GH1FHHCCFHHIIIH?H1FGFGCC?GH?GHFGHHEHHIC0CHIIIIHIGH0GEHH/CH/C9CEHIIHHHHEHHH?9GHCH/:C/D7F/AG-8G---A-77FG7AF-9F88-77----6-";
+                let mut recs = Vec::with_capacity(12);
+                for rep in 0..3usize {
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:2:1212:10882:53750_{rep}"),
+                        83,
+                        40,
+                        &[(228, Kind::Match)],
+                        seq_53750,
+                        q83_53750,
+                        40,
+                        228,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:2:1212:10882:53750_{rep}"),
+                        163,
+                        40,
+                        &[(228, Kind::Match)],
+                        seq_53750,
+                        q163_53750,
+                        40,
+                        -228,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:1:2103:3652:31653_{rep}"),
+                        83,
+                        58,
+                        &[(245, Kind::Match)],
+                        seq83_31653,
+                        q83_31653,
+                        58,
+                        245,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:1:2103:3652:31653_{rep}"),
+                        163,
+                        58,
+                        &[(245, Kind::Match), (5, Kind::SoftClip)],
+                        seq163_31653,
+                        q163_31653,
+                        58,
+                        -245,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_a, &[("chr21", ref59_a.len())], recs)
+                    .expect("m_w59_a");
+            }
+
+            // Species B: `chr22:20007066-20007415` (`350 bp`), `HISEQ1:93:H2YHMBCXX:1:2203:7386:60885`
+            // (`147/99` `68S182M`/`183M67S` proper-pair adapter read-through at `chr22:20007105/20007106` == local `40`/`41`).
+            let ref59_b: &[u8] = b"CAACATGGCACAACCCTGTCTGTACAAAAAATACAAAAATTAGCCAGGCATGGCCGGGAGCGGTGGCTCACACCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTCAGGAGTTCGACACCAGCCTGGACATGGTGAAATCCCATCTCTATTAAAAAAAAAAATTTAAAAATTAGCTGGTGATGGTGGCAGGCACCTGTAATCCCAGCTACTCGGGAGGTTGAGGCAGGAGAATTGCTTGAACGTGGGAGGTGAAGGTTGCAGTGAGCCAAGAATGCGCCACTGCACCCCAGTCTGGGTGACAGAGCGAGACTCCGTCTCAAAACAAACAAACA";
+            assert_eq!(ref59_b.len(), 350);
+            let fa59_b = write_multi_contig_fasta(dir, "m_w59_b", &[("chr22", ref59_b)]);
+            let bam59_b = dir.join("m_w59_b.bam");
+            {
+                let seq147 = b"TTTTTTTTTTTTAATGATACGGCGACCACCGAGATCTACACTCTTTCCCTCACGACGCTCTTCCGATCTTAGCCAGGCATGGCCGGGAGCGGTGGCTCACACCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTCAGGAGTTCGACACCAGCCTGGACATGGTGAAATCCCATCTCTATTAAAAAAAAAAATTTAAAAATTAGCTGGTGATGGTGGCAGGCACCTGTAATCCC";
+                let q147 = b"6+35+D:E@-@6-@-HF@>D@+<@--85-F6@8CHHEF@-@-G@?EE8B.8>DB7,.FBHEHIHFHHGAGHHHEIHHHH?IIIIIIHHIHHFIHHEHE?IIIIIIHIHIIIGIIIIIGHHHHIIHIIIIIIIHIIIIIIIIFHIIIIHHHIHGIHIIIIIHIHHIIIIGIHIIHIIGHIHIIIIHHHHIIIIHHIHHIHHIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIHIIIIIDBDDD";
+                let seq99 = b"TAGCCAGGCATGGCCGGGAGCGGTGGCTCACACCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTCAGGAGTTCGACACCAGCCTGGACATGGTGAAATCCCATCTCTATTAAAAAAAAAAATTTAAAAATTAGCTGGTGATGGTGGCAGGCACCTGTAATCCCAGATCGGAAGAGCACACGTCTGAACTCCAGTCACACTTGAATCTCGTATGCCGTCTTCTGCTTGAAAAA";
+                let q99 = b"DDDDDICHHIHIHIIGIIIIIIIIIIIIIIIIIIGHIIIIIHIIIIIIIIIIIIIHIIIIIIHGIIIIIHHIIIIIIGIIIHIIIIHIIIHIHIIIIIIHIFHIIIIIIIIIIIIHIIIIIIIGIIIIIIIIGDEHHIIHHHHIIIIICHHIIIIFHHIIIHIIIIIDHGIIIHIICHHIHIIH@FHHIIIIHGIGHHHHHHHHHHIIIIIIGHICGFGHEH8-F-FGHHIHED@CFHHHHFFHHCHHII";
+                let mut recs_b = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs_b.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:1:2203:7386:60885_{rep}"),
+                        147,
+                        40,
+                        &[(68, Kind::SoftClip), (182, Kind::Match)],
+                        seq147,
+                        q147,
+                        41,
+                        184,
+                    ));
+                    recs_b.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:1:2203:7386:60885_{rep}"),
+                        99,
+                        41,
+                        &[(183, Kind::Match), (67, Kind::SoftClip)],
+                        seq99,
+                        q99,
+                        40,
+                        -184,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_b, &[("chr22", ref59_b.len())], recs_b)
+                    .expect("m_w59_b");
+            }
+
+            // Species E: `chr21:15031889-15032238` (`350 bp`), `HISEQ1:93:H2YHMBCXX:2:1105:1863:26249`
+            // (`12S238M` `CTCTTCCGATCT...` at local `40` == `chr21:15031928` and `237M12S` `...AGATCGGAAGAG`
+            // at local `41` == `chr21:15031929`, unflagged `81/161`), strictly isolating
+            // `is_overlapping_adapter_dovetail` (`0x0002 == 0`, `start != mate_start`,
+            // `read_dir_num * (start - mate_start) == +1 > 0`, `12 == SEED_2 < 16` boundary-anchored core match).
+            let ref59_e: &[u8] = b"GGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTTTTGATTTTTAGCTCAAAGCCAAGCCATTAATAACAAAGCCAGAACTATGACTATCCAAAACAAGAACTCTTC";
+            assert_eq!(ref59_e.len(), 350);
+            let fa59_e = write_multi_contig_fasta(dir, "m_w59_e", &[("chr21", ref59_e)]);
+            let bam59_e = dir.join("m_w59_e.bam");
+            {
+                let seq83 = b"CTCTTCCGATCTCTCTGAAAAGTGCTGAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGT";
+                let q83 = b".F>8--B..-B.869..@HB669.69..:DD7:7.ED:....//@ECGD/HCHF</F<</<///EE@H=E<EG<000IHIHCCHGC@HD?D1EHHHEGCGHHGGCCG<CD<11?HIIHGF?=EEC@HHFC?CHDC@D1<<11C1<C<11<DC@D1@1HGCCEGCHH@CH@C1EG<<1CCGD11F1D1<C1D<D<@CC<1C@C@C<@<<FCC<CC@F<<<<@IIFIHGEHF<1CD1EF<<@HH?HFD@DDD";
+                let seq163 = b"CTCTGAAAAGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTAGATCGGAAGAG";
+                let q163 = b"?DADDEHHIIHIIIIIIIIIGHHHHHHIIIHHEHIIIIGHIIIHHHHIIHHHGHIIHHHEHDHHECHHIIIIIICFHHII?CGHIGH1DGHFHHHHHHEHICFHIIEEHHHD<EHHIFHHEHHHHEEHHGHHIIIIHEHH?GH111<CHHFH?GH?GEEHCFCGH<<C@0DDF@D0D<C0DGHEDDHC?GC</E:<DHG/CC@G/D/8D.:DEFGHIHDBCA@.8FGCHA.68BHIGH?E8F---@AD-8";
+                assert_eq!(&seq83[..12], b"CTCTTCCGATCT");
+                assert_eq!(&seq163[238..], b"AGATCGGAAGAG");
+                let mut recs_e = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs_e.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_{rep}"),
+                        81,
+                        40,
+                        &[(12, Kind::SoftClip), (238, Kind::Match)],
+                        seq83,
+                        q83,
+                        41,
+                        238,
+                    ));
+                    recs_e.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_{rep}"),
+                        161,
+                        41,
+                        &[(237, Kind::Match), (12, Kind::SoftClip)],
+                        &seq163[1..],
+                        &q163[1..],
+                        40,
+                        -238,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_e, &[("chr21", ref59_e.len())], recs_e)
+                    .expect("m_w59_e");
+            }
+
+            // Species C: `chr21:23610291-23610640` (`350 bp`), `D00360:97:H2YVMBCXX:2:2204:15615:66832`
+            // unflagged `81/161` (`0x0002 == 0`) same-start (`chr21:23610331` == local `41`).
+            let ref59_c: &[u8] = b"GAAGACACAGAGACACTGGAAGAATGACATGCAAGAACGGAGGCAGAGATTGGAGTAAGGCATCTACAAGCCAAGGAATGCCAAGGAATGCTGGCTGTCACCAGAAGCTAAGAGAGAGGCATGCAACAGATTCTCTTTCCAAATTCTCAGAAGGAACCAACTCGCTGATACCTTGATATTGAACTTCTAGCCTCCGGAACTGTGAGACAATAAATTTATGTTGCTTTAAGCCATCCATCATGTAGTACTCATACCCTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTGGTGGGGGGGCGGAGTCTCGCTCTGTCGCCCAGGCTGGAGTGCAGTGGCACCGTCTCGGCTCA";
+            assert_eq!(ref59_c.len(), 350);
+            let fa59_c = write_multi_contig_fasta(dir, "m_w59_c", &[("chr21", ref59_c)]);
+            let bam59_c = dir.join("m_w59_c.bam");
+            {
+                let seq81 = b"CGTGTGCACTTTCGATCTAGGCAGAGAGTGGAGTAAGGCATCTAAAAGCCAAGGAAATCCAAGGAATGCTGGCTGTCACCAAAAGCTAAAAGAGAGGCATGCAACAGAATCTCTTTCCAAATTCTCAGAAGGAACCAACCCGCTGACACCTTGATATTTAACTTCTAGCCTCCGGAACTGTGAGACAATAAATTTATGTTGCTTTAAGCCATCCATCATGCAATACTCAGTACCCTCTTTTTTTTTTTTT";
+                let q81 = b",5-86-6-58--F8-EB-6?B68--.66FB6.EEF8.....6.6.6B..B86..B;...79;.A99.;...FB8:...-...CD.@C@;/D<///<<<///<EG@ED<0D<0<@D<CD0G@<0CC<1?GE?HHHDECC</C1@@F<1<1D1<<D<1?<1CHEF1G1<0C<0DD1C?E@D<1FC1FE@C<EHD?HG<<1F@11C<D<<11G<1?<<111<11?H@FD1CC1<D0HC<0DHHHD?HHDDDAD";
+                let seq161 = b"AGGCAGAGATTGGAGTAAGGCATCTACAAGCCAAGGAATGCCAAGGAATGCTGGCTGTCACCAGAAGCTAAGAGAGAGGCATGCAACAGATTCTCTTTCCAAATTCTCAGAAGGAACCAACTCGCTGACACCTTGATATTGAACTTCTAGCCTCCGGAACTGTGAGACAATAAATTTATGTTGCTTTAAGCCATCCATCATGCAATACTCAGTACCCTCTTTTTTTTTTTTTAGTTTGGANGAACCTCTT";
+                let q161 = b"DDDD@HHIIIHHIGIHHHHIHIIIIIIIHHHGHIIIHIIIIIIIIGGIHIHGHIIIHIIIIHIIHIIGIIIIIIHIIHGGHHHIGHFHIGIIGGIEIIIGHFHHIHIIIGHIIIHHHHEHDHEHIIIIIHCHIIIHIIIIIIIIHIIHIGIIIIIHHHIHIIHIFECEHHIIIIHEHIIIHHCHIIHHHHHHHHHHHIHHH?H?GH?FGEHHHHICFHIGFHHEHHHH:DD+-6---6--#--10-4-6-";
+                let mut recs = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:97:H2YVMBCXX:2:2204:15615:66832_{rep}"),
+                        81,
+                        41,
+                        &[
+                            (18, Kind::SoftClip),
+                            (211, Kind::Match),
+                            (1, Kind::Insertion),
+                            (20, Kind::Match),
+                        ],
+                        seq81,
+                        q81,
+                        41,
+                        236,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:97:H2YVMBCXX:2:2204:15615:66832_{rep}"),
+                        161,
+                        41,
+                        &[
+                            (211, Kind::Match),
+                            (1, Kind::Insertion),
+                            (20, Kind::Match),
+                            (18, Kind::SoftClip),
+                        ],
+                        seq161,
+                        q161,
+                        41,
+                        -236,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_c, &[("chr21", ref59_c.len())], recs)
+                    .expect("m_w59_c");
+            }
+
+            // Species D: `chr22:19726926-19727275` (`350 bp`), `D00360:94:H2YT5BCXX:2:1101:10702:13815`
+            // unflagged `81/161` (`chr22:19726969` == local `44`, `pnext = 41`, `tlen = +226`),
+            // isolating `is_overlapping_missigned_fr` (`0x0002 == 0`, `start != mate_start`, non-adapter clip).
+            let ref59_d: &[u8] = b"TGTGGACGCCGTGAGGACGCTGTCGGGGTGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGTCGGGGCTGTGAGGGCGCTGTGGACGCGGTGAGGGCGCTGTGGACGCGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGCGGACATTAAGGACGCTGTGGACGCGGTGACGACACTGTGGGGACGGTGAGGACGCTGTGGACGCCGTGAGGACGCTGTCGGGGCGGTGAGGACGCTGTCGGGGAGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGTGGGGGCGGTGAGGGCGCTGCGGACGTTGAGGACGCTGTGGACGCGGTGAGGACACTGTGGGGACAGTGA";
+            assert_eq!(ref59_d.len(), 350);
+            let fa59_d = write_multi_contig_fasta(dir, "m_w59_d", &[("chr22", ref59_d)]);
+            let bam59_d = dir.join("m_w59_d.bam");
+            {
+                let seq161 = b"TGTGGGGGCGGTGAGGACGCTGTCGGGGCTGTGAGGGCGCTGTGGACGCGGTGAGGGCGCTGTGGGCGCGGGGGGGACGCTGTGGGGGCGGGGAGGACGCTGAGGACAGGAAGGACGCTGTGGGCGCGGTGACGACGCTGTGGGGACGGGGAGGACGCTGTGGAGGCAGTGAGGACGCTGGCGGGGCGGTGGGGACGCTGTCGGGGCGGTGAGGACGCTGGGGTCGGGGGTGGGTCGTGTGGGGCGAGGG";
+                let q161 = b"DDDDDIIIIIIHHIIIHIIIIIIIIIIIH/DDHFHH0GHHIIEHH?FH/C//C1FEHHHD?C<CE0<E/CH/<//</<DCHD0<GHCC/DD/</<D0<//0:0<D0<11100<ED0C/00<0@00D</D////://-//E@/:G-8-:8-:-?<..:-88:GH..9..96A9;B--?<--,-,75=,75,,5=5-,7,885-87<,,,7,5--8--5,-5,8++5+3,,++++,+-66---46+-+++55";
+                let seq81 = b"GGGGGGCGGAGGGGTGCTGTTCCGATCGTGGGGGGGCGGTGGGGACGCTGTCGGGGCGGTGAGGGCGCTGTGGACGCGGTGAGGGCGCTGTGGACGCGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGCGGACATTAAGGACGCTGTGGACGCGGTGACGACACTGTGGGGACGGTGAGGACGCTGTGGACGCCGTGAGGACGCTGTCGGGGCGGTGAGGACGCTGTCGGGGAGGTGAGGACGCTG";
+                let q81 = b"76,7--5-88,8-@588-,--=<BB,,,6,,,HD<C<C>68-,85,A,?E6,?EDC@.GCHC?-HCHFBB.E?8-C=GGIHHDE?/ED@EGCD//HD/EFD/DEE<HG@HCDF?D/D@D1E@CD0DHE<?<HEDE?D<10CDC/1C0C0EC</C0G@HHECHF@CCCDFEHCD<CEGIHEEECEED1G=C<<?HE1HHHHEHHHHDGIE<IHIIIIHHHHIHIIIIIIIIIIIIIIIIIIIIIDDDDD";
+                let mut recs = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:94:H2YT5BCXX:2:1101:10702:13815_{rep}"),
+                        161,
+                        41,
+                        &[(220, Kind::Match), (30, Kind::SoftClip)],
+                        seq161,
+                        q161,
+                        44,
+                        226,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:94:H2YT5BCXX:2:1101:10702:13815_{rep}"),
+                        81,
+                        44,
+                        &[(31, Kind::SoftClip), (217, Kind::Match)],
+                        seq81,
+                        q81,
+                        41,
+                        226,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_d, &[("chr22", ref59_d.len())], recs)
+                    .expect("m_w59_d");
+            }
+
+            (
+                fa59_a,
+                bam59_a,
+                [
+                    ("chr22:20007105_147_99", fa59_b, bam59_b, "chr22:1-350"),
+                    ("chr21:23610331_81_161", fa59_c, bam59_c, "chr21:1-350"),
+                    (
+                        "chr22:19726969_missigned_fr",
+                        fa59_d,
+                        bam59_d,
+                        "chr22:1-350",
+                    ),
+                    (
+                        "chr21:15031928_12s_dovetail",
+                        fa59_e,
+                        bam59_e,
+                        "chr21:1-350",
+                    ),
+                ],
+            )
+        }
+        let (fa59_a, bam59_a, sw59_extra_species) = build_switch59_hg002_dup_fixtures(dir.path());
+
+        // Switch 60 (index 59, `sv_filter_weak_unpaired_split_inv` — Issue #231 Part 1 / #214 Group 2):
+        // Real-data provenance: NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa`
+        // `chr21:17628771-17628920` + `chr21:17661275-17661554` symbolic `<INV>` at `chr21:17628803`
+        // via `D00360:96:H2YLYBCXX:1:1204:9812:23393`, plus `chr21:19959931-19960230` explicit-`<INV>`
+        // `TYPE=Complex` at `chr21:19959975` via `D00360:97:H2YVMBCXX:1:2105:14554:66103` and
+        // `find_inv_sub_paths` `scv.cnt == 1` singleton soft-clip rescue suppression).
+        #[allow(clippy::type_complexity)]
+        fn build_switch60_hg002_inv_fixtures(
+            dir: &Path,
+        ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+            let mk_pe_ascii = |qname: &str,
+                               flag: u16,
+                               start_1: usize,
+                               cigar_ops: &[(usize, Kind)],
+                               seq: &[u8],
+                               qual_ascii: &[u8],
+                               mate: Option<(usize, usize, i32)>|
+             -> RecordBuf {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qname,
+                    0,
+                    Flags::from(flag),
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    mate,
+                )
+            };
+
+            // 1) Symbolic `<INV>` (`chr21:17628803`, `VD=2, 1F/1R`):
+            //    Concatenated verbatim `chr21:17628701-17628920` (`220 bp`) +
+            //    verbatim `chr21:17661275-17661554` (`280 bp`) = `500 bp` (local `103` == `chr21:17628803`).
+            let mut ref60_sym = Vec::with_capacity(500);
+            ref60_sym.extend_from_slice(
+                b"CCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCAT",
+            );
+            ref60_sym.extend_from_slice(
+                b"CTGTACTTGGGGTTGCATTGTCTAAAATCAAAAGCAATGGTTTTTAATCTTTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCGGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATTAACCAGGCGTGGTGGCGGGC",
+            );
+            assert_eq!(ref60_sym.len(), 500);
+            let fa60_sym = write_multi_contig_fasta(dir, "m_w60_sym", &[("chr21", &ref60_sym)]);
+            let bam60_sym = dir.join("m_w60_sym.bam");
+            {
+                let seq_23393 = b"TTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCAGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATATTTTTGGCCAGGCACGGTGGCTCACGCCTGTAATCCCA";
+                let q83_23393 = b"FIIHEHH@FHEHIIIHHCIHG?GGHFHHIIIIHHEHHHHHFHEHFHHFEHE?IIIIIIHHIIIIIIIIHIIIIIHHIHHIIIIGIIHGIIIGIIIHIHIIIIHHHIHIHIIGHHIIGIHHIIIIIIIIHGIHIIIIIIIIIIIIIIIIIHHHIIHIIIIIGIIIIIIIIIIHIHIIIIIHHHGHIIGIIIIIIHHIIIIHIIIIIIIIIIIHIIIIIIIHHIIIIIIIIGIGIIIIIIIIIIHDDDDD";
+                let q99_23393 = b"DDDDDHIIIIIIIIIIGIGIIIIIIIIHHIIIIIIIHIIIIIIIIIIIHIIIIHHIIIIIIGIIHGHHHIIIIIHIHIIIIIIIIIIIGIIIIIHIIHHHIIIIIIIIIIIIIIIIIHIGIIIIIIIIHHIIGIHHGIIHIHIHHHIIIIHIHIIIGIIIHGIIIGIIIIHHIHHIIIIIHIIIIIIIIHHIIIIII?EHEFHHFHEHFHHHHHEHHIIIIHHFHGG?GHICHHIHIIHEHF@HHEHIIF";
+                let mut recs = vec![
+                    mk_pe_ascii(
+                        "D00360:96:H2YLYBCXX:1:1204:9812:23393_r",
+                        83,
+                        271,
+                        &[(209, Kind::Match), (39, Kind::SoftClip)],
+                        seq_23393,
+                        q83_23393,
+                        Some((0, 238, -242)),
+                    ),
+                    mk_pe_ascii(
+                        "D00360:96:H2YLYBCXX:1:1204:9812:23393_f",
+                        99,
+                        273,
+                        &[(207, Kind::Match), (37, Kind::SoftClip)],
+                        &seq_23393[2..246],
+                        &q99_23393[2..246],
+                        Some((0, 238, -240)),
+                    ),
+                ];
+                for (wi, ws) in [15usize, 30, 280, 290].into_iter().enumerate() {
+                    let (fl, tlen) = if wi % 2 == 1 {
+                        (147u16, -180)
+                    } else {
+                        (99u16, 180)
+                    };
+                    recs.push(mk_contig_rec(
+                        &format!("w60_sym_wt_{wi}"),
+                        0,
+                        Flags::from(fl),
+                        ws,
+                        &[(180, Kind::Match)],
+                        ref60_sym[ws - 1..ws - 1 + 180].to_vec(),
+                        [39u8; 180].to_vec(),
+                        Some((0, ws, tlen)),
+                    ));
+                }
+                write_multi_contig_bam(&bam60_sym, &[("chr21", ref60_sym.len())], recs)
+                    .expect("m_w60_sym");
+            }
+
+            // 2) Explicit `<INV>` `TYPE=Complex` (`chr21:19959975` on `chr21:19959901-19960230`, `330 bp`,
+            //    `D00360:97:H2YVMBCXX:1:2105:14554:66103` `83/163` `158M38S`/`156M36S` at local `79`/`81`) +
+            //    `find_inv_sub_paths` `scv.cnt == 1` across `softp != 0` and `softp == 0` scan branches.
+            let ref60_cpx: &[u8] = b"AGCCAGTTTTCCCAGCACCATTTATTAAACAGGGAATCCTTTCCCCATTTCTTGTTTTTGTCAGGTTTGTCAAAGATCAGATGGTTGTAGATATGTGGCATTATTTCTGAGGGCTCTGTTCTGTTCCATTGATCTATATCTCTGTTTTGGTACCAGTACCATGCTGTTTTGGTTACAGTAGCCTTGTAGTATAGTTTGAAGTCAGGTAGCGTGATGCCTCCAGCTTTGTTCTTTTGGCTTAGGATTGACTTGGTGATGCGGGCTCTTTTTTGGTTCCATATGAACTTTAAAGTAGTTTTTTCCAATTCTGTGAAGAAAGTCATTGGTAGC";
+            assert_eq!(ref60_cpx.len(), 330);
+            let fa60_cpx = write_multi_contig_fasta(dir, "m_w60_cpx", &[("chr21", ref60_cpx)]);
+            let seq_66103 = b"AGATGGTTGTAGATATGTGGCATTATTTCTGAGGGCTCTGTTCTGTTCCATTGATCTATATCTCTGTTTTGGTACCAGTACCATGCTGTTTTGGTTACAGTAGCCTTGTAGTATAGTTTGAAGTCAGGTAGCGTGATGCCTCCAGCTTTGTTCTTTTGACAAACCTGACAAAAACAAGAAATGGGGAAAGGATTCC";
+            let q83_66103 = b"HHGDHIHIIHG@IIIHHGHIHHIIIIHIIHHHHHHIHCHEIGHIIIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIHHIHIIIIIIGIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIHHIIIHIIIIIIIIHHIIIIIIIIIIIIIIDDDDD";
+            let q163_66103 = b"DADDDHFHHIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIHIIIHIHHIHHHHHHIIIIIIFHIIIIIIIIHIIHHEGHIHIIIIIHIHHIIIIIGIIIIIIHIGHIIIIIIIIHIIIIIIIIIIIIIHHHHHHHIIGIEHCCHEED0DGHIIHHHHHIIHECHHHFHG";
+
+            let wt_cpx_recs = || -> Vec<RecordBuf> {
+                [15usize, 30, 110, 140]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(wi, ws)| {
+                        let (fl, tlen) = if wi % 2 == 1 {
+                            (147u16, -180)
+                        } else {
+                            (99u16, 180)
+                        };
+                        mk_contig_rec(
+                            &format!("w60_cpx_wt_{wi}"),
+                            0,
+                            Flags::from(fl),
+                            ws,
+                            &[(180, Kind::Match)],
+                            ref60_cpx[ws - 1..ws - 1 + 180].to_vec(),
+                            [39u8; 180].to_vec(),
+                            Some((0, ws, tlen)),
+                        )
+                    })
+                    .collect()
+            };
+
+            let bam60_cpx = dir.join("m_w60_cpx.bam");
+            {
+                let mut recs = wt_cpx_recs();
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103",
+                    83,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q83_66103,
+                    Some((0, 79, 158)),
+                ));
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103",
+                    163,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q163_66103,
+                    Some((0, 79, -158)),
+                ));
+                write_multi_contig_bam(&bam60_cpx, &[("chr21", ref60_cpx.len())], recs)
+                    .expect("m_w60_cpx");
+            }
+
+            // Sub-12bp opposite-breakpoint rescue clip at local `75` (`chr21:19959975`, `74M10S`,
+            // `< SEED_2 = 12` so it cannot seed an SV on its own, only rescued by `find_inv_sub_paths` -> `realigndel`):
+            let mk_sub12_rescue_clip = || -> RecordBuf {
+                let mut seq_r = Vec::with_capacity(84);
+                seq_r.extend_from_slice(&ref60_cpx[..74]);
+                seq_r.extend_from_slice(b"AGAACAAAGC");
+                mk_contig_rec(
+                    "w60_sub12_opp75",
+                    0,
+                    Flags::from(163u16),
+                    1,
+                    &[(74, Kind::Match), (10, Kind::SoftClip)],
+                    seq_r,
+                    [39u8; 84].to_vec(),
+                    Some((0, 1, 84)),
+                )
+            };
+
+            // Sub-guard B1 (`find_inv_sub_paths` `softp != 0` with `scv.cnt == 1 < minr = 2`):
+            // 2 FF reads (`flag = 65`, `mlen < -3 * eff_max_rl` -> `svfinv3.cnt = 2 >= 2`),
+            // one carrying the `38S` clip at `237` (`softp = 237`), plus 1 sub-12bp `74M10S` rescue clip at `75`.
+            let bam60_sub_softp = dir.join("m_w60_sub_softp.bam");
+            {
+                let mut recs = wt_cpx_recs();
+                recs.push(mk_sub12_rescue_clip());
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103_ff_clip",
+                    65,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q83_66103,
+                    Some((0, 42, -620)),
+                ));
+                recs.push(mk_contig_rec(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103_ff_noclip",
+                    0,
+                    Flags::from(65u16),
+                    75,
+                    &[(150, Kind::Match)],
+                    ref60_cpx[74..224].to_vec(),
+                    [39u8; 150].to_vec(),
+                    Some((0, 40, -615)),
+                ));
+                write_multi_contig_bam(&bam60_sub_softp, &[("chr21", ref60_cpx.len())], recs)
+                    .expect("m_w60_sub_softp");
+            }
+
+            // Sub-guard B2 (`find_inv_sub_paths` `softp == 0` `2*max_read_length` scan with `scv.cnt == 1 < minr = 2`):
+            // 2 unclipped FF reads (`flag = 65`, `softp = 0`, `svfinv3.cnt = 2 >= 2`) + 1 proper-pair `158M38S` read (`scv.cnt == 1`)
+            // + 1 sub-12bp `74M10S` rescue clip at `75`.
+            let bam60_sub_scan = dir.join("m_w60_sub_scan.bam");
+            {
+                let mut recs = wt_cpx_recs();
+                recs.push(mk_sub12_rescue_clip());
+                for idx in 0..2usize {
+                    let st = 73 + idx * 2;
+                    recs.push(mk_contig_rec(
+                        &format!("w60_ff_unclipped_{idx}"),
+                        0,
+                        Flags::from(65u16),
+                        st,
+                        &[(150, Kind::Match)],
+                        ref60_cpx[st - 1..st - 1 + 150].to_vec(),
+                        [39u8; 150].to_vec(),
+                        Some((0, 40 + idx, -615)),
+                    ));
+                }
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103_single",
+                    99,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q83_66103,
+                    Some((0, 79, 158)),
+                ));
+                write_multi_contig_bam(&bam60_sub_scan, &[("chr21", ref60_cpx.len())], recs)
+                    .expect("m_w60_sub_scan");
+            }
+
+            (
+                fa60_sym,
+                bam60_sym,
+                fa60_cpx,
+                bam60_cpx,
+                bam60_sub_softp,
+                bam60_sub_scan,
+            )
+        }
+        let (fa60_sym, bam60_sym, fa60_cpx, bam60_cpx, bam60_sub_softp, bam60_sub_scan) =
+            build_switch60_hg002_inv_fixtures(dir.path());
+
         // -----------------------------------------------------------------
         // Exhaustively execute all 58 switches across the 4 laws!
         // -----------------------------------------------------------------
@@ -15218,6 +15768,31 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                58 => Config {
+                    reference: fa59_a.to_string_lossy().into_owned(),
+                    bam: bam59_a.to_string_lossy().into_owned(),
+                    sample: "S_W59".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-360".to_string()),
+                    min_reads: 1,
+                    sv_min_len: 100,
+                    vcf_min_splitreads: 0,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                59 => Config {
+                    reference: fa60_sym.to_string_lossy().into_owned(),
+                    bam: bam60_sym.to_string_lossy().into_owned(),
+                    sample: "S_W60".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-500".to_string()),
+                    min_reads: 2,
+                    sv_min_len: 250,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -15577,6 +16152,25 @@ mod vcf_all_alleles_and_compat_off {
                                 r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")
                             })
                     }
+                    58 => {
+                        // Switch 59 suppresses proper-pair (`0x0002` non-disjoint-outward),
+                        // same-start, mis-signed overlapping FR, and adapter-carrying overlapping
+                        // dovetail reads from seeding false `<DUP>` calls in `svfdup`/`svrdup`.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
+                            && !var_s.lines().any(|l| l.contains("<dup"))
+                    }
+                    59 => {
+                        // Switch 60 suppresses weak unpaired split-read `<INV>` calls (`cnt < minr + 3`)
+                        // lacking discordant `FF`/`RR` pair or short-span reciprocal soft-clip support.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=INV") || r.contains("\t<INV>\t"))
+                            && !var_s
+                                .lines()
+                                .any(|l| l.contains("<inv") || l.contains("\t<INV>\t"))
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -15816,6 +16410,123 @@ mod vcf_all_alleles_and_compat_off {
                     );
                 }
             }
+
+            if i == 58 {
+                // Verify `COMPAT_V1_3` remains frozen (`!COMPAT_V1_3.sv_filter_proper_pair_and_dovetail_dup`):
+                const {
+                    assert!(!COMPAT_V1_3.sv_filter_proper_pair_and_dovetail_dup);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy proper-pair <DUP>, got:\n{vcf_v13}"
+                );
+
+                // Verify all 4 remaining verbatim HG002 false-`<DUP>` species across
+                // `COMPAT_V1_3`, `without_switch(58)`, `only_switch(58)`, and `COMPAT_OFF`:
+                for (species_lbl, sp_fa, sp_bam, sp_reg) in &sw59_extra_species {
+                    let mk_sp = |prof: CompatProfile| -> Config {
+                        Config {
+                            reference: sp_fa.to_string_lossy().into_owned(),
+                            bam: sp_bam.to_string_lossy().into_owned(),
+                            sample: "S_W59_SP".to_string(),
+                            sample_explicit: true,
+                            region: Some((*sp_reg).to_string()),
+                            min_reads: 1,
+                            sv_min_len: 100,
+                            vcf_min_splitreads: 0,
+                            freq: 0.01,
+                            af_threshold: 0.01,
+                            compat: prof,
+                            ..Config::default()
+                        }
+                    };
+                    for (tier_lbl, prof) in
+                        [("COMPAT_V1_3", COMPAT_V1_3), ("without_switch(58)", loo_i)]
+                    {
+                        let vcf_legacy_sp =
+                            run_core_vcf(&mk_sp(prof)).expect("sw59 extra legacy VCF");
+                        assert!(
+                            extract_variants(&vcf_legacy_sp)
+                                .iter()
+                                .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t")),
+                            "{sw_label} species {species_lbl} under {tier_lbl} must emit legacy false <DUP>, got:\n{vcf_legacy_sp}"
+                        );
+                    }
+                    for (tier_lbl, prof) in
+                        [("only_switch(58)", only_i), ("COMPAT_OFF", COMPAT_OFF)]
+                    {
+                        let c = mk_sp(prof);
+                        let var_sp = run_core_var(&c).expect("sw59 extra active .var");
+                        let vcf_sp = run_core_vcf(&c).expect("sw59 extra active VCF");
+                        assert!(
+                            target_holds(&var_sp, &vcf_sp),
+                            "{sw_label} species {species_lbl} under {tier_lbl} must suppress false <DUP>, got:\nVAR:\n{var_sp}\nVCF:\n{vcf_sp}"
+                        );
+                    }
+                }
+            }
+
+            if i == 59 {
+                // Verify `COMPAT_V1_3` remains frozen (`!COMPAT_V1_3.sv_filter_weak_unpaired_split_inv`):
+                const {
+                    assert!(!COMPAT_V1_3.sv_filter_weak_unpaired_split_inv);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy weak unpaired symbolic <INV>, got:\n{vcf_v13}"
+                );
+
+                // Verify explicit-`<INV>` (`TYPE=Complex`, `HG002 chr21:19959975`) AND
+                // `find_inv_sub_paths` `scv.cnt == 1` (`softp != 0` and `softp == 0` scan) suppression:
+                for (sub_lbl, sub_bam) in [
+                    ("chr21:19959975_explicit_complex_inv", bam60_cpx.as_path()),
+                    ("find_inv_sub_paths_softp_cnt1", bam60_sub_softp.as_path()),
+                    ("find_inv_sub_paths_scan_cnt1", bam60_sub_scan.as_path()),
+                ] {
+                    let mk_sub60 = |prof: CompatProfile| -> Config {
+                        Config {
+                            reference: fa60_cpx.to_string_lossy().into_owned(),
+                            bam: sub_bam.to_string_lossy().into_owned(),
+                            sample: "S_W60_SUB".to_string(),
+                            sample_explicit: true,
+                            region: Some("chr21:1-330".to_string()),
+                            chimeric: true,
+                            min_reads: 2,
+                            sv_min_len: 250,
+                            freq: 0.01,
+                            af_threshold: 0.01,
+                            compat: prof,
+                            ..Config::default()
+                        }
+                    };
+                    for (tier_lbl, prof) in
+                        [("COMPAT_V1_3", COMPAT_V1_3), ("without_switch(59)", loo_i)]
+                    {
+                        let vcf_leg = run_core_vcf(&mk_sub60(prof)).expect("sw60 sub legacy VCF");
+                        assert!(
+                            extract_variants(&vcf_leg).iter().any(|r| {
+                                r.contains(";TYPE=Complex;")
+                                    || r.contains("SVTYPE=INV")
+                                    || r.contains("\t<INV>\t")
+                            }),
+                            "{sw_label} {sub_lbl} under {tier_lbl} must emit legacy explicit/split inversion, got:\n{vcf_leg}"
+                        );
+                    }
+                    for (tier_lbl, prof) in
+                        [("only_switch(59)", only_i), ("COMPAT_OFF", COMPAT_OFF)]
+                    {
+                        let vcf_act = run_core_vcf(&mk_sub60(prof)).expect("sw60 sub active VCF");
+                        assert!(
+                            extract_variants(&vcf_act).is_empty(),
+                            "{sw_label} {sub_lbl} under {tier_lbl} must suppress weak unpaired/singleton-clip inversion, got:\n{vcf_act}"
+                        );
+                    }
+                }
+            }
         }
 
         assert!(
@@ -15823,10 +16534,13 @@ mod vcf_all_alleles_and_compat_off {
             "every switch 0..{COMPAT_SWITCH_COUNT} must be exercised with zero skips: {exercised:?}"
         );
         let elapsed = t0.elapsed();
-        // 58 switches x 4 laws runs ~124-140s under unthrottled debug / llvm-cov instrumentation.
+        eprintln!(
+            "[compat_all_switches_four_law_isolation_matrix] {COMPAT_SWITCH_COUNT} switches x 4 laws finished in {:.2}s",
+            elapsed.as_secs_f64()
+        );
         assert!(
-            elapsed < Duration::from_secs(240),
-            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix hung (> 240s): {elapsed:?}"
+            elapsed < Duration::from_secs(190),
+            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix exceeded 190s budget: {elapsed:?}"
         );
     }
 
@@ -26045,6 +26759,1137 @@ mod issue204_switch42_consensus_tags {
             1.0,
             "duplicate MI must invalidate all consensus state: {off_dup}"
         );
+    }
+}
+
+mod issue231_switches_59_60 {
+    use super::vcf_all_alleles_and_compat_off::{
+        mk_contig_rec, write_multi_contig_bam, write_multi_contig_fasta,
+    };
+    use super::*;
+    use noodles::sam::alignment::record::Flags;
+    use std::path::{Path, PathBuf};
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa` `chr21:15030551-15032150`, `1,600 bp`),
+    ///   replaying verbatim outward discordant `81/161` `<DUP>` reads spanning `chr21:15030866..15031589`
+    ///   (`HISEQ1:93:H2YHMBCXX:1:1112:3433:81837`, `D00360:96:H2YLYBCXX:2:2207:13522:43842`,
+    ///   `D00360:94:H2YT5BCXX:2:1113:5085:80244`, `HISEQ1:93:H2YHMBCXX:1:2101:10231:96875`,
+    ///   `D00360:94:H2YT5BCXX:2:2212:14119:26440`) alongside flanking `0x0002` `83/163` proper-pair
+    ///   reads (`D00360:97:H2YVMBCXX:2:1201:5947:63676` at `chr21:15030580` and
+    ///   `D00360:95:H2YWMBCXX:2:1110:8507:18367` at `chr21:15030598`).
+    #[test]
+    fn switch59_preserves_hg002_chr21_15030866_discordant_dup_while_stripping_flanking_proper_pairs(
+    ) {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF, COMPAT_V1_3};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_chr21: &[u8] = b"CTCTTAATTAAGAATTGAAAATAAACATATTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGATCACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTATATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAAT";
+        assert_eq!(ref_chr21.len(), 1_600);
+        let fa = write_multi_contig_fasta(dir.path(), "hg002_dup59", &[("chr21", ref_chr21)]);
+        let bam = dir.path().join("hg002_dup59.bam");
+
+        let mk_pe = |qname: &str,
+                     flag: u16,
+                     pos_chr21: usize,
+                     ops: &[(usize, Kind)],
+                     seq: &[u8],
+                     qual_ascii: &[u8],
+                     pnext_chr21: usize,
+                     tlen: i32|
+         -> RecordBuf {
+            let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+            mk_contig_rec(
+                qname,
+                0,
+                Flags::from(flag),
+                pos_chr21 - 15_030_550,
+                ops,
+                seq.to_vec(),
+                phred,
+                Some((0, pnext_chr21 - 15_030_550, tlen)),
+            )
+        };
+
+        let mut recs = Vec::new();
+        // Flanking upstream `0x0002` `83/163` proper-pair cluster (`chr21:15030580` & `15030598`,
+        // local `30` & `48`, disjoint from `15030872..15031589` by `> 1.5 * 250 = 375 bp`):
+        for rep in 0..4usize {
+            recs.push(mk_pe(
+                &format!("D00360:97:H2YVMBCXX:2:1201:5947:63676_{rep}"),
+                83,
+                15_030_580,
+                &[(247, Kind::Match)],
+                b"TTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTAT",
+                b"@@C@CHHFC:CHHCE@HIHHEHIHHFCCEHHEFGHFHEHIIGHEHHF@EHHIIIIIIHEGC?HFEHF@F?IHEHIHCHEHIHFHCHFHIIHHIIHHCHIHCIIHHECIHIIIIIIHIHIHHHIIHIIIHIIHHIHIIHHHIIHHHFIIIIIHIHGHIIHIHIGIIHIIIGHHIIIIGHIHIHIIIHIIHIIHIHHGIHIIIIIIIIHIIIIIIIIHHIIIHHIIIIIGHHGIHIIGHIIIIHDDDDD",
+                15_030_580,
+                247,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:97:H2YVMBCXX:2:1201:5947:63676_{rep}"),
+                163,
+                15_030_580,
+                &[(247, Kind::Match)],
+                b"TTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTAT",
+                b"DDDDDIIIIHHIIIGIIFHIIHIFHIHHHIIHIIIIIIIIIHHIIIIIIHHIIIHGHHHHHFHIIIIGHHHIIIIIIIIHIHIIIHHGHIHIIHFDCHHGGDHHHIIHIIHIIHIIIGHHIIIIEHHIGIIHCHGHFHIGHIIHIIFHFF<FHCGECHHIIGCFHHHHHIIIGECE@C@HHIGHCHGGCHCCGHEGHH@?@HHIIHGFDFH.FFHEEH@EHHIIHCDHHIGEHHEE-AAEHE-GHII",
+                15_030_580,
+                -247,
+            ));
+        }
+        for rep in 0..3usize {
+            recs.push(mk_pe(
+                &format!("D00360:95:H2YWMBCXX:2:1110:8507:18367_{rep}"),
+                83,
+                15_030_598,
+                &[(150, Kind::Match)],
+                b"TACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAG",
+                b"HIIIHIHIIIIIIIIIIIIHIIIHIIIIIIIIIIIIGIGIIIIHIHFHHIHEIIHIIIHHHIIIIIGIIIIIIIIIIIHIIIIIHGIIIIIIIIHIIIIHIIIIIIIIIIIIIHEEIIIIIIIIIIIIIIIIIIIIIIIIIIIIHDDDDD",
+                15_030_598,
+                150,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:95:H2YWMBCXX:2:1110:8507:18367_{rep}"),
+                163,
+                15_030_598,
+                &[(150, Kind::Match)],
+                b"TACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAG",
+                b"DDDDDIIIIIIIIHIIIIIIIIIHIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIHIIHGIIHIIFGCHHHHIIIIIIIHIIGHIIIIIIFHHIIIIIGIIIHIHHHIIIIIIIIIHEHIIFHIEGHHIHIIIIHIIII",
+                15_030_598,
+                -150,
+            ));
+        }
+
+        // True discordant outward `81/161` `<DUP>` reads spanning `chr21:15030866..15031589`:
+        for rep in 0..2usize {
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_{rep}"),
+                81,
+                15_030_872,
+                &[(155, Kind::Match), (2, Kind::Insertion), (93, Kind::Match)],
+                b"TGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATG",
+                b".GAHGFB6.@CH@@-=C,6CC<A@.@CGBG@7876.H@D=ECHG?GC@C<HH@C/F<DCEEIHCIHEE</G<//EFIHIHHHFHCEFFH=EGHHFGHEHFHHE@?G@FEIIHHEEIHHFHCGC1D<1D1HC<?<D11HHEEHFFGF?GCEHHEF?HHHEFGIHIHHHHCC1HHIGECG?GIHHGHFHEHEGIHHFHEHIIIIIGIIHHHIIIIIIIIIIIHEIIIIIIIIIHIIIIIIIIIIHHIDDDDD",
+                15_031_579,
+                957,
+            ));
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_{rep}"),
+                161,
+                15_031_579,
+                &[(225, Kind::Match), (25, Kind::SoftClip)],
+                b"TCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTTTACACTCTGGAAGGCGCTCGGAGGGTCACCACATTCCCTTTCTATGTGAGTACACTCTGGAAGGCACTCGGAGGAGCACCACCTTCCCTTTCCATGTGATCACAATCTGGAAGGGGCTCGGAGGATCACCGAAATCCCCTCCCACGTGTCTACAC",
+                b"DDDDDIIIIIIIHIIIIIIHHIIIIIHHHIIIIHHIIIIIIHHE1CC@GE?@<1D?<FD1C?C0CCC/EECE@<1CF?1CEEHIC@C@G@<DF111<1<<11111FEEHEC//</?C?E/<D?F0<<F0FHHEHEHE0CCE<C/////C0/D//<G/DEF<///..-:CH...:.....;FE@...;.6.8.....B86.888.6..8--5,7-,,,,58--88--5,,-8---5---6-,-56----66",
+                15_030_872,
+                -957,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:96:H2YLYBCXX:2:2207:13522:43842_{rep}"),
+                81,
+                15_031_143,
+                &[(250, Kind::Match)],
+                b"GGAGGTTCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTC",
+                b"@@-58-@8886..HHIHEGA86.A8CHG?A.@B.BE?IHHHHEDE?G6F8.HHHG@HCD??H?HFIH?HFEEHFCFIHG//EGEHFIIHFHEHFG=G?D0HIHHHIIIHH?FFIHHHEEHIHHHGIHG?E?HFHHFHHFGC<H<E?<1<CHIIIIHIIHGEF@EFCG?CFHHEFCHHHC@1@CGFCHCGF?CHDECIIIGIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIHIIIIIIIIIHDDDDD",
+                15_031_589,
+                696,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_{rep}"),
+                81,
+                15_031_151,
+                &[(250, Kind::Match)],
+                b"ACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATC",
+                b"88-86@?IHEFB-B.@BEEB.B8.B888.AFFB-A,HFA.B8.HHHGGF@A..BEG@CG?HEC.EHIIHF?E:FEFC//HFC0/G/C/HCG?EHHEHIIHD00C@EHGG@HHCG1H?CHFCGGCHEHHCHH@C0HEE?IIIIIIIIIHGIIGGIHIHIIIIIIHIIFIIHHHIHHFHIIHIIHIIIHIIIIHIIIIHEIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_539,
+                638,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_{rep}"),
+                161,
+                15_031_539,
+                &[(250, Kind::Match)],
+                b"GGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGTTCACCACATTCCCTTTCTATGTGTATAAACTCTGGAAGGCGCTCGGAGGGTCACCTCATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTGGGATGTTCACAACGTTCCCATTCTATGTGTATACACTTTGGAAGGC",
+                b"DDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIH/CEHIGIHIIIIIIIHHEHHHEECHF1FEHEH1DHHHEHHHIEHHIGIH<DH/CDCD0<FC111<<1C<11<<1D11DGH?1<1C1D111<F1G?<00<..0<<<.<-<<////<<.;..7...7....7.:8@GEB.6.BA.@.8-9,,,,,8..-..8....8,-8.-6.8-8@-8EE6F-6@FEC@6--6-6@E-",
+                15_031_151,
+                -638,
+            ));
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_{rep}"),
+                81,
+                15_031_188,
+                &[(250, Kind::Match)],
+                b"CGTTCTGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGG",
+                b"-6-@8-E@H@A6-8.?G8.FF6?HG?FF8B.HIIIH?FA.@C?IHEHGHHGE8.CCEEHEHGD.C?IHEEFEDGHCHHHHC@HGCGD<<</IIIHIHIHH?GCGIHHIHH@HEEF?HHHHHIIIHHHEHHFHHGIIIHH@HHHIIIHHEIHE?HIIIIIHEIIIHHIIIIIHHIIIIHG@FHIIIIIIIIIIIIIIIIIIIIHIHIIIIIGIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_523,
+                585,
+            ));
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_{rep}"),
+                161,
+                15_031_523,
+                &[(233, Kind::Match), (17, Kind::SoftClip)],
+                b"ATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGTTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTCGGAGGATCACCACATTCGCTTTCTATGTGTATACACCCTGGAGGGCGGTCGGAGGATCACCACTTTCTCTGTATATGTGT",
+                b"DDDDDIIIIIIIHIIIIIIIIIIIIIIIIIGIIIIHIIIHIIIIIIIIIIIIIIIIIIGIIHHIIGDC/<CDHHHI@H1FHCGEHIFC@FGE?G@GHHFC1<<<<<1<<GHCCGE1<0<D1<1<C<1FEHIHGHIFE?CH0<FH<CFEHCHH000<@/<FHIH//<</</<<,<7..:..CF?879A.-99-...8AB.A....8..-.6A..878,+,,++,7+--6-866-------6---6----6-",
+                15_031_188,
+                -585,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:94:H2YT5BCXX:2:2212:14119:26440_{rep}"),
+                161,
+                15_031_574,
+                &[(1, Kind::SoftClip), (194, Kind::Match), (51, Kind::SoftClip)],
+                b"GTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTCTCTATGTGTATACACTCGGGAAGGCGCTCGGAGGCTCACGACATTCCCTCTCTAGAGCTATACACACGGGCAGGGGCTCGGACGCGCACAGCATTCCACTTCTAC",
+                b"DDDDDIIHIIIIHIGHGIHHHIIIIHIIIHHIIIIIC@FH?C1FHHF@?C1CCC1CC1<DFHHHE1//<GCCEC/01<CC1CG<1<1<<G1<@GHF1<11<1<DDGH11<1DHH<<C/<EED///<<@FCEHF?0<<00D0/<DF//////</<<C/</<--<CH.---:??7,7..8;B.8?,-...6..8.6B..........88-,7,,,56,6,7-7,7,+,++,++---66----------",
+                15_030_866,
+                -958,
+            ));
+        }
+        write_multi_contig_bam(&bam, &[("chr21", ref_chr21.len())], recs).expect("hg002_dup59");
+
+        let mk_cfg = |compat: CompatProfile| -> Config {
+            Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: bam.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1600".to_string()),
+                min_reads: 2,
+                sv_min_len: 150,
+                vcf_min_splitreads: 0,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            }
+        };
+
+        let dup_positions = |vcf: &str| -> Vec<i32> {
+            extract_variants(vcf)
+                .into_iter()
+                .filter(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
+                .map(|r| r.split('\t').nth(1).unwrap().parse::<i32>().unwrap())
+                .collect()
+        };
+
+        let pos_v13 = dup_positions(&run_core_vcf(&mk_cfg(COMPAT_V1_3)).expect("v1.3"));
+        assert!(
+            pos_v13.iter().any(|&p| p < 100) && pos_v13.iter().any(|&p| p >= 280),
+            "frozen COMPAT_V1_3 must call BOTH flanking false proper-pair <DUP> (<100) and real discordant <DUP> (>=280), got {pos_v13:?}"
+        );
+
+        for prof in [CompatProfile::only_switch(58).unwrap(), COMPAT_OFF] {
+            let pos_act = dup_positions(&run_core_vcf(&mk_cfg(prof)).expect("sw59 active"));
+            assert!(
+                pos_act.iter().all(|&p| p >= 280) && !pos_act.is_empty(),
+                "Switch 59 must strip flanking 0x0002 proper-pair false <DUP> while preserving real HG002 chr21:15030866..15031589 discordant <DUP>, got {pos_act:?}"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - FDA SEQC2 `HCC1395.bam` (`SRP162370 / SRR7890879`, `GRCh38` `chr4:1025951-1026450`, `500 bp`),
+    ///   replaying 7 verbatim primary `pp=0` (`81/161` and `145/97`, `|TLEN|=4..44`) short BWA-MEM
+    ///   outward `<DUP>` read pairs at `chr4:1026083` (`SRR7890879.696554`, `2366294`, `5961342`,
+    ///   `25494307`, `29035135`, `29593417`, `35108051`).
+    #[test]
+    fn switch59_preserves_seqc2_hcc1395_chr4_1026083_short_bwa_mem_dup() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_chr4: &[u8] = b"ACACACGTGCACAGGCGCAGATATGCTGCCTGGACACACGCAGATATGCTGTCTAGTCACACACACACGCAGACATGCTGTCCGGACACACACACGCATGCACAGATATGCTGTCCGGACACACACACGCACGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACACACGTGCAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACGCAGACTGACGTGCTTTTGGGAGGGTGTGCCGTGAAGCCTGCAGTACGTGTGCCGTGAGGCTCATAGTTGATGAGGGACTTTCCCTGCTCCACCGTCACTCCCCCAACTCTGCCCGCCTCTGTCCCCGCCTCAGTCCCCG";
+        assert_eq!(ref_chr4.len(), 500);
+        let fa = write_multi_contig_fasta(dir.path(), "hcc1395_dup59", &[("chr4", ref_chr4)]);
+        let bam = dir.path().join("hcc1395_dup59.bam");
+
+        type HccRead<'a> = (
+            &'a str,
+            u16,
+            usize,
+            &'a [(usize, Kind)],
+            usize,
+            i32,
+            &'a [u8],
+            &'a [u8],
+        );
+        let hcc_pairs: [HccRead<'_>; 14] = [
+            ("SRR7890879.696554", 81, 1_026_083, &[(58, Kind::SoftClip), (92, Kind::Match)], 1_026_219, 44, b"CACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGAT", b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.696554", 161, 1_026_219, &[(92, Kind::Match), (58, Kind::SoftClip)], 1_026_083, -44, b"ACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.2366294", 145, 1_026_083, &[(55, Kind::SoftClip), (95, Kind::Match)], 1_026_201, 23, b"ACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACCCAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATG", b"-A-FJAJJ<JJFF7A--)F<)<7<7FJF7A<-JFAAAJJJAFFJJJJFF<JA<FJJFJAJF-JJFJFJJJJJJ7FJFFJA-FJJAJJF7<-FJJFFAJF7F7FJFJFF-<JJJJJJJJJJJJJJJJFFAJAFJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.2366294", 97, 1_026_201, &[(110, Kind::Match), (40, Kind::SoftClip)], 1_026_083, -23, b"CAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGAT", b"AAAFFFFFJJJJJJJAJJJJJJJFJF-F<JJJJJFFAAJ-FJFJJJJ<JJJA-FAJJJJJJJJJJJ<AJFJJJJJ<F<7FFJJJJFJJFJ7FFJJJJJAJJJJJJ<JJJJFJJFAF<FJJJAJJJJJ-FJAJJJJFFJJJFJAJJJFJAJ"),
+            ("SRR7890879.5961342", 81, 1_026_083, &[(62, Kind::SoftClip), (88, Kind::Match)], 1_026_189, 18, b"CACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCAC", b"JJJJJJJJFJJJJJJJJJJJJJJJJJJJFJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.5961342", 161, 1_026_189, &[(122, Kind::Match), (28, Kind::SoftClip)], 1_026_083, -18, b"TGCACACACGTGCAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCAC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJFJJJJJJJJJJJJJFJJJJJJJJJJJJJ"),
+            ("SRR7890879.25494307", 145, 1_026_083, &[(38, Kind::SoftClip), (112, Kind::Match)], 1_026_223, 28, b"CTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACA", b"JJJFJJJJJJFAJJJJJJJJJJJJFFJJJJJJJJJJJJJJJJJJFJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.25494307", 97, 1_026_223, &[(88, Kind::Match), (62, Kind::SoftClip)], 1_026_083, -28, b"ACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTG", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.29035135", 145, 1_026_083, &[(30, Kind::SoftClip), (120, Kind::Match)], 1_026_215, 12, b"ACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACACACGTGCA", b"JJJJJFJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJFJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFFFAA"),
+            ("SRR7890879.29035135", 97, 1_026_215, &[(96, Kind::Match), (54, Kind::SoftClip)], 1_026_083, -12, b"GGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.29593417", 145, 1_026_083, &[(51, Kind::SoftClip), (99, Kind::Match)], 1_026_198, 16, b"GCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGT", b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.29593417", 97, 1_026_198, &[(113, Kind::Match), (37, Kind::SoftClip)], 1_026_083, -16, b"GTGCAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.35108051", 145, 1_026_083, &[(22, Kind::SoftClip), (128, Kind::Match)], 1_026_215, 4, b"GGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACACACGTGCAGATATGCT", b"JFJJJJJJJJJJJJJJJJFJJJJFFJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJFJJF<JFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.35108051", 97, 1_026_215, &[(96, Kind::Match), (54, Kind::SoftClip)], 1_026_083, -4, b"GGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+        ];
+
+        let recs: Vec<RecordBuf> = hcc_pairs
+            .into_iter()
+            .map(|(qn, fl, pos, ops, pnext, tlen, sq, ql)| {
+                let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qn,
+                    0,
+                    Flags::from(fl),
+                    pos - 1_025_950,
+                    ops,
+                    sq.to_vec(),
+                    phred,
+                    Some((0, pnext - 1_025_950, tlen)),
+                )
+            })
+            .collect();
+        write_multi_contig_bam(&bam, &[("chr4", ref_chr4.len())], recs).expect("hcc1395_dup59");
+
+        for sv_min_len in [150u32, 1_000] {
+            let mk_cfg = |compat: CompatProfile| -> Config {
+                Config {
+                    reference: fa.to_string_lossy().into_owned(),
+                    bam: bam.to_string_lossy().into_owned(),
+                    sample: "HCC1395".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr4:1-500".to_string()),
+                    min_reads: 2,
+                    sv_min_len,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    compat,
+                    ..Config::default()
+                }
+            };
+            let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF");
+            let vcf_wo59 =
+                run_core_vcf(&mk_cfg(CompatProfile::without_switch(58).unwrap())).expect("wo59");
+            let rows_off = extract_variants(&vcf_off);
+            assert_eq!(
+                rows_off,
+                extract_variants(&vcf_wo59),
+                "SEQC2 HCC1395 chr4:1026083 short BWA-MEM <DUP> (sv_min_len={sv_min_len}) must be 100% preserved under COMPAT_OFF"
+            );
+            assert!(
+                rows_off.iter().any(|r| {
+                    r.starts_with("chr4\t132\t")
+                        && (r.contains("SVTYPE=DUP") || r.contains(";TYPE=Insertion;"))
+                }),
+                "expected chr4:1026082 (local 132) tandem duplication call for sv_min_len={sv_min_len}, got:\n{vcf_off}"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa` `chr21:15030551-15032150`, `1,600 bp`),
+    ///   replaying the disjoint outward RF `<DUP>` pairs spanning `chr21:15030866..15031589` with
+    ///   `0x0002` (`PROPERLY_SEGMENTED`, `83/163`) stamped as when `bwa mem` `pes[RF]` infers an RF
+    ///   orientation model (`mend < start` for `read_dir_num == 1`, `end < mate_start` for `-1`).
+    #[test]
+    fn switch59_preserves_bwa_mem_pes_rf_disjoint_outward_proper_pair_dup() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_chr21: &[u8] = b"CTCTTAATTAAGAATTGAAAATAAACATATTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGATCACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTATATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAAT";
+        let fa = write_multi_contig_fasta(dir.path(), "pes_rf_dup59", &[("chr21", ref_chr21)]);
+        let bam = dir.path().join("pes_rf_dup59.bam");
+
+        let mk_rf_pp = |qname: &str,
+                        flag_rf_pp: u16,
+                        pos_chr21: usize,
+                        ops: &[(usize, Kind)],
+                        seq: &[u8],
+                        qual_ascii: &[u8],
+                        pnext_chr21: usize,
+                        tlen: i32|
+         -> RecordBuf {
+            let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+            mk_contig_rec(
+                qname,
+                0,
+                Flags::from(flag_rf_pp),
+                pos_chr21 - 15_030_550,
+                ops,
+                seq.to_vec(),
+                phred,
+                Some((0, pnext_chr21 - 15_030_550, tlen)),
+            )
+        };
+
+        let mut recs = Vec::new();
+        for rep in 0..2usize {
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_rf_{rep}"),
+                83,
+                15_030_872,
+                &[(155, Kind::Match), (2, Kind::Insertion), (93, Kind::Match)],
+                b"TGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATG",
+                b".GAHGFB6.@CH@@-=C,6CC<A@.@CGBG@7876.H@D=ECHG?GC@C<HH@C/F<DCEEIHCIHEE</G<//EFIHIHHHFHCEFFH=EGHHFGHEHFHHE@?G@FEIIHHEEIHHFHCGC1D<1D1HC<?<D11HHEEHFFGF?GCEHHEF?HHHEFGIHIHHHHCC1HHIGECG?GIHHGHFHEHEGIHHFHEHIIIIIGIIHHHIIIIIIIIIIIHEIIIIIIIIIHIIIIIIIIIIHHIDDDDD",
+                15_031_579,
+                957,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_rf_{rep}"),
+                163,
+                15_031_579,
+                &[(225, Kind::Match), (25, Kind::SoftClip)],
+                b"TCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTTTACACTCTGGAAGGCGCTCGGAGGGTCACCACATTCCCTTTCTATGTGAGTACACTCTGGAAGGCACTCGGAGGAGCACCACCTTCCCTTTCCATGTGATCACAATCTGGAAGGGGCTCGGAGGATCACCGAAATCCCCTCCCACGTGTCTACAC",
+                b"DDDDDIIIIIIIHIIIIIIHHIIIIIHHHIIIIHHIIIIIIHHE1CC@GE?@<1D?<FD1C?C0CCC/EECE@<1CF?1CEEHIC@C@G@<DF111<1<<11111FEEHEC//</?C?E/<D?F0<<F0FHHEHEHE0CCE<C/////C0/D//<G/DEF<///..-:CH...:.....;FE@...;.6.8.....B86.888.6..8--5,7-,,,,58--88--5,,-8---5---6-,-56----66",
+                15_030_872,
+                -957,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_rf_{rep}"),
+                83,
+                15_031_151,
+                &[(250, Kind::Match)],
+                b"ACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATC",
+                b"88-86@?IHEFB-B.@BEEB.B8.B888.AFFB-A,HFA.B8.HHHGGF@A..BEG@CG?HEC.EHIIHF?E:FEFC//HFC0/G/C/HCG?EHHEHIIHD00C@EHGG@HHCG1H?CHFCGGCHEHHCHH@C0HEE?IIIIIIIIIHGIIGGIHIHIIIIIIHIIFIIHHHIHHFHIIHIIHIIIHIIIIHIIIIHEIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_539,
+                638,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_rf_{rep}"),
+                163,
+                15_031_539,
+                &[(250, Kind::Match)],
+                b"GGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGTTCACCACATTCCCTTTCTATGTGTATAAACTCTGGAAGGCGCTCGGAGGGTCACCTCATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTGGGATGTTCACAACGTTCCCATTCTATGTGTATACACTTTGGAAGGC",
+                b"DDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIH/CEHIGIHIIIIIIIHHEHHHEECHF1FEHEH1DHHHEHHHIEHHIGIH<DH/CDCD0<FC111<<1C<11<<1D11DGH?1<1C1D111<F1G?<00<..0<<<.<-<<////<<.;..7...7....7.:8@GEB.6.BA.@.8-9,,,,,8..-..8....8,-8.-6.8-8@-8EE6F-6@FEC@6--6-6@E-",
+                15_031_151,
+                -638,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_rf_{rep}"),
+                83,
+                15_031_188,
+                &[(250, Kind::Match)],
+                b"CGTTCTGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGG",
+                b"-6-@8-E@H@A6-8.?G8.FF6?HG?FF8B.HIIIH?FA.@C?IHEHGHHGE8.CCEEHEHGD.C?IHEEFEDGHCHHHHC@HGCGD<<</IIIHIHIHH?GCGIHHIHH@HEEF?HHHHHIIIHHHEHHFHHGIIIHH@HHHIIIHHEIHE?HIIIIIHEIIIHHIIIIIHHIIIIHG@FHIIIIIIIIIIIIIIIIIIIIHIHIIIIIGIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_523,
+                585,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_rf_{rep}"),
+                163,
+                15_031_523,
+                &[(233, Kind::Match), (17, Kind::SoftClip)],
+                b"ATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGTTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTCGGAGGATCACCACATTCGCTTTCTATGTGTATACACCCTGGAGGGCGGTCGGAGGATCACCACTTTCTCTGTATATGTGT",
+                b"DDDDDIIIIIIIHIIIIIIIIIIIIIIIIIGIIIIHIIIHIIIIIIIIIIIIIIIIIIGIIHHIIGDC/<CDHHHI@H1FHCGEHIFC@FGE?G@GHHFC1<<<<<1<<GHCCGE1<0<D1<1<C<1FEHIHGHIFE?CH0<FH<CFEHCHH000<@/<FHIH//<</</<<,<7..:..CF?879A.-99-...8AB.A....8..-.6A..878,+,,++,7+--6-866-------6---6----6-",
+                15_031_188,
+                -585,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("D00360:94:H2YT5BCXX:2:2212:14119:26440_rf_{rep}"),
+                163,
+                15_031_574,
+                &[(1, Kind::SoftClip), (194, Kind::Match), (51, Kind::SoftClip)],
+                b"GTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTCTCTATGTGTATACACTCGGGAAGGCGCTCGGAGGCTCACGACATTCCCTCTCTAGAGCTATACACACGGGCAGGGGCTCGGACGCGCACAGCATTCCACTTCTAC",
+                b"DDDDDIIHIIIIHIGHGIHHHIIIIHIIIHHIIIIIC@FH?C1FHHF@?C1CCC1CC1<DFHHHE1//<GCCEC/01<CC1CG<1<1<<G1<@GHF1<11<1<DDGH11<1DHH<<C/<EED///<<@FCEHF?0<<00D0/<DF//////</<<C/</<--<CH.---:??7,7..8;B.8?,-...6..8.6B..........88-,7,,,56,6,7-7,7,+,++,++---66----------",
+                15_030_866,
+                -958,
+            ));
+        }
+        write_multi_contig_bam(&bam, &[("chr21", ref_chr21.len())], recs).expect("pes_rf_dup59");
+
+        let mk_cfg = |compat: CompatProfile| -> Config {
+            Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: bam.to_string_lossy().into_owned(),
+                sample: "HG002_PES_RF".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1600".to_string()),
+                min_reads: 2,
+                sv_min_len: 150,
+                vcf_min_splitreads: 0,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            }
+        };
+
+        let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF");
+        let vcf_wo59 =
+            run_core_vcf(&mk_cfg(CompatProfile::without_switch(58).unwrap())).expect("wo59");
+        assert_eq!(
+            extract_variants(&vcf_off),
+            extract_variants(&vcf_wo59),
+            "bwa mem pes[RF] disjoint outward 0x0002 <DUP> must be 100% preserved under COMPAT_OFF"
+        );
+        assert!(
+            extract_variants(&vcf_off)
+                .iter()
+                .any(|r| r.contains("SVTYPE=DUP") && r.contains("\t<DUP>\t")),
+            "expected disjoint outward 0x0002 <DUP> call, got:\n{vcf_off}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `GRCh38_GIABv3.fa` `chr21:17628501-17630900` (`2,400 bp` window surrounding
+    ///   `HG002` `chr21:17628803`), exercising Switch 60's 3 single-sample TP exemptions:
+    ///   (1) pair-backed `cnt = 3` `<INV>` (`InvPairIndex` over unused discordant `FF`/`RR` pairs),
+    ///   (2) short-span (`51..=3*eff_max_rl`) bilateral reciprocal soft-clip `<INV>` within `tol = extra.len() + complement_walk_shift + 2`, and
+    ///   (3) `--preset hifi` (`WorkflowPreset::Hifi`) unpaired long-read `<INV>` exemption.
+    #[test]
+    fn switch60_preserves_pair_backed_short_bilateral_clip_and_hifi_long_read_inversions() {
+        use vardictrust_core::config::{CompatProfile, WorkflowPreset, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_2400: &[u8] = b"CAGTTCTTTTTTTTTTTTGAGACGGAGTCTCGCTCTGTCGTCCAGGCTGGAATGCAGTGGCGTGATCTCGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCGATTTTCCTGTCTTAGCCTCCCGAGTAGCTGGAATTACAGGCGCACGCCACCACGCCCAGCTAATTTTTTTGTATTTTTAGTAGAGATGGTGTTTCACCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCATGGAGGGCAATCTGCTTTACTAGGTCTACTGATTTAAATGTTGATCTCATCCAAAAACACCCTCACAGACTCACCCTGAATGATGCTGGGCTAAATAGTTGGGCATCCTATGGCCAGTCAAGTTGACATATACAATTAACCATCACAGTCTCTGTCTTCAAGGAGCTTACAACTTACTGGGGGTAAGAGACAAGGAGGCCAATGAATCACAGCACTTTGGGAGGCCGAGGTGGGCCGATCACTTGAAGCCAGGAGTTTGAGACCAGTCTGGCCAACATAGCAAAACCCCATTTCTACTAAAAATACAAAAATTAGCTGGGTATGGTGATGCAGGCCTGTAGTCCCAGCTGCTCAGGAGGCTGAAGTGGAAGGATCGCTTGAACCTGGGAGGCGGAGAGTGCAGTGAGCCAAGATGGCACCACTGTACTCCAGCCTGGGCGACAGAGAGAGAGAGAGAGACTGTGTCTCAAAAAAAAAAAAAAAAAAAATTAAAAAATTAGCCATGTATGTTGGTATATGCCTGTAGTCCCAGCTACTTAGGAGGCTGATGTCGGAGGATTACCTGAGTCCAGGAGGTTGAGGCTGTGGTTAGCTGTGATTGTGCCACTGCACTCCAGCCTGGGAACAGAGTGAGACCCTGTCTCAAACAAAACAAAACAAAACAAAACCCAAAAAGAAGCAAAAAACAAAACAGACAAATAAAATTGCAACTTGTAATTCATACTCCAATATAGGTCTTTATTTTAATTCTATGAAAACATCAAATGGAGGAGCTGGGCATGGTGGTGGATGCCTGTAATACCAGCTACTTGGAGGCTGAGGCAGGAAGATCACTTGAGCCCAGGAGTTTGAGACCAGTTTGGGCAACATAGTGAGACCCTGGCGCTATAAACAAACAAACAAATAAGCAAATAAATAAATAAATAAATAAAACAAAGTGGAGAGTGATAAACTCTGCCTGTGGAGAAAGGTGAAGTCAATAACGTTACAGGGAAAATAGTTTCTGTTTAGGAAAACACCAAGATGGGCCATTTTATTTATGGCTATCAAGCTATCTGAGCATTGCCAGAATAACCCAGGATGTCTCCAAACTGCCCCAGGTGGGAGGTAAATGGGCTTCCGGGTGTTGGATGTAGTTGGGACATTAAGAGTGAGATTCTAAGAAATCAAGGCTACCCAAAAATATATTGGGCTCTTTCTTGAATTAAAAAAAGACAGTCGAATGAAAGTTTCTAAGATTCAGGATTTATCAAGAGACCTAAGAACAGGAATATGTTATTTTTTACTTCCAAATTAGAAAATTGTATGAAGTGAAAAATTTTAAACATATCCAAAAATAGAGAGCAAAGCACAATGAAGCCCAATATCCATCGAGATTTAAAATTACCAAGATTGTGTCACACTTGCGTAATTGCTTTTTCTTTCTTTGCTAAATATTTGAAAACAAATCTTAGAAATCCTGTCATTTCACTCCTACATACTTCAAGATGCATCCCTAAAAAATATGGTCTTTTAAAAATTCATAATGCCATTTTTACATCTAACAAAATTAATAGTAATTCCTGGTATTTTTGGTATTATGGAATAGCCAGCAATATTAAAATATCCCTGACTGTCTAAAATATTTCTGTATACTGTTGGTTAGTTGAATGGTAACGCAAAGTCCACATATTTAAATGTTTTGACTCTCCTGTCTTTTAAATGTAGAGAAGACTTCCTTCTTCCTTCTTCTTTTTTTTTTTTTTTTTTGGTTTCTCATGGTATTGATTTGTTGAAGAAAATGCATCTATTGTCATTAAAAATGTTCCATATATTGAATTTGTTATAATATTCATTTTAAGTTATTTTTCTGCAATATAATCTACATTTCACTGTATTGTTTCAGAAATTCTGCTTCCTACTCAGCTTTAAGTCAAAGGTAATTATGGGAGCAAAGGAACTTAGGAGATACTTTCCAGGAAGGTAATGGATTACAGAAAAG";
+        assert_eq!(ref_2400.len(), 2_400);
+        let fa = write_multi_contig_fasta(dir.path(), "chr21_sw60_tp", &[("chr21", ref_2400)]);
+
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => other,
+                })
+                .collect()
+        };
+
+        let base_wt = || -> Vec<RecordBuf> {
+            let mut v = Vec::new();
+            for (wi, ws) in [240usize, 260, 350, 370, 770, 790, 1090, 1740, 1760]
+                .into_iter()
+                .enumerate()
+            {
+                let (fl, tlen) = if wi % 2 == 1 {
+                    (147u16, -130)
+                } else {
+                    (99u16, 130)
+                };
+                v.push(mk_contig_rec(
+                    &format!("wt_{wi}"),
+                    0,
+                    Flags::from(fl),
+                    ws,
+                    &[(130, Kind::Match)],
+                    ref_2400[ws - 1..ws - 1 + 130].to_vec(),
+                    [39u8; 130].to_vec(),
+                    Some((0, ws, tlen)),
+                ));
+            }
+            v
+        };
+
+        // (A) Pair-backed `cnt = 3` `<INV>` (`301..=1800`, `span = 1500`):
+        //     `3` 5'-clipped reads at `p5 = 1801` (`cnt = 3 < minr + 3 = 5`) + `2` FF reads in `svfinv5`.
+        let mk_unpaired_long_3 = || -> Vec<RecordBuf> {
+            let mut v = base_wt();
+            for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+                let mlen = 130 - slen;
+                let mut seq = rc(&ref_2400[300..300 + slen]);
+                seq.extend_from_slice(&ref_2400[1800..1800 + mlen]);
+                let (fl, tlen) = if k % 2 == 1 {
+                    (147u16, -130)
+                } else {
+                    (99u16, 130)
+                };
+                v.push(mk_contig_rec(
+                    &format!("inv_p5_1801_{k}"),
+                    0,
+                    Flags::from(fl),
+                    1801,
+                    &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                    seq,
+                    [38u8 + (k as u8); 130].to_vec(),
+                    Some((0, 1801, tlen)),
+                ));
+            }
+            v
+        };
+        let bam_unpaired = dir.path().join("inv_unpaired_3.bam");
+        write_multi_contig_bam(
+            &bam_unpaired,
+            &[("chr21", ref_2400.len())],
+            mk_unpaired_long_3(),
+        )
+        .expect("inv_unpaired_3");
+
+        let mut pair_backed_recs = mk_unpaired_long_3();
+        for k in 0..2usize {
+            let st = 210 + k * 5;
+            pair_backed_recs.push(mk_contig_rec(
+                &format!("inv_ff_65_{k}"),
+                0,
+                Flags::from(65u16),
+                st,
+                &[(120, Kind::Match)],
+                ref_2400[st - 1..st - 1 + 120].to_vec(),
+                [39u8; 120].to_vec(),
+                Some((0, 1690 + k * 4, 1590)),
+            ));
+        }
+        let bam_pair_backed = dir.path().join("inv_pair_backed_3.bam");
+        write_multi_contig_bam(
+            &bam_pair_backed,
+            &[("chr21", ref_2400.len())],
+            pair_backed_recs,
+        )
+        .expect("inv_pair_backed_3");
+
+        let mk_chr21_cfg =
+            |bam_p: &Path, prof: CompatProfile, preset: Option<WorkflowPreset>| -> Config {
+                Config {
+                    reference: fa.to_string_lossy().into_owned(),
+                    bam: bam_p.to_string_lossy().into_owned(),
+                    sample: "SW60_TP".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-2400".to_string()),
+                    min_reads: 2,
+                    sv_min_len: 200,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    preset,
+                    compat: prof,
+                    ..Config::default()
+                }
+            };
+        let run_chr21 =
+            |bam_p: &Path, prof: CompatProfile, preset: Option<WorkflowPreset>| -> String {
+                run_core_vcf(&mk_chr21_cfg(bam_p, prof, preset)).expect("run_chr21")
+            };
+
+        assert!(
+            extract_variants(&run_chr21(&bam_unpaired, COMPAT_OFF, None)).is_empty(),
+            "unpaired long-span cnt=3 <INV> must be suppressed under COMPAT_OFF"
+        );
+        for prof in [CompatProfile::only_switch(59).unwrap(), COMPAT_OFF] {
+            let vcf_pb = run_chr21(&bam_pair_backed, prof, None);
+            assert!(
+                extract_variants(&vcf_pb)
+                    .iter()
+                    .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+                "pair-backed cnt=3 <INV> must be preserved via InvPairIndex, got:\n{vcf_pb}"
+            );
+        }
+
+        // (B) Short-span (`821..=1140`, `span = 320` in `2*eff_max_rl..=3*eff_max_rl`) bilateral reciprocal-clip `<INV>`:
+        let build_short_inv_bam = |stem: &str, opp_p3_opt: Option<usize>| -> PathBuf {
+            let mut v = base_wt();
+            for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+                let mlen = 130 - slen;
+                let mut seq = rc(&ref_2400[820..820 + slen]);
+                seq.extend_from_slice(&ref_2400[1140..1140 + mlen]);
+                let (fl, tlen) = if k % 2 == 1 {
+                    (147u16, -130)
+                } else {
+                    (99u16, 130)
+                };
+                v.push(mk_contig_rec(
+                    &format!("short_p5_{k}"),
+                    0,
+                    Flags::from(fl),
+                    1141,
+                    &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                    seq,
+                    [38u8 + (k as u8); 130].to_vec(),
+                    Some((0, 1141, tlen)),
+                ));
+            }
+            if let Some(opp_p3) = opp_p3_opt {
+                for (k, slen) in [14usize, 15].into_iter().enumerate() {
+                    let mlen = 130 - slen;
+                    let st = opp_p3 - mlen;
+                    let mut seq = ref_2400[st - 1..opp_p3 - 1].to_vec();
+                    seq.extend_from_slice(&rc(&ref_2400[1140 - slen..1140]));
+                    let (fl, tlen) = if k % 2 == 1 {
+                        (147u16, -130)
+                    } else {
+                        (99u16, 130)
+                    };
+                    v.push(mk_contig_rec(
+                        &format!("short_opp_p3_{k}"),
+                        0,
+                        Flags::from(fl),
+                        st,
+                        &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                        seq,
+                        [38u8 + (k as u8); 130].to_vec(),
+                        Some((0, st, tlen)),
+                    ));
+                }
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_2400.len())], v).expect(stem);
+            p
+        };
+
+        let bam_short_unilateral = build_short_inv_bam("short_unilateral", None);
+        let bam_short_bilateral = build_short_inv_bam("short_bilateral", Some(821));
+        let bam_short_tol_edge = build_short_inv_bam("short_tol_edge", Some(819));
+        let bam_short_out_of_tol = build_short_inv_bam("short_out_of_tol", Some(855));
+
+        assert!(
+            extract_variants(&run_chr21(&bam_short_unilateral, COMPAT_OFF, None)).is_empty(),
+            "unilateral short cnt=3 <INV> must be suppressed under COMPAT_OFF"
+        );
+        assert!(
+            extract_variants(&run_chr21(&bam_short_out_of_tol, COMPAT_OFF, None)).is_empty(),
+            "out-of-tolerance decoy clip must NOT exempt unilateral short cnt=3 <INV>"
+        );
+        for (lbl, bp_bam) in [
+            ("exact_reciprocal", &bam_short_bilateral),
+            ("within_dynamic_tol", &bam_short_tol_edge),
+        ] {
+            let vcf_bi = run_chr21(bp_bam, COMPAT_OFF, None);
+            assert!(
+                extract_variants(&vcf_bi)
+                    .iter()
+                    .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+                "short bilateral reciprocal-clip <INV> ({lbl}) must be preserved under COMPAT_OFF, got:\n{vcf_bi}"
+            );
+        }
+
+        // (C) `--preset hifi` (`WorkflowPreset::Hifi`) unpaired `cnt = 3` `<INV>` exemption:
+        let vcf_hifi = run_chr21(&bam_unpaired, COMPAT_OFF, Some(WorkflowPreset::Hifi));
+        assert!(
+            extract_variants(&vcf_hifi)
+                .iter()
+                .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+            "--preset hifi must exempt unpaired cnt=3 <INV> under COMPAT_OFF, got:\n{vcf_hifi}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002.GRCh38.2x250.bam` `D00360:96:H2YLYBCXX:1:1204:9812:23393` symbolic `<INV>`
+    ///   on concatenated verbatim `GRCh38` `chr21:17628771-17628920` (`150 bp`) +
+    ///   `chr21:17661275-17661554` (`280 bp`) (`430 bp` total), verifying paired somatic symmetry
+    ///   under `COMPAT_OFF` (`min_reads = 2`, `weak_split_inv_floor = 5`):
+    ///   `(T=6, N=3)` -> `Germline`; `(T=3, N=3)` -> `Germline`; `(T=3, N=6)` -> `Germline`;
+    ///   `(T=3, N=0)` -> suppressed; `(T=0, N=3)` -> suppressed.
+    #[test]
+    fn switch60_paired_somatic_symmetry_preserves_germline_and_suppresses_weak_solo_calls() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut ref_sym = Vec::with_capacity(500);
+        ref_sym.extend_from_slice(
+            b"CCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCAT",
+        );
+        ref_sym.extend_from_slice(
+            b"CTGTACTTGGGGTTGCATTGTCTAAAATCAAAAGCAATGGTTTTTAATCTTTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCGGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATTAACCAGGCGTGGTGGCGGGC",
+        );
+        let fa = write_multi_contig_fasta(dir.path(), "som_sw60", &[("chr21", &ref_sym)]);
+        let seq_23393 = b"TTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCAGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATATTTTTGGCCAGGCACGGTGGCTCACGCCTGTAATCCCA";
+        let q83_23393 = b"FIIHEHH@FHEHIIIHHCIHG?GGHFHHIIIIHHEHHHHHFHEHFHHFEHE?IIIIIIHHIIIIIIIIHIIIIIHHIHHIIIIGIIHGIIIGIIIHIHIIIIHHHIHIHIIGHHIIGIHHIIIIIIIIHGIHIIIIIIIIIIIIIIIIIHHHIIHIIIIIGIIIIIIIIIIHIHIIIIIHHHGHIIGIIIIIIHHIIIIHIIIIIIIIIIIHIIIIIIIHHIIIIIIIIGIGIIIIIIIIIIHDDDDD";
+        let q99_23393 = b"DDDDDHIIIIIIIIIIGIGIIIIIIIIHHIIIIIIIHIIIIIIIIIIIHIIIIHHIIIIIIGIIHGHHHIIIIIHIHIIIIIIIIIIIGIIIIIHIIHHHIIIIIIIIIIIIIIIIIHIGIIIIIIIIHHIIGIHHGIIHIHIHHHIIIIHIHIIIGIIIHGIIIGIIIIHHIHHIIIIIHIIIIIIIIHHIIIIII?EHEFHHFHEHFHHHHHEHHIIIIHHFHGG?GHICHHIHIIHEHF@HHEHIIF";
+
+        let build_sample_bam = |stem: &str, inv_cnt: usize| -> PathBuf {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 25, 40, 275, 282, 290].into_iter().enumerate() {
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_wt_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(180, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 180].to_vec(),
+                    [39u8; 180].to_vec(),
+                    None,
+                ));
+            }
+            for k in 0..inv_cnt {
+                let trim = k % 3;
+                let st = 271 + trim;
+                let mlen = 209 - trim;
+                let slen = 39 - trim;
+                let (fl, ql) = if k % 2 == 0 {
+                    (83u16, &q83_23393[trim..248 - trim])
+                } else {
+                    (99u16, &q99_23393[trim..248 - trim])
+                };
+                let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_inv_{k}"),
+                    0,
+                    Flags::from(fl),
+                    st,
+                    &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                    seq_23393[trim..248 - trim].to_vec(),
+                    phred,
+                    Some((0, 238, -242)),
+                ));
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect(stem);
+            p
+        };
+
+        let bam0 = build_sample_bam("som_vd0", 0);
+        let bam3 = build_sample_bam("som_vd3", 3);
+        let bam6 = build_sample_bam("som_vd6", 6);
+
+        let run_paired = |t_bam: &Path, n_bam: &Path, compat: CompatProfile| -> Vec<String> {
+            let vcf = run_core_vcf(&Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", t_bam.display(), n_bam.display()),
+                sample: "TUMOR|NORMAL".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-500".to_string()),
+                min_reads: 2,
+                sv_min_len: 250,
+                fisher: true,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            })
+            .expect("paired somatic run");
+            extract_variants(&vcf)
+        };
+
+        let wo60 = CompatProfile::without_switch(59).unwrap();
+
+        // Matched germline pairs: `(T=6, N=3)`, `(T=3, N=3)`, `(T=3, N=6)` MUST all emit `STATUS=Germline;`:
+        for (lbl, tb, nb) in [
+            ("T=6,N=3", &bam6, &bam3),
+            ("T=3,N=3", &bam3, &bam3),
+            ("T=3,N=6", &bam3, &bam6),
+        ] {
+            let rows = run_paired(tb, nb, COMPAT_OFF);
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Germline;")),
+                "Switch 60 paired somatic ({lbl}) must preserve matched Germline <INV>, got: {rows:?}"
+            );
+        }
+
+        // Unmatched weak solo `(T=3, N=0)` (`StrongSomatic` without Switch 60) -> SUPPRESSED under `COMPAT_OFF`:
+        assert!(
+            run_paired(&bam3, &bam0, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=StrongSomatic;")),
+            "baseline without_switch(59) must emit StrongSomatic for (T=3, N=0)"
+        );
+        assert!(
+            run_paired(&bam3, &bam0, COMPAT_OFF)
+                .iter()
+                .all(|r| !r.contains("\t<INV>\t")),
+            "COMPAT_OFF must suppress weak unpaired solo tumor (T=3, N=0) StrongSomatic <INV>"
+        );
+
+        // Unmatched weak solo `(T=0, N=3)` (`StrongLOH` without Switch 60) -> SUPPRESSED under `COMPAT_OFF`:
+        assert!(
+            run_paired(&bam0, &bam3, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=StrongLOH;")),
+            "baseline without_switch(59) must emit StrongLOH for (T=0, N=3)"
+        );
+        assert!(
+            run_paired(&bam0, &bam3, COMPAT_OFF)
+                .iter()
+                .all(|r| !r.contains("\t<INV>\t")),
+            "COMPAT_OFF must suppress weak unpaired solo normal (T=0, N=3) StrongLOH <INV>"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `GRCh38_GIABv3.fa` `chr21:17628501-17630900` (`2,400 bp`), verifying
+    ///   `Switch 50` + `Switch 60` seam-straddling `Tiled == Untiled` conservation (`tile_size = 450`
+    ///   vs `None`, multi-threaded `threads = 2`) when discordant `FF` pair support or short-span
+    ///   reciprocal soft-clip support resides in a remote tile outside `bam_piled_spans` alongside
+    ///   an unsupported cross-tile `cnt = 3` `<INV>`.
+    #[test]
+    fn switch60_split_tile_seam_conserves_tiled_equals_untiled() {
+        use vardictrust_core::config::COMPAT_OFF;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_2400: &[u8] = b"CAGTTCTTTTTTTTTTTTGAGACGGAGTCTCGCTCTGTCGTCCAGGCTGGAATGCAGTGGCGTGATCTCGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCGATTTTCCTGTCTTAGCCTCCCGAGTAGCTGGAATTACAGGCGCACGCCACCACGCCCAGCTAATTTTTTTGTATTTTTAGTAGAGATGGTGTTTCACCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCATGGAGGGCAATCTGCTTTACTAGGTCTACTGATTTAAATGTTGATCTCATCCAAAAACACCCTCACAGACTCACCCTGAATGATGCTGGGCTAAATAGTTGGGCATCCTATGGCCAGTCAAGTTGACATATACAATTAACCATCACAGTCTCTGTCTTCAAGGAGCTTACAACTTACTGGGGGTAAGAGACAAGGAGGCCAATGAATCACAGCACTTTGGGAGGCCGAGGTGGGCCGATCACTTGAAGCCAGGAGTTTGAGACCAGTCTGGCCAACATAGCAAAACCCCATTTCTACTAAAAATACAAAAATTAGCTGGGTATGGTGATGCAGGCCTGTAGTCCCAGCTGCTCAGGAGGCTGAAGTGGAAGGATCGCTTGAACCTGGGAGGCGGAGAGTGCAGTGAGCCAAGATGGCACCACTGTACTCCAGCCTGGGCGACAGAGAGAGAGAGAGAGACTGTGTCTCAAAAAAAAAAAAAAAAAAAATTAAAAAATTAGCCATGTATGTTGGTATATGCCTGTAGTCCCAGCTACTTAGGAGGCTGATGTCGGAGGATTACCTGAGTCCAGGAGGTTGAGGCTGTGGTTAGCTGTGATTGTGCCACTGCACTCCAGCCTGGGAACAGAGTGAGACCCTGTCTCAAACAAAACAAAACAAAACAAAACCCAAAAAGAAGCAAAAAACAAAACAGACAAATAAAATTGCAACTTGTAATTCATACTCCAATATAGGTCTTTATTTTAATTCTATGAAAACATCAAATGGAGGAGCTGGGCATGGTGGTGGATGCCTGTAATACCAGCTACTTGGAGGCTGAGGCAGGAAGATCACTTGAGCCCAGGAGTTTGAGACCAGTTTGGGCAACATAGTGAGACCCTGGCGCTATAAACAAACAAACAAATAAGCAAATAAATAAATAAATAAATAAAACAAAGTGGAGAGTGATAAACTCTGCCTGTGGAGAAAGGTGAAGTCAATAACGTTACAGGGAAAATAGTTTCTGTTTAGGAAAACACCAAGATGGGCCATTTTATTTATGGCTATCAAGCTATCTGAGCATTGCCAGAATAACCCAGGATGTCTCCAAACTGCCCCAGGTGGGAGGTAAATGGGCTTCCGGGTGTTGGATGTAGTTGGGACATTAAGAGTGAGATTCTAAGAAATCAAGGCTACCCAAAAATATATTGGGCTCTTTCTTGAATTAAAAAAAGACAGTCGAATGAAAGTTTCTAAGATTCAGGATTTATCAAGAGACCTAAGAACAGGAATATGTTATTTTTTACTTCCAAATTAGAAAATTGTATGAAGTGAAAAATTTTAAACATATCCAAAAATAGAGAGCAAAGCACAATGAAGCCCAATATCCATCGAGATTTAAAATTACCAAGATTGTGTCACACTTGCGTAATTGCTTTTTCTTTCTTTGCTAAATATTTGAAAACAAATCTTAGAAATCCTGTCATTTCACTCCTACATACTTCAAGATGCATCCCTAAAAAATATGGTCTTTTAAAAATTCATAATGCCATTTTTACATCTAACAAAATTAATAGTAATTCCTGGTATTTTTGGTATTATGGAATAGCCAGCAATATTAAAATATCCCTGACTGTCTAAAATATTTCTGTATACTGTTGGTTAGTTGAATGGTAACGCAAAGTCCACATATTTAAATGTTTTGACTCTCCTGTCTTTTAAATGTAGAGAAGACTTCCTTCTTCCTTCTTCTTTTTTTTTTTTTTTTTTGGTTTCTCATGGTATTGATTTGTTGAAGAAAATGCATCTATTGTCATTAAAAATGTTCCATATATTGAATTTGTTATAATATTCATTTTAAGTTATTTTTCTGCAATATAATCTACATTTCACTGTATTGTTTCAGAAATTCTGCTTCCTACTCAGCTTTAAGTCAAAGGTAATTATGGGAGCAAAGGAACTTAGGAGATACTTTCCAGGAAGGTAATGGATTACAGAAAAG";
+        let fa = write_multi_contig_fasta(dir.path(), "seam_sw60", &[("chr21", ref_2400)]);
+        let bam = dir.path().join("seam_sw60.bam");
+
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => other,
+                })
+                .collect()
+        };
+
+        let mut recs = Vec::new();
+        for (wi, ws) in [290usize, 310, 760, 780, 1100, 1200, 1550]
+            .into_iter()
+            .enumerate()
+        {
+            let (fl, tlen) = if wi % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_wt_{wi}"),
+                0,
+                Flags::from(fl),
+                ws,
+                &[(130, Kind::Match)],
+                ref_2400[ws - 1..ws - 1 + 130].to_vec(),
+                [39u8; 130].to_vec(),
+                Some((0, ws, tlen)),
+            ));
+        }
+
+        // 1) Cross-tile pair-backed `cnt = 3` `<INV>` (`341..=800`, `span = 460 > 3 * 130 = 390`):
+        //    `3` 5'-clipped reads at `801` (Tile 2: `451..900`, FASTA halo `331..1020`), backed by
+        //    `2` FF `65` reads at `225..350` (Tile 1: `1..450`, outside Tile 2's `curseg`).
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[340..340 + slen]);
+            seq.extend_from_slice(&ref_2400[800..800 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_pb_p5_{k}"),
+                0,
+                Flags::from(fl),
+                801,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 801, tlen)),
+            ));
+        }
+        for k in 0..2usize {
+            let st = 225 + k * 5;
+            recs.push(mk_contig_rec(
+                &format!("seam_pb_ff_{k}"),
+                0,
+                Flags::from(65u16),
+                st,
+                &[(120, Kind::Match)],
+                ref_2400[st - 1..st - 1 + 120].to_vec(),
+                [39u8; 120].to_vec(),
+                Some((0, 690 + k * 4, 585)),
+            ));
+        }
+
+        // 2) Cross-tile short bilateral `cnt = 3` `<INV>` (`821..=1140`, `span = 320 <= 3 * 130 = 390`):
+        //    `3` 3'-clipped reads (`28..30S`) at `p3 = 821` (Tile 2: `451..900`), backed by
+        //    `2` reciprocal 5'-clipped reads (`14..15S`, `12 <= len < 17`) at `p5 = 1141`
+        //    (Tile 3: `901..1350`, outside Tile 2's `curseg` and past `orig_end = 1000` in the out-of-BED check).
+        for (k, slen) in [14usize, 15].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[820..820 + slen]);
+            seq.extend_from_slice(&ref_2400[1140..1140 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_bi_p5_{k}"),
+                0,
+                Flags::from(fl),
+                1141,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 1141, tlen)),
+            ));
+        }
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let st = 821 - mlen;
+            let mut seq = ref_2400[st - 1..820].to_vec();
+            seq.extend_from_slice(&rc(&ref_2400[1140 - slen..1140]));
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_bi_opp_p3_{k}"),
+                0,
+                Flags::from(fl),
+                st,
+                &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, st, tlen)),
+            ));
+        }
+
+        // 3) Cross-tile unsupported `cnt = 3` `<INV>` (`1241..=1590`):
+        //    `3` 5'-clipped reads at `p5 = 1591` (Tile 4: `1351..1800`, FASTA halo `1231..1920`)
+        //    matching `1241` in Tile 3 with zero pair/reciprocal support -> must be suppressed in BOTH.
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[1240..1240 + slen]);
+            seq.extend_from_slice(&ref_2400[1590..1590 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_unsup_p5_{k}"),
+                0,
+                Flags::from(fl),
+                1591,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 1591, tlen)),
+            ));
+        }
+
+        write_multi_contig_bam(&bam, &[("chr21", ref_2400.len())], recs).expect("seam_sw60");
+
+        let untiled_cfg = Config {
+            reference: fa.to_string_lossy().into_owned(),
+            bam: bam.to_string_lossy().into_owned(),
+            sample: "SEAM_SW60".to_string(),
+            sample_explicit: true,
+            region: Some("chr21:1-2400".to_string()),
+            min_reads: 2,
+            sv_min_len: 200,
+            freq: 0.01,
+            af_threshold: 0.01,
+            threads: 1,
+            tile_size: None,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mut tiled_cfg = untiled_cfg.clone();
+        tiled_cfg.tile_size = Some(450);
+        tiled_cfg.threads = 2;
+
+        let var_untiled = run_core_var(&untiled_cfg).expect("untiled .var");
+        let vcf_untiled = run_core_vcf(&untiled_cfg).expect("untiled .vcf");
+        let var_tiled = run_core_var(&tiled_cfg).expect("tiled .var");
+        let vcf_tiled = run_core_vcf(&tiled_cfg).expect("tiled .vcf");
+
+        assert_eq!(
+            var_tiled, var_untiled,
+            "Switch 60 split-tile seam .var must match untiled byte-for-byte"
+        );
+        assert_eq!(
+            vcf_tiled, vcf_untiled,
+            "Switch 60 split-tile seam .vcf must match untiled byte-for-byte"
+        );
+        let inv_starts: Vec<i32> = extract_variants(&vcf_tiled)
+            .into_iter()
+            .filter(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t"))
+            .map(|r| r.split('\t').nth(1).unwrap().parse::<i32>().unwrap())
+            .collect();
+        assert!(
+            inv_starts.len() == 2 && inv_starts.iter().all(|&p| p < 1_000),
+            "expected exactly the 2 supported cross-tile <INV> calls (<1000) and zero unsupported 1381..2280 <INV>, got {inv_starts:?}:\n{vcf_tiled}"
+        );
+
+        // Out-of-BED far breakpoint (`bp = 1140 > orig_end = 1000`) with reciprocal 5' clips at
+        // `1141`: both untiled and `tile_size = Some(150)` preserve the `cnt = 3` `<INV>` at
+        // `820..825` byte-for-byte without hydrating out-of-BED `ref_coverage`.
+        let mut oob_u_cfg = untiled_cfg.clone();
+        oob_u_cfg.region = Some("chr21:700-1000".to_string());
+        oob_u_cfg.chimeric = true;
+        let mut oob_t_cfg = oob_u_cfg.clone();
+        oob_t_cfg.tile_size = Some(150);
+        oob_t_cfg.threads = 2;
+        let oob_u_vcf = run_core_vcf(&oob_u_cfg).expect("oob untiled .vcf");
+        let oob_t_vcf = run_core_vcf(&oob_t_cfg).expect("oob tiled .vcf");
+        assert!(
+            extract_variants(&oob_u_vcf)
+                .iter()
+                .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+            "expected out-of-BED reciprocal-clip <INV> preserved in chr21:700-1000:\n{oob_u_vcf}"
+        );
+        assert_eq!(
+            oob_t_vcf, oob_u_vcf,
+            "out-of-BED reciprocal-clip <INV> must conserve tiled == untiled byte-for-byte"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.INVSV.bam`
+    ///   (`VarDictJava/testdata/fastas/hg19.fa`, `chr20:46841555-46845755`) and
+    ///   `NA21144.chrom11.INV5Disc.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`, `11:57970876-57971275`),
+    ///   verifying real `<INV>` calls remain 100% intact under 60-switch `COMPAT_OFF`.
+    #[test]
+    fn switch60_preserves_colo829_invsv_and_na21144_inv5disc_real_bams_under_compat_off() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF, COMPAT_SWITCH_COUNT};
+
+        ensure_fastas_converted();
+        let ws = data_root();
+        let hg19_fa = ws.join("VarDictJava/testdata/fastas/hg19.fa");
+        let hs38_fa = ws.join("VarDictJava/testdata/fastas/hs38DH.fa");
+        let bam_dir =
+            ws.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+        let colo_inv_bam = bam_dir.join("Colo829.chr20.INVSV.bam");
+        let na21144_inv_bam = bam_dir.join("NA21144.chrom11.INV5Disc.bam");
+        assert!(
+            hg19_fa.is_file()
+                && hs38_fa.is_file()
+                && colo_inv_bam.is_file()
+                && na21144_inv_bam.is_file(),
+            "expected git-tracked Colo829.chr20.INVSV.bam & NA21144.chrom11.INV5Disc.bam via data_root"
+        );
+
+        let pre_sw59_60 = CompatProfile::from_mask(
+            ((1u64 << COMPAT_SWITCH_COUNT) - 1) & !((1u64 << 58) | (1u64 << 59)),
+        );
+
+        for (lbl, fa_p, bam_p, reg) in [
+            (
+                "Colo829.chr20.INVSV.bam",
+                &hg19_fa,
+                &colo_inv_bam,
+                "chr20:46841555-46845755",
+            ),
+            (
+                "NA21144.chrom11.INV5Disc.bam",
+                &hs38_fa,
+                &na21144_inv_bam,
+                "11:57970876-57971275",
+            ),
+        ] {
+            let mk_cfg = |compat: CompatProfile| -> Config {
+                Config {
+                    reference: fa_p.to_string_lossy().into_owned(),
+                    bam: bam_p.to_string_lossy().into_owned(),
+                    sample: "REAL_INV".to_string(),
+                    sample_explicit: true,
+                    region: Some(reg.to_string()),
+                    zero_based: true,
+                    zero_based_defined: true,
+                    freq: 0.001,
+                    af_threshold: 0.001,
+                    threads: 1,
+                    compat,
+                    ..Config::default()
+                }
+            };
+            let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF real INV BAM");
+            let vcf_pre = run_core_vcf(&mk_cfg(pre_sw59_60)).expect("pre-sw59/60 real INV BAM");
+            let rows_off = extract_variants(&vcf_off);
+            assert!(
+                rows_off
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("SVTYPE=INV")),
+                "{lbl} under COMPAT_OFF must preserve real <INV> call, got:\n{vcf_off}"
+            );
+            assert_eq!(
+                rows_off,
+                extract_variants(&vcf_pre),
+                "{lbl} VCF calls under 60-switch COMPAT_OFF must remain 100% intact"
+            );
+        }
     }
 }
 

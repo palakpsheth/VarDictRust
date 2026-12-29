@@ -66,7 +66,10 @@ use crate::sv_score::{
 };
 use crate::sv_sink::{should_hard_skip_sv_rescan, SinkGuardConfig};
 use crate::types::{round_half_even_compat, Pos0, Pos1, StackBuf, VardictError};
-use crate::util::reverse_complement;
+use crate::util::{
+    ends_with_ascii_ci, find_ascii_ci_subslice, reverse_complement, rfind_ascii_ci_subslice,
+    starts_with_ascii_ci, MULTI_PLATFORM_ADAPTER_CORES,
+};
 
 /// Half-width in base pairs (`600 bp`) fetched around each Pass 2 breakpoint estimate (`[bp_est - 600, bp_est + 600]`).
 pub const PASS2_WINDOW_FLANK_BP: u32 = 600;
@@ -507,32 +510,6 @@ const DIR_MASK_BITS: u8 = 0b0011;
 /// Marker bit (`0b0100`) on `SideFragObs::read_dir_mask` indicating true paired-end `R1` xor `R2` encoding.
 const DIR_MASK_PE_R12: u8 = 0b0100;
 
-/// Multi-platform `>= 16 bp` universal sequencing adapter cores (checked forward + revcomp
-/// exclusively against BND `consensus_tail` and `ins_side1`, never against raw reads).
-const MULTI_PLATFORM_ADAPTER_CORES: &[&[u8]] = &[
-    // Illumina / AVITI / Ultima:
-    b"AGATCGGAAGAGCACA",
-    b"AGATCGGAAGAGCGTC",
-    b"CTGTCTCTTATACACATCT",
-    b"TGGAATTCTCGGGTGCCAAGG",
-    b"AATGATACGGCGACCACCGA",
-    b"CAAGCAGAAGACGGCATACG",
-    // MGI / BGISEQ / DNBSEQ:
-    b"AAGTCGGAGGCCAAGC",
-    b"AAGTCGGATCGTAGCC",
-    // PacBio Onso SBB:
-    b"ATCGATTCGTGCTCGATG",
-    b"GTTGCTGAGTCGGAGACACG",
-    // PacBio HiFi SMRTbell:
-    b"ATCTCTCTCAACAACA",
-    b"GGAGGAGGAAAAGAGA",
-    // ONT LSK / Rapid:
-    b"ACTTCGTTCAGTTACGTATT",
-    b"GTTTTCGCATTTATCGTGAA",
-    // Ion Torrent:
-    b"CCATCTCATCCCTGCGTG",
-    b"CCTCTCTATGGGCAGTCG",
-];
 const OEA_ASM_REF_FLANK_BP: u32 = 384;
 const MAX_OEA_WINDOW_SPAN_BP: u32 = 2_400;
 const FALLBACK_SHORT_CLIP_K: usize = 21;
@@ -650,52 +627,6 @@ fn is_poly_a_or_t_tail(seq: &[u8]) -> bool {
     total >= 10
         && (c_a.saturating_mul(4) >= total.saturating_mul(3)
             || c_t.saturating_mul(4) >= total.saturating_mul(3))
-}
-
-#[inline]
-fn find_ascii_ci_subslice(haystack: &[u8], needle_upper: &[u8]) -> Option<usize> {
-    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
-        return None;
-    }
-    haystack.windows(needle_upper.len()).position(|win| {
-        win.iter()
-            .zip(needle_upper.iter())
-            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-    })
-}
-
-#[inline]
-fn rfind_ascii_ci_subslice(haystack: &[u8], needle_upper: &[u8]) -> Option<usize> {
-    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
-        return None;
-    }
-    haystack.windows(needle_upper.len()).rposition(|win| {
-        win.iter()
-            .zip(needle_upper.iter())
-            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-    })
-}
-
-#[inline]
-fn starts_with_ascii_ci(haystack: &[u8], prefix_upper: &[u8]) -> bool {
-    haystack.get(..prefix_upper.len()).is_some_and(|sub| {
-        sub.iter()
-            .zip(prefix_upper.iter())
-            .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-    })
-}
-
-#[inline]
-fn ends_with_ascii_ci(haystack: &[u8], suffix_upper: &[u8]) -> bool {
-    haystack
-        .len()
-        .checked_sub(suffix_upper.len())
-        .and_then(|start| haystack.get(start..))
-        .is_some_and(|sub| {
-            sub.iter()
-                .zip(suffix_upper.iter())
-                .all(|(&a, &b)| a.to_ascii_uppercase() == b)
-        })
 }
 
 /// Layer 1 platform-agnostic paired-end short-insert adapter read-through check matching

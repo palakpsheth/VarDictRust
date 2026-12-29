@@ -5272,6 +5272,32 @@ impl<'a> CigarParser<'a> {
                 {
                     return;
                 }
+                if !self.config.no_sv && self.config.compat.sv_filter_proper_pair_and_dovetail_dup {
+                    let is_disjoint_outward = mate_start > 0
+                        && ((read_dir_num == 1 && mend < start)
+                            || (read_dir_num == -1 && end < mate_start));
+                    let mates_overlap = mate_start > 0 && start <= mend && mate_start <= end;
+                    let raw_same_start = record.alignment_start.is_some()
+                        && record.alignment_start == record.mate_alignment_start;
+                    let is_overlapping_missigned_fr = mates_overlap
+                        && i64::from(read_dir_num) * (i64::from(start) - i64::from(mate_start))
+                            <= 0;
+                    let is_overlapping_adapter_dovetail = mates_overlap
+                        && dup_readthrough_clip_matches_adapter(
+                            record,
+                            cigar_elements,
+                            read_dir_num == 1,
+                            self.config,
+                        );
+                    if ((record.flags & 0x0002) != 0 && !is_disjoint_outward)
+                        || start == mate_start
+                        || raw_same_start
+                        || is_overlapping_missigned_fr
+                        || is_overlapping_adapter_dovetail
+                    {
+                        return;
+                    }
+                }
                 let (soft5, soft3) = compute_sv_soft5_soft3(
                     start,
                     end,
@@ -5819,6 +5845,99 @@ fn compute_sv_soft5_soft3(
         }
     }
     (soft5, soft3)
+}
+
+#[inline]
+fn outer_soft_clip_len_skipping_hard_clips(
+    cigar_elements: &[(u32, CigarKind)],
+    clip_is_right: bool,
+) -> Option<usize> {
+    let &(len, kind) = if clip_is_right {
+        cigar_elements
+            .iter()
+            .rev()
+            .find(|&&(_, k)| !matches!(k, CigarKind::HardClip | CigarKind::Pad))?
+    } else {
+        cigar_elements
+            .iter()
+            .find(|&&(_, k)| !matches!(k, CigarKind::HardClip | CigarKind::Pad))?
+    };
+    if kind == CigarKind::SoftClip && len > 0 {
+        usize::try_from(len).ok()
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn cigar_query_consuming_len(cigar_elements: &[(u32, CigarKind)]) -> usize {
+    let mut sum = 0usize;
+    for &(len, kind) in cigar_elements {
+        if matches!(
+            kind,
+            CigarKind::Match
+                | CigarKind::Insertion
+                | CigarKind::SoftClip
+                | CigarKind::SequenceMatch
+                | CigarKind::SequenceMismatch
+        ) {
+            sum = sum.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+        }
+    }
+    sum
+}
+
+/// Checks whether the 3' read-through soft-clip (`trailing` for `clip_is_right = true` /
+/// forward read, `leading` for `clip_is_right = false` / reverse read, skipping outer hard clips)
+/// has length `>= 12` (or `>= min_user_adaptor_len` when `-x` is shorter than `12`) and matches
+/// a multi-platform or user-supplied sequencing adapter motif.
+fn dup_readthrough_clip_matches_adapter(
+    record: &SamRecord,
+    cigar_elements: &[(u32, CigarKind)],
+    clip_is_right: bool,
+    config: &Config,
+) -> bool {
+    let seq = record.sequence.as_slice();
+    if seq.is_empty() || seq == b"*" {
+        return false;
+    }
+    let min_clip_len = config
+        .adaptor
+        .iter()
+        .map(|s| s.trim().len())
+        .filter(|&len| len > 0)
+        .fold(crate::sv::MIN_INV_SCLIP_LEN, usize::min);
+    if min_clip_len == 0 {
+        return false;
+    }
+
+    let slice_clip = |clip_len: usize| -> Option<&[u8]> {
+        if clip_is_right {
+            seq.len()
+                .checked_sub(clip_len)
+                .and_then(|start| seq.get(start..))
+        } else {
+            seq.get(..clip_len)
+        }
+    };
+
+    if let Some(clip_len) = outer_soft_clip_len_skipping_hard_clips(cigar_elements, clip_is_right) {
+        if clip_len >= min_clip_len && cigar_query_consuming_len(cigar_elements) == seq.len() {
+            if let Some(tail) = slice_clip(clip_len) {
+                return crate::util::clip_tail_matches_any_adapter(tail, clip_is_right, config);
+            }
+        }
+    }
+    if let Some(raw_clip_len) =
+        outer_soft_clip_len_skipping_hard_clips(&record.cigar, clip_is_right)
+    {
+        if raw_clip_len >= min_clip_len && cigar_query_consuming_len(&record.cigar) == seq.len() {
+            if let Some(tail) = slice_clip(raw_clip_len) {
+                return crate::util::clip_tail_matches_any_adapter(tail, clip_is_right, config);
+            }
+        }
+    }
+    false
 }
 
 #[expect(
