@@ -54,10 +54,15 @@ const SNV: &str = "SNV";
 
 #[inline]
 fn is_suppressed_weak_split_inv(config: &Config, v: &Variant) -> bool {
-    config.compat.sv_filter_weak_unpaired_split_inv
+    let weak = config.compat.sv_filter_weak_unpaired_split_inv
         && !config.is_long_read_preset()
         && v.weak_unpaired_split_inv
-        && v.pos_coverage < config.weak_split_inv_floor()
+        && v.pos_coverage < config.weak_split_inv_floor();
+    let long = config.compat.sv_filter_long_unpaired_split_inv
+        && !config.is_long_read_preset()
+        && config.amplicon.is_none()
+        && v.long_unpaired_split_inv;
+    weak || long
 }
 
 #[inline]
@@ -856,8 +861,11 @@ pub(crate) fn finalize_somatic_post_passes(
         return;
     }
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
-    let filter_weak_inv =
-        config.compat.sv_filter_weak_unpaired_split_inv && !config.is_long_read_preset();
+    let filter_weak_inv = (config.compat.sv_filter_weak_unpaired_split_inv
+        && !config.is_long_read_preset())
+        || (config.compat.sv_filter_long_unpaired_split_inv
+            && !config.is_long_read_preset()
+            && config.amplicon.is_none());
     if (results.len() <= 1 || !pileup_left_align_ok) && !filter_weak_inv {
         return;
     }
@@ -1096,8 +1104,11 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
         return;
     }
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
-    let filter_weak_inv =
-        config.compat.sv_filter_weak_unpaired_split_inv && !config.is_long_read_preset();
+    let filter_weak_inv = (config.compat.sv_filter_weak_unpaired_split_inv
+        && !config.is_long_read_preset())
+        || (config.compat.sv_filter_long_unpaired_split_inv
+            && !config.is_long_read_preset()
+            && config.amplicon.is_none());
     if results.len() <= 1 || !pileup_left_align_ok {
         if filter_weak_inv {
             results.retain(|(_, sv)| !is_suppressed_somatic_weak_split_inv(config, sv));
@@ -4641,9 +4652,11 @@ mod tests {
                 ref_meth_cnt,
                 is_hotspot,
                 weak_unpaired_split_inv,
+                long_unpaired_split_inv,
                 complex_ref_meta: _,
             } = a;
             assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
+            assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);

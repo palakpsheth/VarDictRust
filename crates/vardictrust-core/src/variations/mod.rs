@@ -476,6 +476,10 @@ pub struct Variation {
     /// `min_reads + 3` without discordant-pair, existing-anchor, or short-span reciprocal-clip
     /// backing (`Switch 60`, `CompatProfile::sv_filter_weak_unpaired_split_inv`).
     pub(crate) weak_unpaired_split_inv: bool,
+    /// True when a paired-somatic long-span (`> 3 * eff_max_rl`) split-only `<INV>` candidate in
+    /// `find_sv_paths` lacked discordant-pair and reciprocal opposite-breakpoint soft-clip backing
+    /// (`Switch 62`, `CompatProfile::sv_filter_long_unpaired_split_inv`); never cleared by read count.
+    pub(crate) long_unpaired_split_inv: bool,
     /// True while read-position exact integer accumulators (`p_exact_cnt`, `p_sum_int`, `p_sq_int`) remain valid.
     pub(crate) p_int_exact: bool,
     /// True while base-quality exact integer accumulators (`q_exact_cnt`, `q_sum_int`, `q_sq_int`) remain valid.
@@ -699,6 +703,7 @@ impl Variation {
             pre_anchored_dup: false,
             tile_planted: false,
             weak_unpaired_split_inv: false,
+            long_unpaired_split_inv: false,
             p_int_exact: true,
             q_int_exact: true,
             overlap_agreed_pairs: 0,
@@ -1071,6 +1076,7 @@ impl Variation {
     pub fn reset_counts_compat(&mut self, clear_aux: bool) {
         self.cnt = 0;
         self.weak_unpaired_split_inv = false;
+        self.long_unpaired_split_inv = false;
         if clear_aux {
             self.fwd = 0;
             self.rev = 0;
@@ -1374,6 +1380,11 @@ pub struct Variant {
     /// `Variant { ..Variant::default() }` struct-update initializers).
     #[doc(hidden)]
     pub weak_unpaired_split_inv: bool,
+    /// Paired-somatic `Switch 62` (`CompatProfile::sv_filter_long_unpaired_split_inv`) marker
+    /// suppressing solo `StrongSomatic`/`SampleSpecific`/`StrongLOH`/`Deletion` long-span
+    /// unpaired split-only `<INV>`s at any read count while preserving matched `Germline` calls.
+    #[doc(hidden)]
+    pub long_unpaired_split_inv: bool,
     /// Pre-`Switch 25` refresh metadata populated only when `Switch 52`
     /// (`CompatProfile::complex_non_conflicting_ref_depth`) is active on Complex/MNV
     /// origin candidates (`None` = 8 bytes elsewhere; `#[doc(hidden)] pub` preserves
@@ -1773,6 +1784,7 @@ impl Variant {
             ref_meth_cnt: 0,
             is_hotspot: false,
             weak_unpaired_split_inv: false,
+            long_unpaired_split_inv: false,
             complex_ref_meta: None,
         }
     }
@@ -1836,6 +1848,7 @@ impl Variant {
             ref_meth_cnt: 0,
             is_hotspot: false,
             weak_unpaired_split_inv: false,
+            long_unpaired_split_inv: false,
             complex_ref_meta: None,
         }
     }
@@ -3483,6 +3496,9 @@ pub struct VariationData {
     pub piled_split_overhang_spans: Vec<(i32, i32)>,
     /// Sparse per-site read-context counts for non-reference `Match` variations consumed by `adjust_mnp`.
     pub mnp_obs: MnpObsTable,
+    /// True when at least one paired (`0x1` / `is_segmented`) record was parsed in this tile
+    /// (`Switch 62`, `CompatProfile::sv_filter_long_unpaired_split_inv`).
+    pub has_paired_reads: bool,
 }
 
 impl VariationData {
@@ -3849,6 +3865,7 @@ mod tests {
             pre_anchored_dup: true,
             tile_planted: true,
             weak_unpaired_split_inv: true,
+            long_unpaired_split_inv: true,
             p_int_exact: true,
             q_int_exact: true,
             overlap_agreed_pairs: 6,
@@ -3893,6 +3910,7 @@ mod tests {
         assert_eq!(vj_var.pq, 36.0);
         assert!(vj_var.pre_anchored_dup);
         assert!(!vj_var.weak_unpaired_split_inv);
+        assert!(!vj_var.long_unpaired_split_inv);
         assert!(!vj_var.p_int_exact);
         assert!(!vj_var.q_int_exact);
 
@@ -3921,6 +3939,7 @@ mod tests {
         assert_eq!(compat_var.pq, 36.0);
         assert!(compat_var.pre_anchored_dup);
         assert!(!compat_var.weak_unpaired_split_inv);
+        assert!(!compat_var.long_unpaired_split_inv);
 
         // Verify VariationData::finalize_overlap_strand_rebalance idempotency while preserving overlap_agreed_pairs:
         let mut vd_reb = VariationData::new();

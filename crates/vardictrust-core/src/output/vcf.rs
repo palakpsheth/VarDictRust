@@ -1483,6 +1483,11 @@ fn has_non_fisher_valid_filter(
 }
 
 #[inline]
+fn compute_hi_check(hicnt: i32, hiaf: f64, af: f64, bounded_by_af: bool) -> bool {
+    let eff_af = if bounded_by_af { hiaf.min(af) } else { hiaf };
+    (f64::from(hicnt) * eff_af) >= 0.5
+}
+
 fn has_non_fisher_valid_filter_with_nm(
     variant: &Variant,
     config: &Config,
@@ -1501,7 +1506,7 @@ fn has_non_fisher_valid_filter_with_nm(
     let hiaf = crate::types::round_half_even_compat(variant.hi_freq, 4, exact_tie);
     let sn = crate::types::round_half_even_compat(variant.hq_lq_ratio, 3, exact_tie);
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
-    let hi_check = (hicnt as f64 * hiaf) >= 0.5;
+    let hi_check = compute_hi_check(hicnt, hiaf, af, config.compat.hi_check_bounded_by_af);
 
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
@@ -2021,7 +2026,7 @@ fn collect_valid_filters_into<'a>(
     let hiaf = crate::types::round_half_even_compat(variant.hi_freq, 4, exact_tie);
     let sn = crate::types::round_half_even_compat(variant.hq_lq_ratio, 3, exact_tie);
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
-    let hi_check = (hicnt as f64 * hiaf) >= 0.5;
+    let hi_check = compute_hi_check(hicnt, hiaf, af, config.compat.hi_check_bounded_by_af);
 
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {

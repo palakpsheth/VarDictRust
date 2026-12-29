@@ -700,8 +700,10 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
 pub(crate) fn merge_variation_accum(dst: &mut Variation, src: &Variation) {
     if dst.cnt <= 0 {
         dst.weak_unpaired_split_inv = src.cnt > 0 && src.weak_unpaired_split_inv;
+        dst.long_unpaired_split_inv = src.cnt > 0 && src.long_unpaired_split_inv;
     } else if src.cnt > 0 {
         dst.weak_unpaired_split_inv &= src.weak_unpaired_split_inv;
+        dst.long_unpaired_split_inv &= src.long_unpaired_split_inv;
     }
     combine_pos_qual_moments(dst, src);
     dst.cnt = dst.cnt.saturating_add(src.cnt);
@@ -784,8 +786,10 @@ pub fn adj_cnt(
 ) {
     if var_to_add.cnt <= 0 {
         var_to_add.weak_unpaired_split_inv = variant.cnt > 0 && variant.weak_unpaired_split_inv;
+        var_to_add.long_unpaired_split_inv = variant.cnt > 0 && variant.long_unpaired_split_inv;
     } else if variant.cnt > 0 {
         var_to_add.weak_unpaired_split_inv &= variant.weak_unpaired_split_inv;
+        var_to_add.long_unpaired_split_inv &= variant.long_unpaired_split_inv;
     }
     combine_pos_qual_moments(var_to_add, variant);
     var_to_add.cnt = var_to_add.cnt.saturating_add(variant.cnt);

@@ -356,6 +356,7 @@ fn fill_common_fields(
     tvref.weak_unpaired_split_inv = !flags.is_ref_allele
         && cnt.weak_unpaired_split_inv
         && tvref.pos_coverage < flags.weak_split_inv_floor;
+    tvref.long_unpaired_split_inv = !flags.is_ref_allele && cnt.long_unpaired_split_inv;
 }
 
 enum SortedKeySlice<'a> {
