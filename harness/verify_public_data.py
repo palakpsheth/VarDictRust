@@ -11700,7 +11700,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (60 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (62 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -12917,7 +12917,7 @@ def run_suite_ablation(
     metrics_lock: threading.Lock,
 ) -> None:
     print(
-        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 17 cases..."
+        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 19 cases..."
     )
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
@@ -12969,8 +12969,10 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
     // + 17. GIAB HG008-T|N chr3:194680000-194685000 paired somatic SV slice (Switches 59–60 sv_filter_proper_pair_and_dovetail_dup & sv_filter_weak_unpaired_split_inv)
+    // + 18. GIAB HG002.GRCh38.2x250 chr21:16373400-16374000 single-sample VCF slice with vcf_min_vd=4 (Switch 61 hi_check_bounded_by_af)
+    // + 19. GIAB HG002.GRCh38.2x250 chr21:20395000-20460000 single-sample long-span unpaired INV slice (Switch 62 sv_filter_long_unpaired_split_inv)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 17] = [
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 19] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -13127,12 +13129,31 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
+            Some("chr21:16373400-16374000"),
+            None,
+            false,
+            false,
+            vec!["__SW61_MIN_VD4__".to_string()],
+        ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
+            Some("chr21:20395000-20460000"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
         let is_sw51_inc_n = adapt.first().is_some_and(|s| s == "__SW51_INCLUDE_N__");
         let is_sw53_pileup = adapt.first().is_some_and(|s| s == "__SW53_PILEUP_TILED__");
-        let real_adapt: Vec<String> = if is_sw51_inc_n || is_sw53_pileup {
+        let is_sw61_min_vd4 = adapt.first().is_some_and(|s| s == "__SW61_MIN_VD4__");
+        let real_adapt: Vec<String> = if is_sw51_inc_n || is_sw53_pileup || is_sw61_min_vd4 {
             Vec::new()
         } else {
             adapt.clone()
@@ -13172,6 +13193,11 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             cfg.col_seg_end = 2;
             cfg.col_gene = Some(3);
             cfg.column_for_chromosome = Some(0);
+        }
+        if is_sw61_min_vd4 {
+            cfg.min_reads = 2;
+            cfg.vcf_min_vd = Some(VcfThreshold::new(4));
+            cfg.vcf_min_depth = Some(VcfThreshold::new(3));
         }
         if bam.contains("StrongLOH.chr21.bam") {
             cfg.min_reads = 2;
@@ -13259,7 +13285,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) || sw_num == 59 || sw_num == 60 {
+        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=62).contains(&sw_num) {
             assert!(
                 o_hash != ref_o_hash && l_hash != ref_l_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -13349,11 +13375,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 60
+        ab_data["switches"] != 62
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"60-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"62-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")

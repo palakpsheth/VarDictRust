@@ -28676,8 +28676,9 @@ mod issue231_switches_59_60 {
             "expected git-tracked Colo829.chr20.INVSV.bam & NA21144.chrom11.INV5Disc.bam via data_root"
         );
 
-        let pre_sw59_60 = CompatProfile::from_mask(
-            ((1u64 << COMPAT_SWITCH_COUNT) - 1) & !((1u64 << 58) | (1u64 << 59)),
+        let pre_sw59_62 = CompatProfile::from_mask(
+            ((1u64 << COMPAT_SWITCH_COUNT) - 1)
+                & !((1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61)),
         );
 
         for (lbl, fa_p, bam_p, reg) in [
@@ -28711,7 +28712,7 @@ mod issue231_switches_59_60 {
                 }
             };
             let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF real INV BAM");
-            let vcf_pre = run_core_vcf(&mk_cfg(pre_sw59_60)).expect("pre-sw59/60 real INV BAM");
+            let vcf_pre = run_core_vcf(&mk_cfg(pre_sw59_62)).expect("pre-sw59..62 real INV BAM");
             let rows_off = extract_variants(&vcf_off);
             assert!(
                 rows_off
@@ -28722,7 +28723,7 @@ mod issue231_switches_59_60 {
             assert_eq!(
                 rows_off,
                 extract_variants(&vcf_pre),
-                "{lbl} VCF calls under 60-switch COMPAT_OFF must remain 100% intact"
+                "{lbl} VCF calls under 62-switch COMPAT_OFF must remain 100% intact"
             );
         }
     }
