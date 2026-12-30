@@ -177,40 +177,7 @@ COHORTS: list[dict[str, Any]] = [
             },
         ],
     },
-    {
-        "dataset_id": "C03-D1",
-        "pod_id": "P8a",
-        "claim_id": "C03",
-        "ref_id": "GRCh38_GIABv3",
-        "ref_file": "GRCh38_GIABv3.fasta",
-        "items": [
-            {
-                "id": "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
-                "dest": "pods/P8/C03-D1_HG008_N_D_169x.cram",
-                "gdrive": "prestage/pods/P8/C03-D1_HG008_N_D_169x.cram",
-                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-N-D_Illumina_169x_GRCh38-GIABv3.bam",
-            },
-            {
-                "id": "P8_C03D1_HG008_BCM_ILMN_T_195x",
-                "dest": "pods/P8/C03-D1_HG008_T_195x.cram",
-                "gdrive": "prestage/pods/P8/C03-D1_HG008_T_195x.cram",
-                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam",
-            },
-            {
-                "id": "P8_C03D1_HG008_BCM_ILMN_p13",
-                "dest": "pods/P8/C03-D1_HG008T_p13.cram",
-                "ref_file_override": "GRCh38.d1.vd1.fa",
-                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp13_20250521/BCM_HTB3066_MGH3066_p13_MGH3066_p13_1.cram",
-            },
-            {
-                "id": "P8_C03D1_HG008_BCM_ILMN_p2",
-                "dest": "pods/P8/C03-D1_HG008T_p2.cram",
-                "ref_file_override": "GRCh38.d1.vd1.fa",
-                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp2_20250521/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram",
-            },
-        ],
-    },
-    # Wave WGS-1b: COLO829 P6a/P6b (wait for Drive drain if not yet present)
+    # Wave WGS-1b prioritized ahead of C03-D1: COLO829 P6a/P6b (unblocks w12 SoC on L4 GPU)
     {
         "dataset_id": "C03-D3",
         "pod_id": "P6a",
@@ -251,6 +218,39 @@ COHORTS: list[dict[str, Any]] = [
                 "dest": "pods/P6/C03-D3_COLO829R_ERR2752449.cram",
                 "gdrive": "prestage/pods/P6/C03-D3_COLO829R_ERR2752449.cram",
                 "reuse_if_staged": True,
+            },
+        ],
+    },
+    {
+        "dataset_id": "C03-D1",
+        "pod_id": "P8a",
+        "claim_id": "C03",
+        "ref_id": "GRCh38_GIABv3",
+        "ref_file": "GRCh38_GIABv3.fasta",
+        "items": [
+            {
+                "id": "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
+                "dest": "pods/P8/C03-D1_HG008_N_D_169x.cram",
+                "gdrive": "prestage/pods/P8/C03-D1_HG008_N_D_169x.cram",
+                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-N-D_Illumina_169x_GRCh38-GIABv3.bam",
+            },
+            {
+                "id": "P8_C03D1_HG008_BCM_ILMN_T_195x",
+                "dest": "pods/P8/C03-D1_HG008_T_195x.cram",
+                "gdrive": "prestage/pods/P8/C03-D1_HG008_T_195x.cram",
+                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam",
+            },
+            {
+                "id": "P8_C03D1_HG008_BCM_ILMN_p13",
+                "dest": "pods/P8/C03-D1_HG008T_p13.cram",
+                "ref_file_override": "GRCh38.d1.vd1.fa",
+                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp13_20250521/BCM_HTB3066_MGH3066_p13_MGH3066_p13_1.cram",
+            },
+            {
+                "id": "P8_C03D1_HG008_BCM_ILMN_p2",
+                "dest": "pods/P8/C03-D1_HG008T_p2.cram",
+                "ref_file_override": "GRCh38.d1.vd1.fa",
+                "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp2_20250521/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram",
             },
         ],
     },

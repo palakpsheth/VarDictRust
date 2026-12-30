@@ -38,7 +38,7 @@ GUARD_PY="${SCRIPT_DIR}/gcp_zero_spend_guard.py"
 GUARD_STATUS_JSON="${STUDY_CACHE_DIR}/logs/gcp_zero_spend_guard_status.json"
 CACHE_PY="${CACHE_PY:-${STUDY_CACHE_DIR}/venv/bin/python}"
 STUDY_SUBDIR="${STUDY_REPO_DIR}/benchmarks/clinical-v2-study"
-BASELINE_BIN="${BASELINE_BIN:-${STUDY_REPO_DIR}/target/release/vardictrust}"
+BASELINE_BIN="${BASELINE_BIN:-${STUDY_CACHE_DIR}/cargo-target/release/vardictrust-v1.3.x-baseline}"
 GATE_G_BIN="${GATE_G_BIN:-${STUDY_CACHE_DIR}/cargo-target/release/vardictrust-gate-g}"
 
 EXPECTED_BASELINE_SHA="88832f10b1aa8449b4708b91e5e157a66ec86907f3b04ec6327a4878d5e7dc4b"
