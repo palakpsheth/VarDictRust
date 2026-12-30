@@ -1,0 +1,316 @@
+{
+  "schema_version": 1,
+  "audit": {
+    "date_utc": "2026-12-30",
+    "tool": "somalier v0.2.19 + NGSCheckMate VAF Pearson r",
+    "wall_seconds": 93812.7,
+    "somalier_samples_extracted": 327,
+    "somalier_extract_errors": 0,
+    "expected_pairs_checked": 80,
+    "expected_pairs_unavailable_local": 9,
+    "unavailable_local_cohorts": [
+      "C03-D3",
+      "C03-D4",
+      "C08-D2",
+      "C15-D4",
+      "C16-D4",
+      "HPC-6b",
+      "HPC-8a",
+      "HPC-9b"
+    ],
+    "raw_verdict_counts": {
+      "PASS": 40,
+      "PASS_RNA_OR_LOH": 18,
+      "MISMATCH_OR_SWAP": 17,
+      "LOW_SITE_COUNT": 5
+    },
+    "dna_tn_swaps_confirmed": 0,
+    "cross_cohort_dna_swaps_confirmed": 0,
+    "within_cohort_cross_patient_dna_swaps_confirmed": 0,
+    "unrelated_c04d4_dna_baseline": {
+      "n_pairs": 21,
+      "rel_min": -0.028,
+      "rel_median": 0.05,
+      "rel_max": 0.097,
+      "ibs0_min": 878
+    },
+    "artifacts_dir": "/mnt/media_backups/vardictrust-clinical-v2-study-cache/logs/pair_fingerprint_audit"
+  },
+  "quarantined_samples": [
+    {
+      "item_id": "P1_C17D4_MPM673_RNA_ERR11242644",
+      "cohort": "C17-D4",
+      "accession": "ERR11242644",
+      "bioproject": "PRJEB61319",
+      "biosample": "SAMEA112903602",
+      "upstream_library_name": "MPM673",
+      "true_donor_match": "MPM659",
+      "status": "QUARANTINED_UPSTREAM_SWAP_DUPLICATE_OF_MPM659",
+      "evidence": {
+        "source_type": "UPSTREAM_ENA_SWAP_OR_BATCH_DUPLICATION",
+        "local_manifest_verified": true,
+        "md5": "571eff107613ffcc39e084ab38a0c691",
+        "read_count": 12490630,
+        "qname_prefix": "ERR11242644",
+        "vs_mpm673_wes_t": {
+          "item_id": "P1_C04D4_MPM673_T_ERR11478665",
+          "somalier_n": 826,
+          "somalier_rel": -0.221,
+          "somalier_ibs0": 91,
+          "somalier_hom_conc": -0.099,
+          "ncm_n": 98,
+          "ncm_r": 0.3948,
+          "ncm_ibs0": 6
+        },
+        "vs_mpm673_wes_n": {
+          "item_id": "P1_C04D4_MPM673_N_ERR11478664",
+          "somalier_n": 857,
+          "somalier_rel": -0.121,
+          "somalier_ibs0": 86,
+          "somalier_hom_conc": -0.072,
+          "ncm_n": 98,
+          "ncm_r": 0.4685,
+          "ncm_ibs0": 6
+        },
+        "vs_mpm659_rna": {
+          "item_id": "P1_C17D4_MPM659_RNA_ERR11242643",
+          "somalier_n": 683,
+          "somalier_rel": 0.998,
+          "somalier_ibs0": 0,
+          "somalier_hom_conc": 0.792
+        },
+        "vs_mpm659_wes_t": {
+          "item_id": "P1_C04D4_MPM659_T_ERR11478656",
+          "somalier_n": 831,
+          "somalier_rel": 0.988,
+          "somalier_ibs0": 0,
+          "somalier_hom_conc": 0.907
+        },
+        "vs_mpm659_wes_n": {
+          "item_id": "P1_C04D4_MPM659_N_ERR11478655",
+          "somalier_n": 720,
+          "somalier_rel": 0.989,
+          "somalier_ibs0": 0,
+          "somalier_hom_conc": 0.804
+        },
+        "nf2_chr22_29696010_ACGT": {
+          "ERR11242643_MPM659": { "A": 0, "C": 5, "G": 0, "T": 5 },
+          "ERR11242644_labeled_MPM673": { "A": 0, "C": 6, "G": 0, "T": 4 },
+          "ERR11242645_labeled_MPM687": { "A": 0, "C": 5, "G": 0, "T": 2 }
+        },
+        "consecutive_triple_duplication_note": "ERR11242643 (MPM659), ERR11242644 (labeled MPM673), and ERR11242645 (labeled MPM687) are all genetically identical to MPM659 (pairwise rel=0.998, ibs0=0) and all carry MPM659 somatic NF2 chr22:29696010 C>T."
+      },
+      "phase1_wes_impact": "NONE",
+      "phase2_dnarna_handling": "EXCLUDE_FROM_MPM673_DNA_RNA_PAIRING; RETAIN_CRAM_FOR_PROVENANCE",
+      "external_bioproject_search": {
+        "other_projects_with_mpm673_or_mpm659": 0,
+        "ncbi_geo_hits": 0
+      },
+      "recovery_probe_wave1": {
+        "date_utc": "2026-12-30",
+        "primary_tumor_mpm673_recovered": false,
+        "cell_line_mpm673_recovered": true,
+        "wave2_triggered": false,
+        "wave2_reason": "ERR11242655 (MPM673_TC) uniquely matched MPM673 WES (ibs0=0 across 1,565/1,614 sites).",
+        "candidates": [
+          {
+            "accession": "ERR11242642",
+            "label": "MPM655",
+            "kind": "primary_tumor_rna",
+            "sra_mib": 272.1,
+            "mapped_reads": 8024125,
+            "n_sites": 585,
+            "gt_depth_mean": 41.3,
+            "nf2_chr22_29696010_ACGT": { "A": 0, "C": 0, "G": 0, "T": 0 },
+            "vs_mpm673_t": { "n": 550, "rel": -0.262, "ibs0": 59, "hom_conc": -0.076 },
+            "vs_mpm673_n": { "n": 559, "rel": -0.24, "ibs0": 60, "hom_conc": -0.123 },
+            "vs_mpm659_t": { "n": 535, "rel": -0.395, "ibs0": 62, "hom_conc": -0.051 },
+            "best_c04d4_wes": { "item_id": "P1_C04D4_MPM671_N_ERR11478661", "n": 554, "rel": -0.102, "ibs0": 49, "hom_conc": 0.055 },
+            "verdict": "UNRELATED_TO_C04D4"
+          },
+          {
+            "accession": "ERR11242645",
+            "label": "MPM687",
+            "kind": "primary_tumor_rna",
+            "sra_mib": 523.6,
+            "mapped_reads": 15419774,
+            "n_sites": 890,
+            "gt_depth_mean": 59.2,
+            "nf2_chr22_29696010_ACGT": { "A": 0, "C": 5, "G": 0, "T": 2 },
+            "vs_mpm673_t": { "n": 840, "rel": -0.221, "ibs0": 90, "hom_conc": -0.096 },
+            "vs_mpm673_n": { "n": 856, "rel": -0.151, "ibs0": 88, "hom_conc": -0.093 },
+            "vs_mpm659_t": { "n": 827, "rel": 0.991, "ibs0": 0, "hom_conc": 0.907 },
+            "vs_mpm659_n": { "n": 718, "rel": 0.989, "ibs0": 0, "hom_conc": 0.805 },
+            "vs_err11242643_mpm659_rna": { "n": 698, "rel": 0.998, "ibs0": 0, "hom_conc": 0.802 },
+            "vs_err11242644_swapped_rna": { "n": 684, "rel": 0.998, "ibs0": 0, "hom_conc": 0.78 },
+            "best_c04d4_wes": { "item_id": "P1_C04D4_MPM659_T_ERR11478656", "n": 827, "rel": 0.991, "ibs0": 0, "hom_conc": 0.907 },
+            "verdict": "UPSTREAM_DUPLICATE_OF_MPM659"
+          },
+          {
+            "accession": "ERR11242647",
+            "label": "MPM693",
+            "kind": "primary_tumor_rna",
+            "sra_mib": 518.0,
+            "mapped_reads": 17331629,
+            "n_sites": 991,
+            "gt_depth_mean": 118.7,
+            "nf2_chr22_29696010_ACGT": { "A": 0, "C": 3, "G": 0, "T": 0 },
+            "vs_mpm673_t": { "n": 937, "rel": -0.117, "ibs0": 89, "hom_conc": -0.05 },
+            "vs_mpm673_n": { "n": 966, "rel": -0.048, "ibs0": 85, "hom_conc": -0.019 },
+            "vs_mpm659_t": { "n": 919, "rel": -0.095, "ibs0": 76, "hom_conc": 0.078 },
+            "best_c04d4_wes": { "item_id": "P1_C04D4_MPM680_N_ERR11478636", "n": 957, "rel": -0.003, "ibs0": 74, "hom_conc": 0.053 },
+            "verdict": "UNRELATED_TO_C04D4_CONSISTENT_WITH_MPM693"
+          },
+          {
+            "accession": "ERR11242649",
+            "label": "MPM700",
+            "kind": "primary_tumor_rna",
+            "sra_mib": 361.8,
+            "mapped_reads": 10812836,
+            "n_sites": 610,
+            "gt_depth_mean": 52.5,
+            "nf2_chr22_29696010_ACGT": { "A": 0, "C": 0, "G": 0, "T": 0 },
+            "vs_mpm673_t": { "n": 573, "rel": -0.469, "ibs0": 73, "hom_conc": -0.205 },
+            "vs_mpm673_n": { "n": 592, "rel": -0.419, "ibs0": 73, "hom_conc": -0.209 },
+            "vs_mpm659_t": { "n": 564, "rel": -0.439, "ibs0": 65, "hom_conc": -0.092 },
+            "best_c04d4_wes": { "item_id": "P1_C04D4_MPM716_N_ERR11478651", "n": 594, "rel": -0.191, "ibs0": 60, "hom_conc": -0.029 },
+            "verdict": "UNRELATED_TO_C04D4"
+          },
+          {
+            "accession": "ERR11242655",
+            "label": "MPM673_TC",
+            "kind": "early_passage_cell_line_rna",
+            "sra_mib": 726.8,
+            "mapped_reads": 21716056,
+            "n_sites": 1672,
+            "n_het": 213,
+            "gt_depth_mean": 42.8,
+            "nf2_chr22_29696010_ACGT": { "A": 0, "C": 0, "G": 0, "T": 0 },
+            "vs_mpm673_t": { "n": 1565, "rel": 0.55, "ibs0": 0, "hom_conc": 0.721 },
+            "vs_mpm673_n": { "n": 1614, "rel": 0.539, "ibs0": 0, "hom_conc": 0.71 },
+            "vs_mpm659_t": { "n": 1551, "rel": -1.026, "ibs0": 238, "hom_conc": -0.186 },
+            "vs_mpm659_n": { "n": 1351, "rel": -1.078, "ibs0": 207, "hom_conc": -0.145 },
+            "vs_err11242644_swapped_rna": { "n": 567, "rel": -0.866, "ibs0": 80, "hom_conc": -0.114 },
+            "best_c04d4_wes": { "item_id": "P1_C04D4_MPM673_T_ERR11478665", "n": 1565, "rel": 0.55, "ibs0": 0, "hom_conc": 0.721 },
+            "verdict": "CONFIRMED_MPM673_CELL_LINE_WITH_CLONAL_LOH"
+          }
+        ]
+      },
+      "optional_recovery_options": [
+        {
+          "option": "keep_6_clean_primary_tumor_pairs",
+          "description": "Use the 6 fingerprint-verified primary-tumor MPM DNA+RNA pairs (MPM659, MPM671, MPM680, MPM686, MPM690, MPM716) without altering plane0_pods_manifest.json."
+        },
+        {
+          "option": "stage_mpm673_tc_cell_line_rna",
+          "accession": "ERR11242655",
+          "description": "Optional early-passage tumor cell-line RNA verified to match MPM673 WES (n=1565/1614, ibs0=0, rel=0.550/0.539 with clonal LOH n_het=213/1672). Caveat: cell-line passage drift vs primary tumor."
+        },
+        {
+          "option": "stage_mpm693_primary_tumor_trio",
+          "accessions": ["ERR11478646", "ERR11478647", "ERR11242647"],
+          "description": "Optional fresh 7th primary-tumor MPM DNA+RNA trio (WES N ERR11478646 + WES T ERR11478647 + primary RNA ERR11242647, all present in PRJEB61319). Requires verifying MPM693 RNA vs WES with somalier after staging."
+        }
+      ]
+    }
+  ],
+  "qc_flagged_samples": [
+    {
+      "item_id": "P2_C14D4_PRJEB44073_ERR5644725",
+      "cohort": "C14-D4",
+      "accession": "ERR5644725",
+      "paired_with": "P2_C14D4_PRJEB44073_ERR5644741",
+      "bioproject": "PRJEB44073",
+      "biosample": "SAMEA8491815",
+      "sample_alias": "Sample_B83_0015",
+      "arm": "fresh_frozen_wes",
+      "paired_arm_alias": "Sample_B83_0031",
+      "status": "QC_FLAGGED_CROSS_SAMPLE_CONTAMINATION",
+      "estimated_contamination_pct": "15-20",
+      "het_frac": 0.573,
+      "cohort_median_het_frac": 0.399,
+      "cohort_second_highest_het_frac": 0.428,
+      "p_middling_ab": 0.193,
+      "frozen_cohort_other_p_middling_ab_range": [0.003, 0.012],
+      "pair_n": 10592,
+      "pair_rel": 0.997,
+      "pair_ibs0": 0,
+      "pair_hom_conc": 0.91,
+      "spurious_cluster_members": [
+        "P2_C14D4_PRJEB44073_ERR5644716",
+        "P2_C14D4_PRJEB44073_ERR5644732"
+      ],
+      "replicates_available_upstream": false,
+      "upstream_audit_note": "PRJEB44073 (Chong et al. J. Clin. Med. 2021, PMC7826535) contains strictly 32 WXS runs (16 fresh-frozen ERR5644711..26 + 16 FFPE ERR5644727..42); zero extra replicates exist.",
+      "handling": "KEEP_SAMPLE_IN_COHORT; RETAIN_CRAM; REPORT_STRATIFIED_15_CLEAN_VS_16_ALL_PAIRS; USE_AS_STEP2_CONTAMINATION_STRESS_TEST",
+      "analysis_plan": {
+        "keep_in_cohort": true,
+        "stratified_reporting": "Report C14-D4 FFPE-vs-frozen PPA/NPA metrics both with all 16/16 pairs and with the 15/15 clean pairs excluding ERR5644725+ERR5644741.",
+        "step2_rca_benchmark": "Quantify calling-performance impact of ~15-20% cross-sample human DNA contamination (foreign germline bleed-in at ~5-15% VAF vs true somatic/FFPE calls).",
+        "v14_feature_evaluation": [
+          "Contamination estimation/warning field in --stats-json",
+          "Contamination-aware soft-FILTER gated under --compat=v1.4/off",
+          "Paired-sample cross-contamination mitigation assessment"
+        ]
+      }
+    }
+  ],
+  "provenance_corrections": [
+    {
+      "cohorts": ["C04-D4", "C17-D4"],
+      "legacy_matrix_string": "PRJEB60516",
+      "actual_bioproject": "PRJEB61319",
+      "secondary_study_accession": "ERP146423",
+      "citation": "Laure et al., Cancers 2023, 15(10):2813 (PMC10216513)",
+      "note": "PRJEB60516 is a legacy typo in claims_72_matrix.tsv (actually a rat gut microbiome project). All MPM WES and RNA-Seq accessions belong to PRJEB61319. claims_72_matrix.tsv is intentionally unchanged to avoid churn on existing manifests/tests."
+    }
+  ],
+  "false_alarm_threshold_notes": {
+    "non_swap_mismatch_rows_total": 15,
+    "dna_tumor_loh_rows": {
+      "count": 11,
+      "cause": "Hardcoded somalier relatedness cutoff >= 0.50 clipped true identical-donor tumor-normal pairs with severe LOH (all ibs0=0-2, hom_conc=0.889-0.994, ncm_r=0.8058-0.8340, ncm_ibs0=0-1).",
+      "cohorts": [
+        "C03-D2 HCC1395 (rel=0.4920, T n_het=2151 vs N 6599)",
+        "C04-D2 HCC1395 (rel=0.4930)",
+        "C07-D4 HCC1395 x6 (rel=0.4750-0.4930)",
+        "C14-D2 HCC1395 (rel=0.4580)",
+        "HPC-8b HCC1395 (rel=0.4920)",
+        "HPC-2 CASTLE_1937 (rel=0.4470, ibs0=0, hom_conc=0.9940, T n_het=1649 vs N 6298)"
+      ]
+    },
+    "colo829_chr1_vcf_loh_rows": {
+      "count": 2,
+      "cause": "Hardcoded ncm_r >= 0.60 clipped COLO829 chr1 VCF pairs with severe CN/LOH despite ncm_ibs0=0 across >1000 SNPs.",
+      "pairs": [
+        "C03-D3 COLO829 (n=1029, ncm_r=0.5818, ncm_ibs0=0)",
+        "C15-D4 COLO829 (n=1019, ncm_r=0.5644, ncm_ibs0=0)"
+      ],
+      "pending": "Full-CRAM somalier pending local/cloud staging."
+    },
+    "c17d3_rna_rna_row": {
+      "count": 1,
+      "cause": "Sparse RNA + HCC1395 LOH (n=244, rel=-0.4410, ibs0=11, ncm_r=0.8155, ncm_ibs0=0); verified cleanly against C03-D2 DNA (T RNA vs T DNA: n=516, rel=0.688, ibs0=0; BL RNA vs N DNA: n=663, rel=0.612, ibs0=0)."
+    },
+    "mpm690_rna_vs_wes_t_row": {
+      "count": 1,
+      "cause": "Low WES tumor depth on P1_C04D4_MPM690_T_ERR11478644 (gt_dp=11.0, 363 total sites) left only n=40 overlap (rel=0.2670, ibs0=1); P1_C17D4_MPM690_RNA_ERR11242627 vs P1_C04D4_MPM690_N_ERR11478643 passes cleanly (n=1033, rel=0.7490, ibs0=7, ncm_r=0.7644)."
+    },
+    "c18d3_union_find_bridge_nodes": {
+      "cluster_collapsed": "105/134 samples in cluster_02",
+      "cause": "Targeted amplicon sparsity (median 165 sites) plus 2 ultra-het bridge nodes (SRR13973833: 92/124 het, deg=84; SRR13973841: 74/87 het, deg=72) chained unrelated samples at rel>=0.50, n>=20."
+    },
+    "c17d4_rna_rna_inflation": {
+      "cause": "RNA-only somalier pairs inflate relatedness (MPM671/680/690 het_frac=0.60-0.66, RNA-RNA rel=0.834-0.859 across 400-551 sites) while their DNA pairs are unrelated (rel<=0.097). Always anchor RNA samples to DNA."
+    },
+    "low_site_count_cohorts": {
+      "count": 5,
+      "details": [
+        "C05-D3 AmpliSeq (5 somalier sites)",
+        "HPC-3 x4 cfWGS vs low-depth tumor (0-2 shared sites, tumor gt_dp=7.5-7.7)",
+        "C05-D4 amplicon panel (43/43 singleton clusters, 3-6 sites)"
+      ]
+    },
+    "cloud_only_wgs_pairs_pending_full_cram_somalier": 9
+  }
+}
