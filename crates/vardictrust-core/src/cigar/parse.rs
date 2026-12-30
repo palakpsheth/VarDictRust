@@ -364,6 +364,7 @@ pub struct CigarParser<'a> {
     pub mnp: BTreeMap<i32, rustc_hash::FxHashMap<String, i32>>,
     pub mnp_obs: crate::variations::MnpObsTable,
     pub mnp_obs_total_buckets: usize,
+    pub has_paired_reads: bool,
     pub splice_count: rustc_hash::FxHashMap<String, [i32; 1]>,
     pub discordant_count: i32,
     pub total_reads: i32,
@@ -690,6 +691,7 @@ impl<'a> CigarParser<'a> {
             splice: rustc_hash::FxHashSet::default(),
             mnp: BTreeMap::new(),
             mnp_obs: rustc_hash::FxHashMap::default(),
+            has_paired_reads: false,
             mnp_obs_total_buckets: 0,
             splice_count: rustc_hash::FxHashMap::default(),
             discordant_count: 0,
@@ -996,6 +998,9 @@ impl<'a> CigarParser<'a> {
         let region_end = i32::try_from(self.region.end.0).unwrap_or(i32::MAX);
         if read_start > region_end || read_end <= region_start {
             return Ok(());
+        }
+        if (record.flags & 0x1) != 0 {
+            self.has_paired_reads = true;
         }
 
         let direction = (record.flags & 0x10) != 0;
@@ -5057,6 +5062,7 @@ impl<'a> CigarParser<'a> {
             merge_planted: BTreeSet::new(),
             piled_split_overhang_spans: Vec::new(),
             mnp_obs: self.mnp_obs,
+            has_paired_reads: self.has_paired_reads,
         }
     }
 

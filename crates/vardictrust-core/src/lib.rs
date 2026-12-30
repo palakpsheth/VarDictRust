@@ -11,7 +11,7 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 60 [`config::CompatProfile`] accuracy switches while
+//!   ([`config::CompatTarget::Off`]) enables all 63 [`config::CompatProfile`] accuracy switches while
 //!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) permanently freezes `1..=57` (alongside immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
@@ -19,8 +19,9 @@
 //!   UMI consensus BAM (`consensus_bam_compat` & `consensus_n_exempt_with_include_n`), Wave-8 (`Issue #160`),
 //!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), `Issue #199`
 //!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`), `Issue #220`
-//!   (`paired_pstd_respects_vcf_filter`), `Issue #240` (`adjust_mnp_sclip_min_span_support`), and `Issue #231`
-//!   (`sv_filter_proper_pair_and_dovetail_dup`, `sv_filter_weak_unpaired_split_inv`) calling/statistical
+//!   (`paired_pstd_respects_vcf_filter`), `Issues #240`/`#246` (`adjust_mnp_sclip_min_span_support`), and `Issue #231`
+//!   Parts 1–2 (`sv_filter_proper_pair_and_dovetail_dup`, `sv_filter_weak_unpaired_split_inv`, `hi_check_bounded_by_af`,
+//!   `sv_filter_long_unpaired_split_inv`) calling/statistical
 //!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.

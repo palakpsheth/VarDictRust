@@ -145,7 +145,7 @@
       "cohort": "SEQC2_FFX_24h_FFPE",
       "compat_tier": "off",
       "eval_bed_bases": 2446100,
-      "fp_ref_span": 2018,
+      "fp_ref_span": 2015,
       "input_sha256": {
         "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b",
         "scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam": "b530fa32f6987d0a202170f788183413cf4aac3b7aa8ee5fe0e1ac292d471f03",
@@ -156,9 +156,9 @@
       "mode": "preset:wes+learn-ob",
       "quadrants": {
         "fn": 49,
-        "fp": 142,
-        "tn_bases": 2443991,
-        "tn_sites": 2445867,
+        "fp": 130,
+        "tn_bases": 2443994,
+        "tn_sites": 2445879,
         "tp_baseline": 42,
         "tp_call": 42
       },
@@ -238,7 +238,7 @@
       "cohort": "GIAB_HG002_2x250_euchr",
       "compat_tier": "off",
       "eval_bed_bases": 1735037,
-      "fp_ref_span": 673,
+      "fp_ref_span": 668,
       "input_sha256": {
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
         "scratch/g4/hg002/truth/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz": "adb4d4a50048aa13353a06b84fcfcbca09a5d17525efaa4cea44f8822e81175c",
@@ -248,9 +248,9 @@
       "mode": "simple",
       "quadrants": {
         "fn": 228,
-        "fp": 163,
-        "tn_bases": 1730890,
-        "tn_sites": 1731179,
+        "fp": 162,
+        "tn_bases": 1730895,
+        "tn_sites": 1731180,
         "tp_baseline": 2825,
         "tp_call": 2766
       },
@@ -473,7 +473,7 @@
       "cohort": "GIAB_HG008_v03",
       "compat_tier": "off",
       "eval_bed_bases": 712832,
-      "fp_ref_span": 1634,
+      "fp_ref_span": 1592,
       "input_sha256": {
         "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
         "scratch/g4/hg008/HG008-T.slice.bam": "f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d",
@@ -485,9 +485,9 @@
       "mode": "somatic",
       "quadrants": {
         "fn": 27,
-        "fp": 172,
-        "tn_bases": 710975,
-        "tn_sites": 712421,
+        "fp": 141,
+        "tn_bases": 711017,
+        "tn_sites": 712452,
         "tp_baseline": 122,
         "tp_call": 112
       },
@@ -523,7 +523,7 @@
       "cohort": "GIAB_HG008_v04",
       "compat_tier": "off",
       "eval_bed_bases": 712097,
-      "fp_ref_span": 1627,
+      "fp_ref_span": 1585,
       "input_sha256": {
         "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
         "scratch/g4/hg008/HG008-T.slice.bam": "f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d",
@@ -535,9 +535,9 @@
       "mode": "somatic",
       "quadrants": {
         "fn": 24,
-        "fp": 167,
-        "tn_bases": 710257,
-        "tn_sites": 711704,
+        "fp": 136,
+        "tn_bases": 710299,
+        "tn_sites": 711735,
         "tp_baseline": 118,
         "tp_call": 109
       },
@@ -619,7 +619,7 @@
       "cohort": "SEQC2_HCC1395_slices",
       "compat_tier": "off",
       "eval_bed_bases": 455937,
-      "fp_ref_span": 695,
+      "fp_ref_span": 684,
       "input_sha256": {
         "scratch/g4/seqc2/HCC1395.bam": "1f4ed2848dd37fcf991b52f38487dcc233784d9ac15b5f02af0bf277c9495120",
         "scratch/g4/seqc2/HCC1395BL.bam": "caab8335824e93979f9ddb7895fa69ea21d5791ffdc276714ed807085aee29cb",
@@ -631,9 +631,9 @@
       "mode": "somatic",
       "quadrants": {
         "fn": 4,
-        "fp": 146,
-        "tn_bases": 455201,
-        "tn_sites": 455750,
+        "fp": 141,
+        "tn_bases": 455212,
+        "tn_sites": 455755,
         "tp_baseline": 37,
         "tp_call": 37
       },

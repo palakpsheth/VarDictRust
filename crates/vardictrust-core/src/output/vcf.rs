@@ -1483,6 +1483,17 @@ fn has_non_fisher_valid_filter(
 }
 
 #[inline]
+fn compute_hi_check(hicnt: i32, hiaf: f64, af: f64, bounded_by_af: bool) -> bool {
+    if bounded_by_af {
+        if hicnt <= 0 || !hiaf.is_finite() || !af.is_finite() {
+            return false;
+        }
+        (f64::from(hicnt) * hiaf.min(af).max(0.0)) >= 0.5
+    } else {
+        (f64::from(hicnt) * hiaf) >= 0.5
+    }
+}
+
 fn has_non_fisher_valid_filter_with_nm(
     variant: &Variant,
     config: &Config,
@@ -1501,7 +1512,7 @@ fn has_non_fisher_valid_filter_with_nm(
     let hiaf = crate::types::round_half_even_compat(variant.hi_freq, 4, exact_tie);
     let sn = crate::types::round_half_even_compat(variant.hq_lq_ratio, 3, exact_tie);
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
-    let hi_check = (hicnt as f64 * hiaf) >= 0.5;
+    let hi_check = compute_hi_check(hicnt, hiaf, af, config.compat.hi_check_bounded_by_af);
 
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
@@ -2021,7 +2032,7 @@ fn collect_valid_filters_into<'a>(
     let hiaf = crate::types::round_half_even_compat(variant.hi_freq, 4, exact_tie);
     let sn = crate::types::round_half_even_compat(variant.hq_lq_ratio, 3, exact_tie);
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
-    let hi_check = (hicnt as f64 * hiaf) >= 0.5;
+    let hi_check = compute_hi_check(hicnt, hiaf, af, config.compat.hi_check_bounded_by_af);
 
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
@@ -14872,5 +14883,34 @@ mod tests {
             assert!(!p_with_flag.as_str().contains("OBP="));
             assert!(!p_with_flag.as_str().contains("HOTSPOT"));
         }
+
+        // Switch #61 (`hi_check_bounded_by_af`) boundary assertions: exact 0.5 cutoff,
+        // NaN/non-positive guards, and `dp < thr.min_depth && !hi_check` filter path.
+        assert!(compute_hi_check(2, 1.0, 0.25, true));
+        assert!(!compute_hi_check(2, 1.0, 0.2499, true));
+        assert!(!compute_hi_check(2, f64::NAN, 1.0, true));
+        assert!(!compute_hi_check(2, 1.0, f64::NAN, true));
+        assert!(!compute_hi_check(0, 1.0, 1.0, true));
+        assert!(!compute_hi_check(-1, 1.0, 1.0, true));
+        assert!(compute_hi_check(2, 1.0, f64::NAN, false));
+        let mut cfg_hi = Config::default();
+        cfg_hi.vcf_min_depth = Some(crate::config::VcfThreshold::new(3));
+        cfg_hi.vcf_min_vd = Some(crate::config::VcfThreshold::new(4));
+        cfg_hi.compat = crate::config::COMPAT_V1_3;
+        let mut v_hi = make_snv(16_373_691, "G", "A", 2, 1, 1, 0, 1, 0, false);
+        v_hi.hicnt = 1;
+        v_hi.hi_freq = 1.0;
+        v_hi.frequency = 0.2;
+        let thr_v13 = ValidThresholds::from_config(&cfg_hi);
+        assert!(
+            !has_non_fisher_valid_filter(&v_hi, &cfg_hi, &thr_v13, None),
+            "COMPAT_V1_3 keeps unbounded hi_check=true bypassing min_depth/min_vd"
+        );
+        cfg_hi.compat = crate::config::COMPAT_OFF;
+        let thr_off = ValidThresholds::from_config(&cfg_hi);
+        assert!(
+            has_non_fisher_valid_filter(&v_hi, &cfg_hi, &thr_off, None),
+            "COMPAT_OFF bounded hi_check=false must filter when dp < min_depth"
+        );
     }
 }
