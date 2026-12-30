@@ -24,6 +24,7 @@ const MAX_SHARED_FASTA_META_ENTRIES: usize = 64;
 
 /// Maximum number of distinct reference FASTA paths retained in the thread-local
 /// [`FASTA_READER_CACHE`]; each entry holds one open file descriptor.
+#[cfg(test)]
 const MAX_FASTA_READER_CACHE_ENTRIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -633,7 +634,7 @@ pub fn fetch_subsequence(
             let (file, stamp, meta) = load_or_cache_shared_fasta_meta(fasta_path)?;
             let fasta_reader = build_fasta_buf_reader(file, 8 * 1024, meta.gzi_index.clone());
             let index = meta.fai_index.clone();
-            if cache.len() >= MAX_FASTA_READER_CACHE_ENTRIES {
+            if cache.len() >= crate::sys_budget::default_budget().fasta_readers {
                 if let Some(evict_key) = cache.keys().next().cloned() {
                     cache.shift_remove(&evict_key);
                 }
@@ -3264,36 +3265,39 @@ mod tests {
     #[test]
     fn fasta_reader_cache_is_bounded() {
         clear_fasta_reader_cache();
+        let cap = crate::sys_budget::default_budget().fasta_readers;
+        assert!(cap >= MAX_FASTA_READER_CACHE_ENTRIES);
         let dir = tempfile::tempdir().unwrap();
         let expected = &REAL_REF_SEQ.as_bytes()[9..20];
+        let total = cap.saturating_mul(4);
 
-        for i in 0..100 {
+        for i in 0..total {
             let p = write_real_ref_copy(dir.path(), i);
             let seq = fetch_subsequence(&p, "chr1", Pos1(10), Pos1(20)).unwrap();
             assert_eq!(seq, expected);
         }
         assert!(
-            fasta_reader_cache_len() <= MAX_FASTA_READER_CACHE_ENTRIES,
-            "thread-local FASTA reader cache must stay bounded, got {}",
+            fasta_reader_cache_len() <= cap,
+            "thread-local FASTA reader cache must stay bounded by {cap}, got {}",
             fasta_reader_cache_len()
         );
 
-        // LRU: the cap is 8, so after the 100 inserts above (`ref_92..ref_99`) the
-        // least-recently-used entry is `ref_92`. Touch it, then insert 7 distinct
-        // paths (7 < cap): it survives only if the touch moved it to the MRU end.
-        let recently_used = dir.path().join("ref_92.fa");
+        // LRU: after `total` inserts (`ref_{total-cap}..ref_{total-1}`), the
+        // least-recently-used entry is `ref_{total-cap}`. Touch it, then insert
+        // `cap - 1` distinct paths: it survives only if the touch moved it to MRU.
+        let recently_used = dir.path().join(format!("ref_{}.fa", total - cap));
         fetch_subsequence(&recently_used, "chr1", Pos1(10), Pos1(20)).unwrap();
-        for i in 100..107 {
+        for i in total..(total + cap - 1) {
             let p = write_real_ref_copy(dir.path(), i);
             fetch_subsequence(&p, "chr1", Pos1(10), Pos1(20)).unwrap();
         }
-        assert!(fasta_reader_cache_len() <= MAX_FASTA_READER_CACHE_ENTRIES);
+        assert!(fasta_reader_cache_len() <= cap);
         #[cfg(target_os = "linux")]
         {
             let fds = open_fds_under(dir.path());
             assert!(
-                fds.len() <= MAX_FASTA_READER_CACHE_ENTRIES,
-                "open FASTA descriptors must stay bounded, got {}",
+                fds.len() <= cap,
+                "open FASTA descriptors must stay bounded by {cap}, got {}",
                 fds.len()
             );
             assert!(

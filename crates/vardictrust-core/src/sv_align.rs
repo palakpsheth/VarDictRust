@@ -67,7 +67,7 @@ pub const NEG_INF: i32 = i32::MIN / 2;
 ///
 /// Chosen above typical intra-complex micro-indel spacing (`<= 12 bp`, e.g., `HG002` `1D+9=+1I`)
 /// so genuine compound `delins` remain one cluster while distant `> 15 bp` edits separate cleanly.
-const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+const CLUSTER_SEPARATOR_MATCH_BP: usize = crate::sv::CLUSTER_SEPARATOR_MATCH_BP;
 
 /// Maximum intervening match span (`100 bp`) across which a single non-transitive opposite-sign
 /// compound indel pair (each `>= MIN_OPPOSITE_CLUSTER_MERGE_BP`) is merged.
@@ -85,13 +85,13 @@ const MIN_OPPOSITE_CLUSTER_MERGE_BP: usize = 6;
 
 /// Minimum net deletion size (`200 bp`) required on both components when bridging an internal
 /// compound-deletion scar across `> 15 bp` (`gap <= (prev_del / 8).min(64)`, matching `sv_poa`).
-const LARGE_DEL_MERGE_MIN_BP: usize = 200;
+const LARGE_DEL_MERGE_MIN_BP: usize = crate::sv::LARGE_DEL_COALESCE_MIN_BP;
 
 /// Proportional divisor (`8`, i.e., `prev_del / 8`) for `>= 200 bp` same-kind deletion scar bridging.
-const LARGE_DEL_MERGE_GAP_DIV: usize = 8;
+const LARGE_DEL_MERGE_GAP_DIV: usize = crate::sv::LARGE_DEL_COALESCE_GAP_DIV;
 
 /// Hard upper bound (`64 bp`) on intervening match span when coalescing two `>= 200 bp` deletions.
-const MAX_LARGE_DEL_MERGE_GAP_BP: usize = 64;
+const MAX_LARGE_DEL_MERGE_GAP_BP: usize = crate::sv::MAX_LARGE_DEL_COALESCE_GAP_BP;
 
 /// Maximum total internal ALT span (`100 bp`, matching `sv_poa::MAX_COALESCED_DEL_INTERNAL_QSPAN_BP`)
 /// permitted across a coalesced `>= 200 bp` deletion pair.

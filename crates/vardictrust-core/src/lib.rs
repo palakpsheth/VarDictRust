@@ -91,6 +91,7 @@ pub mod sv_pass2;
 pub mod sv_poa;
 pub mod sv_score;
 pub mod sv_sink;
+pub(crate) mod sys_budget;
 pub mod tovars;
 pub mod types;
 pub mod util;
@@ -4388,8 +4389,6 @@ fn scan_multi_tile_max_read_lengths(
     Ok((steps_per_tile, cur_max, active_bam_limit, tot, dup))
 }
 
-const DEFAULT_VCF_SPILL_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
-
 fn write_spill_u8<W: std::io::Write>(w: &mut W, v: u8) -> std::io::Result<()> {
     w.write_all(&[v])
 }
@@ -5412,9 +5411,11 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         #[cfg(test)]
         let max_bytes = TEST_VCF_SPILL_BYTES_OVERRIDE
             .with(std::cell::Cell::get)
-            .unwrap_or(DEFAULT_VCF_SPILL_BYTES);
+            .unwrap_or_else(|| {
+                crate::sys_budget::SysBudget::detect(config.threads).vcf_spill_bytes
+            });
         #[cfg(not(test))]
-        let max_bytes = DEFAULT_VCF_SPILL_BYTES;
+        let max_bytes = crate::sys_budget::SysBudget::detect(config.threads).vcf_spill_bytes;
 
         let mut acc = Self::with_max_bytes(max_bytes);
         acc.max_records = TEST_VCF_MAX_MEM_RECORDS_OVERRIDE.with(std::cell::Cell::get);
@@ -9612,7 +9613,7 @@ fn prepare_tiles_and_prescan(
     let tile_batches = crate::regions::batch_tiles(
         tiles,
         tile_size.min(crate::regions::MAX_UNSPLIT_BATCH_BP),
-        crate::regions::DEFAULT_MAX_BATCH_TILES,
+        crate::sys_budget::SysBudget::max_batch_tiles(flat_regions.len(), config.threads),
         config.threads,
     );
     Ok((tile_batches, multi_tile_seeds))

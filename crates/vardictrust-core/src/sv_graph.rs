@@ -111,23 +111,23 @@ pub const MIN_ASYM_ANCHOR_MEAN_MAPQ: f64 = 30.0;
 
 /// Maximum aligned span (`2,000 bp`) of an internal `SA:Z:` transduced mobile-element donor hop
 /// (`chrA -> chrSrc(<= 2 kbp) -> chrA`) suppressed from spawning inter-chromosomal shadow BNDs.
-const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
+const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = crate::sv::MAX_MEI_TRANSDUCTION_HOP_BP;
 
 /// Maximum recipient target-site duplication / deletion return offset (`50 bp`) between the
 /// flanking `chrA` segments of a 3-hop `chrA -> chrSrc -> chrA` transduced-MEI `SA:Z:` chain.
-const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
+const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = crate::sv::MAX_MEI_TSD_RETURN_SPAN_BP;
 
 /// Maximum single-linkage gap (`2,500 bp`) clustering Pass 1 MEI donor observations on a single donor contig.
 const MAX_MEI_DONOR_CLUSTER_GAP_BP: u32 = 2_500;
 
 /// Minimum templated MEI donor span (`100 bp`) estimated from bilateral Pass 1 donor evidence.
-const MIN_MEI_DONOR_SPAN_EST_BP: u32 = 100;
+const MIN_MEI_DONOR_SPAN_EST_BP: u32 = crate::sv::MIN_MEI_DONOR_SPAN_BP;
 
 /// Maximum templated MEI donor span (`10,000 bp`) estimated from bilateral Pass 1 donor evidence.
-const MAX_MEI_DONOR_SPAN_EST_BP: u32 = 10_000;
+const MAX_MEI_DONOR_SPAN_EST_BP: u32 = crate::sv::MAX_MEI_DONOR_SPAN_BP;
 
 /// Intra-chromosomal rearrangement exclusion padding (`250 bp`) around candidate MEI donor intervals.
-const MEI_DONOR_REARRANGEMENT_GUARD_BP: u32 = 250;
+const MEI_DONOR_REARRANGEMENT_GUARD_BP: u32 = crate::sv::MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP;
 
 /// Split-read target coordinate tolerance (`30 bp`) around a collapsed MEI TSD interval.
 const MEI_TARGET_SR_TOL_BP: u32 = 30;
@@ -153,7 +153,7 @@ const SAM_FLAG_SUPPLEMENTARY: u16 = 0x0800;
 const REJECT_NON_PRIMARY_OR_UNMAPPED_MASK: u16 =
     SAM_FLAG_UNMAPPED | SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL | SAM_FLAG_DUP;
 
-const BTREE_NODE_OVERHEAD_BYTES: usize = 64;
+const BTREE_NODE_OVERHEAD_BYTES: usize = crate::sv::SV_BTREE_NODE_OVERHEAD_BYTES;
 const FXHASH_SLOT_BYTES: usize = 16;
 const PARTITION_VEC_MAX_GROWTH_CHUNK: usize = 4_096;
 const MISSING_MAPQ_SENTINEL: u8 = u8::MAX;

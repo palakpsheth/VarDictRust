@@ -43,7 +43,7 @@ const LONG_DEL_COV_SWEEP_MIN_BP: i64 = 64;
 const MAX_PENDING_COV_SPANS: usize = 8_192;
 /// Maximum in-flight pending overlapping mate entries buffered before evicting stale
 /// `expected_mate_pos < cur_read_start` entries whose counterpart mate was filtered out.
-const MAX_PENDING_OVERLAP_MATES: usize = 512;
+const MAX_PENDING_OVERLAP_MATES: usize = crate::sv::MAX_PENDING_OVERLAP_MATES;
 
 #[derive(Clone, Copy, Default)]
 struct PosPileSlot {

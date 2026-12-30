@@ -1129,12 +1129,13 @@ fn format_int_threshold_filter_tag<'a>(
     FilterTag::Text(slot.as_str())
 }
 
-const STACK_FILTER_LIST_CAP: usize = 24;
-const _: () = assert!(STACK_FILTER_LIST_CAP >= 18);
+const STACK_FILTER_LIST_CAP: usize = 32;
+const _: () = assert!(STACK_FILTER_LIST_CAP >= 24);
 
 struct StackFilterList<'a> {
     tags: [FilterTag<'a>; STACK_FILTER_LIST_CAP],
     len: usize,
+    overflow: Vec<FilterTag<'a>>,
 }
 
 impl<'a> StackFilterList<'a> {
@@ -1143,6 +1144,7 @@ impl<'a> StackFilterList<'a> {
         Self {
             tags: [FilterTag::Text(""); STACK_FILTER_LIST_CAP],
             len: 0,
+            overflow: Vec::new(),
         }
     }
 
@@ -1151,38 +1153,50 @@ impl<'a> StackFilterList<'a> {
         if let Some(slot) = self.tags.get_mut(self.len) {
             *slot = tag;
             self.len += 1;
+        } else {
+            self.overflow.push(tag);
         }
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len == 0 && self.overflow.is_empty()
     }
 
     #[inline]
-    fn as_slice(&self) -> &[FilterTag<'a>] {
-        self.tags.get(..self.len).unwrap_or(&[])
-    }
-
     fn write_vcf_filter_field(&self, buf: &mut String) {
-        let slice = self.as_slice();
-        if slice.is_empty() {
+        if self.is_empty() {
             buf.push_str("PASS");
             return;
         }
-        for (i, tag) in slice.iter().enumerate() {
-            if i > 0 {
+        let mut wrote = false;
+        for tag in self.tags.get(..self.len).unwrap_or(&[]) {
+            if wrote {
                 buf.push(';');
             }
             let FilterTag::Text(s) = *tag;
             buf.push_str(s);
+            wrote = true;
+        }
+        for tag in &self.overflow {
+            if wrote {
+                buf.push(';');
+            }
+            let FilterTag::Text(s) = *tag;
+            buf.push_str(s);
+            wrote = true;
         }
     }
 
     fn to_vec_strings(&self) -> Vec<String> {
-        let slice = self.as_slice();
-        let mut out = Vec::with_capacity(slice.len());
-        for tag in slice {
+        let mut out = Vec::with_capacity(self.len.saturating_add(self.overflow.len()));
+        for tag in self
+            .tags
+            .get(..self.len)
+            .unwrap_or(&[])
+            .iter()
+            .chain(self.overflow.iter())
+        {
             let FilterTag::Text(s) = *tag;
             out.push(s.to_string());
         }
@@ -14912,5 +14926,21 @@ mod tests {
             has_non_fisher_valid_filter(&v_hi, &cfg_hi, &thr_off, None),
             "COMPAT_OFF bounded hi_check=false must filter when dp < min_depth"
         );
+    }
+
+    #[test]
+    fn stack_filter_list_preserves_overflow_tags_in_order() {
+        let labels: Vec<String> = (0..(STACK_FILTER_LIST_CAP + 4))
+            .map(|i| format!("F{i}"))
+            .collect();
+        let mut list = StackFilterList::new();
+        for lbl in &labels {
+            list.push(FilterTag::Text(lbl.as_str()));
+        }
+        assert!(!list.is_empty());
+        assert_eq!(list.to_vec_strings(), labels);
+        let mut field = String::new();
+        list.write_vcf_filter_field(&mut field);
+        assert_eq!(field, labels.join(";"));
     }
 }

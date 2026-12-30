@@ -6927,10 +6927,39 @@ fn extract_sa_ins_query_seq(
     Some(slice.iter().map(u8::to_ascii_uppercase).collect())
 }
 
+/// Canonical Phred base quality (`30`) assumed when a SAM record carries missing `QUAL = *`
+/// (explicit Phred-0 `b"!!!!"` stays `0.0`). Shared across `sv`, `sv_local`, `sv_poa`, and `sv_pass2`.
+pub(crate) const SAM_MISSING_QUAL_FALLBACK_PHRED: u8 = 30;
+pub(crate) const SAM_MISSING_QUAL_FALLBACK_PHRED_F64: f64 = SAM_MISSING_QUAL_FALLBACK_PHRED as f64;
+
+/// Canonical maximum pending overlap mate pool size shared by `cigar::parse` and `complex_ref`.
+pub(crate) const MAX_PENDING_OVERLAP_MATES: usize = 512;
+
+/// Canonical `BTREE_ENTRY_OVERHEAD_BYTES` / `BTREE_NODE_OVERHEAD_BYTES` estimator shared by SV modules.
+pub(crate) const SV_BTREE_NODE_OVERHEAD_BYTES: usize = 64;
+
+/// Canonical MEI donor/transduction geometry thresholds shared by `sv_graph` and `sv_pass2`.
+pub(crate) const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
+pub(crate) const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
+pub(crate) const MIN_MEI_DONOR_SPAN_BP: u32 = 100;
+pub(crate) const MAX_MEI_DONOR_SPAN_BP: u32 = 10_000;
+pub(crate) const MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP: u32 = 250;
+
+/// Canonical large-deletion scar-bridging thresholds shared by `sv_align` and `sv_poa`.
+pub(crate) const LARGE_DEL_COALESCE_MIN_BP: usize = 200;
+pub(crate) const LARGE_DEL_COALESCE_GAP_DIV: usize = 8;
+pub(crate) const MAX_LARGE_DEL_COALESCE_GAP_BP: usize = 64;
+
+/// Canonical local assembly reference flank (`384 bp`) shared by `sv_local` and `sv_pass2`.
+pub(crate) const ASM_REF_FLANK_BP: u32 = 384;
+
+/// Canonical minimum contiguous exact-match run (`15 bp`) separating edit clusters (`sv_align` / `sv_local`).
+pub(crate) const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+
 #[inline]
 fn mean_record_phred(quality_scores: &[u8]) -> f64 {
     if quality_scores.is_empty() {
-        return 30.0;
+        return SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
     }
     let sum: u64 = quality_scores
         .iter()

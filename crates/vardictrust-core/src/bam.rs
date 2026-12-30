@@ -4306,12 +4306,18 @@ fn bgzf_cache_shards() -> &'static [std::sync::Mutex<BgzfCacheShard>; BGZF_CACHE
 }
 
 #[inline]
-fn cache_shard_index<const SHARDS: usize>(meta_id: u64, offset: u64) -> usize {
-    const { assert!(SHARDS.is_power_of_two()) };
+fn cache_shard_index_dynamic(num_shards: usize, meta_id: u64, offset: u64) -> usize {
     let h = offset
         .wrapping_mul(GOLDEN_RATIO_64)
         .wrapping_add(meta_id.wrapping_mul(PCG_MULT_64));
-    ((h ^ (h >> 32)) as usize) & (SHARDS - 1)
+    let mask = num_shards.max(1).wrapping_sub(1);
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+#[inline]
+fn cache_shard_index<const SHARDS: usize>(meta_id: u64, offset: u64) -> usize {
+    const { assert!(SHARDS.is_power_of_two()) };
+    cache_shard_index_dynamic(SHARDS, meta_id, offset)
 }
 
 /// BGZF reader wrapper with a 1-block thread-local cursor for $O(1)$ same-block
@@ -5488,6 +5494,7 @@ impl Iterator for BamFeed {
 }
 
 const FASTA_BUF_CAPACITY: usize = 1024 * 1024;
+#[cfg(test)]
 const DEFAULT_FASTA_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_POOLED_FASTA_ADAPTERS: usize = 4;
 /// Trailing `b'N'` padding appended to every CRAM reference contig loaded into
@@ -5581,7 +5588,8 @@ impl noodles::fasta::repository::Adapter for PreallocatedFastaAdapter {
         let prealloc_bases = match self.raw_file_len {
             Some(fl) => {
                 let rem_file = usize::try_from(fl.saturating_sub(pos)).unwrap_or(usize::MAX);
-                cap.min(rem_file).min(DEFAULT_FASTA_CACHE_BUDGET_BYTES)
+                cap.min(rem_file)
+                    .min(crate::sys_budget::default_budget().fasta_cache_bytes)
             }
             None => cap.min(MAX_PREALLOC_CAP),
         };
@@ -6253,7 +6261,7 @@ fn acquire_fasta_repo(
     let repo = SharedFastaRepo::new(
         fasta_path.to_path_buf(),
         adapter,
-        DEFAULT_FASTA_CACHE_BUDGET_BYTES,
+        crate::sys_budget::default_budget().fasta_cache_bytes,
     );
     map.insert(fasta_path.to_path_buf(), std::sync::Arc::clone(&repo));
     Ok(repo)
@@ -6923,9 +6931,11 @@ fn validate_cram_span(
     Ok(())
 }
 
+#[cfg(test)]
 const CRAM_CONTAINER_CACHE_SHARDS: usize = 4;
 const CRAM_CONTAINER_SLOTS_PER_SHARD: usize = 4;
 /// Per-shard decoded CRAM container byte budget (`40 MiB`; `160 MiB` ceiling across `4` shards).
+#[cfg(test)]
 const MAX_SHARD_CACHED_CRAM_BYTES: usize = 40 * 1024 * 1024;
 
 /// RAII guard pinning a chromosome's [`ContigSlot`] in [`SharedFastaRepo`] across
@@ -7255,13 +7265,14 @@ impl InflightCramGuard<'_> {
     fn complete(
         mut self,
         result: Option<CachedCramBlock>,
-        max_cached_bytes: usize,
+        max_container_bytes: usize,
+        max_shard_bytes: usize,
         start_epoch: Option<u64>,
     ) {
         self.completed = true;
-        let cache_candidate_bytes = result
-            .as_ref()
-            .and_then(|arc_records| cacheable_cram_container_bytes(arc_records, max_cached_bytes));
+        let cache_candidate_bytes = result.as_ref().and_then(|arc_records| {
+            cacheable_cram_container_bytes(arc_records, max_container_bytes)
+        });
         {
             let mut shard = self.shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
             shard
@@ -7275,10 +7286,10 @@ impl InflightCramGuard<'_> {
                         self.key,
                         std::sync::Arc::clone(arc_records),
                         block_bytes,
-                        MAX_SHARD_CACHED_CRAM_BYTES,
+                        max_shard_bytes,
                     );
                     if let Some(ep) = start_epoch {
-                        if block_bytes <= MAX_SHARD_CACHED_CRAM_BYTES {
+                        if block_bytes <= max_shard_bytes {
                             store_cram_container_tls(
                                 ep,
                                 self.key,
@@ -7405,14 +7416,15 @@ fn cram_retained_tls_bytes() -> usize {
     })
 }
 
-static CRAM_CONTAINER_CACHE: std::sync::OnceLock<
-    [std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
-> = std::sync::OnceLock::new();
+static CRAM_CONTAINER_CACHE: std::sync::OnceLock<Vec<std::sync::Mutex<CramContainerCacheShard>>> =
+    std::sync::OnceLock::new();
 
-fn cram_container_cache_shards(
-) -> &'static [std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS] {
+fn cram_container_cache_shards() -> &'static [std::sync::Mutex<CramContainerCacheShard>] {
     CRAM_CONTAINER_CACHE.get_or_init(|| {
-        std::array::from_fn(|_| std::sync::Mutex::new(CramContainerCacheShard::default()))
+        let n = crate::sys_budget::default_budget().cram_cache_shards;
+        (0..n)
+            .map(|_| std::sync::Mutex::new(CramContainerCacheShard::default()))
+            .collect()
     })
 }
 
@@ -9067,14 +9079,18 @@ fn fetch_cram_container_with_opts(
     pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
     decode_methylation: bool,
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
+    let global_shards = cram_container_cache_shards();
+    let shard_budget = crate::sys_budget::default_budget().cram_shard_max_bytes;
+    let container_cap = MAX_CACHED_CRAM_CONTAINER_BYTES.min(shard_budget);
     fetch_cram_container_in_opts(
         path,
         meta,
         container_offset,
         hint_contig,
         pinned_slot,
-        cram_container_cache_shards(),
-        MAX_CACHED_CRAM_CONTAINER_BYTES,
+        global_shards,
+        container_cap,
+        shard_budget,
         decode_methylation,
     )
 }
@@ -9097,6 +9113,7 @@ fn fetch_cram_container_in(
         pinned_slot,
         cache,
         max_cached_bytes,
+        MAX_SHARD_CACHED_CRAM_BYTES,
         false,
     )
 }
@@ -9271,8 +9288,9 @@ fn fetch_cram_container_in_opts(
     container_offset: u64,
     hint_contig: &[u8],
     pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
-    cache: &[std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
-    max_cached_bytes: usize,
+    cache: &[std::sync::Mutex<CramContainerCacheShard>],
+    max_container_bytes: usize,
+    max_shard_bytes: usize,
     decode_methylation: bool,
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
     // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX == 0x7FFF_FFFF_FFFF_FFFF`),
@@ -9282,10 +9300,10 @@ fn fetch_cram_container_in_opts(
         meta.id,
         container_offset | (u64::from(decode_methylation) << 63),
     );
-    let shard_idx = cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta.id, container_offset);
+    let shard_idx = cache_shard_index_dynamic(cache.len(), meta.id, container_offset);
     let is_global_cache = CRAM_CONTAINER_CACHE
         .get()
-        .is_some_and(|global| std::ptr::eq(cache, global));
+        .is_some_and(|global| std::ptr::eq(cache, global.as_slice()));
     let start_epoch =
         is_global_cache.then(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
     if let Some(ep) = start_epoch {
@@ -9358,7 +9376,7 @@ fn fetch_cram_container_in_opts(
     )?
     else {
         if let Some(g) = inflight_guard {
-            g.complete(None, max_cached_bytes, start_epoch);
+            g.complete(None, max_container_bytes, max_shard_bytes, start_epoch);
         }
         return Ok(None);
     };
@@ -9499,7 +9517,8 @@ fn fetch_cram_container_in_opts(
     if let Some(g) = inflight_guard {
         g.complete(
             Some(std::sync::Arc::clone(&arc_records)),
-            max_cached_bytes,
+            max_container_bytes,
+            max_shard_bytes,
             start_epoch,
         );
     }
@@ -16379,8 +16398,11 @@ pub(crate) mod tests {
             let meta_global = acquire_cram_meta(&global_cram, &config).unwrap();
             assert!(meta_global.id >= TEST_META_ID_BASE);
             let global_key = (meta_global.id, container_offset);
-            let global_shard_idx =
-                cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta_global.id, container_offset);
+            let global_shard_idx = cache_shard_index_dynamic(
+                cram_container_cache_shards().len(),
+                meta_global.id,
+                container_offset,
+            );
 
             TEST_MID_CRAM_DECODE_HOOK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(|| {

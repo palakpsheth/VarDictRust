@@ -55,9 +55,9 @@ pub const MAX_POA_WINDOW_BP: usize = 4_096;
 /// Default symmetric reference flanking anchor length (`250 bp`) extracted around SV breakpoints.
 pub const DEFAULT_POA_FLANK_BP: usize = 250;
 
-/// Maximum explicit insertion length (`4,096 - 2 * 250 = 3,596 bp`) eligible for single-window
-/// POA without truncating either `250 bp` flanking reference anchor.
-pub const MAX_EXPLICIT_POA_INS_BP: usize = 3_596;
+/// Maximum explicit insertion length (`MAX_POA_WINDOW_BP - 2 * DEFAULT_POA_FLANK_BP = 3,596 bp`)
+/// eligible for single-window POA without truncating either `250 bp` flanking reference anchor.
+pub const MAX_EXPLICIT_POA_INS_BP: usize = MAX_POA_WINDOW_BP - 2 * DEFAULT_POA_FLANK_BP;
 
 /// Hard ceiling on total vertices in a single POA DAG (`12,000` nodes).
 pub const MAX_POA_DAG_NODES: usize = 12_000;
@@ -139,18 +139,18 @@ pub const HARD_MAX_POA_DP_CELLS: usize = 16_777_216;
 /// Unreachable Gotoh DP sentinel (`i32::MIN / 2`) leaving saturation headroom against underflow.
 const POA_NEG_INF: i32 = i32::MIN / 2;
 /// Default Phred base quality (`Q30`) assumed when a SAM record carries missing `QUAL = *`.
-const MISSING_QUAL_DEFAULT_PHRED_U8: u8 = 30;
+const MISSING_QUAL_DEFAULT_PHRED_U8: u8 = crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED;
 /// Fixed-point (`* 1,000`) Phred quality (`30,000`) assumed when `QUAL = *`.
-const MISSING_QUAL_DEFAULT_X1000: u32 = 30_000;
+const MISSING_QUAL_DEFAULT_X1000: u32 = (crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED as u32) * 1_000;
 /// Minimum CIGAR indel length (`4 bp`) starting or extending a coalesced SV component directly;
 /// shorter `1..=3 bp` indels accumulate in `pending_*_micro` and merge only across bridged gaps.
 const MIN_COALESCE_COMPONENT_BP: u32 = 4;
 /// Minimum deletion size (`200 bp`) eligible for proportional scar bridging (`gap <= min(len/8, 64)`).
-const LARGE_DEL_COALESCE_MIN_BP: u32 = 200;
+const LARGE_DEL_COALESCE_MIN_BP: u32 = crate::sv::LARGE_DEL_COALESCE_MIN_BP as u32;
 /// Proportional scar-bridging divisor (`len / 8`) for `>= 200 bp` fragmented long-read deletions.
-const LARGE_DEL_COALESCE_GAP_DIV: u32 = 8;
+const LARGE_DEL_COALESCE_GAP_DIV: u32 = crate::sv::LARGE_DEL_COALESCE_GAP_DIV as u32;
 /// Hard ceiling (`64 bp`) on intervening alignment scars bridged between `>= 200 bp` deletions.
-const MAX_LARGE_DEL_COALESCE_GAP_BP: u32 = 64;
+const MAX_LARGE_DEL_COALESCE_GAP_BP: u32 = crate::sv::MAX_LARGE_DEL_COALESCE_GAP_BP as u32;
 /// Maximum internal query scar bases (`100 bp`) permitted inside a coalesced deletion component.
 const MAX_COALESCED_DEL_INTERNAL_QSPAN_BP: usize = 100;
 /// SAM flag mask (`0x4 | 0x100 | 0x200 | 0x400`) rejecting unmapped, secondary, QC-fail, and PCR-dup reads.

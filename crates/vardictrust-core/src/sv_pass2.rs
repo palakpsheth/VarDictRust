@@ -440,7 +440,7 @@ const SAM_FLAG_DUP: u16 = 0x0400;
 const SAM_FLAG_SUPPLEMENTARY: u16 = 0x0800;
 const REJECT_RECORD_MASK: u16 = SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL | SAM_FLAG_DUP;
 
-const DEFAULT_MISSING_PHRED: f64 = 30.0;
+const DEFAULT_MISSING_PHRED: f64 = crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
 const MIN_CLIP_VOTE_MAPQ: u8 = 10;
 const MIN_UNCONFIRMED_SOFT_CLIP_BP: u32 = 6;
 const MAX_CLIP_SEARCH_RADIUS_BP: u32 = 200;
@@ -464,19 +464,19 @@ const MIN_TWO_ARM_ALIGNED_BP: usize = 12;
 /// Breakend reference arm window (`64 bp`) inspected for homopolymer/dinucleotide sink rejection (`chr2:32916277`).
 const LOW_COMPLEXITY_ARM_CHECK_BP: usize = 64;
 /// Maximum internal `SA:Z:` donor-hop span (`2,000 bp`) classified as a transduced mobile-element hop (`SV_80`).
-const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
+const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = crate::sv::MAX_MEI_TRANSDUCTION_HOP_BP;
 /// Maximum target-site duplication return distance (`50 bp`) for 3-hop `chrA -> chrD -> chrA` MEI `SA:Z:` chains.
-const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
+const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = crate::sv::MAX_MEI_TSD_RETURN_SPAN_BP;
 /// Maximum precise target-site duplication separation (`25 bp`) when collapsing bilateral MEI shadow `BND`s.
 const MAX_MEI_FOCAL_TSD_BP: u32 = 25;
 /// Maximum target separation (`64 bp`) when an `IMPRECISE` `BND` participates in focal MEI TSD clustering.
 const MAX_MEI_IMPRECISE_FOCAL_TSD_BP: u32 = 64;
 /// Minimum donor span (`100 bp`, below SINE/Alu monomers) required for `M-TSD` templated MEI collapse.
-const MIN_MEI_DONOR_SPAN_BP: u32 = 100;
+const MIN_MEI_DONOR_SPAN_BP: u32 = crate::sv::MIN_MEI_DONOR_SPAN_BP;
 /// Maximum donor span (`10,000 bp`, above full-length L1Hs + 3' transduction) allowed for `M-TSD` MEI collapse.
-const MAX_MEI_DONOR_SPAN_BP: u32 = 10_000;
+const MAX_MEI_DONOR_SPAN_BP: u32 = crate::sv::MAX_MEI_DONOR_SPAN_BP;
 /// Guard padding (`250 bp`) around intra-contig rearrangement `BND`s blocking false MEI collapse on chromoplexy shards.
-const MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP: u32 = 250;
+const MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP: u32 = crate::sv::MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP;
 /// Maximum intra-contig `BND` span (`50,000 bp`) indexed as a local chromoplexy shard (`SV_26/27` vs `166.6 Mb` `SV_28`).
 const MAX_LOCAL_REARRANGED_SHARD_SPAN_BP: u32 = 50_000;
 /// Anchor coordinate tolerance (`5 bp`) for suppressing `sp == 0` multi-chr repeat shadows beside a `sp > 0` `BND`.
@@ -510,7 +510,7 @@ const DIR_MASK_BITS: u8 = 0b0011;
 /// Marker bit (`0b0100`) on `SideFragObs::read_dir_mask` indicating true paired-end `R1` xor `R2` encoding.
 const DIR_MASK_PE_R12: u8 = 0b0100;
 
-const OEA_ASM_REF_FLANK_BP: u32 = 384;
+const OEA_ASM_REF_FLANK_BP: u32 = crate::sv::ASM_REF_FLANK_BP;
 const MAX_OEA_WINDOW_SPAN_BP: u32 = 2_400;
 const FALLBACK_SHORT_CLIP_K: usize = 21;
 const SYMBOLIC_LARGE_INS_SVLEN: i32 = (MAX_CONTIG_LEN as i32) + 1;

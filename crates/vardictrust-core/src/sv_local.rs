@@ -76,8 +76,8 @@ const MAX_INLINE_DEDUP_SCAN_BP: i32 = 256;
 /// Extra repeat-anchor margin (`32 bp`) added onto [`MAX_INLINE_DEDUP_SCAN_BP`].
 const INLINE_DEDUP_SCAN_PAD_BP: i32 = 32;
 
-/// Fallback Phred base quality (`30.0`, matching `sv.rs::mean_record_phred`) when `QUAL = *`.
-const MISSING_QUAL_DEFAULT_PHRED: f64 = 30.0;
+/// Fallback Phred base quality (`30.0`, shared [`crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64`]) when `QUAL = *`.
+const MISSING_QUAL_DEFAULT_PHRED: f64 = crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
 
 /// Extra Phred quality cushion (`+5.0`) above `config.base_qual` for fallback synthetic reference counts.
 const DEFAULT_SYNTHETIC_REF_QUAL_PAD: f64 = 5.0;
@@ -191,7 +191,7 @@ const POA_INNER_PROBE_MAX_MM: usize = 2;
 
 /// Minimum contiguous exact-match run (`15 bp`, matching `sv_align::CLUSTER_SEPARATOR_MATCH_BP`)
 /// separating independent mismatch clusters on an equal-length contig.
-const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+const CLUSTER_SEPARATOR_MATCH_BP: usize = crate::sv::CLUSTER_SEPARATOR_MATCH_BP;
 
 /// Minimum exact-match separation minus one (`14 bp = CLUSTER_SEPARATOR_MATCH_BP - 1`) below which events conflict.
 const MIN_CIS_EVENT_GAP_BP: u32 = 14;
