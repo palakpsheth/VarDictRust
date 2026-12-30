@@ -7139,13 +7139,15 @@ fn record_graph_sketch_merge_caps(
     }
     let prev_edges = graph.dropped_edges();
     let prev_oea = graph.dropped_oea_anchors();
+    let prev_sa_segs = graph.dropped_sa_segments();
     let tile_tid = sketch.tile_tid();
     let owned_lo = sketch.owned_start().0;
     let owned_hi = sketch.owned_end().0;
     graph.merge_tile_sketch(sketch);
     let delta_edges = graph.dropped_edges().saturating_sub(prev_edges);
     let delta_oea = graph.dropped_oea_anchors().saturating_sub(prev_oea);
-    if delta_edges > 0 || delta_oea > 0 {
+    let delta_sa_segs = graph.dropped_sa_segments().saturating_sub(prev_sa_segs);
+    if delta_edges > 0 || delta_oea > 0 || delta_sa_segs > 0 {
         if let Some(tel) = telemetry {
             let loc = plan
                 .and_then(|p| p.contigs.get(&tile_tid))
@@ -7161,6 +7163,13 @@ fn record_graph_sketch_merge_caps(
                 tel.sv_caps.record(
                     crate::counters::SvCapCategory::GraphDroppedOeaAnchors,
                     delta_oea,
+                    loc.as_deref(),
+                );
+            }
+            if delta_sa_segs > 0 {
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::BamAuxTagOrOeaCapped,
+                    delta_sa_segs,
                     loc.as_deref(),
                 );
             }
@@ -10081,8 +10090,11 @@ fn run_with_writer_inner<W: EngineWriter>(
                     (&[] as &[MaxRlStep], None, None, None)
                 };
             let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                let tile_span = p.max_pos.0.saturating_sub(p.min_pos.0).saturating_add(1);
+                let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span);
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
+                    .with_tile_scale(tile_scale)
             });
             let var_data = match (
                 tile_sketch.as_mut(),
@@ -11971,8 +11983,11 @@ fn run_somatic<W: EngineWriter>(
             };
 
             let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                let tile_span = p.max_pos.0.saturating_sub(p.min_pos.0).saturating_add(1);
+                let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span);
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
+                    .with_tile_scale(tile_scale)
             });
 
             let mut reference = crate::reference::Reference::new();
@@ -25668,8 +25683,8 @@ mod shared_helper_tests {
         cols[6] = "*".to_string();
         cols[7] = "0".to_string();
         cols[8] = "0".to_string();
-        let over_sa = "chr10,120,+,50M,60,0;".repeat(3_500);
-        assert!(over_sa.len() > 65_536);
+        let over_sa = "chr10,120,+,50M,60,0;".repeat(13_000);
+        assert!(over_sa.len() > 262_144);
         let r_boundary = {
             let mut c = cols.clone();
             c[0] = "r_boundary_over_sa".to_string();

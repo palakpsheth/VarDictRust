@@ -6451,7 +6451,12 @@ impl SaVoteFilterSet {
 const MAX_SA_VOTE_FILTER_ENTRIES: usize = 4_096;
 
 /// Maximum supplementary segments parsed per chimeric molecule (`O(1)` per-read work ceiling).
-const MAX_SA_SEGMENTS_PER_READ: usize = 64;
+/// Unified dynamic `SA:Z` supplementary-segment limit scaled by read length (`32..=512`).
+#[inline]
+#[must_use]
+pub(crate) fn max_sa_segments_for_read(seq_len: usize) -> usize {
+    (seq_len / 250).clamp(32, 512)
+}
 
 /// Minimum segment `MAPQ` (`20`, `M-DOCUMENTED-MAGIC`) required on both arms of an `SA:Z` transition.
 const MIN_SA_SEGMENT_MAPQ: u8 = 20;
@@ -7045,14 +7050,15 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
         return;
     };
 
-    let mut seg_buf = [self_seg; MAX_SA_SEGMENTS_PER_READ];
-    let mut seg_len = 1usize;
+    let max_segs = max_sa_segments_for_read(record.sequence.len());
+    let mut seg_buf = Vec::with_capacity(16);
+    seg_buf.push(self_seg);
 
     for raw_entry in sa_str.split(';') {
         if raw_entry.is_empty() {
             continue;
         }
-        if seg_len >= MAX_SA_SEGMENTS_PER_READ {
+        if seg_buf.len() >= max_segs {
             bump_drop(&mut sa_cap_drops);
             break;
         }
@@ -7083,19 +7089,14 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             continue;
         };
         if let Some(seg_b) = segment_from_sa_cigar_str(pos_b, is_rev_b, mq_b, cig_s) {
-            if let Some(dst) = seg_buf.get_mut(seg_len) {
-                *dst = seg_b;
-                seg_len += 1;
-            }
+            seg_buf.push(seg_b);
         }
     }
 
-    if seg_len < 2 {
+    if seg_buf.len() < 2 {
         return;
     }
-    let Some(active_segs) = seg_buf.get_mut(..seg_len) else {
-        return;
-    };
+    let active_segs = seg_buf.as_mut_slice();
     active_segs.sort_unstable_by_key(|s| (s.q_start, s.q_end, s.r_start, s.r_end, !s.is_self));
     let mut write_idx = 0usize;
     for read_idx in 1..active_segs.len() {
@@ -15474,7 +15475,7 @@ mod tests {
 
         let cfg = Config::default();
         let mut sa_buf = String::new();
-        for i in 0..MAX_SA_SEGMENTS_PER_READ {
+        for i in 0..max_sa_segments_for_read(100) {
             sa_buf.push_str(&format!("chr1,{},+,50M50S,60,0;", 2_000 + i * 200));
         }
         let rec_seq = b"ACGTACGTAC".repeat(10);

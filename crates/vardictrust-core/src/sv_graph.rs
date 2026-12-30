@@ -29,8 +29,8 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Number of `16 bp` bins (`512`, covering `0..8176+ bp`) in [`TlenHistogram`].
-pub const TLEN_HIST_BINS: usize = 512;
+/// Number of `16 bp` bins (`1,024`, covering `0..16,368+ bp`) in [`TlenHistogram`].
+pub const TLEN_HIST_BINS: usize = 1_024;
 
 /// Width in base pairs (`16 bp`) of each [`TlenHistogram`] bin.
 pub const TLEN_BIN_WIDTH_BP: u32 = 16;
@@ -73,7 +73,14 @@ const MAX_SA_QUERY_OVERLAP_BP: i64 = 64;
 const MAX_SA_QUERY_INSERT_GAP_BP: i64 = 512;
 
 /// Maximum number of segments (`8`: primary/self + up to `7` `SA:Z:` entries) chained per split read.
-const MAX_SA_SEGMENTS_PER_RECORD: usize = 8;
+/// Tile-span scaling factor (`1..=64`) normalized to `100 kbp` tiles (`B4/M9`).
+#[inline]
+#[must_use]
+pub(crate) fn tile_scale_for_span(tile_span_bp: u32) -> usize {
+    usize::try_from(tile_span_bp.div_ceil(100_000))
+        .unwrap_or(64)
+        .clamp(1, 64)
+}
 
 /// Minimum anchor `MAPQ` (`10`) required to record an `SvMode::Full` [`OeaAnchorBucket`].
 pub const MIN_OEA_ANCHOR_MAPQ: u8 = 10;
@@ -413,7 +420,7 @@ impl Default for TlenHistogram {
 }
 
 impl TlenHistogram {
-    /// Creates an empty [`TLEN_HIST_BINS`]-bin (`512`-bin) insert-size histogram.
+    /// Creates an empty [`TLEN_HIST_BINS`]-bin (`1,024`-bin) insert-size histogram.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
@@ -423,7 +430,7 @@ impl TlenHistogram {
     }
 
     /// Raw [`TLEN_HIST_BINS`]-bin array (`bin i` covers `[16*i, 16*i + 15]`,
-    /// `bin TLEN_HIST_BINS - 1` covers `>= 8,176 bp`).
+    /// `bin TLEN_HIST_BINS - 1` covers `>= 16,368 bp`).
     #[inline]
     #[must_use]
     pub const fn bins(&self) -> &[u64; TLEN_HIST_BINS] {
@@ -960,8 +967,12 @@ pub struct TileSvSketch {
     has_paired_reads: bool,
     edges_overflowed: bool,
     oea_overflowed: bool,
+    max_edges: usize,
+    max_oea_anchors: usize,
+    max_read_len: usize,
     dropped_edges: u64,
     dropped_oea_anchors: u64,
+    dropped_sa_segments: u64,
 }
 
 impl TileSvSketch {
@@ -985,9 +996,23 @@ impl TileSvSketch {
             has_paired_reads: false,
             edges_overflowed: false,
             oea_overflowed: false,
+            max_edges: MAX_TILE_EDGES,
+            max_oea_anchors: MAX_TILE_OEA_ANCHORS,
+            max_read_len: 0,
             dropped_edges: 0,
             dropped_oea_anchors: 0,
+            dropped_sa_segments: 0,
         }
+    }
+
+    /// Scales per-tile edge and OEA anchor caps by `tile_scale` (`1..=64`, `B4/M9`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_tile_scale(mut self, tile_scale: usize) -> Self {
+        let s = tile_scale.clamp(1, 64);
+        self.max_edges = MAX_TILE_EDGES.saturating_mul(s);
+        self.max_oea_anchors = MAX_TILE_OEA_ANCHORS.saturating_mul(s);
+        self
     }
 
     /// Sets the 1-based end coordinate (`0` if none) of the immediately preceding covered target
@@ -1163,7 +1188,7 @@ impl TileSvSketch {
 
     #[inline]
     fn push_edge(&mut self, edge: SketchEdge) {
-        if self.edges.len() >= MAX_TILE_EDGES {
+        if self.edges.len() >= self.max_edges {
             self.edges_overflowed = true;
             self.dropped_edges = self.dropped_edges.saturating_add(1);
             return;
@@ -1245,6 +1270,7 @@ impl TileSvSketch {
         {
             return;
         }
+        self.max_read_len = self.max_read_len.max(record.sequence.len());
 
         let rec_tid = match record.reference_name.as_deref() {
             Some(rname) => {
@@ -1325,7 +1351,7 @@ impl TileSvSketch {
                     bucket.normal_count = bucket.normal_count.saturating_add(1);
                     bucket.normal_max_mapq = bucket.normal_max_mapq.max(rec_mapq);
                 }
-            } else if self.oea_anchors.len() < MAX_TILE_OEA_ANCHORS {
+            } else if self.oea_anchors.len() < self.max_oea_anchors {
                 self.oea_anchors.insert(
                     key,
                     OeaAnchorBucket {
@@ -1353,7 +1379,7 @@ impl TileSvSketch {
                 || record.mate_alignment_start.is_none_or(|p| p.0 == 0);
             if mate_is_unplaced {
                 let qh = get_qh();
-                if self.unplaced_seen.len() < MAX_TILE_OEA_ANCHORS {
+                if self.unplaced_seen.len() < self.max_oea_anchors {
                     if self.unplaced_seen.insert(qh) {
                         self.unplaced_qname_hashes.push(qh);
                     }
@@ -1513,14 +1539,16 @@ impl TileSvSketch {
             is_self: true,
         };
 
-        let mut seg_buf = [self_seg; MAX_SA_SEGMENTS_PER_RECORD];
-        let mut seg_len = 1usize;
+        let max_segs = crate::sv::max_sa_segments_for_read(record.sequence.len());
+        let mut seg_buf = Vec::with_capacity(16);
+        seg_buf.push(self_seg);
 
         for raw_entry in sa_str.split(';') {
             if raw_entry.is_empty() {
                 continue;
             }
-            if seg_len >= MAX_SA_SEGMENTS_PER_RECORD {
+            if seg_buf.len() >= max_segs {
+                self.dropped_sa_segments = self.dropped_sa_segments.saturating_add(1);
                 break;
             }
             let mut fields = raw_entry.splitn(6, ',');
@@ -1564,29 +1592,24 @@ impl TileSvSketch {
                 sa_geom.lead_clip
             };
             let sa_q_end = sa_q_start.saturating_add(sa_geom.q_aln);
-            if let Some(dst) = seg_buf.get_mut(seg_len) {
-                *dst = QuerySaSeg {
-                    tid: sa_tid,
-                    r_start: sa_pos_u32,
-                    r_end: sa_end_u32,
-                    q_start: sa_q_start,
-                    q_end: sa_q_end,
-                    lead_clip: sa_geom.lead_clip,
-                    trail_clip: sa_geom.trail_clip,
-                    is_rev: sa_is_rev,
-                    mapq: sa_mq,
-                    is_self: false,
-                };
-                seg_len += 1;
-            }
+            seg_buf.push(QuerySaSeg {
+                tid: sa_tid,
+                r_start: sa_pos_u32,
+                r_end: sa_end_u32,
+                q_start: sa_q_start,
+                q_end: sa_q_end,
+                lead_clip: sa_geom.lead_clip,
+                trail_clip: sa_geom.trail_clip,
+                is_rev: sa_is_rev,
+                mapq: sa_mq,
+                is_self: false,
+            });
         }
 
-        if seg_len < 2 {
+        if seg_buf.len() < 2 {
             return;
         }
-        let Some(active_segs) = seg_buf.get_mut(..seg_len) else {
-            return;
-        };
+        let active_segs = seg_buf.as_mut_slice();
         active_segs
             .sort_unstable_by_key(|s| (s.q_start, s.q_end, s.tid, s.r_start, s.r_end, !s.is_self));
 
@@ -1627,7 +1650,7 @@ impl TileSvSketch {
         // Suppress internal transduced-MEI 3-hop `chrA -> chrSrc(<= 2 kbp) -> chrA` `SA:Z:`
         // transitions returning within `±50 bp` of the same recipient insertion site (`SV_80/100`),
         // while preserving true multi-hop chromothripsis chains (`SV_140/141/187`).
-        let mut suppressed_internal_hop = [false; MAX_SA_SEGMENTS_PER_RECORD];
+        let mut suppressed_internal_hop = vec![false; segments.len()];
         if segments.len() >= 3 {
             for mid_idx in 1..segments.len().saturating_sub(1) {
                 let (Some(&s_left), Some(&s_mid), Some(&s_right)) = (
@@ -2185,8 +2208,10 @@ pub struct GlobalSvGraph {
     unplaced_qname_hashes: FxHashSet<u64>,
     has_paired_reads: bool,
     overflowed: bool,
+    max_read_len: usize,
     dropped_edges: u64,
     dropped_oea_anchors: u64,
+    dropped_sa_segments: u64,
 }
 
 impl Default for GlobalSvGraph {
@@ -2221,8 +2246,10 @@ impl GlobalSvGraph {
             unplaced_qname_hashes: FxHashSet::default(),
             has_paired_reads: false,
             overflowed: false,
+            max_read_len: 0,
             dropped_edges: 0,
             dropped_oea_anchors: 0,
+            dropped_sa_segments: 0,
         }
     }
 
@@ -2260,6 +2287,20 @@ impl GlobalSvGraph {
     #[must_use]
     pub const fn dropped_oea_anchors(&self) -> u64 {
         self.dropped_oea_anchors
+    }
+
+    /// Total `SA:Z` supplementary segments truncated across tile sketches.
+    #[inline]
+    #[must_use]
+    pub const fn dropped_sa_segments(&self) -> u64 {
+        self.dropped_sa_segments
+    }
+
+    /// Maximum observed read length across merged tile sketches (`0` when empty).
+    #[inline]
+    #[must_use]
+    pub const fn max_read_len(&self) -> usize {
+        self.max_read_len
     }
 
     /// Globally merged R1 proper-pair [`TlenHistogram`].
@@ -2339,6 +2380,10 @@ impl GlobalSvGraph {
         self.dropped_oea_anchors = self
             .dropped_oea_anchors
             .saturating_add(sketch.dropped_oea_anchors);
+        self.dropped_sa_segments = self
+            .dropped_sa_segments
+            .saturating_add(sketch.dropped_sa_segments);
+        self.max_read_len = self.max_read_len.max(sketch.max_read_len);
 
         let partition_node_bytes = std::mem::size_of::<PartitionKey>()
             .saturating_add(std::mem::size_of::<Vec<PartitionEdge>>())
@@ -3951,14 +3996,14 @@ mod tests {
     /// Real-data provenance:
     /// Verbatim `HG008 SV_1` proper-pair `R1` mate alignment coordinates (`chr1:23272262`, `151M`,
     /// `TLEN` distribution modeled on `C03-D1_HG008_T_195x.cram` and `C12-D3_AVITI_LngInsert_34x`)
-    /// testing [`TlenHistogram`] (`512` x `16 bp` bins `0..8176+`) associativity, commutativity,
+    /// testing [`TlenHistogram`] (`1,024` x `16 bp` bins `0..16,368+`) associativity, commutativity,
     /// R1/MAPQ/proper-pair filtering, fallback `1,000`, and `[500, 10,000]` clamping.
     #[test]
     fn tlen_histogram_associativity_commutativity_filters_and_clamping() {
         const VERBATIM_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
         const VERBATIM_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
 
-        assert_eq!(TLEN_HIST_BINS, 512);
+        assert_eq!(TLEN_HIST_BINS, 1_024);
         assert_eq!(TLEN_BIN_WIDTH_BP, 16);
         assert_eq!(MAX_MAX_NORMAL_TLEN_BP, 10_000);
 
@@ -4071,7 +4116,7 @@ mod tests {
             "expected C12-D3 long-insert bound in 3000..=4500, got {long_bound}"
         );
 
-        // Wide ultra-long dispersion (`>= 8,176 bp` saturating top bin `TLEN_HIST_BINS - 1` = `511`) clamps to `10,000`:
+        // Wide ultra-long dispersion (`>= 16,368 bp` saturating top bin `TLEN_HIST_BINS - 1` = `1,023`) clamps to `10,000`:
         let mut wide = TlenHistogram::new();
         for _ in 0..40 {
             wide.observe_tlen(1_000);
@@ -4080,8 +4125,9 @@ mod tests {
             wide.observe_tlen(4_500);
         }
         for _ in 0..40 {
-            wide.observe_tlen(9_500);
+            wide.observe_tlen(16_500);
         }
+        assert_eq!(TLEN_HIST_BINS, 1_024);
         assert_eq!(wide.bins()[TLEN_HIST_BINS - 1], 40);
         assert!(wide.median_bp().unwrap() >= 4_000);
         assert!(wide.mad_bp().unwrap() >= 3_000);
@@ -6779,5 +6825,19 @@ mod tests {
             None,
             "outward reciprocal translocation with chrX bridge deletion must never estimate an MEI donor span"
         );
+    }
+
+    #[test]
+    fn tile_scale_clamps_1_to_64_and_scales_tile_sketch_caps() {
+        assert_eq!(tile_scale_for_span(500), 1);
+        assert_eq!(tile_scale_for_span(100_000), 1);
+        assert_eq!(tile_scale_for_span(100_001), 2);
+        assert_eq!(tile_scale_for_span(1_000_000), 10);
+        assert_eq!(tile_scale_for_span(16_000_000), 64);
+        assert_eq!(tile_scale_for_span(u32::MAX), 64);
+
+        let sk = TileSvSketch::new(0, Pos1(1), Pos1(500_000)).with_tile_scale(5);
+        assert_eq!(sk.max_edges, MAX_TILE_EDGES * 5);
+        assert_eq!(sk.max_oea_anchors, MAX_TILE_OEA_ANCHORS * 5);
     }
 }

@@ -344,10 +344,15 @@ fn build_long_read_collector(
     } else {
         DEFAULT_LONG_READ_COLLECTOR_CONFIG.high_qual_threshold
     };
+    let tile_span_bp = tile_end.0.saturating_sub(tile_start.0).saturating_add(1);
+    let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span_bp);
     let lr_cfg = LongReadCollectorConfig {
         min_mapq,
         high_qual_threshold,
         allow_supplementary_cigar: false,
+        max_clusters: DEFAULT_LONG_READ_COLLECTOR_CONFIG
+            .max_clusters
+            .saturating_mul(tile_scale),
         ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
     };
     LongReadSvCollector::new(chr, tile_start, tile_end, lr_cfg)

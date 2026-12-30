@@ -31,7 +31,7 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use crate::bam::{
     cram_slice_density_in_window, is_placed_oea_flags, mate_reference_is_equal,
     pin_cram_contig_for_spec, query_region_iter_with_prefilter, query_unplaced_unmapped_bounded,
-    query_unplaced_unmapped_bounded_with_status, split_colon_bam_paths, BamPreFilter, SamRecord,
+    query_unplaced_unmapped_bounded_with_telemetry, split_colon_bam_paths, BamPreFilter, SamRecord,
     UnplacedOeaRead, UnplacedScanBudget,
 };
 use crate::config::{
@@ -452,7 +452,33 @@ const BTREE_ENTRY_OVERHEAD_BYTES: usize = 32;
 const MAX_JUNCTION_INS_BP: usize = 64;
 const MIN_TAIL_ALIGN_BP: usize = 8;
 const SHORT_TAIL_EXACT_BP: usize = 12;
-const MAX_SA_SEGMENTS: usize = 8;
+/// Fixed reference span (`1,201 bp` = `2 * 600 + 1`) used to normalize CRAI sink slice density
+/// independently of any dynamic long-insert Pass 2 flank (`F6`).
+const CRAI_SINK_REF_SPAN_BP: u32 = PASS2_WINDOW_FLANK_BP.saturating_mul(2).saturating_add(1);
+
+/// Computes dynamic Pass 2 breakpoint window flank (`600..=1,500 bp`) scaled to `max_normal_tlen`.
+#[inline]
+const fn dynamic_pass2_window_flank_bp(max_normal_tlen: u32) -> u32 {
+    let half = max_normal_tlen / 2;
+    if half < PASS2_WINDOW_FLANK_BP {
+        PASS2_WINDOW_FLANK_BP
+    } else if half > 1_500 {
+        1_500
+    } else {
+        half
+    }
+}
+
+/// Computes maximum OEA Pass 2 window span ensuring `>= 2 * flank_bp + 1,200 bp` headroom.
+#[inline]
+const fn dynamic_max_oea_window_span_bp(flank_bp: u32) -> u32 {
+    let min_span = flank_bp.saturating_mul(2).saturating_add(1_200);
+    if min_span > MAX_OEA_WINDOW_SPAN_BP {
+        min_span
+    } else {
+        MAX_OEA_WINDOW_SPAN_BP
+    }
+}
 const MAX_SA_QUERY_OVERLAP_BP: i64 = 64;
 const MAX_SA_QUERY_INSERT_GAP_BP: i64 = 512;
 /// Reference flank (`300 bp`) extracted on each side of a candidate `BND` breakpoint for SW verification.
@@ -1150,6 +1176,7 @@ fn match_record_sa_to_cluster(
     chrom1: &str,
     chrom2: &str,
     radius: u32,
+    mut sa_seg_drops: Option<&mut u64>,
 ) -> Option<MatchedSaTransition> {
     let sa_str = rec.sa.as_deref().filter(|s| !s.is_empty())?;
     let rec_is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
@@ -1173,14 +1200,18 @@ fn match_record_sa_to_cluster(
         is_self: true,
     };
 
-    let mut seg_buf = [self_seg; MAX_SA_SEGMENTS];
-    let mut seg_len = 1usize;
+    let max_segs = crate::sv::max_sa_segments_for_read(rec.sequence.len());
+    let mut seg_buf = Vec::with_capacity(16);
+    seg_buf.push(self_seg);
 
     for raw_entry in sa_str.split(';') {
         if raw_entry.is_empty() {
             continue;
         }
-        if seg_len >= MAX_SA_SEGMENTS {
+        if seg_buf.len() >= max_segs {
+            if let Some(d) = sa_seg_drops.as_deref_mut() {
+                *d = d.saturating_add(1);
+            }
             break;
         }
         let mut fields = raw_entry.splitn(6, ',');
@@ -1228,27 +1259,24 @@ fn match_record_sa_to_cluster(
             sa_geom.lead_total
         };
         let sa_q_end = sa_q_start.saturating_add(sa_geom.q_aln);
-        if let Some(slot) = seg_buf.get_mut(seg_len) {
-            *slot = SaSeg {
-                tid: sa_tid,
-                r_start: sa_pos_u32,
-                r_end: sa_end_u32,
-                q_start: sa_q_start,
-                q_end: sa_q_end,
-                lead_clip: sa_geom.lead_total,
-                trail_clip: sa_geom.trail_total,
-                is_rev: sa_is_rev,
-                mapq: sa_mq,
-                is_self: false,
-            };
-            seg_len += 1;
-        }
+        seg_buf.push(SaSeg {
+            tid: sa_tid,
+            r_start: sa_pos_u32,
+            r_end: sa_end_u32,
+            q_start: sa_q_start,
+            q_end: sa_q_end,
+            lead_clip: sa_geom.lead_total,
+            trail_clip: sa_geom.trail_total,
+            is_rev: sa_is_rev,
+            mapq: sa_mq,
+            is_self: false,
+        });
     }
 
-    if seg_len < 2 {
+    if seg_buf.len() < 2 {
         return None;
     }
-    let active_segs = seg_buf.get_mut(..seg_len)?;
+    let active_segs = seg_buf.as_mut_slice();
     active_segs
         .sort_unstable_by_key(|s| (s.q_start, s.q_end, s.tid, s.r_start, s.r_end, !s.is_self));
 
@@ -1285,7 +1313,7 @@ fn match_record_sa_to_cluster(
     let segments = active_segs.get(..dedup_len)?;
 
     // Suppress internal transduced-MEI 3-hop `chrA -> chrSrc(<= 2 kbp) -> chrA` transitions.
-    let mut suppressed_internal_hop = [false; MAX_SA_SEGMENTS];
+    let mut suppressed_internal_hop = vec![false; segments.len()];
     if segments.len() >= 3 {
         for mid_idx in 1..segments.len().saturating_sub(1) {
             let (Some(&s_left), Some(&s_mid), Some(&s_right)) = (
@@ -1502,7 +1530,7 @@ pub(crate) fn single_bam_trips_crai_sink(
         return false;
     };
     let span_bp = win_end.0.saturating_sub(win_start.0).saturating_add(1);
-    let base_window_bp = PASS2_WINDOW_FLANK_BP.saturating_mul(2).saturating_add(1);
+    let base_window_bp = CRAI_SINK_REF_SPAN_BP;
     let norm_slices = if span_bp <= base_window_bp {
         u32::try_from(ov_slices).unwrap_or(u32::MAX)
     } else {
@@ -2196,6 +2224,7 @@ fn stream_bnd_side_sample(
     let mut arrival_seq = 0usize;
     let mut observed_paired_reads = false;
     let mut window_reads_capped = false;
+    let mut sa_seg_drops = 0u64;
 
     let scan_truncated = stream_window_records_with_fallback(
         bam_spec,
@@ -2237,6 +2266,7 @@ fn stream_bnd_side_sample(
                 chrom1,
                 chrom2,
                 cluster_radius,
+                Some(&mut sa_seg_drops),
             );
             let dp_hit = match_record_dp_to_cluster(
                 &rec,
@@ -2486,6 +2516,17 @@ fn stream_bnd_side_sample(
             }
         },
     )?;
+
+    if sa_seg_drops > 0 {
+        if let Some(tel) = sv_caps {
+            let loc = format!("{chr}:{}-{}", win_start.0, win_end.0);
+            tel.record(
+                SvCapCategory::BamAuxTagOrOeaCapped,
+                sa_seg_drops,
+                Some(&loc),
+            );
+        }
+    }
 
     Ok(StreamedBndSampleSide {
         sa_pos_votes,
@@ -6316,20 +6357,31 @@ fn rescue_eof_unplaced_oea_insertions(
     }
 
     let needed_hashes = graph.unplaced_qname_hashes();
-    let budget = UnplacedScanBudget::default();
+    let max_normal_tlen = graph.max_normal_tlen();
+    let oea_flank_bp = dynamic_pass2_window_flank_bp(max_normal_tlen);
+    let max_oea_span_bp = dynamic_max_oea_window_span_bp(oea_flank_bp);
+    let budget = UnplacedScanBudget::for_max_read_len(graph.max_read_len());
     let tumor_unplaced_map = if needed_hashes.is_empty() {
         BTreeMap::new()
     } else if let Some(tel) = sv_caps {
-        let (tumor_unplaced, tumor_eof_truncated) = query_unplaced_unmapped_bounded_with_status(
-            tumor_bam_spec,
-            needed_hashes,
-            &budget,
-            config,
-        )?;
+        let (tumor_unplaced, tumor_eof_truncated, tumor_oversized) =
+            query_unplaced_unmapped_bounded_with_telemetry(
+                tumor_bam_spec,
+                needed_hashes,
+                &budget,
+                config,
+            )?;
         if tumor_eof_truncated {
             tel.record(
                 SvCapCategory::Pass2ScanTruncatedWindows,
                 1,
+                Some("tumor:unplaced_eof"),
+            );
+        }
+        if tumor_oversized > 0 {
+            tel.record(
+                SvCapCategory::BamAuxTagOrOeaCapped,
+                tumor_oversized,
                 Some("tumor:unplaced_eof"),
             );
         }
@@ -6345,8 +6397,8 @@ fn rescue_eof_unplaced_oea_insertions(
         && !normal_bam_spec.is_empty()
     {
         if let Some(tel) = sv_caps {
-            let (normal_unplaced, normal_eof_truncated) =
-                query_unplaced_unmapped_bounded_with_status(
+            let (normal_unplaced, normal_eof_truncated, normal_oversized) =
+                query_unplaced_unmapped_bounded_with_telemetry(
                     normal_bam_spec,
                     needed_hashes,
                     &budget,
@@ -6356,6 +6408,13 @@ fn rescue_eof_unplaced_oea_insertions(
                 tel.record(
                     SvCapCategory::Pass2ScanTruncatedWindows,
                     1,
+                    Some("normal:unplaced_eof"),
+                );
+            }
+            if normal_oversized > 0 {
+                tel.record(
+                    SvCapCategory::BamAuxTagOrOeaCapped,
+                    normal_oversized,
                     Some("normal:unplaced_eof"),
                 );
             }
@@ -6404,27 +6463,27 @@ fn rescue_eof_unplaced_oea_insertions(
                 .window_start
                 .0
                 .min(locus.pos_est.0)
-                .saturating_sub(PASS2_WINDOW_FLANK_BP)
+                .saturating_sub(oea_flank_bp)
                 .max(1);
             let unclamped_hi = locus
                 .window_end
                 .0
                 .max(locus.pos_est.0)
-                .saturating_add(PASS2_WINDOW_FLANK_BP);
+                .saturating_add(oea_flank_bp);
             let mut win_lo = raw_lo;
             let mut win_hi = if *chr_len > 0 {
                 unclamped_hi.min(*chr_len).max(win_lo)
             } else {
                 unclamped_hi.max(win_lo)
             };
-            if win_hi.saturating_sub(win_lo) > MAX_OEA_WINDOW_SPAN_BP {
+            if win_hi.saturating_sub(win_lo) > max_oea_span_bp {
                 if let Some(tel) = sv_caps {
                     let loc = format!("{chrom}:{win_lo}-{win_hi}");
                     tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
                 }
-                let half = MAX_OEA_WINDOW_SPAN_BP / 2;
+                let half = max_oea_span_bp / 2;
                 win_lo = locus.pos_est.0.saturating_sub(half).max(1);
-                win_hi = win_lo.saturating_add(MAX_OEA_WINDOW_SPAN_BP);
+                win_hi = win_lo.saturating_add(max_oea_span_bp);
                 if *chr_len > 0 {
                     win_hi = win_hi.min(*chr_len).max(win_lo);
                 }
@@ -7918,8 +7977,9 @@ fn flush_wave_b_batch(
                 continue;
             };
 
-            let win_lo = cand.bp2_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
-            let unclamped_hi = cand.bp2_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
+            let flank_bp = dynamic_pass2_window_flank_bp(ctx.max_normal_tlen);
+            let win_lo = cand.bp2_est.0.saturating_sub(flank_bp).max(1);
+            let unclamped_hi = cand.bp2_est.0.saturating_add(flank_bp);
             let win_hi = if *chr2_len > 0 {
                 unclamped_hi.min(*chr2_len).max(win_lo)
             } else {
@@ -8205,8 +8265,9 @@ fn run_pass2_internal_with_caps(
                 continue;
             }
 
-            let win1_lo = cand.bp1_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
-            let unclamped1_hi = cand.bp1_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
+            let flank_bp = dynamic_pass2_window_flank_bp(max_normal_tlen);
+            let win1_lo = cand.bp1_est.0.saturating_sub(flank_bp).max(1);
+            let unclamped1_hi = cand.bp1_est.0.saturating_add(flank_bp);
             let win1_hi = if *chr1_len > 0 {
                 unclamped1_hi.min(*chr1_len).max(win1_lo)
             } else {
@@ -8215,8 +8276,8 @@ fn run_pass2_internal_with_caps(
             let win1_start = Pos1(win1_lo);
             let win1_end = Pos1(win1_hi);
 
-            let win2_lo = cand.bp2_est.0.saturating_sub(PASS2_WINDOW_FLANK_BP).max(1);
-            let unclamped2_hi = cand.bp2_est.0.saturating_add(PASS2_WINDOW_FLANK_BP);
+            let win2_lo = cand.bp2_est.0.saturating_sub(flank_bp).max(1);
+            let unclamped2_hi = cand.bp2_est.0.saturating_add(flank_bp);
             let win2_hi = if *chr2_len > 0 {
                 unclamped2_hi.min(*chr2_len).max(win2_lo)
             } else {
@@ -17843,5 +17904,18 @@ mod tests {
             3,
             "all 3 chr20 BNDs (84 bp IMPRECISE pair + unrelated middle PRECISE BND) must survive"
         );
+    }
+
+    #[test]
+    fn dynamic_pass2_flank_scales_for_long_inserts_while_crai_sink_span_stays_pinned_1201() {
+        assert_eq!(CRAI_SINK_REF_SPAN_BP, 1_201);
+        assert_eq!(dynamic_pass2_window_flank_bp(500), 600);
+        assert_eq!(dynamic_pass2_window_flank_bp(1_000), 600);
+        assert_eq!(dynamic_pass2_window_flank_bp(1_200), 600);
+        assert_eq!(dynamic_pass2_window_flank_bp(2_000), 1_000);
+        assert_eq!(dynamic_pass2_window_flank_bp(10_000), 1_500);
+
+        assert_eq!(dynamic_max_oea_window_span_bp(600), 2_400);
+        assert_eq!(dynamic_max_oea_window_span_bp(1_500), 4_200);
     }
 }

@@ -107,6 +107,8 @@ pub const POA_LOW_QUAL_WEIGHT: u32 = 1;
 
 /// Hard ceiling on distinct SV allele clusters retained per tile (`1,024`).
 pub const MAX_LONG_READ_CLUSTERS: usize = 1_024;
+/// Absolute upper bound (`64 * MAX_LONG_READ_CLUSTERS`) for tile-scaled `max_clusters`.
+pub const HARD_MAX_LONG_READ_CLUSTERS: usize = MAX_LONG_READ_CLUSTERS * 64;
 
 /// Hard ceiling on retained heap memory across [`LongReadSvCollector`] per tile (`16 MiB`).
 pub const MAX_LONG_READ_TILE_BYTES: usize = 16 * 1024 * 1024;
@@ -3725,9 +3727,9 @@ impl LongReadCollectorConfig {
                 self.cluster_min_len_ratio
             )));
         }
-        if self.max_clusters == 0 || self.max_clusters > MAX_LONG_READ_CLUSTERS {
+        if self.max_clusters == 0 || self.max_clusters > HARD_MAX_LONG_READ_CLUSTERS {
             return Err(VardictError::Parse(format!(
-                "LongReadCollectorConfig::max_clusters must be in 1..={MAX_LONG_READ_CLUSTERS} (got {})",
+                "LongReadCollectorConfig::max_clusters must be in 1..={HARD_MAX_LONG_READ_CLUSTERS} (got {})",
                 self.max_clusters
             )));
         }
