@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -108,20 +109,67 @@ def parse_vs_cpp(spec):
     return default_ratio, overrides
 
 
+def _safe_dir(raw, label):
+    raw_str = os.fspath(raw)
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"perf_budget: invalid {label} directory: {raw_str!r}")
+    return pathlib.Path(os.path.realpath(raw_str))
+
+
+def _safe_child_json(base_dir, leaf):
+    if (
+        not leaf
+        or "\x00" in leaf
+        or "/" in leaf
+        or "\\" in leaf
+        or leaf in (".", "..")
+        or pathlib.Path(leaf).name != leaf
+    ):
+        raise ValueError(f"perf_budget: invalid target filename: {leaf!r}")
+    base_real = os.path.realpath(os.fspath(base_dir))
+    cand_real = os.path.realpath(os.path.join(base_real, leaf))
+    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+        raise ValueError(
+            f"perf_budget: target {leaf!r} escapes directory {base_real!r}"
+        )
+    return pathlib.Path(cand_real)
+
+
 def resolve_target_path(name, curr_dir, explicit_dir=False):
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"perf_budget: invalid target name: {name!r}")
     p = pathlib.Path(name)
     if not explicit_dir and p.is_file():
-        return p.stem if p.suffix == ".json" else p.name, p
+        real_p = os.path.realpath(os.fspath(p))
+        parent_real = os.path.realpath(os.path.dirname(real_p))
+        if os.path.commonpath([parent_real, real_p]) != parent_real or real_p == parent_real:
+            raise ValueError(f"perf_budget: unsafe target path: {name!r}")
+        resolved = pathlib.Path(real_p)
+        return (p.stem if p.suffix == ".json" else p.name), resolved
+    if ".." in p.parts:
+        raise ValueError(f"perf_budget: path traversal not allowed in target: {name!r}")
+    if explicit_dir and ("/" in name or "\\" in name):
+        raise ValueError(f"perf_budget: invalid target name: {name!r}")
     leaf = (
         p.name
         if p.suffix == ".json"
         else (name if name.endswith(".json") else f"{name}.json")
     )
+    if (
+        not leaf
+        or "\x00" in leaf
+        or "/" in leaf
+        or "\\" in leaf
+        or leaf in (".", "..")
+        or pathlib.Path(leaf).name != leaf
+    ):
+        raise ValueError(f"perf_budget: invalid target name: {name!r}")
     stem = pathlib.Path(leaf).stem
-    cand1 = curr_dir / leaf
+    cand1 = _safe_child_json(curr_dir, leaf)
     if cand1.is_file() or explicit_dir:
         return stem, cand1
-    cand2 = pathlib.Path("benchmarks/evidence") / leaf
+    ev_dir = _safe_dir("benchmarks/evidence", "evidence")
+    cand2 = _safe_child_json(ev_dir, leaf)
     if cand2.is_file():
         return stem, cand2
     return stem, cand1
@@ -137,12 +185,15 @@ def main():
     args = parser.parse_args()
 
     explicit_curr = args.current is not None
-    curr_dir = (
-        pathlib.Path(args.current)
-        if explicit_curr
-        else pathlib.Path("benchmarks/evidence")
-    )
-    base_dir = pathlib.Path(args.baseline) if args.baseline else None
+    try:
+        curr_dir = (
+            _safe_dir(args.current, "--current")
+            if explicit_curr
+            else _safe_dir("benchmarks/evidence", "evidence")
+        )
+        base_dir = _safe_dir(args.baseline, "--baseline") if args.baseline else None
+    except ValueError as exc:
+        sys.exit(str(exc))
     cpp_default, cpp_overrides = parse_vs_cpp(args.vs_cpp)
 
     target_list = list(args.names)
@@ -167,10 +218,15 @@ def main():
     max_mult = 1.0 + (args.tolerance / 100.0)
 
     for raw_name in target_list:
-        n, path = resolve_target_path(raw_name, curr_dir, explicit_dir=explicit_curr)
-        if not path.is_file():
+        try:
+            n, path = resolve_target_path(raw_name, curr_dir, explicit_dir=explicit_curr)
+        except ValueError as exc:
+            sys.exit(str(exc))
+        path_real = os.path.realpath(os.fspath(path))
+        path_parent = os.path.realpath(os.path.dirname(path_real))
+        if os.path.commonpath([path_parent, path_real]) != path_parent or not os.path.isfile(path_real):
             sys.exit(f"perf_budget: {n} file not found at {path}")
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path_real, "r", encoding="utf-8") as fh:
             d = json.load(fh)
         j, r = d.get("java_time"), d.get("rust_time")
         rc_time = d.get("rust_cram_time")
@@ -351,12 +407,20 @@ def main():
 
         # 5. Baseline vs current relative regression check
         if base_dir is not None:
-            _, bpath = resolve_target_path(n, base_dir, explicit_dir=True)
-            if not bpath.is_file():
+            try:
+                _, bpath = resolve_target_path(n, base_dir, explicit_dir=True)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            base_real = os.path.realpath(os.fspath(base_dir))
+            bpath_real = os.path.realpath(os.fspath(bpath))
+            if (
+                os.path.commonpath([base_real, bpath_real]) != base_real
+                or not os.path.isfile(bpath_real)
+            ):
                 row["baseline_error"] = f"missing baseline file {bpath}"
                 p = False
             else:
-                with open(bpath, "r", encoding="utf-8") as bfh:
+                with open(bpath_real, "r", encoding="utf-8") as bfh:
                     bd = json.load(bfh)
                 base_rw = extract_rust_wall(bd)
                 curr_rw = extract_rust_wall(d)

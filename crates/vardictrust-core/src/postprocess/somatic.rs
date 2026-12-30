@@ -52,6 +52,31 @@ const AF_DIFF: &str = "AFDiff";
 const COMPLEX: &str = "Complex";
 const SNV: &str = "SNV";
 
+#[inline]
+fn is_suppressed_weak_split_inv(config: &Config, v: &Variant) -> bool {
+    let weak = config.compat.sv_filter_weak_unpaired_split_inv
+        && !config.is_long_read_preset()
+        && v.weak_unpaired_split_inv
+        && v.pos_coverage < config.weak_split_inv_floor();
+    let long = config.compat.sv_filter_long_unpaired_split_inv
+        && !config.is_long_read_preset()
+        && config.amplicon.is_none()
+        && v.long_unpaired_split_inv;
+    weak || long
+}
+
+#[inline]
+fn is_suppressed_somatic_weak_split_inv(config: &Config, sv: &SomaticVariant) -> bool {
+    match sv.status.as_str() {
+        STRONG_SOMATIC | SAMPLE_SPECIFIC => is_suppressed_weak_split_inv(config, &sv.variant1),
+        STRONG_LOH | DELETION => sv
+            .variant2
+            .as_ref()
+            .is_some_and(|v2| is_suppressed_weak_split_inv(config, v2)),
+        _ => false,
+    }
+}
+
 /// Output of somatic post-processing: a paired variant with its STATUS.
 #[derive(Debug, Clone)]
 pub struct SomaticVariant {
@@ -824,15 +849,24 @@ fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>, pil
 }
 
 /// Region-level post-normalization passes for `Switch 36` (cross-position / cross-class
-/// split-allele reconciliation) and `Ruling 3` (same-sample-class collision deduplication).
+/// split-allele reconciliation), `Ruling 3` (same-sample-class collision deduplication),
+/// and Switches #60/#62 (`sv_filter_weak_unpaired_split_inv` & `sv_filter_long_unpaired_split_inv` solo weak/long unpaired `<INV>` suppression).
 #[cfg(test)]
 pub(crate) fn finalize_somatic_post_passes(
     config: &Config,
     splice: &rustc_hash::FxHashSet<String>,
     results: &mut Vec<SomaticVariant>,
 ) {
+    if results.is_empty() {
+        return;
+    }
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
-    if results.len() <= 1 || !pileup_left_align_ok {
+    let filter_weak_inv = (config.compat.sv_filter_weak_unpaired_split_inv
+        && !config.is_long_read_preset())
+        || (config.compat.sv_filter_long_unpaired_split_inv
+            && !config.is_long_read_preset()
+            && config.amplicon.is_none());
+    if (results.len() <= 1 || !pileup_left_align_ok) && !filter_weak_inv {
         return;
     }
     let old = std::mem::take(results);
@@ -1066,8 +1100,19 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
     splice: &rustc_hash::FxHashSet<String>,
     results: &mut Vec<(i32, SomaticVariant)>,
 ) {
+    if results.is_empty() {
+        return;
+    }
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    let filter_weak_inv = (config.compat.sv_filter_weak_unpaired_split_inv
+        && !config.is_long_read_preset())
+        || (config.compat.sv_filter_long_unpaired_split_inv
+            && !config.is_long_read_preset()
+            && config.amplicon.is_none());
     if results.len() <= 1 || !pileup_left_align_ok {
+        if filter_weak_inv {
+            results.retain(|(_, sv)| !is_suppressed_somatic_weak_split_inv(config, sv));
+        }
         return;
     }
 
@@ -1293,7 +1338,11 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
         }
     }
 
-    if do_left_align && config.compat.coordinate_sorted_vars {
+    if filter_weak_inv {
+        results.retain(|(_, sv)| !is_suppressed_somatic_weak_split_inv(config, sv));
+    }
+
+    if do_left_align && config.compat.coordinate_sorted_vars && results.len() > 1 {
         results.sort_by_key(|&(orig, ref sv)| sv.variant1.effective_sort_pos(orig));
     }
 }
@@ -1376,6 +1425,11 @@ fn calling_for_one_sample(
         }
         let vtype = variant_cow.var_type_cow();
         if !variant_cow.is_good_var(ref_var_cow.as_deref(), &vtype, splice, config) {
+            continue;
+        }
+        if (!reconcile_split || config.pileup || variant_cow.var_allele.contains('<'))
+            && is_suppressed_weak_split_inv(config, variant_cow.as_ref())
+        {
             continue;
         }
         let mut v = variant_cow.into_owned();
@@ -1970,6 +2024,15 @@ fn print_variations_from_first_sample_inner_with_ref(
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
+    let run_trailing_v2 = rescue_trailing_v2 && !v2.variants.is_empty();
+    let v2_desc_index = build_desc_index(&v2);
+    let is_solo_suppressed_v1_weak_inv = |cand: &Variant, v2_vars: &Vars| -> bool {
+        !run_trailing_v2
+            && is_suppressed_weak_split_inv(config, cand)
+            && (!reconcile_split || cand.var_allele.contains('<'))
+            && (pipeline.is_none() || cand.description.contains('<'))
+            && lookup_v2_by_desc(v2_vars, v2_desc_index.as_ref(), &cand.description).is_none()
+    };
     let mut called_norm_keys: Vec<NormAlleleKey> = Vec::new();
     // Keep `v1` unconsumed until `entry_passes` succeeds so the LOH-only early return
     // preserves `v1.variant_by_desc`, `v1.variants.first()`, `v1.ref_variant`, and `v1.sv`.
@@ -1979,15 +2042,20 @@ fn print_variations_from_first_sample_inner_with_ref(
     // `REF == ALT` candidates upfront so normal-only `StrongLOH` and subsequent alleles fall through cleanly.
     let entry_passes = if continue_after_bad {
         v1.variants.iter().any(|cand| {
-            (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele) && {
-                let vt = cand.var_type_cow();
-                cand.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config)
-            }
+            (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+                && !is_solo_suppressed_v1_weak_inv(cand, &v2)
+                && {
+                    let vt = cand.var_type_cow();
+                    cand.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config)
+                }
         })
     } else {
         v1.variants
             .iter()
-            .find(|cand| !skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+            .find(|cand| {
+                (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+                    && !is_solo_suppressed_v1_weak_inv(cand, &v2)
+            })
             .is_some_and(|first_v| {
                 let vt = first_v.var_type_cow();
                 first_v.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config)
@@ -2017,8 +2085,6 @@ fn print_variations_from_first_sample_inner_with_ref(
     // When `run_trailing_v2` is true (`joachimwolff/VarDictJava#4`), keep `v1` borrowed
     // across the `v1` loop so `emit_v2_loh_fallback` still has `v1.variant_by_desc` and
     // `v1.ref_variant` (`build_var_for_print_from_v1_compat`).
-    let run_trailing_v2 = rescue_trailing_v2 && !v2.variants.is_empty();
-    let v2_desc_index = build_desc_index(&v2);
     let mut v1_slot = Some(v1);
     let start_idx = results.len();
     {
@@ -2040,8 +2106,11 @@ fn print_variations_from_first_sample_inner_with_ref(
             if skip_eq_non_pileup && vref_cow.ref_allele == vref_cow.var_allele {
                 continue;
             }
+            if is_solo_suppressed_v1_weak_inv(vref_cow.as_ref(), &v2) {
+                continue;
+            }
             let vartype_check = vref_cow.var_type_cow();
-            let need_good_check = if skip_eq_non_pileup {
+            let need_good_check = if skip_eq_non_pileup || !run_trailing_v2 {
                 continue_after_bad || checked_non_eq
             } else {
                 continue_after_bad || idx > 0
@@ -2207,8 +2276,16 @@ fn print_variations_from_first_sample_inner_with_ref(
 
                 // combineAnalysis gate (:193-197): not SNV, description longer than 10
                 // or matching MINUS_NUM_NUM (-\d\d), low pos coverage, and not an SV
-                // ('<') → re-run the pipeline on both BAMs combined
-                if vref.var_type != SNV
+                // ('<') → re-run the pipeline on both BAMs combined.
+                // Under `--sv=local|graph|full`, SVs already jointly colored-scored by
+                // `run_local_sv_somatic` (`Vars.sv` / `Variant.sv` non-empty) bypass
+                // single-pass `combine_analysis` so low-VD somatic SVs are never dropped
+                // when combined Tumor+Normal AF dips below `config.freq`.
+                let local_sv_scored = config.sv_mode.is_new_engine()
+                    && !config.no_sv
+                    && (!sv1_cow.is_empty() || !vref.sv.is_empty());
+                if !local_sv_scored
+                    && vref.var_type != SNV
                     && (nt.len() > 10 || minus_num_num_find(nt))
                     && i64::from(vref.pos_coverage) < i64::from(config.min_reads) + 3
                     && !nt.contains('<')
@@ -2240,6 +2317,7 @@ fn print_variations_from_first_sample_inner_with_ref(
 
                 if reconcile_split
                     && run_trailing_v2
+                    && !(type_str == STRONG_SOMATIC && is_suppressed_weak_split_inv(config, &vref))
                     && !norm_keys_contains_variant(&called_norm_keys, &vref)
                 {
                     called_norm_keys.push(norm_allele_key_from_variant(&vref));
@@ -2403,8 +2481,12 @@ fn print_variations_from_second_sample(
 
         // combineAnalysis gate (:301-302): low normal coverage, not an SV, long
         // description or a -\d\d pattern (MINUS_NUM_NUM, Patterns.java:18)
+        let local_sv_scored = config.sv_mode.is_new_engine()
+            && !config.no_sv
+            && (!sv2_cow.is_empty() || !v2var.sv.is_empty());
         let description = &v2var.description;
-        let should_combine = i64::from(v2var.pos_coverage) < i64::from(config.min_reads) + 3
+        let should_combine = !local_sv_scored
+            && i64::from(v2var.pos_coverage) < i64::from(config.min_reads) + 3
             && !description.contains('<')
             && (description.len() > 10 || minus_num_num_find(description));
         let mut type_str: &'static str = STRONG_LOH;
@@ -2903,6 +2985,12 @@ fn determinate_type(
     let vtc = variant_to_compare;
     let vartype = &standard_variant.var_type;
 
+    let likely_somatic_allowed = !config.compat.somatic_likely_requires_tumor_af_gt_normal
+        || (standard_variant.frequency.is_finite()
+            && vtc.frequency.is_finite()
+            && (standard_variant.frequency > vtc.frequency
+                || (vtc.pos_coverage <= 1 && vtc.frequency < 0.5)));
+
     let type_str = if vtc.is_good_var(v2_ref_variant, vartype, splice, config) {
         let t_freq = standard_variant.frequency;
         let n_het = vtc.frequency < 0.8 && vtc.frequency > 0.2;
@@ -2914,12 +3002,13 @@ fn determinate_type(
                     && somatic_fisher_loh_passes(standard_variant, vtc)))
         {
             LIKELY_LOH
-        } else if vtc.frequency < config.lofreq || vtc.pos_coverage <= 1 {
+        } else if (vtc.frequency < config.lofreq || vtc.pos_coverage <= 1) && likely_somatic_allowed
+        {
             LIKELY_SOMATIC
         } else {
             GERMLINE
         }
-    } else if vtc.frequency < config.lofreq || vtc.pos_coverage <= 1 {
+    } else if (vtc.frequency < config.lofreq || vtc.pos_coverage <= 1) && likely_somatic_allowed {
         LIKELY_SOMATIC
     } else {
         AF_DIFF
@@ -4569,8 +4658,12 @@ mod tests {
                 ref_meth_sum,
                 ref_meth_cnt,
                 is_hotspot,
+                weak_unpaired_split_inv,
+                long_unpaired_split_inv,
                 complex_ref_meta: _,
             } = a;
+            assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
+            assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);
@@ -8333,6 +8426,169 @@ mod tests {
         assert!(
             comparisons <= 4 * ALLELES as u64,
             "description comparisons must stay linear in allele count, got {comparisons} for {ALLELES} alleles"
+        );
+    }
+
+    /// Switch #63 (`somatic_likely_requires_tumor_af_gt_normal`): real-data cases from
+    /// SEQC2 FFX_24h FFPE (`chr22:50220864 G>A`, `chr7:151312681 G>T`) and GIAB HG008
+    /// (`chr8:133541080`), plus boundary tie, 1x normal error, high-VAF vs 1/2 normal,
+    /// `is_noise` `StrongSomatic` preservation, and `NaN` fail-closed guards.
+    #[test]
+    fn test_switch63_somatic_likely_requires_tumor_af_gt_normal() {
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_var = |vt: &str,
+                      ref_a: &str,
+                      alt_a: &str,
+                      dp: i32,
+                      vd: i32,
+                      af: f64,
+                      qmean: f64,
+                      good_extras: bool| {
+            let mut v = Variant::new();
+            v.var_type = vt.to_string();
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = alt_a.to_string();
+            v.total_pos_cov = dp;
+            v.pos_coverage = vd;
+            v.hicnt = if good_extras { vd } else { 0 };
+            v.fwd = (vd + 1) / 2;
+            v.rev = vd - v.fwd;
+            v.ref_fwd_cov = (dp - vd).max(0) / 2;
+            v.ref_rev_cov = (dp - vd).max(0) - v.ref_fwd_cov;
+            v.frequency = af;
+            v.mean_position = if good_extras { 24.0 } else { 2.0 };
+            v.mean_quality = qmean;
+            v.mean_mapping_quality = if good_extras { 60.0 } else { 5.0 };
+            v.hq_lq_ratio = if good_extras { 10.0 } else { 0.1 };
+            v.pstd = good_extras;
+            v.qstd = good_extras;
+            v
+        };
+
+        let mut cfg_vj = test_config();
+        cfg_vj.compat = crate::config::COMPAT_VARDICTJAVA_1_8_3;
+        let mut cfg_v13 = test_config();
+        cfg_v13.compat = crate::config::COMPAT_V1_3;
+        let mut cfg_only = test_config();
+        cfg_only.compat = crate::config::CompatProfile::only_switch(62).unwrap();
+        let mut cfg_off = test_config();
+        cfg_off.compat = crate::config::COMPAT_OFF;
+
+        // 1. FFX_24h chr22:50220864 G>A (T=19/861=0.0221, N=6/270=0.0222):
+        //    good normal -> Germline; bad normal -> AFDiff.
+        let t_ffx = mk_var("SNV", "G", "A", 861, 19, 0.0221, 35.0, true);
+        let n_ffx_good = mk_var("SNV", "G", "A", 270, 6, 0.0222, 35.0, true);
+        let n_ffx_bad = mk_var("SNV", "G", "A", 270, 6, 0.0222, 35.0, false);
+        for (lbl, cfg) in [("vj", &cfg_vj), ("v1.3", &cfg_v13)] {
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_good.clone(), &splice),
+                LIKELY_SOMATIC,
+                "{lbl} good normal chr22:50220864"
+            );
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_bad.clone(), &splice),
+                LIKELY_SOMATIC,
+                "{lbl} bad normal chr22:50220864"
+            );
+        }
+        for (lbl, cfg) in [("only_62", &cfg_only), ("off", &cfg_off)] {
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_good.clone(), &splice),
+                GERMLINE,
+                "{lbl} good normal chr22:50220864"
+            );
+            assert_eq!(
+                determinate_type(cfg, None, &t_ffx, &mut n_ffx_bad.clone(), &splice),
+                AF_DIFF,
+                "{lbl} bad normal chr22:50220864"
+            );
+        }
+
+        // 2. Exact tie (T=0.04, N=0.04, N_VD=3) -> Germline / AFDiff under COMPAT_OFF.
+        let t_tie = mk_var("SNV", "G", "A", 75, 3, 0.04, 35.0, true);
+        let n_tie_good = mk_var("SNV", "G", "A", 75, 3, 0.04, 35.0, true);
+        let n_tie_bad = mk_var("SNV", "G", "A", 75, 3, 0.04, 35.0, false);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_tie_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_tie_bad.clone(), &splice),
+            AF_DIFF
+        );
+
+        // 3. 1x normal homozygous germline (FFX_24h chr7:151312681 G>T, T=23/23=1.0, N=1/1=1.0).
+        let t_hom = mk_var("SNV", "G", "T", 23, 23, 1.0, 35.0, true);
+        let n_hom_good = mk_var("SNV", "G", "T", 1, 1, 1.0, 35.0, true);
+        let n_hom_bad = mk_var("SNV", "G", "T", 1, 1, 1.0, 35.0, false);
+        assert_eq!(
+            determinate_type(&cfg_v13, None, &t_hom, &mut n_hom_good.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+        // With min_reads=2, 1x normal fails is_good_var -> AFDiff; with min_reads=1 -> Germline.
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_hom, &mut n_hom_good.clone(), &splice),
+            AF_DIFF
+        );
+        let mut cfg_off_mr1 = cfg_off.clone();
+        cfg_off_mr1.min_reads = 1;
+        assert_eq!(
+            determinate_type(&cfg_off_mr1, None, &t_hom, &mut n_hom_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_hom, &mut n_hom_bad.clone(), &splice),
+            AF_DIFF
+        );
+
+        // 4. Single normal error read at normal depth >= 3 (T=3/100=0.03, N=1/20=0.05 < 0.5).
+        let t_err1 = mk_var("SNV", "G", "A", 100, 3, 0.03, 35.0, true);
+        let n_err1 = mk_var("SNV", "G", "A", 20, 1, 0.05, 35.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_err1, &mut n_err1.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+
+        // 5. High-VAF tumor vs 1/2 normal (T=15/20=0.75, N=1/2=0.50 -> T > N).
+        let t_hi = mk_var("SNV", "G", "A", 20, 15, 0.75, 35.0, true);
+        let n_half = mk_var("SNV", "G", "A", 2, 1, 0.50, 35.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_hi, &mut n_half.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+
+        // 6. Real somatic TP with TiN (HG008 chr8:133541080, T=11/69=0.1594, N=4/88=0.0455).
+        let t_h8 = mk_var("Complex", "GACAT", "TAAAC", 69, 11, 0.1594, 35.0, true);
+        let n_h8 = mk_var("Complex", "GACAT", "TAAAC", 88, 4, 0.0455, 35.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_h8, &mut n_h8.clone(), &splice),
+            LIKELY_SOMATIC
+        );
+
+        // 7. Noisy normal (qmean=4.0, N_VD=2, T=0.03, N=0.04): is_noise still promotes to StrongSomatic.
+        let t_noise = mk_var("SNV", "G", "A", 100, 3, 0.03, 35.0, true);
+        let mut n_noise = mk_var("SNV", "G", "A", 50, 2, 0.04, 4.0, true);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_noise, &mut n_noise, &splice),
+            STRONG_SOMATIC
+        );
+        assert_eq!(n_noise.pos_coverage, 0);
+
+        // 8. Non-finite (NaN) frequency in tumor or normal fails closed to Germline / AFDiff.
+        let t_nan = mk_var("SNV", "G", "A", 100, 5, f64::NAN, 35.0, true);
+        let n_nan_good = mk_var("SNV", "G", "A", 100, 3, f64::NAN, 35.0, true);
+        let n_nan_bad = mk_var("SNV", "G", "A", 100, 3, f64::NAN, 35.0, false);
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_nan, &mut n_tie_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_nan_good.clone(), &splice),
+            GERMLINE
+        );
+        assert_eq!(
+            determinate_type(&cfg_off, None, &t_tie, &mut n_nan_bad.clone(), &splice),
+            AF_DIFF
         );
     }
 }

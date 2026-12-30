@@ -31,9 +31,11 @@
 //! high-depth data (verified by block-codec profiling during diagnosis).
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 use vardictrust_core::config::Config;
+#[cfg(unix)]
 use vardictrust_core::types::Pos0;
 
 fn workspace_root() -> PathBuf {
@@ -45,6 +47,7 @@ fn workspace_root() -> PathBuf {
 const TILE_CHR: &str = "chr1";
 const TILE_START: u32 = 1743056;
 const TILE_END: u32 = 1744086;
+#[cfg(unix)]
 const TILE_T_COUNT: usize = 1805;
 
 fn scratch_present(root: &Path) -> bool {
@@ -58,6 +61,7 @@ fn scratch_present(root: &Path) -> bool {
             .exists()
 }
 
+#[cfg(unix)]
 fn query_tile0(cram: &Path, reference: &str) -> usize {
     let config = Config {
         reference: reference.to_string(),
@@ -71,6 +75,7 @@ fn query_tile0(cram: &Path, reference: &str) -> usize {
 /// Child side: decode tile 0 on a thread with `VDR_CRam_STACK` bytes of stack.
 /// On overflow the process dies by signal (never returns); on success it
 /// prints `COUNT=<n>` and exits 0.
+#[cfg(unix)]
 #[test]
 fn cram_stack_child() {
     if std::env::var("VDR_CRam_CHILD").is_err() {
@@ -96,14 +101,27 @@ fn cram_stack_child() {
     println!("COUNT={n}");
 }
 
+#[cfg(unix)]
 fn run_child(stack: usize, suppress_core: bool) -> std::process::Output {
-    let exe = std::env::current_exe().expect("current test exe");
-    let mut cmd = if cfg!(unix) && suppress_core {
+    #[cfg(target_os = "linux")]
+    let mut cmd = if suppress_core {
+        let exe = std::env::current_exe().expect("current test exe");
         let mut c = Command::new("sh");
         c.arg("-c").arg("ulimit -c 0; exec \"$0\" \"$@\"").arg(&exe);
         c
     } else {
-        Command::new(&exe)
+        Command::new("/proc/self/exe")
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut c = Command::new("sh");
+        if suppress_core {
+            c.arg("-c").arg("ulimit -c 0; exec \"$0\" \"$@\"").arg(&exe);
+        } else {
+            c.arg("-c").arg("exec \"$0\" \"$@\"").arg(&exe);
+        }
+        c
     };
     cmd.arg("cram_stack_child")
         .arg("--exact")
@@ -117,6 +135,7 @@ fn run_child(stack: usize, suppress_core: bool) -> std::process::Output {
         .expect("spawn child")
 }
 
+#[cfg(unix)]
 #[test]
 fn cram_worker_stack_thresholds() {
     let root = workspace_root();
@@ -151,7 +170,6 @@ fn cram_worker_stack_thresholds() {
     // Death must be by signal (stack overflow), not a wrong-reason exit
     // (missing .crai, config error, ...): on Unix a signal death has no
     // exit code and the runtime prints "overflowed its stack" to stderr.
-    #[cfg(unix)]
     assert!(
         died.status.code().is_none()
             && String::from_utf8_lossy(&died.stderr).contains("overflowed its stack")

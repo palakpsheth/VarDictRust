@@ -58,16 +58,47 @@ VALID_SUITES = (
     "rnaseq",
     "ablation",
     "tiling",
+    "sv_ratchet",
     "all",
 )
 
-VALID_ALT_RE = re.compile(
-    r"^(?:[ACGTN]+|<[A-Za-z0-9_-]+>)(?:,(?:[ACGTN]+|<[A-Za-z0-9_-]+>))*$"
+_BND_LOCUS_PAT = r"(?![*=])[^\x00-\x20\x7f-\U0010ffff,;<>\[\]]+:[1-9][0-9]*"
+_BND_ALT_PAT = (
+    rf"(?:[ACGTN]+\[{_BND_LOCUS_PAT}\["
+    rf"|\[{_BND_LOCUS_PAT}\[[ACGTN]+"
+    rf"|[ACGTN]+\]{_BND_LOCUS_PAT}\]"
+    rf"|\]{_BND_LOCUS_PAT}\][ACGTN]+)"
 )
+_SINGLE_ALT_PAT = rf"(?:[ACGTN]+|<[A-Za-z0-9_-]+>|{_BND_ALT_PAT})"
+VALID_ALT_RE = re.compile(rf"^{_SINGLE_ALT_PAT}(?:,{_SINGLE_ALT_PAT})*$")
+BND_ALT_RE = re.compile(rf"^{_BND_ALT_PAT}$")
 CORRUPT_SV_TOKENS = ("<INN>", "<NEL>", "<AUP>", "<INS_CORRUPT>")
 CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 TVAF_RE = re.compile(r"(?:^|;)TVAF=([0-9.eE+-]+)")
 DNA_RE = re.compile(r"^[ACGTN]+$")
+
+
+def resolve_truvari_bin() -> str | None:
+    """Resolve Truvari executable from `TRUVARI_BIN` (file or dir), `PATH`, or `truvari-env`."""
+    explicit = os.environ.get("TRUVARI_BIN")
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        if os.path.isdir(explicit):
+            cand = os.path.join(explicit, "truvari")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return None
+    on_path = shutil.which("truvari")
+    if on_path:
+        return on_path
+    conda_root = os.environ.get("CONDA_ROOT") or os.path.join(
+        os.path.expanduser("~"), "miniconda3"
+    )
+    fallback = os.path.join(conda_root, "envs", "truvari-env", "bin", "truvari")
+    if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        return fallback
+    return None
 
 
 def ensure_tool_paths() -> None:
@@ -78,9 +109,16 @@ def ensure_tool_paths() -> None:
         conda_root, "envs", "g4-tools", "bin"
     )
     oracle_bin = os.path.join(conda_root, "envs", "vardict-oracle", "bin")
+    truvari_env = os.environ.get("TRUVARI_BIN")
+    if truvari_env and os.path.isfile(truvari_env):
+        truvari_dir = os.path.dirname(os.path.abspath(truvari_env))
+    elif truvari_env and os.path.isdir(truvari_env):
+        truvari_dir = truvari_env
+    else:
+        truvari_dir = os.path.join(conda_root, "envs", "truvari-env", "bin")
     cur_parts = os.environ.get("PATH", "").split(os.pathsep)
     prepend = []
-    for cand in (g4_bin, oracle_bin):
+    for cand in (g4_bin, oracle_bin, truvari_dir):
         if os.path.isdir(cand) and cand not in cur_parts:
             prepend.append(cand)
     if prepend:
@@ -112,6 +150,8 @@ def resolve_data_root(root_dir: Path) -> Path:
 def expected_vartype(ref_a: str, alt_a: str) -> str:
     if alt_a == ".":
         return ""
+    if BND_ALT_RE.match(alt_a):
+        return "BND"
     if alt_a.startswith("<"):
         inner = alt_a[1:-1]
         return inner.split("-", 1)[0]
@@ -739,8 +779,39 @@ def audit_compat_off_vcf(
                     f"{label}: INFO HICNT={hicnt} outside [0, {hi_bound}]: {line}"
                 )
 
+        alt_tokens = [] if alt_a == "." else alt_a.split(",")
+        is_bnd = kv.get("SVTYPE") == "BND" or any(
+            BND_ALT_RE.match(a) for a in alt_tokens
+        )
         is_sv = alt_a.startswith("<")
-        if is_sv:
+        if is_bnd:
+            if not alt_tokens or not all(BND_ALT_RE.match(a) for a in alt_tokens):
+                raise AssertionError(
+                    f"{label}: SVTYPE=BND with non-BND ALT={alt_a!r}: {line}"
+                )
+            if len(ref_a) != 1 or ref_a not in ("A", "C", "G", "T", "N"):
+                raise AssertionError(
+                    f"{label}: BND non-1bp REF={ref_a!r}: {line}"
+                )
+            if kv.get("SVTYPE") != "BND":
+                raise AssertionError(
+                    f"{label}: BND record missing SVTYPE=BND: {line}"
+                )
+            for req_k in ("MATEID", "EVENT"):
+                if not kv.get(req_k):
+                    raise AssertionError(
+                        f"{label}: BND record missing {req_k}: {line}"
+                    )
+            for forbidden_k in ("END", "SVLEN"):
+                if forbidden_k in kv:
+                    raise AssertionError(
+                        f"{label}: BND record leaked INFO/{forbidden_k}: {line}"
+                    )
+            if "TYPE" in kv and kv["TYPE"] != "BND":
+                raise AssertionError(
+                    f"{label}: BND stale TYPE={kv['TYPE']} (expected BND): {line}"
+                )
+        elif is_sv:
             if len(ref_a) != 1 or ref_a not in ("A", "C", "G", "T", "N"):
                 raise AssertionError(
                     f"{label}: symbolic SV non-1bp REF={ref_a!r}: {line}"
@@ -1022,8 +1093,16 @@ def audit_compat_off_vcf(
             for ln in norm_vcf.splitlines()
             if ln and not ln.startswith("#")
         ]
-        c_split = [r for r in split_recs if r[4] != "." and not r[4].startswith("<")]
-        c_norm = [r for r in norm_recs if r[4] != "." and not r[4].startswith("<")]
+        c_split = [
+            r
+            for r in split_recs
+            if r[4] != "." and not r[4].startswith("<") and not BND_ALT_RE.match(r[4])
+        ]
+        c_norm = [
+            r
+            for r in norm_recs
+            if r[4] != "." and not r[4].startswith("<") and not BND_ALT_RE.match(r[4])
+        ]
         if len(split_recs) != len(norm_recs) or len(c_split) != len(c_norm):
             raise AssertionError(
                 f"{label}: bcftools norm record count mismatch (total {len(split_recs)} vs {len(norm_recs)}, concrete {len(c_split)} vs {len(c_norm)})"
@@ -1321,6 +1400,7 @@ class RunCache:
         self.cache_dir = os.path.join(work_tmp, "run_cache")
         os.makedirs(self.cache_dir, exist_ok=True)
         self.threads_per_job = threads_per_job
+        self.max_engine_jobs = max_engine_jobs
         self.sem = threading.Semaphore(max_engine_jobs)
         self.audit_stats = audit_stats
         self._lock = threading.Lock()
@@ -3314,37 +3394,45 @@ def run_suite_wave5(
         )
 
     # Gate 5: Bounded -L (--min-sv-len) materialization, discordant suppression, & -L 1000000 32,768 bp ceiling
-    for sname, rfa, sbam, sreg in (
+    for sname, rfa, sbam, sreg, compat_flag, expect_off_suppressed in (
         (
             "Colo829_DUP843",
             p.fa_hg19,
             f"{p.vj_bams}/Colo829.chr20.DUPDiscSV.bam",
             "chr20:47124929-47131802",
+            "--compat=off",
+            False,
         ),
         (
             "Colo829_MarkingDUP",
             p.fa_hg19,
             f"{p.vj_bams}/Colo829.chr20.MarkingDUPSV.bam",
             "chr20:47131954-47132045",
+            "--compat=off",
+            False,
         ),
         (
             "NA12878_INVSimple",
             p.fa_hs38dh,
             f"{p.vj_bams}/NA12878.chrom20.INVSimpleSV.bam",
             "20:1961100-1961400",
+            "--compat=v1.3",
+            True,
         ),
         (
             "NA12878_INVFull",
             p.fa_hs38dh,
             f"{p.vj_bams}/NA12878.chrom20.INVFullSV.bam",
             "20:5926940-5927179",
+            "--compat=v1.3",
+            True,
         ),
     ):
         mgz = cache.run_vcf_gz(
             f"w5_mat_{sname}",
             rfa,
             sbam,
-            ["-R", sreg, "-f", "0.001", "--compat=off", "--vcf-all-alleles"],
+            ["-R", sreg, "-f", "0.001", compat_flag, "--vcf-all-alleles"],
         )
         with gzip.open(mgz, "rt", encoding="utf-8") as fh:
             mrows = [
@@ -3355,7 +3443,32 @@ def run_suite_wave5(
         if any("<" in r[4] for r in mrows) or not any(
             max(len(r[3]), len(r[4])) >= 20 and DNA_RE.match(r[4]) for r in mrows
         ):
-            raise AssertionError(f"{sname}: sub-1kb SV materialization check failed")
+            raise AssertionError(
+                f"{sname}: sub-1kb SV materialization check failed under {compat_flag}"
+            )
+        if expect_off_suppressed:
+            # Switch #60 (`sv_filter_weak_unpaired_split_inv`) suppresses VD=2 unpaired
+            # split-only <INV> artifacts under --compat=off while frozen --compat=v1.3 preserves them.
+            off_mgz = cache.run_vcf_gz(
+                f"w5_mat_{sname}_off",
+                rfa,
+                sbam,
+                ["-R", sreg, "-f", "0.001", "--compat=off", "--vcf-all-alleles"],
+            )
+            with gzip.open(off_mgz, "rt", encoding="utf-8") as fh:
+                off_rows = [
+                    ln.rstrip("\n").split("\t")
+                    for ln in fh
+                    if not ln.startswith("#") and ln.strip()
+                ]
+            if any(
+                "<" in r[4]
+                or (max(len(r[3]), len(r[4])) >= 20 and DNA_RE.match(r[4]))
+                for r in off_rows
+            ):
+                raise AssertionError(
+                    f"{sname}: expected Switch #60 under --compat=off to suppress weak unpaired <INV>, got {off_rows!r}"
+                )
 
     for dname, rfa, dbam, dreg, sup_l, res_l in (
         (
@@ -6361,6 +6474,9 @@ def run_suite_wave6(
     vj_subst_shift3 = 0
     off_indel_shift3 = 0
     multi_end_dups = 0
+    v13_dup_count = 0
+    off_dup_count = 0
+    off_multi_end_dups = 0
     for cname, ckind, rfa, bspec, cextra in w6_cohorts:
         cgz = cache.run_vcf_gz(
             f"w6_{cname}",
@@ -6391,14 +6507,15 @@ def run_suite_wave6(
                         kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
                         if int(kv.get("SHIFT3", "0")) > 0:
                             vj_subst_shift3 += 1
-        dup_ends: dict[tuple[str, int, str], set[int]] = {}
+        dup_ends_off: dict[tuple[str, int, str], set[int]] = {}
         with gzip.open(cgz, "rt", encoding="utf-8") as fh:
             for ln in fh:
                 if not ln.startswith("#") and ln.strip():
                     sp = ln.rstrip("\n").split("\t")
                     kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
                     if cname == "GIAB_HG002_1_5M" and sp[4] == "<DUP>":
-                        dup_ends.setdefault((sp[0], int(sp[1]), sp[3]), set()).add(
+                        off_dup_count += 1
+                        dup_ends_off.setdefault((sp[0], int(sp[1]), sp[3]), set()).add(
                             int(kv["END"])
                         )
                     for sa in sp[4].split(","):
@@ -6410,10 +6527,44 @@ def run_suite_wave6(
                         ):
                             off_indel_shift3 += 1
         if cname == "GIAB_HG002_1_5M":
-            multi_end_dups = sum(1 for ends in dup_ends.values() if len(ends) > 1)
-    if vj_subst_shift3 <= 0 or off_indel_shift3 <= 0 or multi_end_dups < 20:
+            off_multi_end_dups = sum(
+                1 for ends in dup_ends_off.values() if len(ends) > 1
+            )
+            # Run distinct-END <DUP> dedup regression against frozen --compat=v1.3
+            # (Switch #35 on, Switch #59 off) and verify --compat=off (Switch #59 on)
+            # suppresses those proper-pair <DUP> FPs.
+            v13_gz = cache.run_vcf_gz(
+                f"w6_v13_{cname}",
+                rfa,
+                bspec,
+                ["--compat=v1.3", "--vcf-all-alleles", *cextra],
+                kind=ckind,
+            )
+            dup_ends_v13: dict[tuple[str, int, str], set[int]] = {}
+            with gzip.open(v13_gz, "rt", encoding="utf-8") as fh:
+                for ln in fh:
+                    if not ln.startswith("#") and ln.strip():
+                        sp = ln.rstrip("\n").split("\t")
+                        if sp[4] == "<DUP>":
+                            v13_dup_count += 1
+                            kv = dict(
+                                x.split("=", 1) for x in sp[7].split(";") if "=" in x
+                            )
+                            dup_ends_v13.setdefault(
+                                (sp[0], int(sp[1]), sp[3]), set()
+                            ).add(int(kv["END"]))
+            multi_end_dups = sum(1 for ends in dup_ends_v13.values() if len(ends) > 1)
+    if (
+        vj_subst_shift3 <= 0
+        or off_indel_shift3 <= 0
+        or multi_end_dups < 20
+        or off_dup_count >= v13_dup_count
+        or off_multi_end_dups >= multi_end_dups
+    ):
         raise AssertionError(
-            f"Wave-6 Gate 1/2 failed: vj_subst_shift3={vj_subst_shift3}, off_indel_shift3={off_indel_shift3}, multi_end_dups={multi_end_dups}"
+            f"Wave-6 Gate 1/2 failed: vj_subst_shift3={vj_subst_shift3}, off_indel_shift3={off_indel_shift3}, "
+            f"multi_end_dups(v1.3)={multi_end_dups}, off_multi_end_dups={off_multi_end_dups}, "
+            f"v13_dup_count={v13_dup_count}, off_dup_count={off_dup_count}"
         )
 
     # Gate 3: Switch 34 (-u --compat=off mate-overlap bidirectional ALD balance)
@@ -10760,7 +10911,9 @@ def run_suite_v120(
         if cols[6] == "PASS"
         and ("STATUS=StrongSomatic" in cols[7] or "STATUS=LikelySomatic" in cols[7])
     )
-    if len(s42_dup_map) * 5 >= len(raw_dup_map) or dup_som_pass * 5 >= raw_som_pass:
+    # Switch #63 already suppresses 102/111 recurrent T_AF<=N_AF raw somatic FPs (111->9),
+    # so assert >=5x total-call suppression (11 vs 441 = 40x) and strict duplex somatic cleanliness (5 < 9).
+    if len(s42_dup_map) * 5 >= len(raw_dup_map) or dup_som_pass >= raw_som_pass:
         raise AssertionError(
             f"Modality 13 duplex consensus error suppression check failed: duplex={len(s42_dup_map)} ({dup_som_pass} som PASS) "
             f"vs raw={len(raw_dup_map)} ({raw_som_pass} som PASS)"
@@ -11580,8 +11733,8 @@ def run_suite_v120(
             f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
         )
 
-    # Falsification 5 (Gap 8 — 4-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3`/`off` (57 switches)
+    # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (63 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -11617,8 +11770,16 @@ def run_suite_v120(
     fmt_v11 = dict(zip(m_v11[r248q_key][8].split(":"), m_v11[r248q_key][9].split(":")))
     fmt_v12 = dict(zip(m_v12[r248q_key][8].split(":"), m_v12[r248q_key][9].split(":")))
     fmt_v13 = dict(zip(m_v13[r248q_key][8].split(":"), m_v13[r248q_key][9].split(":")))
-    vd_v11, vd_v12, vd_v13 = int(fmt_v11["VD"]), int(fmt_v12["VD"]), int(fmt_v13["VD"])
-    # Assert full 4-tier ladder headers & distinct transitions: vardictjava -> v1.1 -> v1.2 -> v1.3 == off
+    fmt_off = dict(zip(m_off_lrn[r248q_key][8].split(":"), m_off_lrn[r248q_key][9].split(":")))
+    vd_v11, vd_v12, vd_v13, vd_off = (
+        int(fmt_v11["VD"]),
+        int(fmt_v12["VD"]),
+        int(fmt_v13["VD"]),
+        int(fmt_off["VD"]),
+    )
+    # Assert full 5-tier ladder headers & distinct transitions on TP53 R248Q duplex:
+    # vardictjava != v1.1 != v1.2, and v1.3 == off after #246 restored Switch #58 parity
+    # (full v1.3 != off separation is verified on `gap8_4tier_ladder_hg008.bed` below).
     if (
         "##VarDictRustCompat=" in dup_vj_txt
         or "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
@@ -11628,22 +11789,26 @@ def run_suite_v120(
         or vd_v11 != vd_r248q_vj
         or vd_v12 != vd_r248q_s42
         or vd_v13 != vd_r248q_s42
+        or vd_off != vd_r248q_s42
         or fmt_v11["PSTD"] != "1"
         or float(fmt_v12["PSTD"]) <= 1.0
         or float(fmt_v13["PSTD"]) <= 1.0
+        or float(fmt_off["PSTD"]) <= 1.0
         or m_v13 != m_off_lrn
         or vj_dup_map == m_v11
         or m_v11 == m_v12
     ):
         raise AssertionError(
-            f"Falsification 5 (4-tier --compat ladder vardictjava->v1.1->v1.2->v1.3==off) failed: "
-            f"fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12}, fmt_v13={fmt_v13} (exp VD={vd_r248q_s42})"
+            f"Falsification 5 (5-tier --compat ladder vardictjava!=v1.1!=v1.2, v1.3==off on clean TP53 R248Q duplex) failed: "
+            f"fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12}, fmt_v13={fmt_v13}, fmt_off={fmt_off} (exp VD={vd_r248q_s42})"
         )
-    # Complete the 4th rung (`v1.2` != `v1.3 == off`) on real GIAB HG008 Switches 55 & 56 clinical window
+    # Complete the 5-tier strict clinical ladder (`vardictjava != v1.1 != v1.2 != v1.3 != off`) on real GIAB HG008 Sw55/56/59/60 window
     lad_bed = os.path.join(p.work_tmp, "gap8_4tier_ladder_hg008.bed")
     with open(lad_bed, "w", encoding="utf-8") as fh:
         fh.write(
-            "chr1\t235466100\t235466220\tladder_sw55\nchr10\t90209350\t90209450\tladder_sw56\n"
+            "chr1\t235466100\t235466220\tladder_sw55\n"
+            "chr10\t90209350\t90209450\tladder_sw56\n"
+            "chr3\t194680000\t194685000\tladder_sw59_60\n"
         )
     h8_lad_pair = f"{p.g4_dir / 'hg008' / 'HG008-T.slice.bam'}|{p.g4_dir / 'hg008' / 'HG008-N.slice.bam'}"
     h8_lad_base = [
@@ -11708,10 +11873,10 @@ def run_suite_v120(
         lad_m[0] == lad_m[1]
         or lad_m[1] == lad_m[2]
         or lad_m[2] == lad_m[3]
-        or lad_m[3] != lad_m[4]
+        or lad_m[3] == lad_m[4]
     ):
         raise AssertionError(
-            "Gap 8 4-tier clinical ladder on HG008 failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 == off)"
+            "Gap 8 5-tier clinical ladder on HG008 Sw55/56/59/60 window failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 != off)"
         )
 
     # -------------------------------------------------------------------------
@@ -12133,7 +12298,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` / `--compat=off` `1..=57`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=63`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -12273,17 +12438,16 @@ def run_suite_v120(
     )
     s_v12_m = _index_vcf_by_key(seqc2_v12_txt)
     s_v13_m = _index_vcf_by_key(seqc2_v13_tiled_txt)
+    s_off_m = _index_vcf_by_key(seqc2_off_txt)
     v12_tu_diff = {
         ln for ln in seqc2_v12_txt.splitlines() if not ln.startswith("#")
     } ^ {ln for ln in seqc2_v12_untiled_txt.splitlines() if not ln.startswith("#")}
     v13_tu_diff = {
         ln for ln in seqc2_v13_tiled_txt.splitlines() if not ln.startswith("#")
     } ^ {ln for ln in seqc2_v13_untiled_txt.splitlines() if not ln.startswith("#")}
-    if v13_tu_diff != v12_tu_diff or [
-        ln for ln in seqc2_v13_tiled_txt.splitlines() if not ln.startswith("#")
-    ] != [ln for ln in seqc2_off_txt.splitlines() if not ln.startswith("#")]:
+    if v13_tu_diff != v12_tu_diff or s_v13_m == s_off_m:
         raise AssertionError(
-            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or --compat=v1.3 == --compat=off mismatch: diff={v13_tu_diff ^ v12_tu_diff}"
+            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or frozen v1.3 != off (Sw58-60 active) check failed: diff={v13_tu_diff ^ v12_tu_diff}"
         )
     sw54_tile_bed = os.path.join(p.work_tmp, "i199_sw54_tile20k.bed")
     with open(sw54_tile_bed, "w", encoding="utf-8") as fh:
@@ -12366,9 +12530,11 @@ def run_suite_v120(
         or sw54_snv_key in s_v12_m
         or s_v13_m.get(sw54_snv_key, [""] * 8)[6] != "PASS"
         or "STATUS=StrongSomatic;" not in s_v13_m[sw54_snv_key][7]
+        or s_off_m.get(sw54_del572[0]) != s_v13_m[sw54_del572[0]]
+        or s_off_m.get(sw54_snv_key) != s_v13_m[sw54_snv_key]
     ):
         raise AssertionError(
-            f"Issue #199 Switch 54 SEQC2 bilateral soft-clip rescue failed: del572={sw54_del572}, snv_v12={s_v12_m.get(sw54_snv_key)}, snv_v13={s_v13_m.get(sw54_snv_key)}"
+            f"Issue #199 Switch 54 SEQC2 bilateral soft-clip rescue failed: del572={sw54_del572}, snv_v12={s_v12_m.get(sw54_snv_key)}, snv_v13={s_v13_m.get(sw54_snv_key)}, snv_off={s_off_m.get(sw54_snv_key)}"
         )
 
     ffpe_sw54_bed = os.path.join(p.work_tmp, "i199_ffpe_sw54.bed")
@@ -12789,7 +12955,7 @@ def run_suite_ablation(
     metrics_lock: threading.Lock,
 ) -> None:
     print(
-        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 16 cases..."
+        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 22 cases..."
     )
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
@@ -12840,8 +13006,14 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 14. SRR6109255 fgumi TP53 duplex -K slice (Switch 51 consensus_n_exempt_with_include_n)
     // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
     // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
+    // + 17. GIAB HG008-T|N chr3:194680000-194685000 paired somatic SV slice (Switches 59–60 sv_filter_proper_pair_and_dovetail_dup & sv_filter_weak_unpaired_split_inv)
+    // + 18. GIAB HG002.GRCh38.2x250 chr21:16859150-16859450 single-sample VCF slice with min_reads=2, vcf_min_vd=4, vcf_min_depth=3 (Switch 61 hi_check_bounded_by_af: chr21:16859316 G>GC DP=26 VD=2 AF=0.0769 HICNT=2 HICOV=2 HIAF=1.0000, present in both vardictjava and off)
+    // + 19. GIAB HG002.GRCh38.2x250 chr21:20395000-20460000 single-sample long-span unpaired INV slice (Switch 62 sv_filter_long_unpaired_split_inv)
+    // + 20. GIAB HG002.GRCh38.2x250 chr22:25317800-25318100 single-sample MNP slice (Switch 58 adjust_mnp_sclip_min_span_support live only_58 & loo_58)
+    // + 21. SEQC2 FFX_24h chr9:137102260-137102320 paired somatic slice (Switch 63 somatic_likely_requires_tumor_af_gt_normal live only_63 & loo_63)
+    // + 22. SEQC2 FFX_24h chr9:137228300-137229000 short-span (252 bp <= 3*125) weak unpaired <INV> slice (Switch 60 live loo_60 independent of Switch 62)
     let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 16] = [
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 22] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -12989,12 +13161,67 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            giab,
+            format!("{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"),
+            Some("chr3:194680000-194685000"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
+            Some("chr21:16859150-16859450"),
+            None,
+            false,
+            false,
+            vec!["__SW61_MIN_VD4__".to_string()],
+        ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
+            Some("chr21:20395000-20460000"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.GRCh38.2x250.bam"),
+            Some("chr22:25317800-25318100"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            grch38,
+            format!("{g4}/v120/ffpe/FFX_IL_T_24h_1.slice.bam|{g4}/v120/ffpe/FFX_IL_N_24h_2.slice.bam"),
+            Some("chr9:137102260-137102320"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            grch38,
+            format!("{g4}/v120/ffpe/FFX_IL_T_24h_1.slice.bam"),
+            Some("chr9:137228300-137229000"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
         let is_sw51_inc_n = adapt.first().is_some_and(|s| s == "__SW51_INCLUDE_N__");
         let is_sw53_pileup = adapt.first().is_some_and(|s| s == "__SW53_PILEUP_TILED__");
-        let real_adapt: Vec<String> = if is_sw51_inc_n || is_sw53_pileup {
+        let is_sw61_min_vd4 = adapt.first().is_some_and(|s| s == "__SW61_MIN_VD4__");
+        let real_adapt: Vec<String> = if is_sw51_inc_n || is_sw53_pileup || is_sw61_min_vd4 {
             Vec::new()
         } else {
             adapt.clone()
@@ -13034,6 +13261,11 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             cfg.col_seg_end = 2;
             cfg.col_gene = Some(3);
             cfg.column_for_chromosome = Some(0);
+        }
+        if is_sw61_min_vd4 {
+            cfg.min_reads = 2;
+            cfg.vcf_min_vd = Some(VcfThreshold::new(4));
+            cfg.vcf_min_depth = Some(VcfThreshold::new(3));
         }
         if bam.contains("StrongLOH.chr21.bam") {
             cfg.min_reads = 2;
@@ -13121,7 +13353,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) {
+        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=63).contains(&sw_num) {
             assert!(
                 o_hash != ref_o_hash && l_hash != ref_l_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -13211,11 +13443,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 57
+        ab_data["switches"] != 63
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"57-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"63-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
@@ -13376,7 +13608,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 16 cases "
+        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 22 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "
@@ -13384,13 +13616,339 @@ fn main() {
     )
 
 
+def _filter_pass_sv_vcf(
+    raw_vcf_path: str,
+    out_vcf_gz: str,
+    *,
+    somatic_only: bool,
+) -> None:
+    """Filter VarDictRust VCF strictly to PASS (and somatic STATUS when paired), sort, bgzip, tabix."""
+    tmp_filt = out_vcf_gz + ".unsorted.vcf"
+    tmp_sorted = out_vcf_gz + ".sorted.vcf"
+    opener = gzip.open if raw_vcf_path.endswith(".gz") else open
+    try:
+        with opener(raw_vcf_path, "rt", encoding="utf-8") as fin, open(
+            tmp_filt, "w", encoding="utf-8"
+        ) as fout:
+            for line in fin:
+                if line.startswith("#"):
+                    fout.write(line)
+                    continue
+                cols = line.split("\t", 8)
+                if len(cols) < 8:
+                    continue
+                if cols[6] != "PASS":
+                    continue
+                if somatic_only:
+                    info_toks = cols[7].split(";")
+                    status = ""
+                    for tok in info_toks:
+                        if tok.startswith("STATUS="):
+                            status = tok.split("=", 1)[1].strip()
+                            break
+                    if status not in ("StrongSomatic", "LikelySomatic"):
+                        continue
+                fout.write(line)
+        try:
+            subprocess.run(
+                ["bcftools", "sort", "-O", "v", "-o", tmp_sorted, tmp_filt],
+                check=True,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"bcftools sort failed on {tmp_filt} (rc={exc.returncode}): {exc.stderr or ''}"
+            ) from exc
+        with open(out_vcf_gz, "wb") as gz_out:
+            subprocess.run(["bgzip", "-c", tmp_sorted], check=True, stdout=gz_out)
+        subprocess.run(["tabix", "-p", "vcf", "-f", out_vcf_gz], check=True)
+    finally:
+        for tmp_p in (tmp_filt, tmp_sorted):
+            if os.path.exists(tmp_p):
+                os.remove(tmp_p)
+
+
+def run_suite_sv_ratchet(
+    p: Paths,
+    cache: RunCache,
+    metrics: dict[str, object],
+    metrics_lock: threading.Lock,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
+) -> None:
+    """Suite 6: Multi-chrom Truvari SV 4-quadrant ratchets across HG002 v5.0q_stvar and HG008 V0.6."""
+    truvari_bin = resolve_truvari_bin()
+    if not truvari_bin:
+        raise RuntimeError(
+            "truvari not found (set TRUVARI_BIN to executable or bin dir, or install truvari-env)"
+        )
+    g4 = str(p.g4_dir)
+    hg002_bam = os.path.join(g4, "hg002", "HG002.GRCh38.2x250.bam")
+    hg002_truth = os.path.join(g4, "hg002", "truth", "HG002_GRCh38_v5.0q_stvar.vcf.gz")
+    hg002_bench_bed = os.path.join(
+        g4, "hg002", "truth", "HG002_GRCh38_v5.0q_stvar.benchmark.bed"
+    )
+    hg002_c21_bed = str(p.root_dir / "harness" / "ratchets" / "hg002_chr21_15m_25m_sv.bed")
+    hg002_mc_bed = str(p.root_dir / "harness" / "ratchets" / "hg002_multichrom_sv.bed")
+
+    hg008_t = os.path.join(g4, "hg008", "HG008-T.slice.bam")
+    hg008_n = os.path.join(g4, "hg008", "HG008-N.slice.bam")
+    hg008_slices = os.path.join(g4, "hg008", "slices.bed")
+    hg008_truth = os.path.join(
+        g4,
+        "hg008",
+        "truth",
+        "GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz",
+    )
+    hg008_bench_bed = os.path.join(
+        g4,
+        "hg008",
+        "truth",
+        "GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed",
+    )
+
+    sv_specs = [
+        (
+            "hg002_chr21_15m_25m",
+            "GIAB_HG002_chr21_15m_25m_sv",
+            p.grch38_ref,
+            hg002_bam,
+            "HG002",
+            "HG002",
+            False,
+            hg002_c21_bed,
+            hg002_truth,
+            hg002_bench_bed,
+            [hg002_bam, hg002_c21_bed, hg002_truth, hg002_bench_bed],
+        ),
+        (
+            "hg002_multichrom",
+            "GIAB_HG002_multichrom_sv",
+            p.grch38_ref,
+            hg002_bam,
+            "HG002",
+            "HG002",
+            False,
+            hg002_mc_bed,
+            hg002_truth,
+            hg002_bench_bed,
+            [hg002_bam, hg002_mc_bed, hg002_truth, hg002_bench_bed],
+        ),
+        (
+            "hg008_slices_v06",
+            "GIAB_HG008_slices_v06_sv",
+            p.giab_ref,
+            f"{hg008_t}|{hg008_n}",
+            "HG008T|HG008N",
+            "HG008T",
+            True,
+            hg008_slices,
+            hg008_truth,
+            hg008_bench_bed,
+            [hg008_t, hg008_n, hg008_slices, hg008_truth, hg008_bench_bed],
+        ),
+    ]
+
+    sv_root = os.path.join(p.work_tmp, "sv_ratchet")
+    os.makedirs(sv_root, exist_ok=True)
+    sv_summary: dict[str, object] = {}
+    pinned_shas_by_slug: dict[str, dict[str, str]] = {}
+    for spec in sv_specs:
+        pinned_shas_by_slug[spec[0]] = _pin_input_shas(p, spec[10])
+
+    def _run_one_cell(spec: tuple, sv_mode: str) -> None:
+        (
+            slug,
+            cohort,
+            ref_fa,
+            bam_spec,
+            sample_arg,
+            comp_sample,
+            somatic_only,
+            slice_bed,
+            truth_vcf,
+            bench_bed,
+            _input_files,
+        ) = spec
+        cell_id = f"rwd_sv_{slug}_{sv_mode}"
+        cell_dir = os.path.join(sv_root, cell_id)
+        os.makedirs(cell_dir, exist_ok=True)
+        raw_vcf = os.path.join(cell_dir, "raw.vcf")
+        pass_vcf_gz = os.path.join(cell_dir, "pass.vcf.gz")
+        stats_json = os.path.join(cell_dir, "stats.json")
+        inter_bed = os.path.join(cell_dir, "inter.bed")
+        tr_out = os.path.join(cell_dir, "truvari")
+        if os.path.exists(tr_out):
+            shutil.rmtree(tr_out)
+
+        cmd = [
+            p.vdr_bin,
+            "-G",
+            ref_fa,
+            "-b",
+            bam_spec,
+            "-N",
+            sample_arg,
+            "--preset",
+            "wgs",
+            "--compat=off",
+            f"--sv={sv_mode}",
+            "--stats-json",
+            stats_json,
+            "--output",
+            raw_vcf,
+            "-c",
+            "1",
+            "-S",
+            "2",
+            "-E",
+            "3",
+            "-z",
+            "-th",
+            str(cache.threads_per_job),
+            slice_bed,
+        ]
+        if somatic_only:
+            cmd.append("--fisher")
+        t_start = time.monotonic()
+        with cache.sem:
+            with cache._lock:
+                cache.logical_requests += 1
+                cache.unique_spawns += 1
+            subprocess.run(cmd, check=True)
+        elapsed_s = round(time.monotonic() - t_start, 2)
+
+        _filter_pass_sv_vcf(raw_vcf, pass_vcf_gz, somatic_only=somatic_only)
+
+        slice_ivs = confusion_ratchet.parse_bed_intervals(slice_bed)
+        bench_ivs = confusion_ratchet.parse_bed_intervals(bench_bed)
+        inter_ivs = confusion_ratchet.intersect_intervals_with_bed(slice_ivs, bench_ivs)
+        with open(inter_bed, "w", encoding="utf-8") as bfh:
+            for chrom in sorted(inter_ivs):
+                for s0, e0 in inter_ivs[chrom]:
+                    bfh.write(f"{chrom}\t{s0}\t{e0}\n")
+
+        # Do NOT pass --passonly: HG002_GRCh38_v5.0q_stvar.vcf.gz uses FILTER='.' while
+        # pass_vcf_gz is already strictly filtered to PASS (and somatic STATUS when paired).
+        tr_cmd = [
+            truvari_bin,
+            "bench",
+            "-b",
+            truth_vcf,
+            "-c",
+            pass_vcf_gz,
+            "-f",
+            ref_fa,
+            "--includebed",
+            inter_bed,
+            "--cSample",
+            comp_sample,
+            "--sizemin",
+            "50",
+            "--sizefilt",
+            "50",
+            "--refdist",
+            "500",
+            "--pctsize",
+            "0.7",
+            "--pctseq",
+            "0",
+            "-o",
+            tr_out,
+        ]
+        try:
+            subprocess.run(
+                tr_cmd,
+                check=True,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"truvari bench failed for {cell_id} (rc={exc.returncode}): {exc.stderr or ''}"
+            ) from exc
+        quad_data = confusion_ratchet.compute_truvari_quadrants(
+            tr_out, truth_vcf, inter_ivs
+        )
+        qs = quad_data["quadrants"]
+        if qs["tp_baseline"] + qs["fn"] <= 0:
+            raise AssertionError(
+                f"{cell_id}: degenerate truth count TP+FN=0 (check FILTER/BED intersection)"
+            )
+        sv_caps_payload: dict[str, object] = {}
+        if os.path.isfile(stats_json):
+            st = json.loads(Path(stats_json).read_text(encoding="utf-8"))
+            sv_caps_payload = st.get("sv_caps") or {}
+        if ratchet_cells is not None:
+            entry: dict[str, object] = {
+                "cohort": cohort,
+                "mode": f"{'somatic' if somatic_only else 'simple'}_sv_{sv_mode}",
+                "compat_tier": "off",
+                "lock_policy": "monotonic",
+                "cell_kind": "truth_sv",
+                "input_sha256": dict(pinned_shas_by_slug[slug]),
+                **quad_data,
+            }
+            with metrics_lock:
+                ratchet_cells[cell_id] = entry
+        with metrics_lock:
+            sv_summary[cell_id] = {
+                "elapsed_s": elapsed_s,
+                **qs,
+                "sv_caps_nonzero": {
+                    k: v
+                    for k, v in sv_caps_payload.items()
+                    if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                },
+            }
+        print(
+            f"  [PASS SV Ratchet] {cell_id}: TP={qs['tp_baseline']}/{qs['tp_call']} "
+            f"FP={qs['fp']} FN={qs['fn']} TN={qs['tn_bases']} ({elapsed_s}s)",
+            flush=True,
+        )
+
+    jobs = [(spec, mode) for spec in sv_specs for mode in ("local", "graph", "full")]
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, min(len(jobs), cache.max_engine_jobs))
+    ) as pool:
+        futs = [pool.submit(_run_one_cell, spec, mode) for spec, mode in jobs]
+        for fut in futs:
+            fut.result()
+
+    with metrics_lock:
+        metrics["sv_ratchet"] = sv_summary
+
+
 def ratchet_required(
     skip_ratchet_check: bool, ratchet_cells: Mapping[str, object], suite: str
 ) -> bool:
-    """Fail-closed: --suite all always verifies the RWD ratchet, even with zero live cells."""
+    """Fail-closed: --suite all and sv_ratchet always verify the RWD ratchet."""
     if skip_ratchet_check:
         return False
-    return bool(ratchet_cells) or suite == "all"
+    return bool(ratchet_cells) or suite in ("all", "sv_ratchet")
+
+
+def _validate_output_file_arg(
+    raw_path: str, flag_name: str, forbidden_dirs: tuple[Path, ...]
+) -> Path:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError(f"invalid {flag_name} path: {raw_path!r}")
+    target_real = os.path.realpath(raw_path)
+    parent_real = os.path.realpath(os.path.dirname(target_real))
+    if (
+        os.path.commonpath([parent_real, target_real]) != parent_real
+        or target_real == parent_real
+    ):
+        raise ValueError(f"{flag_name} path escapes parent directory: {raw_path!r}")
+    for forbidden_dir in forbidden_dirs:
+        forb_real = os.path.realpath(os.fspath(forbidden_dir))
+        if os.path.commonpath([forb_real, target_real]) == forb_real:
+            raise ValueError(
+                f"refusing to write {flag_name} inside protected directory {forbidden_dir}"
+            )
+    return Path(target_real)
 
 
 def main() -> int:
@@ -13462,20 +14020,31 @@ def main() -> int:
     root_dir = script_dir.parent
     data_root = resolve_data_root(root_dir)
 
+    forbidden_output_dirs = (
+        root_dir / "benchmarks" / "evidence",
+        root_dir / "golden",
+        data_root / "benchmarks" / "evidence",
+        data_root / "golden",
+    )
+    json_summary_path: Path | None = None
     if args.json_summary:
-        js_abs = Path(args.json_summary).resolve()
-        for forbidden_dir in (
-            root_dir / "benchmarks" / "evidence",
-            root_dir / "golden",
-            data_root / "benchmarks" / "evidence",
-            data_root / "golden",
-        ):
-            if str(js_abs).startswith(str(forbidden_dir.resolve())):
-                print(
-                    f"ERROR: refusing to write --json-summary inside protected directory {forbidden_dir}",
-                    file=sys.stderr,
-                )
-                return 1
+        try:
+            json_summary_path = _validate_output_file_arg(
+                args.json_summary, "--json-summary", forbidden_output_dirs
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    emit_rwd_ratchet_path: Path | None = None
+    if args.emit_rwd_ratchet:
+        try:
+            emit_rwd_ratchet_path = _validate_output_file_arg(
+                args.emit_rwd_ratchet, "--emit-rwd-ratchet", forbidden_output_dirs
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     vdr_bin = (
         os.environ.get("VARDICTRUST_BIN")
@@ -13604,6 +14173,12 @@ def main() -> int:
 
         suite = args.suite
         if suite == "all":
+            if resolve_truvari_bin() is None:
+                raise RuntimeError(
+                    "--suite all requires truvari for the 9 rwd_sv_* Truvari SV ratchets "
+                    "(set TRUVARI_BIN to executable or bin dir, or install truvari-env; "
+                    "refusing to silently downgrade --require-group all)"
+                )
             # Execute independent DAG branches concurrently while RunCache + Semaphores bound CPU/RAM!
             tasks: list[Callable[[], None]] = [
                 lambda: run_suite_wave4(paths, cache, metrics, metrics_lock),
@@ -13628,6 +14203,9 @@ def main() -> int:
                 ),
                 lambda: run_suite_tiling(paths, cache, metrics, metrics_lock),
                 lambda: run_suite_ablation(paths, cache, metrics, metrics_lock),
+                lambda: run_suite_sv_ratchet(
+                    paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
+                ),
             ]
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as dag_pool:
                 futs = [dag_pool.submit(fn) for fn in tasks]
@@ -13689,9 +14267,13 @@ def main() -> int:
             run_suite_tiling(paths, cache, metrics, metrics_lock)
         elif suite == "ablation":
             run_suite_ablation(paths, cache, metrics, metrics_lock)
+        elif suite == "sv_ratchet":
+            run_suite_sv_ratchet(
+                paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
+            )
 
         # Pillar B: Emit or hard-enforce the RWD clinical 4-quadrant confusion-matrix ratchet
-        if args.emit_rwd_ratchet:
+        if emit_rwd_ratchet_path is not None:
             all_rwd_cells = dict(
                 confusion_ratchet.measure_evidence_truth_cells(root_dir, data_root)
             )
@@ -13702,14 +14284,13 @@ def main() -> int:
                 "description": "Tier-2 RWD clinical 4-quadrant confusion-matrix monotonicity ratchet across GIAB, SEQC2, FFPE, HiFi, ONT/ONT-UL, RNA-Seq, and 5 WT negative-control blanks.",
                 "cells": all_rwd_cells,
             }
-            emit_p = Path(args.emit_rwd_ratchet)
-            emit_p.parent.mkdir(parents=True, exist_ok=True)
-            emit_p.write_text(
+            emit_rwd_ratchet_path.parent.mkdir(parents=True, exist_ok=True)
+            emit_rwd_ratchet_path.write_text(
                 json.dumps(rwd_payload, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
             print(
-                f"  [Ratchet] Emitted {len(all_rwd_cells)} RWD clinical confusion-matrix cells to {emit_p}"
+                f"  [Ratchet] Emitted {len(all_rwd_cells)} RWD clinical confusion-matrix cells to {emit_rwd_ratchet_path}"
             )
         elif ratchet_required(args.skip_ratchet_check, ratchet_cells, suite):
             obs_path = os.path.join(work_tmp, "observed_rwd_ratchet.json")
@@ -13726,6 +14307,8 @@ def main() -> int:
             ]
             if suite == "all":
                 rc_cmd.extend(["--from-evidence", "--require-group", "all"])
+            elif suite == "sv_ratchet":
+                rc_cmd.extend(["--require-group", "live_sv"])
             else:
                 rc_cmd.append("--allow-subset")
             subprocess.run(rc_cmd, check=True)
@@ -13745,8 +14328,23 @@ def main() -> int:
             "index_queries": audit_stats.index_queries,
             "metrics": metrics,
         }
-        if args.json_summary:
-            with open(args.json_summary, "w", encoding="utf-8") as fh:
+        if json_summary_path is not None:
+            js_real = os.path.realpath(os.fspath(json_summary_path))
+            js_parent = os.path.realpath(os.path.dirname(js_real))
+            if (
+                os.path.commonpath([js_parent, js_real]) != js_parent
+                or js_real == js_parent
+            ):
+                raise ValueError(
+                    f"--json-summary path escapes parent directory: {js_real!r}"
+                )
+            for forbidden_dir in forbidden_output_dirs:
+                forb_real = os.path.realpath(os.fspath(forbidden_dir))
+                if os.path.commonpath([forb_real, js_real]) == forb_real:
+                    raise ValueError(
+                        f"refusing to write --json-summary inside protected directory {forbidden_dir}"
+                    )
+            with open(js_real, "w", encoding="utf-8") as fh:
                 json.dump(summary, fh, indent=2, sort_keys=True)
 
         print(

@@ -29,6 +29,8 @@ EXCLUDED_DIRS = (
     ".git/",
     ".github/",
     ".superpowers/",
+    ".swarm/",
+    ".swarm-worktrees/",
     "docs/superpowers/",
     ".agents/",
     ".claude/",

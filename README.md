@@ -133,7 +133,7 @@ If you use VarDictRust in published research, cite both Lai et al. (2016) and th
   url       = {https://github.com/palakpsheth/VarDictRust}
 }
 ```
-Full citation metadata is available in [`CITATION.cff`](CITATION.cff).
+Full citation metadata is available in [`CITATION.cff`](CITATION.cff). Opt-in `--sv` structural-variant, graph-assembly, wavefront-alignment, and partial-order consensus methods build on FiLT3r ([Boudry et al., *BMC Bioinformatics* 2022](https://doi.org/10.1186/s12859-022-04983-6)), Lancet ([Narzisi et al., *Commun. Biol.* 2018](https://doi.org/10.1038/s42003-018-0023-9)), WFA/BiWFA ([Marco-Sola et al., *Bioinformatics* 2021](https://doi.org/10.1093/bioinformatics/btaa777), [2023](https://doi.org/10.1093/bioinformatics/btad074)), and SPOA ([Vaser et al., *Genome Res.* 2017](https://doi.org/10.1101/gr.214270.116)).
 
 AI tooling disclosure, acknowledgments and methodological citations: [docs/attribution.md](https://github.com/palakpsheth/VarDictRust/blob/main/docs/attribution.md).
 

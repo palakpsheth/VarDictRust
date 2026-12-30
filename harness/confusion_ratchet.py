@@ -7,8 +7,8 @@ for VarDictRust (Python 3 stdlib-only, zero PyPI dependencies).
 
 Enforces strict 4-quadrant monotonicity (TP >= floor, FP <= ceiling, FN <= ceiling,
 TN >= floor) per `(cohort, mode, compat_tier)` with SHA-256-pinned `input_sha256`:
-  - Frozen tiers (`vardictjava`, `v1.1`, `v1.2`) enforce exact `==` on all quadrants.
-  - Active tiers (`v1.3`, `off`, `--preset *`) enforce monotonic improvement (`TP ↑=`,
+  - Frozen tiers (`vardictjava`, `v1.1`, `v1.2`, `v1.3`) enforce exact `==` on all quadrants.
+  - Active tiers (`off`, `--preset *`) enforce monotonic improvement (`TP ↑=`,
     `FP ↓=`, `FN ↓=`, `TN ↑=`, `fp_hotspot_wt == 0`, `phased_tp ↑=`).
 
 CLI modes:
@@ -40,13 +40,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 SCHEMA_VERSION = 1
-FROZEN_TIERS = frozenset({"vardictjava", "v1.1", "v1.2"})
-ACTIVE_TIERS = frozenset({"v1.3", "off"})
+FROZEN_TIERS = frozenset({"vardictjava", "v1.1", "v1.2", "v1.3"})
+ACTIVE_TIERS = frozenset({"off"})
 ALL_TIERS = FROZEN_TIERS | ACTIVE_TIERS
-VALID_CELL_KINDS = frozenset({"truth", "wt_negative_control"})
+VALID_CELL_KINDS = frozenset({"truth", "truth_sv", "wt_negative_control"})
 VALID_LOCK_POLICIES = frozenset({"exact", "monotonic"})
 
 HIGHER_IS_BETTER = (
@@ -66,9 +73,84 @@ ALL_QUADRANT_KEYS = frozenset(HIGHER_IS_BETTER) | frozenset(LOWER_IS_BETTER)
 REQUIRED_TRUTH_QUADRANTS = ("tp_baseline", "tp_call", "fp", "fn", "tn_bases", "tn_sites")
 REQUIRED_WT_QUADRANTS = ("tp_baseline", "tp_call", "fp", "fn", "fp_hotspot_wt", "tn_bases", "tn_sites")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_VDR_BIN_NAME_RE = re.compile(r"^vardictrust(?:-[A-Za-z0-9._-]+)?(?:\.exe)?$")
+_LEAF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ABS_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/])[^\x00-\x1f\x7f]+$")
+_VDR_BIN_PATH_RE = re.compile(
+    r"^(?:/|[A-Za-z]:[\\/])(?:[^\x00-\x1f\x7f]+[\\/])*vardictrust(?:-[A-Za-z0-9._-]+)?(?:\.exe)?$"
+)
+_FORBIDDEN_ROOTS = ("/etc", "/proc", "/sys", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
 
 PORTABLE_RATCHET_REL = Path("harness/ratchets/portable_confusion_ratchet.json")
 RWD_RATCHET_REL = Path("harness/ratchets/rwd_clinical_confusion_ratchet.json")
+
+
+def _is_forbidden_path(real_path: str) -> bool:
+    for forbidden in _FORBIDDEN_ROOTS:
+        for root in (forbidden, os.path.realpath(forbidden)):
+            root_clean = root.rstrip(os.path.sep)
+            if root_clean and (
+                real_path == root_clean
+                or real_path.startswith(root_clean + os.path.sep)
+            ):
+                return True
+    return False
+
+
+def _sanitize_path(raw: str | Path, label: str = "path") -> Path:
+    raw_str = os.fspath(raw)
+    if (
+        not isinstance(raw_str, str)
+        or not raw_str
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str)
+    ):
+        raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
+    real = os.path.realpath(raw_str)
+    parent_real = os.path.realpath(os.path.dirname(real))
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
+    if real == parent_real or ".." in Path(real).parts:
+        raise ValueError(f"confusion_ratchet: root or traversal path rejected for {label}: {real!r}")
+    if _is_forbidden_path(real):
+        raise ValueError(f"confusion_ratchet: forbidden system path for {label}: {real!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(real)
+    if not m:
+        raise ValueError(f"confusion_ratchet: unsafe characters in {label}: {real!r}")
+    return Path(m.group(0))
+
+
+def _safe_subpath(
+    base: Path, *parts: str | Path, extra_bases: tuple[Path, ...] = ()
+) -> Path:
+    base_real = os.path.realpath(base)
+    rel_parts: list[str] = []
+    for part in parts:
+        ps = os.fspath(part)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in ps):
+            raise ValueError(f"confusion_ratchet: unsafe path component: {part!r}")
+        p_obj = Path(ps)
+        if p_obj.is_absolute() or ".." in p_obj.parts:
+            raise ValueError(f"confusion_ratchet: traversal rejected in relative path: {part!r}")
+        for seg in p_obj.parts:
+            if seg in (".", "..") or not _LEAF_NAME_RE.fullmatch(seg):
+                raise ValueError(f"confusion_ratchet: invalid path segment {seg!r} in {part!r}")
+        rel_parts.append(ps)
+    cand_real = os.path.realpath(os.path.join(base_real, *rel_parts))
+    valid_bases = [base_real] + [os.path.realpath(b) for b in extra_bases]
+    contained = False
+    for b_real in valid_bases:
+        try:
+            if os.path.commonpath([b_real, cand_real]) == b_real and cand_real != b_real:
+                contained = True
+                break
+        except ValueError:
+            continue
+    if not contained:
+        raise ValueError(f"confusion_ratchet: path escapes base {base_real}: {parts!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(cand_real)
+    if not m:
+        raise ValueError(f"confusion_ratchet: unsafe child path: {cand_real!r}")
+    return Path(m.group(0))
 
 EVIDENCE_TRUTH_CELLS: dict[str, tuple[str, str]] = {
     "rwd_evidence_hg002_truth_vardictjava": ("hg002-truth.json", "optimal"),
@@ -80,46 +162,152 @@ EVIDENCE_TRUTH_CELLS: dict[str, tuple[str, str]] = {
 }
 
 
-_SHA_MEMO: dict[Path, str] = {}
+_SHA_MEMO: dict[str, str] = {}
 _SHACACHE_DISK: dict[Path, dict[str, str]] = {}
+_SHA_LOCK = threading.Lock()
+_SHA_INFLIGHT: dict[tuple[str, Path | None], threading.Event] = {}
+_SHACACHE_LOCK_STALE_S = 30.0
+
+
+def _merge_and_write_shacache(cp: Path, cache_key: str, digest: str) -> None:
+    """Merge one entry into `cp` and replace atomically (caller holds lock)."""
+    disk_data: dict[str, str] = {}
+    if cp.is_file():
+        try:
+            loaded = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                disk_data = {
+                    str(k): str(v)
+                    for k, v in loaded.items()
+                    if isinstance(v, str) and SHA256_RE.match(v)
+                }
+        except (OSError, ValueError):
+            disk_data = {}
+    disk_data[cache_key] = digest
+    if len(disk_data) > 5000:
+        disk_data = {
+            kk: v
+            for kk, v in disk_data.items()
+            if os.path.exists(kk.rsplit("|", 3)[0])
+        }
+    fd, tmp_name = tempfile.mkstemp(prefix=".shacache.", suffix=".tmp", dir=cp.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(disk_data, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, cp)
+    except OSError:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _persist_shacache_entry(cp: Path, cache_key: str, digest: str) -> None:
+    """Atomically merge one SHA-256 entry into `cp` under per-cache `flock` (POSIX)."""
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    if fcntl is not None:
+        lock_file = cp.with_name(f".{cp.name}.lock")
+        try:
+            with open(lock_file, "a+b") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    _merge_and_write_shacache(cp, cache_key, digest)
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            return
+        return
+    # Non-POSIX fallback with monotonic deadline and bounded retries (no stale-lock delete race).
+    lock = cp.with_name(f".{cp.name}.lockdir")
+    deadline = time.monotonic() + _SHACACHE_LOCK_STALE_S
+    acquired = False
+    while time.monotonic() < deadline:
+        try:
+            os.mkdir(lock)
+            acquired = True
+            break
+        except FileExistsError:
+            time.sleep(0.01)
+        except OSError:
+            return
+    if not acquired:
+        return
+    try:
+        _merge_and_write_shacache(cp, cache_key, digest)
+    finally:
+        shutil.rmtree(lock, ignore_errors=True)
 
 
 def sha256_file(path: str | Path) -> str:
+    safe_p = _sanitize_path(path, "hash input")
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(safe_p, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
 def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> str:
-    """Hash actual file content using an in-memory memo and optional stat-keyed disk cache."""
+    """Hash actual file content with stat-keyed singleflight and atomic disk persistence."""
     rp = Path(path).resolve()
-    if rp in _SHA_MEMO:
-        return _SHA_MEMO[rp]
     st = rp.stat()
     cache_key = f"{rp}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
-    if shacache_path is not None:
-        cp = shacache_path.resolve()
-        if cp not in _SHACACHE_DISK:
-            if cp.is_file():
-                try:
-                    loaded = json.loads(cp.read_text(encoding="utf-8"))
-                    _SHACACHE_DISK[cp] = loaded if isinstance(loaded, dict) else {}
-                except Exception:
-                    _SHACACHE_DISK[cp] = {}
+    cp = shacache_path.resolve() if shacache_path is not None else None
+    inflight_key = (cache_key, cp)
+    while True:
+        wait_ev: threading.Event | None = None
+        is_owner = False
+        with _SHA_LOCK:
+            memo_hit = _SHA_MEMO.get(cache_key)
+            if memo_hit is not None:
+                if cp is not None:
+                    _SHACACHE_DISK.setdefault(cp, {})[cache_key] = memo_hit
+                return memo_hit
+            if cp is not None:
+                if cp not in _SHACACHE_DISK:
+                    if cp.is_file():
+                        try:
+                            loaded = json.loads(cp.read_text(encoding="utf-8"))
+                            _SHACACHE_DISK[cp] = loaded if isinstance(loaded, dict) else {}
+                        except Exception:
+                            _SHACACHE_DISK[cp] = {}
+                    else:
+                        _SHACACHE_DISK[cp] = {}
+                hit = _SHACACHE_DISK[cp].get(cache_key)
+                if isinstance(hit, str) and SHA256_RE.match(hit):
+                    _SHA_MEMO[cache_key] = hit
+                    return hit
+            existing_ev = _SHA_INFLIGHT.get(inflight_key)
+            if existing_ev is not None:
+                wait_ev = existing_ev
             else:
-                _SHACACHE_DISK[cp] = {}
-        hit = _SHACACHE_DISK[cp].get(cache_key)
-        if isinstance(hit, str) and SHA256_RE.match(hit):
-            _SHA_MEMO[rp] = hit
-            return hit
-    digest = sha256_file(rp)
-    _SHA_MEMO[rp] = digest
-    if shacache_path is not None:
-        cp = shacache_path.resolve()
-        _SHACACHE_DISK.setdefault(cp, {})[cache_key] = digest
-    return digest
+                ev = threading.Event()
+                _SHA_INFLIGHT[inflight_key] = ev
+                is_owner = True
+        if wait_ev is not None:
+            wait_ev.wait()
+            continue
+        if is_owner:
+            break
+    try:
+        digest = sha256_file(rp)
+        with _SHA_LOCK:
+            _SHA_MEMO[cache_key] = digest
+            if cp is not None:
+                _SHACACHE_DISK.setdefault(cp, {})[cache_key] = digest
+        if cp is not None:
+            _persist_shacache_entry(cp, cache_key, digest)
+        return digest
+    finally:
+        with _SHA_LOCK:
+            ev = _SHA_INFLIGHT.pop(inflight_key, None)
+            if ev is not None:
+                ev.set()
 
 
 def union_interval_maps(
@@ -323,6 +511,133 @@ def parse_rtg_summary_full(summary_path: str | Path) -> dict[str, dict[str, Any]
     if none_row is None:
         raise ValueError(f"Missing 'None' row in RTG summary: {summary_path}")
     return {"none": none_row, "optimal": best_row or none_row}
+
+
+def _parse_first_int(raw: str | None) -> int | None:
+    if not raw or raw == ".":
+        return None
+    head = raw.split(",", 1)[0].strip()
+    if not head or head == ".":
+        return None
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def sv_vcf_ref_intervals(
+    vcf_path: str | Path,
+    bed_intervals: dict[str, list[tuple[int, int]]] | None = None,
+    *,
+    max_span_bp: int = 10_000_000,
+) -> dict[str, list[tuple[int, int]]]:
+    """Extract reference intervals for explicit, symbolic (`<DEL>/<DUP>/<INV>/<INS>`), and `BND` SV VCF records.
+
+    Safely ignores hostile or malformed INFO tags (`SVLEN=-120,-80`, `SVLEN=.`, `END < POS`, missing `END`),
+    clamping symbolic spans to `[1, max_span_bp]`.
+    """
+    raw: dict[str, list[tuple[int, int]]] = {}
+    if not os.path.isfile(vcf_path):
+        return raw
+    opener = gzip.open if str(vcf_path).endswith(".gz") else open
+    with opener(vcf_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split("\t", 8)
+            if len(cols) < 5:
+                continue
+            chrom = cols[0]
+            try:
+                pos1 = int(cols[1])
+            except ValueError:
+                continue
+            if pos1 < 1:
+                continue
+            ref = cols[3]
+            alt = cols[4]
+            if alt == ".":
+                continue
+            info_raw = cols[7].strip() if len(cols) >= 8 else ""
+            info_map: dict[str, str] = {}
+            if info_raw and info_raw != ".":
+                for tok in info_raw.split(";"):
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        info_map[k] = v
+            pos0 = pos1 - 1
+            ref_len = max(1, len(ref))
+            end_val = _parse_first_int(info_map.get("END"))
+            alt_first = alt.split(",", 1)[0].upper()
+            if end_val is not None and end_val >= pos1:
+                end0 = min(end_val, pos0 + max_span_bp)
+            elif alt_first.startswith(("<DEL", "<DUP", "<INV", "<CNV")):
+                svlen_val = _parse_first_int(info_map.get("SVLEN"))
+                if svlen_val is not None and svlen_val != 0:
+                    span = max(1, min(abs(svlen_val), max_span_bp))
+                    end0 = pos0 + span
+                else:
+                    end0 = pos0 + ref_len
+            else:
+                end0 = pos0 + ref_len
+            end0 = max(pos0 + 1, end0)
+            raw.setdefault(chrom, []).append((pos0, end0))
+    merged = {c: merge_intervals(ivs) for c, ivs in raw.items()}
+    if bed_intervals is not None:
+        return intersect_intervals_with_bed(merged, bed_intervals)
+    return merged
+
+
+def compute_truvari_quadrants(
+    truvari_out_dir: str | Path,
+    truth_vcf: str | Path,
+    bed_intervals: str | Path | dict[str, list[tuple[int, int]]],
+) -> dict[str, Any]:
+    """Compute exact 4-quadrant SV confusion-matrix counts from a Truvari output directory."""
+    truvari_dir = Path(truvari_out_dir)
+    summary = json.loads((truvari_dir / "summary.json").read_text(encoding="utf-8"))
+    if isinstance(bed_intervals, dict):
+        bed_ivs = {c: merge_intervals(ivs) for c, ivs in bed_intervals.items()}
+    else:
+        bed_ivs = parse_bed_intervals(bed_intervals)
+    eval_bed_bases = interval_union_bases(bed_ivs)
+    tp_base_vcf = truvari_dir / "tp-base.vcf.gz"
+    fn_vcf = truvari_dir / "fn.vcf.gz"
+    if tp_base_vcf.is_file() and fn_vcf.is_file():
+        truth_ivs = union_interval_maps(
+            sv_vcf_ref_intervals(tp_base_vcf, bed_ivs),
+            sv_vcf_ref_intervals(fn_vcf, bed_ivs),
+        )
+    else:
+        truth_ivs = sv_vcf_ref_intervals(truth_vcf, bed_ivs)
+    truth_ref_bases = interval_union_bases(truth_ivs)
+    fp_count = int(summary["FP"])
+    fn_count = int(summary["FN"])
+    tp_base = int(summary["TP-base"])
+    tp_comp = int(summary["TP-comp"])
+    fp_vcf = truvari_dir / "fp.vcf.gz"
+    if fp_vcf.is_file():
+        fp_ivs = sv_vcf_ref_intervals(fp_vcf, bed_ivs)
+        fp_ref_span = interval_union_bases(fp_ivs)
+        non_tn_bases = interval_union_bases(union_interval_maps(truth_ivs, fp_ivs))
+    else:
+        fp_ref_span = fp_count
+        non_tn_bases = truth_ref_bases + fp_ref_span
+    tn_bases = max(0, eval_bed_bases - non_tn_bases)
+    tn_sites = max(0, (eval_bed_bases - truth_ref_bases) - fp_count)
+    return {
+        "quadrants": {
+            "tp_baseline": tp_base,
+            "tp_call": tp_comp,
+            "fp": fp_count,
+            "fn": fn_count,
+            "tn_bases": int(tn_bases),
+            "tn_sites": int(tn_sites),
+        },
+        "eval_bed_bases": eval_bed_bases,
+        "truth_ref_bases": truth_ref_bases,
+        "fp_ref_span": fp_ref_span,
+    }
 
 
 def compute_rtg_quadrants(
@@ -662,19 +977,142 @@ def tighten_ratchet_data(
 # Portable Tier-1 Live Measurement Runner (zero JVM, zero scratch/g4, <5s)
 # =============================================================================
 
+def _git_common_parent(root_dir: Path) -> Path | None:
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", os.fspath(root_dir), "rev-parse", "--git-common-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            shell=False,
+        ).strip()
+        if common:
+            common_dir = os.path.realpath(os.path.join(os.fspath(root_dir), common))
+            return Path(os.path.realpath(os.path.dirname(common_dir)))
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_vdr_bin(root_dir: Path) -> Path:
+    """Resolve and validate the vardictrust executable with basename and containment checks."""
+    common_parent = _git_common_parent(root_dir)
+    extra_bases = (common_parent,) if common_parent is not None else ()
+    vdr_env = os.environ.get("VARDICTRUST_BIN") or os.environ.get("VARDICT_BIN")
+    if not vdr_env:
+        cand = _safe_subpath(
+            root_dir, "target", "release", "vardictrust", extra_bases=extra_bases
+        )
+        cand_real = os.fspath(cand)
+        if not (os.path.isfile(cand_real) and os.access(cand_real, os.X_OK)):
+            raise FileNotFoundError(f"Executable vardictrust binary not found at {cand}")
+        m = _VDR_BIN_PATH_RE.fullmatch(cand_real)
+        if not m or ".." in Path(cand_real).parts:
+            raise ValueError(f"confusion_ratchet: invalid vardictrust binary path: {cand_real!r}")
+        return Path(m.group(0))
+
+    safe_cand = _sanitize_path(vdr_env, "VARDICTRUST_BIN")
+    cand_real = os.fspath(safe_cand)
+    bin_name = os.path.basename(cand_real)
+    if not _VDR_BIN_NAME_RE.fullmatch(bin_name):
+        raise ValueError(
+            f"confusion_ratchet: VARDICTRUST_BIN basename {bin_name!r} does not match allowed vardictrust pattern"
+        )
+    if not (os.path.isfile(cand_real) and os.access(cand_real, os.X_OK)):
+        raise FileNotFoundError(f"Executable vardictrust binary not found at {cand_real}")
+
+    allowed_bases: list[str] = [
+        os.path.realpath(root_dir),
+        os.path.realpath(os.getcwd()),
+        os.path.realpath(tempfile.gettempdir()),
+    ]
+    for std_root in (
+        "/tmp",
+        "/var/tmp",
+        "/usr/local/bin",
+        "/usr/local/Cellar",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/Cellar",
+        os.path.expanduser("~/.cargo/bin"),
+    ):
+        if os.path.isdir(std_root):
+            allowed_bases.append(os.path.realpath(std_root))
+    if common_parent is not None:
+        allowed_bases.append(os.path.realpath(common_parent))
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix and not any(ord(ch) < 32 or ord(ch) == 127 for ch in conda_prefix):
+        conda_bin = os.path.realpath(os.path.join(conda_prefix, "bin"))
+        conda_parent = os.path.realpath(os.path.dirname(conda_bin))
+        if (
+            conda_bin != conda_parent
+            and os.path.isdir(conda_bin)
+            and not _is_forbidden_path(conda_bin)
+        ):
+            allowed_bases.append(conda_bin)
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target and not any(ord(ch) < 32 or ord(ch) == 127 for ch in cargo_target):
+        ct_real = os.path.realpath(cargo_target)
+        ct_parent = os.path.realpath(os.path.dirname(ct_real))
+        if (
+            ct_real != ct_parent
+            and os.path.isdir(ct_real)
+            and not _is_forbidden_path(ct_real)
+        ):
+            allowed_bases.append(ct_real)
+
+    in_allowed = False
+    for base in allowed_bases:
+        try:
+            if os.path.commonpath([base, cand_real]) == base:
+                in_allowed = True
+                break
+        except ValueError:
+            continue
+    if not in_allowed:
+        raise ValueError(
+            f"confusion_ratchet: VARDICTRUST_BIN {cand_real!r} is outside allowed roots (repo, CARGO_TARGET_DIR, installed bin, tempdir)"
+        )
+    m = _VDR_BIN_PATH_RE.fullmatch(cand_real)
+    if not m or ".." in Path(cand_real).parts:
+        raise ValueError(f"confusion_ratchet: invalid VARDICTRUST_BIN path: {cand_real!r}")
+    return Path(m.group(0))
+
+
 def _resolve_portable_assets(root_dir: Path) -> tuple[Path, Path, Path, Path]:
     """Return (vdr_bin, vj_bams_dir, fa_dir, v120_tsv_gz) from git-tracked repo assets."""
-    vdr_env = os.environ.get("VARDICTRUST_BIN") or os.environ.get("VARDICT_BIN")
-    vdr_bin = Path(vdr_env) if vdr_env else (root_dir / "target" / "release" / "vardictrust")
-    if not (vdr_bin.is_file() and os.access(vdr_bin, os.X_OK)):
-        raise FileNotFoundError(f"Executable vardictrust binary not found at {vdr_bin}")
-
-    vj_bams = root_dir / "VarDictJava" / "src" / "test" / "resources" / "com" / "astrazeneca" / "vardict" / "integrationtests"
-    fa_dir = root_dir / "VarDictJava" / "testdata" / "fastas"
-    v120_tsv = root_dir / "fixtures" / "v120" / "v120_real_loci.tsv.gz"
-    if not (fa_dir / "hg1k.fa").is_file() or not (fa_dir / "hg19.fa").is_file():
-        subprocess.run([sys.executable, str(root_dir / "harness" / "convert_fastas.py")], check=True)
-    for req in (vj_bams, fa_dir / "hg1k.fa", fa_dir / "hg19.fa", fa_dir / "GRCh37.fa", v120_tsv):
+    vdr_bin = _resolve_vdr_bin(root_dir)
+    common_parent = _git_common_parent(root_dir)
+    extra_bases = (common_parent,) if common_parent is not None else ()
+    vj_bams = _safe_subpath(
+        root_dir,
+        "VarDictJava",
+        "src",
+        "test",
+        "resources",
+        "com",
+        "astrazeneca",
+        "vardict",
+        "integrationtests",
+        extra_bases=extra_bases,
+    )
+    fa_dir = _safe_subpath(
+        root_dir, "VarDictJava", "testdata", "fastas", extra_bases=extra_bases
+    )
+    v120_tsv = _safe_subpath(
+        root_dir, "fixtures", "v120", "v120_real_loci.tsv.gz", extra_bases=extra_bases
+    )
+    if not (_safe_subpath(fa_dir, "hg1k.fa").is_file() and _safe_subpath(fa_dir, "hg19.fa").is_file()):
+        subprocess.run(
+            [sys.executable, str(_safe_subpath(root_dir, "harness", "convert_fastas.py"))],
+            check=True,
+            shell=False,
+        )
+    for req in (
+        vj_bams,
+        _safe_subpath(fa_dir, "hg1k.fa"),
+        _safe_subpath(fa_dir, "hg19.fa"),
+        _safe_subpath(fa_dir, "GRCh37.fa"),
+        v120_tsv,
+    ):
         if not req.exists():
             raise FileNotFoundError(f"Missing portable fixture asset: {req}")
     return vdr_bin, vj_bams, fa_dir, v120_tsv
@@ -798,7 +1236,11 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
 
         def run_vdr(args: list[str]) -> str:
             return subprocess.check_output(
-                [str(vdr_bin), *args], text=True, stderr=subprocess.DEVNULL, timeout=60
+                [str(vdr_bin), *args],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                shell=False,
             )
 
         observed: dict[str, dict[str, Any]] = {}
@@ -950,7 +1392,7 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
             **_eval_portable_truth_cell(rna_comb, {(chr_npe, pos_npe, "C", "G")}, 182),
         }
 
-        # 10-11. Portable NA24385 chr1 germline (frozen vardictjava vs active v1.3)
+        # 10-11. Portable NA24385 chr1 germline (frozen vardictjava vs frozen v1.3)
         fa_b37 = str(fa_dir / "GRCh37.fa")
         na_truth = {
             ("1", 246981261, "A", "G"),
@@ -981,7 +1423,7 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
                 **_eval_portable_truth_cell(na_pass, na_truth, 561),
             }
 
-        # 12-13. Portable StrongLOH chr21 (frozen v1.2 vs active v1.3)
+        # 12-13. Portable StrongLOH chr21 (frozen v1.2 vs frozen v1.3)
         fa_hg1k = str(fa_dir / "hg1k.fa")
         for cid, tier in (
             ("portable_strongloh_chr21_v1_2", "v1.2"),
@@ -1020,10 +1462,10 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
 
 def measure_evidence_truth_cells(root_dir: Path, data_root: Path) -> dict[str, dict[str, Any]]:
     """Extract frozen `--compat=vardictjava` confusion-matrix cells from `benchmarks/evidence/*-truth.json`."""
-    ev_dir = root_dir / "benchmarks" / "evidence"
+    ev_dir = _safe_subpath(root_dir, "benchmarks", "evidence")
     observed: dict[str, dict[str, Any]] = {}
     for cid, (fname, slot) in EVIDENCE_TRUTH_CELLS.items():
-        fpath = ev_dir / fname
+        fpath = _safe_subpath(ev_dir, fname)
         if not fpath.is_file():
             continue
         data = json.loads(fpath.read_text(encoding="utf-8"))
@@ -1135,17 +1577,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-evidence", action="store_true", help="With --check-rwd, verify benchmarks/evidence/*-truth.json cells.")
     parser.add_argument("--observed", type=Path, default=None, help="Observed cells JSON file for --check-rwd or --tighten.")
     parser.add_argument("--allow-subset", action="store_true", help="Allow observed JSON to cover a subset of ratchet cells.")
-    parser.add_argument("--require-group", choices=("all", "live", "evidence"), default="all", help="Which RWD cell group is mandatory.")
+    parser.add_argument(
+        "--require-group",
+        choices=("all", "live", "live_rtg", "live_sv", "evidence"),
+        default="all",
+        help="Which RWD cell group is mandatory.",
+    )
     parser.add_argument("--tighten", type=Path, default=None, help="One-way tighten the specified ratchet JSON from --observed.")
     parser.add_argument("--verify-git-monotonic", metavar="BASE_REF", default=None, help="Anti-tamper git guard comparing HEAD ratchets against BASE_REF.")
     args = parser.parse_args(argv)
 
-    root_dir = args.repo_root.resolve()
+    root_dir = _sanitize_path(args.repo_root, "--repo-root")
     data_root = _resolve_data_root(root_dir)
     did_action = False
 
     if args.emit_portable is not None:
         did_action = True
+        emit_path = _sanitize_path(args.emit_portable, "--emit-portable")
         obs = measure_portable_cells(root_dir)
         payload = {
             "schema_version": SCHEMA_VERSION,
@@ -1153,13 +1601,13 @@ def main(argv: list[str] | None = None) -> int:
             "description": "Portable Tier-1 4-quadrant clinical confusion-matrix ratchet (zero JVM, zero scratch/g4).",
             "cells": obs,
         }
-        args.emit_portable.parent.mkdir(parents=True, exist_ok=True)
-        args.emit_portable.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(f"Wrote {len(obs)} portable confusion-matrix cells to {args.emit_portable}")
+        emit_path.parent.mkdir(parents=True, exist_ok=True)
+        emit_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Wrote {len(obs)} portable confusion-matrix cells to {emit_path}")
 
     if args.check_portable:
         did_action = True
-        ratchet_path = root_dir / PORTABLE_RATCHET_REL
+        ratchet_path = _safe_subpath(root_dir, PORTABLE_RATCHET_REL)
         if not ratchet_path.is_file():
             print(f"FAIL confusion_ratchet: missing {ratchet_path}", file=sys.stderr)
             return 1
@@ -1185,7 +1633,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_rwd:
         did_action = True
-        ratchet_path = root_dir / RWD_RATCHET_REL
+        ratchet_path = _safe_subpath(root_dir, RWD_RATCHET_REL)
         if not ratchet_path.is_file():
             print(f"FAIL confusion_ratchet: missing {ratchet_path}", file=sys.stderr)
             return 1
@@ -1200,7 +1648,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.from_evidence:
             obs_cells.update(measure_evidence_truth_cells(root_dir, data_root))
         if args.observed is not None:
-            raw_obs = json.loads(args.observed.read_text(encoding="utf-8"))
+            obs_path = _sanitize_path(args.observed, "--observed")
+            raw_obs = json.loads(obs_path.read_text(encoding="utf-8"))
             if isinstance(raw_obs, dict) and "cells" in raw_obs and isinstance(raw_obs["cells"], dict):
                 obs_cells.update(raw_obs["cells"])
             elif isinstance(raw_obs, dict):
@@ -1214,10 +1663,13 @@ def main(argv: list[str] | None = None) -> int:
         checked = 0
         for cid, exp_cell in sorted(ratchet["cells"].items()):
             is_ev = cid in EVIDENCE_TRUTH_CELLS
+            is_sv = exp_cell.get("cell_kind") == "truth_sv"
             in_group = (
                 args.require_group == "all"
                 or (args.require_group == "evidence" and is_ev)
                 or (args.require_group == "live" and not is_ev)
+                or (args.require_group == "live_rtg" and not is_ev and not is_sv)
+                or (args.require_group == "live_sv" and is_sv)
             )
             if cid not in obs_cells:
                 if in_group and not args.allow_subset:
@@ -1246,9 +1698,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.observed is None:
             print("FAIL confusion_ratchet --tighten requires --observed <json>", file=sys.stderr)
             return 2
-        rpath = args.tighten.resolve()
+        rpath = _sanitize_path(args.tighten, "--tighten")
         ratchet = json.loads(rpath.read_text(encoding="utf-8"))
-        raw_obs = json.loads(args.observed.read_text(encoding="utf-8"))
+        raw_obs = json.loads(_sanitize_path(args.observed, "--observed").read_text(encoding="utf-8"))
         obs_cells = raw_obs["cells"] if isinstance(raw_obs, dict) and isinstance(raw_obs.get("cells"), dict) else raw_obs
         updated, changes, errs = tighten_ratchet_data(ratchet, obs_cells)
         if errs:
@@ -1264,7 +1716,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_git_monotonic is not None:
         did_action = True
         base_ref = args.verify_git_monotonic
-        prov_path = root_dir / "golden" / "PROVENANCE"
+        prov_path = _safe_subpath(root_dir, "golden", "PROVENANCE")
         prov_text = prov_path.read_text(encoding="utf-8") if prov_path.is_file() else ""
         ref_ok = subprocess.run(
             ["git", "-C", str(root_dir), "rev-parse", "--verify", base_ref],
@@ -1279,7 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"base ref {base_ref!r} could not be resolved via `git rev-parse --verify` (fail-closed anti-tamper guard)"
             )
         for rel in (PORTABLE_RATCHET_REL, RWD_RATCHET_REL):
-            fpath = root_dir / rel
+            fpath = _safe_subpath(root_dir, rel)
             if not fpath.is_file():
                 all_errs.append(f"MISSING required ratchet file: {rel.as_posix()}")
                 continue

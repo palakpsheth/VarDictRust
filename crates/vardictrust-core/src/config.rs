@@ -53,11 +53,11 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=56` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=63` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): enables switches `1..=57` and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=63` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=57`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=63`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -87,7 +87,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (57 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, and paired `pSTD` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (63 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, and `Issue #231` Parts 1–2 flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -207,9 +207,26 @@ pub struct CompatProfile {
     /// Issue #220 (`var2vcf_paired.pl:168,179`): Honor [`Config::vcf_pstd_filter`]
     /// (`--no-pstd-filter`, `--preset hifi|ont`) for the paired tumor `FILTER=pSTD`.
     pub paired_pstd_respects_vcf_filter: bool,
+    /// Issue #240 / #246 (`VariationRealigner.java:346-374`, `StructuralVariantsProcessor.java:1977-2027`, `Switch 58`): Apply the `>= 50%` read-support majority-prefix length (`sum(sclip.nt[k]) * 2 >= sclip.variation.cnt`) as a span-only guard in `adjust_mnp` (preserving full `seq` for `is_match_ref`) and, in `adj_snv`, run the unmodified primary check first on full `seq` before falling back to `&seq[..keep]` only when `pmean <= 5.0 * cnt`, `(2..=5).contains(&keep) && keep < seq.len()`, and `sclip_pos_count(keep) * 5 < cnt` (`< 20%` minority tail) with full `1..keep` reference validation.
+    pub adjust_mnp_sclip_min_span_support: bool,
+    /// Issue #231 / #214 Group 1 (`CigarParser.java:2114-2135`, `Switch 59`): Reject non-disjoint proper-pair (`0x0002`), same-start (`start == mate_start` or equal raw `POS == PNEXT`), overlapping mis-signed FR, and `>= 12 bp` adapter-readthrough dovetail alignments from `svfdup`/`svrdup` discordant duplication seeding while preserving outward RF (`81`/`161`, `97`/`145`), short BWA-MEM `<DUP>`, and `bwa mem` `pes[RF]` disjoint outward `0x0002` duplications.
+    pub sv_filter_proper_pair_and_dovetail_dup: bool,
+    /// Issue #231 / #214 Group 2 (`StructuralVariantsProcessor.java:534-580, 760-900`, `Switch 60`): Suppress weak unpaired split-read `<INV>` candidates (`cnt < min_reads + 3` on non-long-read presets without anchor `INV`, overlapping discordant `svfinv5`/`svrinv5`/`svfinv3`/`svrinv3` pairs, or short-span `<= 3 * eff_max_rl` reciprocal opposite-breakpoint soft-clips; single-sample early-`continue` and paired-somatic `StrongSomatic`/`StrongLOH`-only suppression preserving `Germline`) and require `scv.variation.cnt >= min_reads` in `find_inv_sub_paths`.
+    pub sv_filter_weak_unpaired_split_inv: bool,
+    /// Issue #231 Part 2 (`Switch 61`): Bound single-sample VCF `hi_check` high-quality rescue by `AF` (`hicnt * hiaf.min(af) >= 0.5`), matching paired somatic `af1 * vd1 >= 0.5` so low-AF `Switch 52` sites cannot bypass `min_vd` via `HIAF = 1.0`.
+    pub hi_check_bounded_by_af: bool,
+    /// Issue #231 Part 2 (`Switch 62`): Suppress long-span (`> 3 * eff_max_rl`) split-only `<INV>` candidates of any read count on paired short-read non-amplicon runs lacking discordant-pair, anchor, and reciprocal opposite-breakpoint soft-clip backing (preserving paired-somatic `Germline` calls via a dedicated `long_unpaired_split_inv` flag).
+    pub sv_filter_long_unpaired_split_inv: bool,
+    /// `SomaticPostProcessModule.java:346-363` / `palakpsheth/VarDictRust#246`, `#231` (`Switch 63`):
+    /// Require tumor AF strictly greater than matched-normal AF (or single-read normal artifact
+    /// `pos_coverage <= 1 && frequency < 0.5`) before assigning `LikelySomatic` in
+    /// `determinate_type`, reclassifying `T_AF <= N_AF` variants (and 1x homozygous germline
+    /// normal alleles) to `Germline` or `AFDiff` without altering `is_noise` `StrongSomatic`
+    /// promotion.
+    pub somatic_likely_requires_tumor_af_gt_normal: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 57 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 63 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -269,10 +286,16 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
     paired_pstd_respects_vcf_filter: false,
+    adjust_mnp_sclip_min_span_support: false,
+    sv_filter_proper_pair_and_dovetail_dup: false,
+    sv_filter_weak_unpaired_split_inv: false,
+    hi_check_bounded_by_af: false,
+    sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=57` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=63` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -332,10 +355,16 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
     paired_pstd_respects_vcf_filter: false,
+    adjust_mnp_sclip_min_span_support: false,
+    sv_filter_proper_pair_and_dovetail_dup: false,
+    sv_filter_weak_unpaired_split_inv: false,
+    hi_check_bounded_by_af: false,
+    sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
 /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
-/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=57` disabled.
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=63` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     sanitize_sample_info: true,
@@ -395,15 +424,84 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
     paired_pstd_respects_vcf_filter: false,
+    adjust_mnp_sclip_min_span_support: false,
+    sv_filter_proper_pair_and_dovetail_dup: false,
+    sv_filter_weak_unpaired_split_inv: false,
+    hi_check_bounded_by_af: false,
+    sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
-/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) enabling switches `1..=57`.
+/// Immutable `v1.3` series compatibility profile (`--compat=v1.3`) permanently freezing switches
+/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=63` disabled.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
-    ..COMPAT_OFF
+    sanitize_sample_info: true,
+    standard_dup_symbolic_alt: true,
+    shift3_3prime_alleles: true,
+    strict_region_bounds: true,
+    suppress_pileup_sentinels: true,
+    live_duprate: true,
+    preserve_mixed_sex_contigs: true,
+    cigar_homopolymer_merge: true,
+    eqx_cigar_read_length: true,
+    preserve_discordant_svs: true,
+    mark_dup_sv_inclusive_end: true,
+    sv_lazy_mate_pileup: true,
+    exact_binary_half_even: true,
+    reconcile_vd_dp: true,
+    coordinate_sorted_vars: true,
+    exact_35_overlap: true,
+    exact_cigar_dlen_match: true,
+    somatic_continue_after_bad_var: true,
+    adaptor_all_consensus_dirs: true,
+    canonical_sv_vcf_anchoring: true,
+    paired_somatic_amplicon: true,
+    cigar_strip_outer_hard_clips: true,
+    nonnegative_subtracted_means: true,
+    reconcile_strand_and_hq_sums: true,
+    reconcile_rd_vd_dp: true,
+    sanitize_iupac_alt_alleles: true,
+    sv_respect_min_len: true,
+    pileup_preserve_shifted_ref: true,
+    recompute_vartype_after_adj_complex: true,
+    strict_vcf_ad_number_r: true,
+    omit_nonsv_vcf_end: true,
+    canonical_vcf_gt: true,
+    sclip_majority_count_first: true,
+    mate_overlap_both_strands: true,
+    canonical_vcf_complex_left_align: true,
+    somatic_reconcile_split_alleles: true,
+    adj_snv_full_sclip_match: true,
+    indel_only_shift3: true,
+    somatic_loh_homozygous_alt: true,
+    mnp_exact_right_fold: true,
+    strict_unspanned_lgins_stitch: true,
+    consensus_bam_compat: true,
+    insertion_hicov_and_local_amp_dp: true,
+    mnp_cis_haplotype_phasing: true,
+    complex_indel_and_lgins_concordance: true,
+    spliced_overhang_and_homopolymer_filter: true,
+    somatic_multiallelic_loh_rescue: true,
+    continuous_pstd_qstd: true,
+    sv_downstream_vcf_interop: true,
+    tile_span_100k: true,
+    consensus_n_exempt_with_include_n: true,
+    complex_non_conflicting_ref_depth: true,
+    pileup_left_align_sort_and_seam: true,
+    cigar_rescue_anchored_dual_sclip: true,
+    cigar_mnv_no_plus5_qcliff: true,
+    somatic_is_noise_indel_strong: true,
+    paired_pstd_respects_vcf_filter: true,
+    adjust_mnp_sclip_min_span_support: false,
+    sv_filter_proper_pair_and_dovetail_dup: false,
+    sv_filter_weak_unpaired_split_inv: false,
+    hi_check_bounded_by_af: false,
+    sv_filter_long_unpaired_split_inv: false,
+    somatic_likely_requires_tumor_af_gt_normal: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 57 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 63 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -463,6 +561,12 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     cigar_mnv_no_plus5_qcliff: true,
     somatic_is_noise_indel_strong: true,
     paired_pstd_respects_vcf_filter: true,
+    adjust_mnp_sclip_min_span_support: true,
+    sv_filter_proper_pair_and_dovetail_dup: true,
+    sv_filter_weak_unpaired_split_inv: true,
+    hi_check_bounded_by_af: true,
+    sv_filter_long_unpaired_split_inv: true,
+    somatic_likely_requires_tumor_af_gt_normal: true,
 };
 
 impl Default for CompatProfile {
@@ -472,8 +576,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=57`).
-pub const COMPAT_SWITCH_COUNT: usize = 57;
+/// Canonical count of [`CompatProfile`] switches (`1..=63`).
+pub const COMPAT_SWITCH_COUNT: usize = 63;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -498,13 +602,13 @@ impl CompatProfile {
         COMPAT_V1_2
     }
 
-    /// Return the version-pinned `v1.3` series compatibility profile (`1..=57` switches).
+    /// Return the immutable `v1.3` series compatibility profile (`1..=57` switches).
     #[inline]
     pub const fn v1_3() -> Self {
         COMPAT_V1_3
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=57` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=63` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -569,6 +673,12 @@ impl CompatProfile {
             cigar_mnv_no_plus5_qcliff: _,
             somatic_is_noise_indel_strong: _,
             paired_pstd_respects_vcf_filter: _,
+            adjust_mnp_sclip_min_span_support: _,
+            sv_filter_proper_pair_and_dovetail_dup: _,
+            sv_filter_weak_unpaired_split_inv: _,
+            hi_check_bounded_by_af: _,
+            sv_filter_long_unpaired_split_inv: _,
+            somatic_likely_requires_tumor_af_gt_normal: _,
         } = COMPAT_OFF;
 
         [
@@ -914,6 +1024,42 @@ impl CompatProfile {
                 get: |p| p.paired_pstd_respects_vcf_filter,
                 set: |p, v| p.paired_pstd_respects_vcf_filter = v,
             },
+            CompatSwitchSpec {
+                index: 57,
+                name: "adjust_mnp_sclip_min_span_support",
+                get: |p| p.adjust_mnp_sclip_min_span_support,
+                set: |p, v| p.adjust_mnp_sclip_min_span_support = v,
+            },
+            CompatSwitchSpec {
+                index: 58,
+                name: "sv_filter_proper_pair_and_dovetail_dup",
+                get: |p| p.sv_filter_proper_pair_and_dovetail_dup,
+                set: |p, v| p.sv_filter_proper_pair_and_dovetail_dup = v,
+            },
+            CompatSwitchSpec {
+                index: 59,
+                name: "sv_filter_weak_unpaired_split_inv",
+                get: |p| p.sv_filter_weak_unpaired_split_inv,
+                set: |p, v| p.sv_filter_weak_unpaired_split_inv = v,
+            },
+            CompatSwitchSpec {
+                index: 60,
+                name: "hi_check_bounded_by_af",
+                get: |p| p.hi_check_bounded_by_af,
+                set: |p, v| p.hi_check_bounded_by_af = v,
+            },
+            CompatSwitchSpec {
+                index: 61,
+                name: "sv_filter_long_unpaired_split_inv",
+                get: |p| p.sv_filter_long_unpaired_split_inv,
+                set: |p, v| p.sv_filter_long_unpaired_split_inv = v,
+            },
+            CompatSwitchSpec {
+                index: 62,
+                name: "somatic_likely_requires_tumor_af_gt_normal",
+                get: |p| p.somatic_likely_requires_tumor_af_gt_normal,
+                set: |p, v| p.somatic_likely_requires_tumor_af_gt_normal = v,
+            },
         ]
     }
 
@@ -986,6 +1132,12 @@ pub const SHORT_READ_TILE_HALO_BP: u32 = 500;
 
 /// Region tile halo (`25,000 bp`, `M-DOCUMENTED-MAGIC`) for long-read presets (`--preset hifi|ont`).
 pub const LONG_READ_TILE_HALO_BP: u32 = 25_000;
+
+/// Minimum region tile halo (`3,000 bp`, `M-DOCUMENTED-MAGIC`) for `--sv=local|graph|full`.
+///
+/// Ensures `1,024 bp` local assembly windows and flanking read pairs straddling tile seams
+/// retain complete breakpoint support.
+pub const SV_LOCAL_TILE_HALO_BP: u32 = 3_000;
 
 /// Split-tile coordinate seam holdback halo (`32,768 bp`, `M-DOCUMENTED-MAGIC`) for short-read
 /// calling (`Switch 35` / `Switch 36` cross-seam indel roll and split-allele reconciliation).
@@ -1259,6 +1411,110 @@ pub fn parse_orientation_bias_spec(
     })
 }
 
+/// Structural variant calling engine selector (`--sv[=local|graph|full|off]`).
+///
+/// Default is [`Self::Legacy`], preserving 100% VarDictJava v1.8.3 / existing SV calling
+/// behavior with zero output or header changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SvMode {
+    /// Default legacy SV calling engine (100% backward-compatible; emits no `##VarDictRustSv` header).
+    #[default]
+    Legacy,
+    /// Explicitly disable SV calling (`--sv=off`; equivalent to `-U` / `--nosv`; emits no `##VarDictRustSv` header).
+    Off,
+    /// New unified SV engine — local split/clip/indel stage only (`--sv=local`; requires `--compat=off`).
+    Local,
+    /// New unified SV engine — local + assembly/graph stage (`--sv=graph`; requires `--compat=off`).
+    Graph,
+    /// New unified SV engine — full local + assembly/graph + long-range/BND pipeline (`--sv=full` or bare `--sv`; requires `--compat=off`).
+    Full,
+}
+
+impl SvMode {
+    /// Returns `true` when the new unified SV engine is enabled (`Local`, `Graph`, or `Full`).
+    #[inline]
+    pub const fn is_new_engine(self) -> bool {
+        matches!(self, Self::Local | Self::Graph | Self::Full)
+    }
+
+    /// Returns `true` when assembly/graph SV reconstruction is enabled (`Graph` or `Full`).
+    #[inline]
+    pub const fn is_graph_enabled(self) -> bool {
+        matches!(self, Self::Graph | Self::Full)
+    }
+
+    /// Value for the VCF `##VarDictRustSv=mode=<label>` metadata line (`None` for `Legacy`/`Off`).
+    #[inline]
+    pub const fn header_label(self) -> Option<&'static str> {
+        match self {
+            Self::Legacy | Self::Off => None,
+            Self::Local => Some("local"),
+            Self::Graph => Some("graph"),
+            Self::Full => Some("full"),
+        }
+    }
+
+    /// Canonical lowercase name of this mode.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Off => "off",
+            Self::Local => "local",
+            Self::Graph => "graph",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl std::fmt::Display for SvMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SvMode {
+    type Err = crate::types::VardictError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_sv_mode(s)
+    }
+}
+
+/// Parse a `--sv[=local|graph|full|off]` argument into [`SvMode`].
+///
+/// Accepts case-insensitive `"local"`, `"graph"`, `"full"`, or `"off"`.
+///
+/// # Errors
+///
+/// Returns [`crate::types::VardictError::Parse`] on empty, control-character, or
+/// unrecognized inputs (including `"legacy"`).
+pub fn parse_sv_mode(s: &str) -> Result<SvMode, crate::types::VardictError> {
+    let invalid_err = |input: &str| {
+        let sanitized =
+            crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
+        crate::types::VardictError::Parse(format!(
+            "Invalid --sv '{sanitized}': expected 'local', 'graph', 'full', or 'off'"
+        ))
+    };
+    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(invalid_err(s));
+    }
+    if s.eq_ignore_ascii_case("local") {
+        Ok(SvMode::Local)
+    } else if s.eq_ignore_ascii_case("graph") {
+        Ok(SvMode::Graph)
+    } else if s.eq_ignore_ascii_case("full") {
+        Ok(SvMode::Full)
+    } else if s.eq_ignore_ascii_case("off") {
+        Ok(SvMode::Off)
+    } else {
+        Err(invalid_err(s))
+    }
+}
+
 /// Central engine and `var2vcf` post-filter configuration struct.
 ///
 /// Preserves all VarDictJava v1.8.3 (`Configuration.java`) and `var2vcf_*.pl` defaults;
@@ -1314,6 +1570,8 @@ pub struct Config {
     pub lofreq: f64,
     /// Disable SV calling.
     pub no_sv: bool,
+    /// Structural variant calling engine mode (`--sv[=local|graph|full|off]`; default: [`SvMode::Legacy`]).
+    pub sv_mode: SvMode,
     /// SV minimum length (default: 1000).
     pub sv_min_len: u32,
     /// Emit intermediate .var instead of VCF.
@@ -1508,6 +1766,7 @@ impl Default for Config {
             minmatch: 0,
             lofreq: 0.05,
             no_sv: false,
+            sv_mode: SvMode::Legacy,
             sv_min_len: 1000,
             emit_intermediate: false,
             fisher: false,
@@ -1767,6 +2026,16 @@ impl Config {
         )
     }
 
+    /// Minimum split-read count (`min_reads + 3`) required for an unpaired split-read `<INV>`
+    /// candidate without discordant-pair, backed-anchor, or short-span reciprocal-clip support
+    /// under `CompatProfile::sv_filter_weak_unpaired_split_inv` (`Switch 60`).
+    #[inline]
+    pub fn weak_split_inv_floor(&self) -> i32 {
+        i32::try_from(self.min_reads)
+            .unwrap_or(i32::MAX)
+            .saturating_add(3)
+    }
+
     /// True when consensus-masked query `'N'`/`'n'` bases on a consensus-depth read
     /// (`has_consensus_depth`: `cD >= 1` or `DRAGEN` `XV + XW >= 1`) are exempted from `-m` (`NM`)
     /// mismatch drops and `CigarModifier` terminal-mismatch soft-clipping (`Switch 42`
@@ -1782,7 +2051,8 @@ impl Config {
     /// Tile overlap halo in bp (`25,000+` on `Hifi | Ont`; under short-read, `500` when
     /// `!self.compat.tile_span_100k`, or `max(500, min(sv_min_len, 32_768) + 500)` when
     /// `Switch 50` [`CompatProfile::tile_span_100k`] is active so `< -L` explicit-sequence
-    /// SVs straddling `100 kbp` tile seams retain both breakpoints inside the owning tile).
+    /// SVs straddling `100 kbp` tile seams retain both breakpoints inside the owning tile;
+    /// floored at [`SV_LOCAL_TILE_HALO_BP`] = `3,000` whenever [`SvMode::is_new_engine`] is active).
     #[inline]
     pub const fn tile_halo_bp(&self) -> u32 {
         const _: () = assert!(crate::sv::MAX_EXPLICIT_SV_SEQ_BP >= 0);
@@ -1792,19 +2062,25 @@ impl Config {
         } else {
             SHORT_READ_TILE_HALO_BP
         };
-        if !self.compat.tile_span_100k {
-            return base_halo;
-        }
-        let clamped = if self.sv_min_len < MAX_SV_HALO_SPAN_BP {
-            self.sv_min_len
-        } else {
-            MAX_SV_HALO_SPAN_BP
-        };
-        let sv_halo = clamped.saturating_add(SHORT_READ_TILE_HALO_BP);
-        if base_halo > sv_halo {
+        let halo = if !self.compat.tile_span_100k {
             base_halo
         } else {
-            sv_halo
+            let clamped = if self.sv_min_len < MAX_SV_HALO_SPAN_BP {
+                self.sv_min_len
+            } else {
+                MAX_SV_HALO_SPAN_BP
+            };
+            let sv_halo = clamped.saturating_add(SHORT_READ_TILE_HALO_BP);
+            if base_halo > sv_halo {
+                base_halo
+            } else {
+                sv_halo
+            }
+        };
+        if self.sv_mode.is_new_engine() && halo < SV_LOCAL_TILE_HALO_BP {
+            SV_LOCAL_TILE_HALO_BP
+        } else {
+            halo
         }
     }
 
@@ -2023,6 +2299,59 @@ impl Config {
             }
         }
 
+        self.validate_sv_mode()?;
+
+        Ok(())
+    }
+
+    /// Validates [`Self::sv_mode`] compatibility and mode guards, and reconciles
+    /// [`SvMode::Off`] with [`Self::no_sv`].
+    ///
+    /// Called automatically by [`Self::validate_vcf_thresholds`] (and therefore by both
+    /// `Cli::to_config` and `vardictrust_core::run`'s `resolve_effective_config`), and
+    /// again after auto-detecting an 8-column amplicon BED in `resolve_effective_config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::types::VardictError::Unsupported`] when an active unified SV mode
+    /// (`local`, `graph`, or `full`) is combined with:
+    /// - `-U` / `--nosv` (`self.no_sv == true`),
+    /// - any compatibility profile other than [`COMPAT_OFF`],
+    /// - `-p` / `--pileup`, `--pileup-sort`, or `-i` / `--splice`, or
+    /// - (`graph` / `full` only) amplicon mode (`-a`, `--preset amplicon`, or an auto-detected
+    ///   8-column amplicon BED) or `--emit-intermediate`.
+    pub fn validate_sv_mode(&mut self) -> Result<(), crate::types::VardictError> {
+        if self.sv_mode == SvMode::Off {
+            self.no_sv = true;
+            return Ok(());
+        }
+        if !self.sv_mode.is_new_engine() {
+            return Ok(());
+        }
+        if self.no_sv {
+            return Err(crate::types::VardictError::Unsupported(format!(
+                "--sv={} cannot be combined with -U / --nosv",
+                self.sv_mode
+            )));
+        }
+        if self.compat != COMPAT_OFF {
+            return Err(crate::types::VardictError::Unsupported(
+                "--sv=local|graph|full requires --compat=off (or a --preset that enables --compat=off)"
+                    .to_string(),
+            ));
+        }
+        if self.pileup || self.pileup_sort || self.splice {
+            return Err(crate::types::VardictError::Unsupported(format!(
+                "--sv={} is not supported with -p/--pileup, --pileup-sort, or -i/--splice",
+                self.sv_mode
+            )));
+        }
+        if self.sv_mode.is_graph_enabled() && (self.amplicon.is_some() || self.emit_intermediate) {
+            return Err(crate::types::VardictError::Unsupported(format!(
+                "--sv={} is not supported in amplicon mode (-a, --preset amplicon, or an 8-column amplicon BED) or with --emit-intermediate (use --sv=local)",
+                self.sv_mode
+            )));
+        }
         Ok(())
     }
 }
@@ -2707,9 +3036,15 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
+            sv_filter_proper_pair_and_dovetail_dup,
+            sv_filter_weak_unpaired_split_inv,
+            hi_check_bounded_by_af,
+            sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 57] = [
+        let vj_switches: [bool; 63] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2767,6 +3102,12 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
+            sv_filter_proper_pair_and_dovetail_dup,
+            sv_filter_weak_unpaired_split_inv,
+            hi_check_bounded_by_af,
+            sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2830,9 +3171,15 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
+            sv_filter_proper_pair_and_dovetail_dup,
+            sv_filter_weak_unpaired_split_inv,
+            hi_check_bounded_by_af,
+            sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 57] = [
+        let off_switches: [bool; 63] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2890,6 +3237,12 @@ mod tests {
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
             paired_pstd_respects_vcf_filter,
+            adjust_mnp_sclip_min_span_support,
+            sv_filter_proper_pair_and_dovetail_dup,
+            sv_filter_weak_unpaired_split_inv,
+            hi_check_bounded_by_af,
+            sv_filter_long_unpaired_split_inv,
+            somatic_likely_requires_tumor_af_gt_normal,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -3687,9 +4040,15 @@ mod tests {
                 cigar_mnv_no_plus5_qcliff,
                 somatic_is_noise_indel_strong,
                 paired_pstd_respects_vcf_filter,
+                adjust_mnp_sclip_min_span_support,
+                sv_filter_proper_pair_and_dovetail_dup,
+                sv_filter_weak_unpaired_split_inv,
+                hi_check_bounded_by_af,
+                sv_filter_long_unpaired_split_inv,
+                somatic_likely_requires_tumor_af_gt_normal,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 57] = [
+            let preset_switches: [bool; 63] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -3747,10 +4106,16 @@ mod tests {
                 cigar_mnv_no_plus5_qcliff,
                 somatic_is_noise_indel_strong,
                 paired_pstd_respects_vcf_filter,
+                adjust_mnp_sclip_min_span_support,
+                sv_filter_proper_pair_and_dovetail_dup,
+                sv_filter_weak_unpaired_split_inv,
+                hi_check_bounded_by_af,
+                sv_filter_long_unpaired_split_inv,
+                somatic_likely_requires_tumor_af_gt_normal,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 57 CompatProfile switches enabled for preset {preset}"
+                "expected all 63 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3822,7 +4187,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 57);
+        assert_eq!(COMPAT_SWITCH_COUNT, 63);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -3839,9 +4204,16 @@ mod tests {
         assert_eq!(specs[52].name, "pileup_left_align_sort_and_seam");
         assert_eq!(specs[53].name, "cigar_rescue_anchored_dual_sclip");
         assert_eq!(specs[54].name, "cigar_mnv_no_plus5_qcliff");
+        assert_eq!(specs[55].name, "somatic_is_noise_indel_strong");
+        assert_eq!(specs[56].name, "paired_pstd_respects_vcf_filter");
+        assert_eq!(specs[57].name, "adjust_mnp_sclip_min_span_support");
+        assert_eq!(specs[58].name, "sv_filter_proper_pair_and_dovetail_dup");
+        assert_eq!(specs[59].name, "sv_filter_weak_unpaired_split_inv");
+        assert_eq!(specs[60].name, "hi_check_bounded_by_af");
+        assert_eq!(specs[61].name, "sv_filter_long_unpaired_split_inv");
         assert_eq!(
             specs[COMPAT_SWITCH_COUNT - 1].name,
-            "paired_pstd_respects_vcf_filter"
+            "somatic_likely_requires_tumor_af_gt_normal"
         );
 
         let mut seen_names = std::collections::HashSet::new();
@@ -3882,7 +4254,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..57) and without_switch(0..57) + out-of-range None
+        // only_switch(0..63) and without_switch(0..63) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3900,13 +4272,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..57 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..60 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..57 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..60 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -4214,7 +4586,7 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=57`)
+    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and immutable `v1.3` (`1..=57`)
     ///   compatibility profile contract validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.1`/`v1.3.0` cohorts.
     #[test]
     fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
@@ -4270,16 +4642,40 @@ mod tests {
 
         assert_eq!(COMPAT_V1_3.target, CompatTarget::V1_3);
         for (idx, spec) in switches.iter().enumerate() {
-            assert!(
+            let expected = idx < 57;
+            assert_eq!(
                 (spec.get)(&COMPAT_V1_3),
-                "COMPAT_V1_3 switch {} ({}) must be true",
+                expected,
+                "COMPAT_V1_3 switch {} ({}) expected {expected}",
                 idx + 1,
                 spec.name
             );
         }
+        assert_eq!(switches[56].name, "paired_pstd_respects_vcf_filter");
+        assert_eq!(switches[57].name, "adjust_mnp_sclip_min_span_support");
+        assert_eq!(switches[58].name, "sv_filter_proper_pair_and_dovetail_dup");
+        assert_eq!(switches[59].name, "sv_filter_weak_unpaired_split_inv");
+        assert_eq!(switches[60].name, "hi_check_bounded_by_af");
+        assert_eq!(switches[61].name, "sv_filter_long_unpaired_split_inv");
+        assert_eq!(
+            switches[62].name,
+            "somatic_likely_requires_tumor_af_gt_normal"
+        );
         const {
             assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
+            assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
+            assert!(!COMPAT_V1_3.sv_filter_proper_pair_and_dovetail_dup);
+            assert!(!COMPAT_V1_3.sv_filter_weak_unpaired_split_inv);
+            assert!(!COMPAT_V1_3.hi_check_bounded_by_af);
+            assert!(!COMPAT_V1_3.sv_filter_long_unpaired_split_inv);
+            assert!(!COMPAT_V1_3.somatic_likely_requires_tumor_af_gt_normal);
             assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
+            assert!(COMPAT_OFF.adjust_mnp_sclip_min_span_support);
+            assert!(COMPAT_OFF.sv_filter_proper_pair_and_dovetail_dup);
+            assert!(COMPAT_OFF.sv_filter_weak_unpaired_split_inv);
+            assert!(COMPAT_OFF.hi_check_bounded_by_af);
+            assert!(COMPAT_OFF.sv_filter_long_unpaired_split_inv);
+            assert!(COMPAT_OFF.somatic_likely_requires_tumor_af_gt_normal);
         }
 
         for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
@@ -4307,5 +4703,274 @@ mod tests {
         assert!(!c.exempt_consensus_n(false));
         c.compat = COMPAT_OFF;
         assert!(c.exempt_consensus_n(true));
+    }
+
+    #[test]
+    fn sv_mode_parse_and_validation_contract() {
+        assert_eq!(SvMode::default(), SvMode::Legacy);
+        assert_eq!(Config::default().sv_mode, SvMode::Legacy);
+        assert_eq!(COMPAT_SWITCH_COUNT, 63);
+        assert_eq!(CompatProfile::all_switches().len(), 63);
+
+        for (raw, expected) in [
+            ("local", SvMode::Local),
+            ("LOCAL", SvMode::Local),
+            ("Local", SvMode::Local),
+            ("graph", SvMode::Graph),
+            ("GRAPH", SvMode::Graph),
+            ("full", SvMode::Full),
+            ("FULL", SvMode::Full),
+            ("off", SvMode::Off),
+            ("OFF", SvMode::Off),
+        ] {
+            assert_eq!(parse_sv_mode(raw).unwrap(), expected, "raw={raw:?}");
+            assert_eq!(raw.parse::<SvMode>().unwrap(), expected);
+        }
+
+        for bad in [
+            "", "legacy", "LEGACY", " local", "full ", "on", "all", "local\n", "off\x00",
+        ] {
+            assert!(
+                matches!(
+                    parse_sv_mode(bad),
+                    Err(crate::types::VardictError::Parse(_))
+                ),
+                "expected VardictError::Parse on {bad:?}"
+            );
+            assert!(
+                matches!(
+                    bad.parse::<SvMode>(),
+                    Err(crate::types::VardictError::Parse(_))
+                ),
+                "expected FromStr VardictError::Parse on {bad:?}"
+            );
+        }
+
+        assert!(!SvMode::Legacy.is_new_engine());
+        assert!(!SvMode::Off.is_new_engine());
+        assert!(SvMode::Local.is_new_engine());
+        assert!(SvMode::Graph.is_new_engine());
+        assert!(SvMode::Full.is_new_engine());
+
+        assert!(!SvMode::Legacy.is_graph_enabled());
+        assert!(!SvMode::Off.is_graph_enabled());
+        assert!(!SvMode::Local.is_graph_enabled());
+        assert!(SvMode::Graph.is_graph_enabled());
+        assert!(SvMode::Full.is_graph_enabled());
+
+        assert_eq!(SvMode::Legacy.header_label(), None);
+        assert_eq!(SvMode::Off.header_label(), None);
+        assert_eq!(SvMode::Local.header_label(), Some("local"));
+        assert_eq!(SvMode::Graph.header_label(), Some("graph"));
+        assert_eq!(SvMode::Full.header_label(), Some("full"));
+
+        // SvMode::Off sets no_sv = true and is idempotent across repeated validate calls,
+        // including under default COMPAT_VARDICTJAVA_1_8_3.
+        let mut off_cfg = Config {
+            sv_mode: SvMode::Off,
+            ..Config::default()
+        };
+        assert!(!off_cfg.no_sv);
+        off_cfg.validate_vcf_thresholds().unwrap();
+        assert!(off_cfg.no_sv);
+        off_cfg.validate_vcf_thresholds().unwrap();
+        assert!(off_cfg.no_sv);
+
+        // New engine modes + compat != COMPAT_OFF must fail with exact guidance.
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            for compat in [
+                COMPAT_VARDICTJAVA_1_8_3,
+                COMPAT_V1_1,
+                COMPAT_V1_2,
+                COMPAT_V1_3,
+            ] {
+                let mut cfg = Config {
+                    sv_mode: mode,
+                    compat,
+                    ..Config::default()
+                };
+                let err = cfg.validate_vcf_thresholds().unwrap_err();
+                assert!(
+                    matches!(err, crate::types::VardictError::Unsupported(_)),
+                    "mode={mode} compat={:?} got {err:?}",
+                    compat.target
+                );
+                assert!(
+                    err.to_string().contains(
+                        "--sv=local|graph|full requires --compat=off (or a --preset that enables --compat=off)"
+                    ),
+                    "unexpected msg: {err}"
+                );
+            }
+        }
+
+        // New engine modes + no_sv must fail with VardictError::Unsupported.
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            let mut cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                no_sv: true,
+                ..Config::default()
+            };
+            assert!(matches!(
+                cfg.validate_vcf_thresholds().unwrap_err(),
+                crate::types::VardictError::Unsupported(_)
+            ));
+        }
+
+        // New engine modes + pileup / pileup_sort / splice must fail with VardictError::Unsupported.
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            for (label, mutate) in [
+                (
+                    "pileup",
+                    (|c: &mut Config| c.pileup = true) as fn(&mut Config),
+                ),
+                ("pileup_sort", |c: &mut Config| c.pileup_sort = true),
+                ("splice", |c: &mut Config| c.splice = true),
+            ] {
+                let mut cfg = Config {
+                    sv_mode: mode,
+                    compat: COMPAT_OFF,
+                    ..Config::default()
+                };
+                mutate(&mut cfg);
+                assert!(
+                    matches!(
+                        cfg.validate_vcf_thresholds().unwrap_err(),
+                        crate::types::VardictError::Unsupported(_)
+                    ),
+                    "mode={mode} {label} must fail with Unsupported"
+                );
+            }
+        }
+
+        // Graph-enabled modes reject amplicon and emit_intermediate, while Local allows both.
+        for mode in [SvMode::Graph, SvMode::Full] {
+            let mut amp_cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                amplicon: Some("10:0.95".to_string()),
+                ..Config::default()
+            };
+            assert!(matches!(
+                amp_cfg.validate_vcf_thresholds().unwrap_err(),
+                crate::types::VardictError::Unsupported(_)
+            ));
+
+            let mut var_cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                emit_intermediate: true,
+                ..Config::default()
+            };
+            assert!(matches!(
+                var_cfg.validate_vcf_thresholds().unwrap_err(),
+                crate::types::VardictError::Unsupported(_)
+            ));
+        }
+
+        let mut local_amp = Config {
+            sv_mode: SvMode::Local,
+            compat: COMPAT_OFF,
+            amplicon: Some("10:0.95".to_string()),
+            ..Config::default()
+        };
+        local_amp.validate_vcf_thresholds().unwrap();
+
+        let mut local_var = Config {
+            sv_mode: SvMode::Local,
+            compat: COMPAT_OFF,
+            emit_intermediate: true,
+            ..Config::default()
+        };
+        local_var.validate_vcf_thresholds().unwrap();
+    }
+
+    #[test]
+    fn sv_mode_tile_halo_bp_floor_and_legacy_off_invariance() {
+        assert_eq!(SV_LOCAL_TILE_HALO_BP, 3_000);
+
+        // Legacy & Off remain completely unchanged across all compatibility profiles and presets.
+        for mode in [SvMode::Legacy, SvMode::Off] {
+            let def_cfg = Config {
+                sv_mode: mode,
+                ..Config::default()
+            };
+            assert_eq!(def_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+
+            let v11_cfg = Config {
+                sv_mode: mode,
+                compat: COMPAT_V1_1,
+                ..Config::default()
+            };
+            assert_eq!(v11_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+
+            let off_1k = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 1_000,
+                ..Config::default()
+            };
+            assert_eq!(off_1k.tile_halo_bp(), 1_000 + SHORT_READ_TILE_HALO_BP);
+
+            let off_5k = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 5_000,
+                ..Config::default()
+            };
+            assert_eq!(off_5k.tile_halo_bp(), 5_000 + SHORT_READ_TILE_HALO_BP);
+
+            let mut hifi_cfg = Config::from_preset(WorkflowPreset::Hifi);
+            hifi_cfg.sv_mode = mode;
+            assert_eq!(hifi_cfg.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        }
+
+        // Local, Graph, and Full floor `tile_halo_bp()` at `SV_LOCAL_TILE_HALO_BP` (3,000)
+        // while preserving larger halos (`sv_min_len + 500 > 3_000` or long-read `25_000`).
+        for mode in [SvMode::Local, SvMode::Graph, SvMode::Full] {
+            let off_default_l = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 1_000,
+                ..Config::default()
+            };
+            assert_eq!(off_default_l.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+            let off_small_l = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 50,
+                ..Config::default()
+            };
+            assert_eq!(off_small_l.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+            let no_sw50 = Config {
+                sv_mode: mode,
+                compat: CompatProfile {
+                    tile_span_100k: false,
+                    ..COMPAT_OFF
+                },
+                sv_min_len: 1_000,
+                ..Config::default()
+            };
+            assert_eq!(no_sw50.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+            let off_large_l = Config {
+                sv_mode: mode,
+                compat: COMPAT_OFF,
+                sv_min_len: 5_000,
+                ..Config::default()
+            };
+            assert_eq!(off_large_l.tile_halo_bp(), 5_000 + SHORT_READ_TILE_HALO_BP);
+
+            let mut hifi_new = Config::from_preset(WorkflowPreset::Hifi);
+            hifi_new.sv_mode = mode;
+            assert_eq!(hifi_new.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+
+            let mut ont_new = Config::from_preset(WorkflowPreset::Ont);
+            ont_new.sv_mode = mode;
+            assert_eq!(ont_new.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        }
     }
 }

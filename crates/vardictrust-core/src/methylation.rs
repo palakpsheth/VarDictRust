@@ -12,9 +12,10 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 /// Maximum cis-CpG half-window (`±200 bp`, `M-DOCUMENTED-MAGIC`) around a candidate locus.
 pub const CIS_CPG_WINDOW_BP: i32 = 200;
 
-/// Extra reference margin (`400 bp`, `M-DOCUMENTED-MAGIC`) around `[region.start, region.end]`
-/// indexed per read so `±200 bp` cis queries around shifted indels and SV anchors stay exact.
-const REGION_CPG_HALO_BP: i32 = 400;
+/// Extra reference margin (`2 * CIS_CPG_WINDOW_BP = 400 bp`, `M-DOCUMENTED-MAGIC`) around
+/// `[region.start, region.end]` indexed per read so `±200 bp` cis queries around shifted indels
+/// and SV anchors stay exact.
+const REGION_CPG_HALO_BP: i32 = CIS_CPG_WINDOW_BP * 2;
 
 /// Inline stack capacity (`1,024` reference CpGs, covering `~100 kbp` of human genomic DNA
 /// without heap allocation; ultra-long reads exceeding `1,024` in-region CpGs fall back to a
@@ -22,8 +23,8 @@ const REGION_CPG_HALO_BP: i32 = 400;
 pub const MAX_STACK_CPGS: usize = 1024;
 
 /// Maximum concurrent 5mC/5hmC modification series (`C+m`, `C+h`, `G-m`, `G-h`, `N+m`, etc.)
-/// tracked simultaneously on the stack (`M-DOCUMENTED-MAGIC`).
-const MAX_ACTIVE_MOD_SERIES: usize = 8;
+/// tracked simultaneously on the stack (`M-DOCUMENTED-MAGIC`; `16` covers duplex + multi-mod reads).
+const MAX_ACTIVE_MOD_SERIES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetBaseKind {
@@ -1078,7 +1079,7 @@ mod tests {
     /// with `ML:B:C` of `472` values).
     ///
     /// SAMtags §1.7 allows arbitrarily many modification series per read; the engine tracks at
-    /// most `MAX_ACTIVE_MOD_SERIES` (`8`) cursors. A 9th target series must not discard the 8
+    /// most `MAX_ACTIVE_MOD_SERIES` (`16`) cursors. A 17th target series must not discard the 16
     /// already-parsed series (the `ML` cursor has already advanced past it).
     #[test]
     fn ninth_series_does_not_discard_first_eight() {
@@ -1090,13 +1091,13 @@ mod tests {
         let first_delta: usize = first_series.split(',').nth(1).unwrap().parse().unwrap();
         let per_series_ml = real_ml.len() / 2;
 
-        // Nine series: the verbatim two-series tag four times (8) plus one more real series (9th).
-        let mm9 = format!("{real_mm}{real_mm}{real_mm}{real_mm}{first_series};");
-        let mut ml9 = real_ml.repeat(4);
-        ml9.extend_from_slice(&real_ml[..per_series_ml]);
+        // Seventeen series: the verbatim two-series tag eight times (16) plus one more real series (17th).
+        let mm17 = format!("{}{first_series};", real_mm.repeat(8));
+        let mut ml17 = real_ml.repeat(8);
+        ml17.extend_from_slice(&real_ml[..per_series_ml]);
 
-        let parsed = ParsedModSeries::parse(mm9.as_bytes(), Some(&ml9))
-            .expect("a 9th modification series must not discard the first 8");
+        let parsed = ParsedModSeries::parse(mm17.as_bytes(), Some(&ml17))
+            .expect("a 17th modification series must not discard the first 16");
         assert_eq!(parsed.len, MAX_ACTIVE_MOD_SERIES);
         assert_eq!(parsed.cursors[0].next_occ, Some(first_delta));
         assert_eq!(

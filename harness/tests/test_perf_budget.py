@@ -375,6 +375,86 @@ class TestPerfBudget(unittest.TestCase):
             res_fail.returncode, 0, "2.80x CRAM/BAM ratio in hg008-cram-twin must fail"
         )
 
+    def test_rejects_traversal_target_names(self):
+        """Target names with path traversal or path separators under --current must be rejected."""
+        curr = self.tmp_path / "curr_safe"
+        curr.mkdir(parents=True, exist_ok=True)
+        escape = self.tmp_path / "outside.json"
+        self._write_json(
+            escape,
+            {
+                "fingerprint": "abc123",
+                "rust_exit": 0,
+                "result": "MATCH",
+                "rust_wall_s": 1.0,
+            },
+        )
+        for bad_name in ("../outside", "../outside.json", "sub/name", "sub/name.json"):
+            res = self._run_budget("--current", str(curr), bad_name)
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                f"Expected traversal target {bad_name!r} to be rejected",
+            )
+
+    def test_symlinked_positional_target_preserves_symlink_stem(self):
+        """A positional symlink hg008-cram-twin.json -> run_42.json must keep stem 'hg008-cram-twin'."""
+        raw_target = self.tmp_path / "run_42.json"
+        self._write_json(
+            raw_target,
+            {
+                "fingerprint": "abc123",
+                "rust_exit": 0,
+                "result": "MATCH",
+                "rust_time": {"wall": "0:10.00", "max_rss_kb": "250000", "exit": "0"},
+                "rust_cram_time": {"wall": "0:22.00", "max_rss_kb": "270000", "exit": "0"},
+            },
+        )
+        link = self.tmp_path / "hg008-cram-twin.json"
+        link.symlink_to(raw_target)
+
+        base_dir = self.tmp_path / "base_cram"
+        self._write_json(
+            base_dir / "hg008-cram-twin.json",
+            {
+                "fingerprint": "abc123",
+                "rust_exit": 0,
+                "result": "MATCH",
+                "rust_time": {"wall": "0:10.00", "max_rss_kb": "250000", "exit": "0"},
+                "rust_cram_time": {"wall": "0:22.00", "max_rss_kb": "270000", "exit": "0"},
+            },
+        )
+
+        # 2.20x passes under hg008-cram-twin (2.50x cap), would fail under run_42 (1.50x cap),
+        # and finds hg008-cram-twin.json in --baseline.
+        res_ok = self._run_budget("--baseline", str(base_dir), str(link))
+        self.assertEqual(
+            res_ok.returncode,
+            0,
+            f"Symlinked hg008-cram-twin.json should pass with 2.20x ratio: {res_ok.stdout} {res_ok.stderr}",
+        )
+        out = json.loads(res_ok.stdout)
+        self.assertIn("hg008-cram-twin", out["runs"])
+        self.assertNotIn("run_42", out["runs"])
+
+        # Strict SUITE_NAMES check: result='PASS' must fail for hg008-cram-twin
+        self._write_json(
+            raw_target,
+            {
+                "fingerprint": "abc123",
+                "rust_exit": 0,
+                "result": "PASS",
+                "rust_time": {"wall": "0:10.00", "max_rss_kb": "250000", "exit": "0"},
+                "rust_cram_time": {"wall": "0:12.00", "max_rss_kb": "270000", "exit": "0"},
+            },
+        )
+        res_strict = self._run_budget(str(link))
+        self.assertNotEqual(
+            res_strict.returncode,
+            0,
+            "Symlinked hg008-cram-twin.json must enforce SUITE_NAMES strict 'MATCH' check",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

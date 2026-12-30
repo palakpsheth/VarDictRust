@@ -927,8 +927,12 @@ mod tests {
                 ref_meth_sum,
                 ref_meth_cnt,
                 is_hotspot,
+                weak_unpaired_split_inv,
+                long_unpaired_split_inv,
                 complex_ref_meta: _,
             } = a;
+            assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
+            assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);

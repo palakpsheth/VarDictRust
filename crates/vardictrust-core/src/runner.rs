@@ -321,6 +321,7 @@ const UNWEIGHTED_DISPATCH_WINDOW_FACTOR: usize = 4;
 
 /// Maximum out-of-order pending output bytes (`64 MiB`, `M-DOCUMENTED-MAGIC`) buffered in
 /// the ordered consumer `BTreeMap` while an earlier slow tile batch is still running (`AR-7`).
+#[cfg(test)]
 pub(crate) const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum out-of-order pending batches (`262,144`, `M-DOCUMENTED-MAGIC`): covers `> 1,000,000`
@@ -517,6 +518,10 @@ where
             state: Arc::clone(&shared_state),
         };
 
+        #[cfg(test)]
+        let max_pending_bytes = MAX_PENDING_BYTES;
+        #[cfg(not(test))]
+        let max_pending_bytes = crate::sys_budget::SysBudget::detect(num_threads).max_pending_bytes;
         let shared_clone = Arc::clone(&shared_state);
         let pool_clone = &pool;
         let worker_fn_clone = Arc::clone(&worker_fn);
@@ -536,7 +541,7 @@ where
                         && max_window_batches
                             .is_none_or(|win| batch_idx < st.next_expected_idx.saturating_add(win))
                         && (batch_idx == st.next_expected_idx
-                            || (st.pending_bytes < MAX_PENDING_BYTES
+                            || (st.pending_bytes < max_pending_bytes
                                 && st.pending_batches < MAX_PENDING_BATCHES)))
                 {
                     st = match cvar.wait(st) {

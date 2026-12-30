@@ -1377,8 +1377,8 @@ esac
         res_409 = mod.configure_codeql_default_setup(dry_run=False)
         self.assertEqual(res_409["state"], "configured")
 
-    def test_all_seven_workflows_declare_explicit_job_timeouts(self):
-        """Verify AR-5: every job across all 7 .github/workflows/*.yml files declares an integer timeout-minutes."""
+    def test_all_workflows_declare_explicit_job_timeouts(self):
+        """Verify AR-5: every job across all .github/workflows/*.yml files declares an integer timeout-minutes."""
         workflows_dir = ROOT_DIR / ".github" / "workflows"
         expected_timeouts = {
             "arm-musl.yml": {"arm-musl": 45},
@@ -1398,6 +1398,7 @@ esac
                 "publish-crates": 20,
             },
             "security.yml": {"security-scan": 30},
+            "snyk.yml": {"snyk-cargo-sbom": 20},
             "wiki.yml": {"sync": 10},
         }
         actual_wf_names = {p.name for p in workflows_dir.glob("*.yml")}

@@ -22,10 +22,6 @@ const BGZF_XLEN_SUBFIELD: [u8; 6] = [0x06, 0x00, b'B', b'C', 0x02, 0x00];
 /// Maximum number of distinct reference FASTA paths retained in [`SHARED_FASTA_META_CACHE`].
 const MAX_SHARED_FASTA_META_ENTRIES: usize = 64;
 
-/// Maximum number of distinct reference FASTA paths retained in the thread-local
-/// [`FASTA_READER_CACHE`]; each entry holds one open file descriptor.
-const MAX_FASTA_READER_CACHE_ENTRIES: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SingleFileStamp {
     len: u64,
@@ -633,7 +629,7 @@ pub fn fetch_subsequence(
             let (file, stamp, meta) = load_or_cache_shared_fasta_meta(fasta_path)?;
             let fasta_reader = build_fasta_buf_reader(file, 8 * 1024, meta.gzi_index.clone());
             let index = meta.fai_index.clone();
-            if cache.len() >= MAX_FASTA_READER_CACHE_ENTRIES {
+            if cache.len() >= crate::sys_budget::default_budget().fasta_readers {
                 if let Some(evict_key) = cache.keys().next().cloned() {
                     cache.shift_remove(&evict_key);
                 }
@@ -730,7 +726,7 @@ const BASE_2BIT_LUT: [u8; 256] = {
 };
 
 #[inline]
-fn base_2bit(b: u8) -> u8 {
+pub(crate) fn base_2bit(b: u8) -> u8 {
     BASE_2BIT_LUT.get(usize::from(b)).copied().unwrap_or(0xFF)
 }
 
@@ -2440,10 +2436,9 @@ mod tests {
         }
 
         // 2. 5 kb seeded-random FASTA DIFF test vs ReferenceLegacy
-        let temp_dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let fa_path = temp_dir.join(format!("test_seed_diff_{pid}.fa"));
-        let fai_path = temp_dir.join(format!("test_seed_diff_{pid}.fa.fai"));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fa_path = temp_dir.path().join("test_seed_diff.fa");
+        let fai_path = temp_dir.path().join("test_seed_diff.fa.fai");
 
         let alphabet = b"ACGTACGTACGTNRYSWKM";
         let mut rng: u64 = 0x5EED_CAFE_1234_5678;
@@ -2608,16 +2603,13 @@ mod tests {
                 "get_base mismatch at pos={pos}"
             );
         }
-
-        let _ = fs::remove_file(&fa_path);
-        let _ = fs::remove_file(&fai_path);
     }
 
     #[test]
     fn test_fetch_subsequence_and_get_reference() {
-        let temp_dir = std::env::temp_dir();
-        let fa_path = temp_dir.join("test_reference.fa");
-        let fai_path = temp_dir.join("test_reference.fa.fai");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fa_path = temp_dir.path().join("test_reference.fa");
+        let fai_path = temp_dir.path().join("test_reference.fa.fai");
 
         // Write a mock FASTA
         let mut fa_file = File::create(&fa_path).unwrap();
@@ -2917,17 +2909,13 @@ mod tests {
         assert_eq!(ref_mix_b.get_base("chr1", 9), None);
         assert_eq!(ref_mix_b.get_base("chr1", 31), Some(b'G'));
         assert_eq!(ref_mix_b.get_base("chr1", 36), Some(b'G'));
-
-        // Cleanup
-        let _ = fs::remove_file(&fa_path);
-        let _ = fs::remove_file(&fai_path);
     }
 
     #[test]
     fn seedmap() {
-        let temp_dir = std::env::temp_dir();
-        let fa_path = temp_dir.join("test_seedmap.fa");
-        let fai_path = temp_dir.join("test_seedmap.fa.fai");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fa_path = temp_dir.path().join("test_seedmap.fa");
+        let fai_path = temp_dir.path().join("test_seedmap.fa.fai");
 
         // Write a mock FASTA with a unique 17-mer seed at the end
         let mut fa_file = File::create(&fa_path).unwrap();
@@ -2967,18 +2955,13 @@ mod tests {
             "Unique seed must resolve to exactly one position"
         );
         assert_eq!(pos_list[0], 33, "Unique seed position must be 33");
-
-        // Cleanup
-        let _ = fs::remove_file(&fa_path);
-        let _ = fs::remove_file(&fai_path);
     }
 
     #[test]
     fn test_lazy_seed_map_defers_indexing_until_queried() {
-        let temp_dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let fa_path = temp_dir.join(format!("test_lazy_seed_{pid}.fa"));
-        let fai_path = temp_dir.join(format!("test_lazy_seed_{pid}.fa.fai"));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fa_path = temp_dir.path().join("test_lazy_seed.fa");
+        let fai_path = temp_dir.path().join("test_lazy_seed.fa.fai");
 
         let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTNNNNNNNNNNNNNNNNNACGTACGTACGT";
         let total_len = seq.len();
@@ -3190,9 +3173,6 @@ mod tests {
         get_reference_legacy(&r_tiny, 0, &chr_lengths, &short_cfg, &mut leg_tiny).unwrap();
         get_reference_legacy(&r2, 0, &chr_lengths, &short_cfg, &mut leg_tiny).unwrap();
         assert_eq!(ref_tiny.seed.len(), leg_tiny.seed.len());
-
-        let _ = fs::remove_file(&fa_path);
-        let _ = fs::remove_file(&fai_path);
     }
 
     #[test]
@@ -3280,36 +3260,41 @@ mod tests {
     #[test]
     fn fasta_reader_cache_is_bounded() {
         clear_fasta_reader_cache();
+        let cap = crate::sys_budget::default_budget().fasta_readers;
+        assert!((crate::sys_budget::FASTA_READERS_MIN_PER_THREAD
+            ..=crate::sys_budget::FASTA_READERS_MAX_PER_THREAD)
+            .contains(&cap));
         let dir = tempfile::tempdir().unwrap();
         let expected = &REAL_REF_SEQ.as_bytes()[9..20];
+        let total = cap.saturating_mul(4);
 
-        for i in 0..100 {
+        for i in 0..total {
             let p = write_real_ref_copy(dir.path(), i);
             let seq = fetch_subsequence(&p, "chr1", Pos1(10), Pos1(20)).unwrap();
             assert_eq!(seq, expected);
         }
         assert!(
-            fasta_reader_cache_len() <= MAX_FASTA_READER_CACHE_ENTRIES,
-            "thread-local FASTA reader cache must stay bounded, got {}",
+            fasta_reader_cache_len() <= cap,
+            "thread-local FASTA reader cache must stay bounded by {cap}, got {}",
             fasta_reader_cache_len()
         );
 
-        // LRU: the cap is 8, so after the 100 inserts above (`ref_92..ref_99`) the
-        // least-recently-used entry is `ref_92`. Touch it, then insert 7 distinct
-        // paths (7 < cap): it survives only if the touch moved it to the MRU end.
-        let recently_used = dir.path().join("ref_92.fa");
+        // LRU: after `total` inserts (`ref_{total-cap}..ref_{total-1}`), the
+        // least-recently-used entry is `ref_{total-cap}`. Touch it, then insert
+        // `cap - 1` distinct paths: it survives only if the touch moved it to MRU.
+        let recently_used = dir.path().join(format!("ref_{}.fa", total - cap));
         fetch_subsequence(&recently_used, "chr1", Pos1(10), Pos1(20)).unwrap();
-        for i in 100..107 {
+        for i in total..(total + cap - 1) {
             let p = write_real_ref_copy(dir.path(), i);
             fetch_subsequence(&p, "chr1", Pos1(10), Pos1(20)).unwrap();
         }
-        assert!(fasta_reader_cache_len() <= MAX_FASTA_READER_CACHE_ENTRIES);
+        assert!(fasta_reader_cache_len() <= cap);
         #[cfg(target_os = "linux")]
         {
             let fds = open_fds_under(dir.path());
             assert!(
-                fds.len() <= MAX_FASTA_READER_CACHE_ENTRIES,
-                "open FASTA descriptors must stay bounded, got {}",
+                fds.len() <= cap,
+                "open FASTA descriptors must stay bounded by {cap}, got {}",
                 fds.len()
             );
             assert!(

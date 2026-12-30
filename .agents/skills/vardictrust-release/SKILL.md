@@ -109,7 +109,7 @@ NFCORE_MODULES_DIR=/path/to/nf-core-modules bash packaging/nf-core/prepare_nfcor
 python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --version X.Y.Z --phase post-nfcore
 
 # Once the upstream nf-core/modules PR passes all CI checks (conda, docker, singularity, nf-core lint, pre-commit)
-# and copilot-pull-request-reviewer[bot] review:
+# and any automated/human PR review (e.g. copilot-pull-request-reviewer[bot] when active):
 # Etiquette rule (per @famosab on nf-core/modules#13830): DO NOT mass-ping @nf-core/maintainers
 # or request "team_reviewers":["maintainers"] on routine nf-core/modules version-bump PRs!
 # 1. Apply the "Ready for Review" and "update module" labels:

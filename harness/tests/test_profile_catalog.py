@@ -7,6 +7,7 @@ over the 20 KB fixture budget. The heap fixture (data/heap-micro.pprof.gz, 7.9 K
 capture from fixtures/micro (VARDICT_PROFILE_HEAP, profile-heap build).
 """
 import gzip
+import importlib.util
 import json
 import os
 import pathlib
@@ -330,6 +331,23 @@ class CatalogTest(unittest.TestCase):
         text = (d / "catalog.md").read_text()
         self.assertIn("dhat-bytes.svg)", text)
         self.assertIn("dhat-blocks.svg)", text)
+
+    def test_safe_child_rejects_traversal_and_symlink_escape(self):
+        spec = importlib.util.spec_from_file_location("profile_catalog_mod", CAT)
+        pc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pc)
+
+        d = self.tmp()
+        outside = self.tmp()
+        target = outside / "outside.svg"
+        target.write_text("<svg/>")
+        link = d / "dhat-bytes.svg"
+        link.symlink_to(target)
+        for bad in ("", ".", "..", "../x", "a/b", "a\\b", "bad\x00name"):
+            with self.assertRaises(ValueError):
+                pc._safe_child(str(d), bad)
+        with self.assertRaises(ValueError):
+            pc._safe_child(str(d), "dhat-bytes.svg")
 
 
 if __name__ == "__main__":

@@ -56,18 +56,16 @@ REQUIRED_DENY_LINTS = (
     "clippy::indexing_slicing",
 )
 
-_LEX_RE = re.compile(
-    r"""
-    (?P<line_comment>//[^\n]*)
-    | (?P<block_open>/\*)
-    | (?<![A-Za-z0-9_'])(?P<raw_prefix>br|rb|cr|rc|r)(?P<raw_hashes>\#*)"
-    | (?<![A-Za-z0-9_'])(?:b|c)?(?P<str_open>")
-    | (?P<char_lit>(?<![A-Za-z0-9_'])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\\n])')
-    """,
-    re.VERBOSE,
+_LEX_ANCHOR_RE = re.compile(r'//|/\*|"|\'')
+_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[\s\S])|[^'\\\n])'"
 )
+_LIFETIME_RE = re.compile(r"'[A-Za-z_][A-Za-z0-9_]*")
+_NORM_STR_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\Z)')
 _BLOCK_STEP_RE = re.compile(r"/\*|\*/")
-_STR_STEP_RE = re.compile(r'\\[\s\S]|"')
+_IDENT_PREV_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'"
+)
 _CFG_TEST_INNER_RE = re.compile(r"#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 _CFG_TEST_OUTER_RE = re.compile(r"#\s*(?!!)\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -103,6 +101,8 @@ _MALLOC_CONF_FOLLOW_RE = re.compile(
 
 
 def _blank_segment(segment: str) -> str:
+    if "\n" not in segment:
+        return " " * len(segment)
     return "\n".join(" " * len(part) for part in segment.split("\n"))
 
 
@@ -126,22 +126,32 @@ def _lex_transform(text: str, *, blank_strings: bool) -> str:
     chunks: list[str] = []
     pos = 0
     n = len(text)
+    search = _LEX_ANCHOR_RE.search
+
+    def _emit_lit(start: int, end: int) -> None:
+        nonlocal pos
+        if start > pos:
+            chunks.append(text[pos:start])
+        chunks.append(
+            _blank_segment(text[start:end]) if blank_strings else text[start:end]
+        )
+        pos = end
+
     while pos < n:
-        m = _LEX_RE.search(text, pos)
+        m = search(text, pos)
         if not m:
             chunks.append(text[pos:])
             break
-        start = m.start()
-        if start > pos:
-            chunks.append(text[pos:start])
-        is_comment = False
-        if m.group("line_comment") is not None:
-            end = m.end()
-            is_comment = True
-        elif m.group("char_lit") is not None:
-            end = m.end()
-        elif m.group("block_open") is not None:
-            is_comment = True
+        tok = m.group(0)
+        a_start = m.start()
+        if tok == "//":
+            nl = text.find("\n", m.end())
+            end = n if nl == -1 else nl
+            if a_start > pos:
+                chunks.append(text[pos:a_start])
+            chunks.append(" " * (end - a_start))
+            pos = end
+        elif tok == "/*":
             depth = 1
             end = n
             for bm in _BLOCK_STEP_RE.finditer(text, m.end()):
@@ -152,21 +162,63 @@ def _lex_transform(text: str, *, blank_strings: bool) -> str:
                     if depth == 0:
                         end = bm.end()
                         break
-        elif m.group("raw_prefix") is not None:
-            closing = '"' + (m.group("raw_hashes") or "")
-            close_idx = text.find(closing, m.end())
-            end = n if close_idx == -1 else close_idx + len(closing)
+            if a_start > pos:
+                chunks.append(text[pos:a_start])
+            chunks.append(_blank_segment(text[a_start:end]))
+            pos = end
+        elif tok == "'":
+            cm = _CHAR_LIT_RE.match(text, a_start)
+            if cm:
+                start = a_start
+                if (
+                    a_start > pos
+                    and text[a_start - 1] == "b"
+                    and (a_start < 2 or text[a_start - 2] not in _IDENT_PREV_CHARS)
+                ):
+                    start = a_start - 1
+                elif a_start > 0 and text[a_start - 1] in _IDENT_PREV_CHARS:
+                    chunks.append(text[pos : m.end()])
+                    pos = m.end()
+                    continue
+                _emit_lit(start, cm.end())
+            else:
+                lm = _LIFETIME_RE.match(text, a_start)
+                end = lm.end() if lm else m.end()
+                chunks.append(text[pos:end])
+                pos = end
         else:
-            end = n
-            for sm in _STR_STEP_RE.finditer(text, m.end()):
-                if sm.group(0) == '"':
-                    end = sm.end()
-                    break
-        if is_comment or blank_strings:
-            chunks.append(_blank_segment(text[start:end]))
-        else:
-            chunks.append(text[start:end])
-        pos = end
+            h = a_start
+            while h > pos and text[h - 1] == "#":
+                h -= 1
+            raw_start = -1
+            if (
+                h - 2 >= pos
+                and text[h - 2 : h] in ("br", "rb", "cr", "rc")
+                and (h - 2 == 0 or text[h - 3] not in _IDENT_PREV_CHARS)
+            ):
+                raw_start = h - 2
+            elif (
+                h - 1 >= pos
+                and text[h - 1] == "r"
+                and (h - 1 == 0 or text[h - 2] not in _IDENT_PREV_CHARS)
+            ):
+                raw_start = h - 1
+            if raw_start != -1:
+                closing = '"' + text[h:a_start]
+                close_idx = text.find(closing, m.end())
+                end = n if close_idx == -1 else close_idx + len(closing)
+                _emit_lit(raw_start, end)
+            else:
+                start = a_start
+                if (
+                    a_start > pos
+                    and text[a_start - 1] in ("b", "c")
+                    and (a_start < 2 or text[a_start - 2] not in _IDENT_PREV_CHARS)
+                ):
+                    start = a_start - 1
+                sm = _NORM_STR_RE.match(text, a_start)
+                end = sm.end() if sm else n
+                _emit_lit(start, end)
     return "".join(chunks)
 
 

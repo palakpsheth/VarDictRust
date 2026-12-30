@@ -69,7 +69,7 @@ def _make_sample_ratchet(tier: str = "portable") -> dict:
             "cohort_a_v13": {
                 "cohort": "cohort_a",
                 "mode": "preset:hifi",
-                "compat_tier": "v1.3",
+                "compat_tier": "off",
                 "lock_policy": "monotonic",
                 "cell_kind": "truth",
                 "input_sha256": {"cohort_a/eval.bed": sha_a},
@@ -128,11 +128,11 @@ class TestConfusionRatchet(unittest.TestCase):
         errs = cr.validate_ratchet_schema(bad_frozen)
         self.assertTrue(any("frozen tier 'v1.2' MUST set lock_policy='exact'" in e for e in errs), errs)
 
-        # Active tier (`v1.3`) cannot use `exact`
+        # Active tier (`off`) cannot use `exact`
         bad_active = copy.deepcopy(valid)
         bad_active["cells"]["cohort_a_v13"]["lock_policy"] = "exact"
         errs = cr.validate_ratchet_schema(bad_active)
-        self.assertTrue(any("active tier 'v1.3' MUST set lock_policy='monotonic'" in e for e in errs), errs)
+        self.assertTrue(any("active tier 'off' MUST set lock_policy='monotonic'" in e for e in errs), errs)
 
         # Bad SHA-256 rejected
         bad_sha = copy.deepcopy(valid)
@@ -344,7 +344,7 @@ class TestConfusionRatchet(unittest.TestCase):
             _git(repo, "commit", "-qm", "seed ratchets")
             _git(repo, "checkout", "-qb", "feature")
 
-            # 2) Tightening active tier (`v1.3` TP↑, FP↓, FN↓, TN↑) -> PASS
+            # 2) Tightening active tier (`off` TP↑, FP↓, FN↓, TN↑) -> PASS
             r_tight = copy.deepcopy(r_data)
             r_tight["cells"]["cohort_a_v13"]["quadrants"]["tp_baseline"] = 109
             r_tight["cells"]["cohort_a_v13"]["quadrants"]["fp"] = 0
@@ -422,7 +422,7 @@ class TestConfusionRatchet(unittest.TestCase):
             # 11) Input SHA bump + lock_policy exact -> monotonic or metadata mutation -> FAIL even with provenance
             r_meta = copy.deepcopy(r_data)
             r_meta["cells"]["cohort_a_v12"]["input_sha256"]["cohort_a/eval.bed"] = sha_a
-            r_meta["cells"]["cohort_a_v12"]["compat_tier"] = "v1.3"
+            r_meta["cells"]["cohort_a_v12"]["compat_tier"] = "off"
             r_meta["cells"]["cohort_a_v12"]["lock_policy"] = "monotonic"
             r_path.write_text(json.dumps(r_meta, indent=2) + "\n", encoding="utf-8")
             (repo / "golden" / "PROVENANCE").write_text(
@@ -490,6 +490,327 @@ class TestConfusionRatchet(unittest.TestCase):
         self.assertGreaterEqual(len(wt_cells), 1, "Portable ratchet must include at least 1 WT negative control")
         for wc in wt_cells:
             self.assertEqual(wc["quadrants"]["fp_hotspot_wt"], 0)
+
+    def test_sv_vcf_ref_intervals_truvari_quadrants_and_require_groups(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = pathlib.Path(tmpdir)
+            bed_ivs = {"chr1": [(0, 1000)], "chr2": [(0, 500)]}
+
+            truth_vcf = td / "truth_sv.vcf"
+            truth_vcf.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                # Symbolic DEL using valid END (1-based 101..=200 => 0-based [100, 200), 100 bp)
+                "chr1\t101\tsv1\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=200;SVLEN=-100\n"
+                # Hostile multi-valued SVLEN=-120,-80 with missing END => falls back to abs(-120)=120 bp [300, 420)
+                "chr1\t301\tsv2\tA\t<DUP:TANDEM>\t.\tPASS\tSVTYPE=DUP;SVLEN=-120,-80\n"
+                # Hostile END < POS and SVLEN=. => clamped to [500, 501) (1 bp)
+                "chr1\t501\tsv3\tG\t<INV>\t.\tPASS\tEND=400;SVLEN=.\n"
+                # BND => 1 bp [10, 11)
+                "chr2\t11\tbnd1\tC\tC[chr1:900[\t.\tPASS\tSVTYPE=BND\n",
+                encoding="utf-8",
+            )
+            # Unrelated <50 bp SNV VCF passed as a separate file must NOT pollute Truvari SV quadrants
+            snv_noise_vcf = td / "snv_noise.vcf"
+            snv_noise_vcf.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "chr1\t800\tsnv1\tA\tG\t.\tPASS\t.\n"
+                "chr1\t801\tsnv2\tC\tT\t.\tPASS\t.\n",
+                encoding="utf-8",
+            )
+            tr_dir = td / "truvari"
+            tr_dir.mkdir()
+            (tr_dir / "summary.json").write_text(
+                json.dumps({"TP-base": 1, "TP-comp": 1, "FP": 1, "FN": 3}),
+                encoding="utf-8",
+            )
+            with gzip.open(tr_dir / "tp-base.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    "chr1\t101\tsv1\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=200;SVLEN=-100\n"
+                )
+            with gzip.open(tr_dir / "fn.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    "chr1\t301\tsv2\tA\t<DUP:TANDEM>\t.\tPASS\tSVTYPE=DUP;SVLEN=-120,-80\n"
+                    "chr1\t501\tsv3\tG\t<INV>\t.\tPASS\tEND=400;SVLEN=.\n"
+                    "chr2\t11\tbnd1\tC\tC[chr1:900[\t.\tPASS\tSVTYPE=BND\n"
+                )
+            with gzip.open(tr_dir / "fp.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    # 10 bp FP DEL inside BED => fp_ref_span=10, tn_bases=1500-(222+10)=1268
+                    "chr1\t701\tc2\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=710\n"
+                    # Outside BED (must be clipped away)
+                    "chr1\t2000\tc3\tT\t<DEL>\t.\tPASS\tEND=2500\n"
+                )
+
+            ivs = cr.sv_vcf_ref_intervals(truth_vcf, bed_ivs)
+            self.assertEqual(ivs["chr1"], [(100, 200), (300, 420), (500, 501)])
+            self.assertEqual(ivs["chr2"], [(10, 11)])
+
+            res = cr.compute_truvari_quadrants(tr_dir, truth_vcf, bed_ivs)
+            self.assertEqual(res["eval_bed_bases"], 1500)
+            self.assertEqual(res["truth_ref_bases"], 222)
+            self.assertEqual(res["fp_ref_span"], 10)
+            self.assertEqual(res["quadrants"]["tp_baseline"], 1)
+            self.assertEqual(res["quadrants"]["tp_call"], 1)
+            self.assertEqual(res["quadrants"]["fp"], 1)
+            self.assertEqual(res["quadrants"]["fn"], 3)
+            self.assertEqual(res["quadrants"]["tn_bases"], 1268)
+            self.assertEqual(res["quadrants"]["tn_sites"], 1277)
+
+            # Verify sha256_file_cached persists digests to disk atomically and invalidates
+            # in-memory memo on in-place rewrite
+            shacache_p = td / ".shacache.json"
+            digest = cr.sha256_file_cached(truth_vcf, shacache_path=shacache_p)
+            self.assertTrue(shacache_p.is_file())
+            persisted = json.loads(shacache_p.read_text(encoding="utf-8"))
+            self.assertIn(digest, persisted.values())
+            truth_vcf.write_text(
+                truth_vcf.read_text(encoding="utf-8") + "# appended comment for rehash\n",
+                encoding="utf-8",
+            )
+            digest2 = cr.sha256_file_cached(truth_vcf, shacache_path=shacache_p)
+            self.assertNotEqual(digest, digest2)
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(cr.sha256_file_cached, truth_vcf, shacache_p)
+                    for _ in range(8)
+                ]
+                self.assertEqual({f.result() for f in futs}, {digest2})
+
+            # Schema + --require-group live_rtg vs live_sv vs all
+            fake_repo = td / "repo"
+            rdir = fake_repo / "harness" / "ratchets"
+            rdir.mkdir(parents=True)
+            sha_a = "a" * 64
+            ratchet_data = {
+                "schema_version": cr.SCHEMA_VERSION,
+                "tier": "rwd_clinical",
+                "cells": {
+                    "rwd_rtg_cell": {
+                        "cohort": "c1",
+                        "mode": "simple",
+                        "compat_tier": "off",
+                        "lock_policy": "monotonic",
+                        "cell_kind": "truth",
+                        "input_sha256": {"in.bam": sha_a},
+                        "quadrants": {"tp_baseline": 10, "tp_call": 10, "fp": 1, "fn": 0, "tn_bases": 90, "tn_sites": 90},
+                    },
+                    "rwd_sv_cell": {
+                        "cohort": "c1_sv",
+                        "mode": "simple_sv_full",
+                        "compat_tier": "off",
+                        "lock_policy": "monotonic",
+                        "cell_kind": "truth_sv",
+                        "input_sha256": {"in.bam": sha_a},
+                        "quadrants": dict(res["quadrants"]),
+                    },
+                },
+            }
+            self.assertEqual(cr.validate_ratchet_schema(ratchet_data, "sv"), [])
+            (rdir / "rwd_clinical_confusion_ratchet.json").write_text(
+                json.dumps(ratchet_data), encoding="utf-8"
+            )
+            obs_only_rtg = td / "obs_rtg.json"
+            obs_only_rtg.write_text(
+                json.dumps({"cells": {"rwd_rtg_cell": ratchet_data["cells"]["rwd_rtg_cell"]}}),
+                encoding="utf-8",
+            )
+            obs_only_sv = td / "obs_sv.json"
+            obs_only_sv.write_text(
+                json.dumps({"cells": {"rwd_sv_cell": ratchet_data["cells"]["rwd_sv_cell"]}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_rtg), "--require-group", "live_rtg"]),
+                0,
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_sv), "--require-group", "live_sv"]),
+                0,
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_rtg), "--require-group", "all"]),
+                1,
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_rtg), "--require-group", "live_sv"]),
+                1,
+            )
+
+    def test_security_hardening_vdr_bin_and_path_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = pathlib.Path(tmpdir)
+            good_bin = td / "vardictrust"
+            good_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            good_bin.chmod(0o755)
+
+            versioned_bin = td / "vardictrust-1.3.0"
+            versioned_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            versioned_bin.chmod(0o755)
+            versioned_link = td / "bin_link"
+            versioned_link.mkdir()
+            (versioned_link / "vardictrust").symlink_to(versioned_bin)
+
+            bad_name_bin = td / "evil_sh"
+            bad_name_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bad_name_bin.chmod(0o755)
+            bad_link = versioned_link / "vardictrust-bad"
+            bad_link.symlink_to(bad_name_bin)
+
+            conda_dir = td / "conda_env"
+            conda_bin_dir = conda_dir / "bin"
+            conda_bin_dir.mkdir(parents=True)
+            conda_bin = conda_bin_dir / "vardictrust"
+            conda_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            conda_bin.chmod(0o755)
+
+            fancy_dir = td / "josé_dir (1) [v2] #1"
+            fancy_dir.mkdir()
+            fancy_bin = fancy_dir / "vardictrust"
+            fancy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fancy_bin.chmod(0o755)
+
+            saved_env = {
+                k: os.environ.get(k)
+                for k in ("VARDICTRUST_BIN", "VARDICT_BIN", "CARGO_TARGET_DIR", "CONDA_PREFIX")
+            }
+            orig_cwd = os.getcwd()
+            try:
+                os.environ.pop("VARDICT_BIN", None)
+                os.environ["VARDICTRUST_BIN"] = str(good_bin)
+                resolved = cr._resolve_vdr_bin(ROOT_DIR)
+                self.assertEqual(resolved, pathlib.Path(os.path.realpath(good_bin)))
+
+                # Versioned symlink vardictrust -> vardictrust-1.3.0 must succeed
+                os.environ["VARDICTRUST_BIN"] = str(versioned_link / "vardictrust")
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(versioned_bin)),
+                )
+
+                # Symlink targeting non-vardictrust binary must still be rejected
+                os.environ["VARDICTRUST_BIN"] = str(bad_link)
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+
+                # Unicode/punctuation parent directory must succeed
+                os.environ["VARDICTRUST_BIN"] = str(fancy_bin)
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(fancy_bin)),
+                )
+
+                # Relative CARGO_TARGET_DIR=../shared-target must not crash _resolve_vdr_bin
+                sub_cwd = td / "sub"
+                sub_cwd.mkdir()
+                os.chdir(sub_cwd)
+                os.environ["CARGO_TARGET_DIR"] = "../shared-target"
+                os.environ["VARDICTRUST_BIN"] = str(good_bin)
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(good_bin)),
+                )
+
+                # Installed binary under $CONDA_PREFIX/bin must succeed
+                os.environ["CONDA_PREFIX"] = str(conda_dir)
+                os.environ["VARDICTRUST_BIN"] = str(conda_bin)
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(conda_bin)),
+                )
+
+                os.environ["VARDICTRUST_BIN"] = str(bad_name_bin)
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+
+                os.environ["VARDICTRUST_BIN"] = "/bin/sh"
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+
+                # Parent-relative _sanitize_path and Unicode/punctuation paths must succeed
+                self.assertEqual(
+                    cr._sanitize_path("../josé_dir (1) [v2] #1", "test"),
+                    pathlib.Path(os.path.realpath(fancy_dir)),
+                )
+
+                # Git worktree with symlinked VarDictJava and target to main checkout must work
+                main_repo = td / "main_repo"
+                main_repo.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=main_repo, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=main_repo, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True)
+                (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+                v120_file = main_repo / "fixtures" / "v120" / "v120_real_loci.tsv.gz"
+                v120_file.parent.mkdir(parents=True)
+                v120_file.write_bytes(b"gz")
+                subprocess.run(["git", "add", "."], cwd=main_repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=main_repo, check=True)
+
+                wt_repo = td / "wt_repo"
+                subprocess.run(["git", "worktree", "add", "-q", "-b", "wt", str(wt_repo)], cwd=main_repo, check=True)
+
+                # Populate VarDictJava & target in main_repo and symlink into wt_repo
+                main_target_bin = main_repo / "target" / "release" / "vardictrust"
+                main_target_bin.parent.mkdir(parents=True)
+                main_target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                main_target_bin.chmod(0o755)
+                main_vj_bams = main_repo / "VarDictJava" / "src" / "test" / "resources" / "com" / "astrazeneca" / "vardict" / "integrationtests"
+                main_vj_bams.mkdir(parents=True)
+                main_fa_dir = main_repo / "VarDictJava" / "testdata" / "fastas"
+                main_fa_dir.mkdir(parents=True)
+                for fa in ("hg1k.fa", "hg19.fa", "GRCh37.fa"):
+                    (main_fa_dir / fa).write_text(">chr1\nACGT\n", encoding="utf-8")
+
+                (wt_repo / "target").symlink_to(main_repo / "target")
+                (wt_repo / "VarDictJava").symlink_to(main_repo / "VarDictJava")
+
+                os.environ.pop("VARDICTRUST_BIN", None)
+                os.environ.pop("CARGO_TARGET_DIR", None)
+                vdr_b, vj_b, fa_d, v120_p = cr._resolve_portable_assets(wt_repo)
+                self.assertEqual(vdr_b, pathlib.Path(os.path.realpath(main_target_bin)))
+                self.assertEqual(vj_b, pathlib.Path(os.path.realpath(main_vj_bams)))
+                self.assertEqual(fa_d, pathlib.Path(os.path.realpath(main_fa_dir)))
+                self.assertEqual(v120_p, pathlib.Path(os.path.realpath(wt_repo / "fixtures" / "v120" / "v120_real_loci.tsv.gz")))
+            finally:
+                os.chdir(orig_cwd)
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            with self.assertRaises(ValueError):
+                cr._safe_subpath(td, "..", "escape.json")
+            with self.assertRaises(ValueError):
+                cr._sanitize_path("/etc/passwd", "test")
+            with self.assertRaises(ValueError):
+                cr._sanitize_path("/", "test")
+
+            # Canonicalized _FORBIDDEN_ROOTS (e.g. macOS /etc -> /private/etc) must block canonical target
+            private_etc = td / "private_etc"
+            private_etc.mkdir()
+            (private_etc / "passwd").write_text("root:x:0:0\n", encoding="utf-8")
+            sym_etc = td / "sym_etc"
+            sym_etc.symlink_to(private_etc)
+            orig_forbidden = cr._FORBIDDEN_ROOTS
+            try:
+                cr._FORBIDDEN_ROOTS = (str(sym_etc),)
+                with self.assertRaises(ValueError):
+                    cr._sanitize_path(sym_etc / "passwd", "test")
+                with self.assertRaises(ValueError):
+                    cr._sanitize_path(private_etc / "passwd", "test")
+                self.assertTrue(cr._is_forbidden_path(os.path.realpath(private_etc / "bin")))
+            finally:
+                cr._FORBIDDEN_ROOTS = orig_forbidden
 
 
 if __name__ == "__main__":

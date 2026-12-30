@@ -138,3 +138,40 @@ crates/vardictrust-core/tests/corpus_parity.rs in-process -T/--trim, -n <REGEXP>
        | var2vcf_paired.pl -N "Tumor|Normal" -f 0.01
        a) zero_dot (t_mm=[1,0,0], n_mm=0): .var SHA-256 76e036321d26faa602c9988ecb5825f67f5948245d8221ed12faf5e3cc998c85, VCF variant-lines SHA-256 fd93ef7beeb1c25f60f395066008ea2b90c53efa7901aa3d5d92373f1ece01c4
        b) one_dot (t_mm=[2,1,1], n_mm=1): .var SHA-256 7fba9177549554eb90037d138f831aedfac2f1e3aeae97adbdfdcf048c287156, VCF variant-lines SHA-256 69ec72a5328fe1ea0bd1f0186bb12439fd1c605bea9435b84093d9d68a04d3c6
+
+harness/ratchets/{portable_confusion_ratchet.json,rwd_clinical_confusion_ratchet.json} Switch 48 (continuous_pstd_qstd) exact commutative integer moments determinism fix (#230, 2026-12-28)
+  Scope: Frozen --compat=v1.2, frozen --compat=v1.3, and rolling --compat=off
+  under Switch 48 (continuous_pstd_qstd); default --compat=vardictjava and
+  --compat=v1.1 are untouched.
+  Rationale: Replaces order-dependent floating-point Welford rounding across
+  PSTD/QSTD 0.05 half-even ties with exact commutative integer (sum, sum_sq)
+  accumulators (PR #206 frozen-tier defect-fix precedent), eliminating
+  read-order and tile-merge drift (e.g., HG008 C15-D3 chr1:30923 QSTD
+  1.3 -> 1.2) without changing any FILTER, GT, or STATUS decision.
+  Golden & ratchet SHA-256 impact: 0 golden fixture SHA-256 changes and
+  0 confusion-ratchet input_sha256 or cell-count changes.
+
+harness/ratchets/rwd_clinical_confusion_ratchet.json Multi-chromosome Truvari SV 4-quadrant ratchets initial seed (#245 PR-2a, 2026-12-30)
+  Scope: Added 9 monotonic `truth_sv` cells (`--compat=off --preset wgs --sv={local,graph,full}`) across GIAB HG002 `v5.0q_stvar` (`chr21:15M-25M` + `chr1+chr6+chr7+chr19`) and paired somatic GIAB HG008 `V0.6` (`slices.bed`, `--fisher`); all 33 existing cells remain unchanged.
+  Command: nice -n 19 ionice -c 3 python3 harness/verify_public_data.py --suite sv_ratchet --jobs 2 --threads 4 --emit-rwd-ratchet /tmp/pr2a_sv_seed.json (Truvari v5.5.0 bench --sizemin 50 --sizefilt 50 --refdist 500 --pctsize 0.7 --pctseq 0, no --passonly on truth because v5.0q_stvar uses FILTER=.; calls strictly filtered to PASS [and StrongSomatic/LikelySomatic for paired HG008]).
+  Input SHA-256 digests:
+    harness/ratchets/hg002_chr21_15m_25m_sv.bed: b349ddc0ea60d69de9bfe46eb20e37d9779045d6b2df5dad26f523ae14c63328
+    harness/ratchets/hg002_multichrom_sv.bed: bba18424c34af9d9b5e34165a82d45c8b15e8e786b41feb526e180e008edf090
+    scratch/g4/hg002/HG002.GRCh38.2x250.bam: 5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a
+    scratch/g4/hg002/truth/HG002_GRCh38_v5.0q_stvar.benchmark.bed: 2f75ce942e1dd9e1a443e4e04fac640104aae5e23fba24d7d3f2c1f1f9985b00
+    scratch/g4/hg002/truth/HG002_GRCh38_v5.0q_stvar.vcf.gz: d66b2d2496ff5418763813d3195599007dbff950514d10e5bc27b6c8b76e34b8
+    scratch/g4/hg008/HG008-N.slice.bam: f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a
+    scratch/g4/hg008/HG008-T.slice.bam: f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d
+    scratch/g4/hg008/slices.bed: c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4
+    scratch/g4/hg008/truth/GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed: bf4ae15c4860cb1aab553ad72b9694f8b0c8762fafcd27d03af07c4472c90f77
+    scratch/g4/hg008/truth/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz: a04b03e291ea42a97a6d9c7b809af27fd7358b1c9b65ed6ac5026c2ab60ff194
+  Observed baseline quadrants (TP-base/TP-comp, FP, FN, TN-bases, eval-bases, truth-ref-bases, fp-ref-span):
+    rwd_sv_hg002_chr21_15m_25m_local: 52/52, FP=202, FN=57, TN=9966873, eval=9994283, truth=11563, fp_span=16072
+    rwd_sv_hg002_chr21_15m_25m_graph: 54/54, FP=210, FN=55, TN=9966868, eval=9994283, truth=11563, fp_span=16080
+    rwd_sv_hg002_chr21_15m_25m_full: 55/55, FP=294, FN=54, TN=9966687, eval=9994283, truth=11563, fp_span=16263
+    rwd_sv_hg002_multichrom_local: 208/208, FP=699, FN=608, TN=11007066, eval=11142645, truth=55177, fp_span=91688
+    rwd_sv_hg002_multichrom_graph: 212/212, FP=745, FN=604, TN=11006914, eval=11142645, truth=55177, fp_span=92379
+    rwd_sv_hg002_multichrom_full: 218/218, FP=937, FN=598, TN=11006552, eval=11142645, truth=55177, fp_span=92750
+    rwd_sv_hg008_slices_v06_local: 1/1, FP=1, FN=2, TN=4013361, eval=4018521, truth=4995, fp_span=165
+    rwd_sv_hg008_slices_v06_graph: 3/3, FP=3, FN=0, TN=4013361, eval=4018521, truth=4995, fp_span=167
+    rwd_sv_hg008_slices_v06_full: 3/3, FP=3, FN=0, TN=4013361, eval=4018521, truth=4995, fp_span=167

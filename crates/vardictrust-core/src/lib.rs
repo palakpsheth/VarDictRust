@@ -11,14 +11,17 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 57 [`config::CompatProfile`] accuracy switches while
-//!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) pins `1..=57` (with immutable pins
+//!   ([`config::CompatTarget::Off`]) enables all 63 [`config::CompatProfile`] accuracy switches while
+//!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) permanently freezes `1..=57` (alongside immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
 //!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `BND` VCFv4.2/v4.3 interop), `=`/`X` (`--eqx`) CIGAR,
 //!   UMI consensus BAM (`consensus_bam_compat` & `consensus_n_exempt_with_include_n`), Wave-8 (`Issue #160`),
-//!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), and `Issue #199`
-//!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`) calling/statistical
+//!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), `Issue #199`
+//!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`), `Issue #220`
+//!   (`paired_pstd_respects_vcf_filter`), `Issues #240`/`#246` (`adjust_mnp_sclip_min_span_support`), and `Issue #231`
+//!   Parts 1–2 (`sv_filter_proper_pair_and_dovetail_dup`, `sv_filter_weak_unpaired_split_inv`, `hi_check_bounded_by_af`,
+//!   `sv_filter_long_unpaired_split_inv`) calling/statistical
 //!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
@@ -78,10 +81,24 @@ pub mod regions;
 pub mod runner;
 pub mod stats;
 pub mod sv;
+pub mod sv_align;
+pub mod sv_asm;
+pub mod sv_collect;
+pub mod sv_graph;
+pub mod sv_kmer;
+pub mod sv_local;
+pub mod sv_pass2;
+pub mod sv_poa;
+pub mod sv_score;
+pub mod sv_sink;
+pub(crate) mod sys_budget;
 pub mod tovars;
 pub mod types;
 pub mod util;
 pub mod variations;
+
+#[doc(inline)]
+pub use counters::{SvCapCategory, SvCapTelemetry, MAX_SV_CAP_EXAMPLE_LOCI};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -481,12 +498,22 @@ pub(crate) enum SvTag {
     Ins = 4,
     Fus = 5,
     Other = 6,
+    Bnd = 7,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct BndBucketMeta {
+    pub(crate) mate_tid: u32,
+    pub(crate) mate_pos: u32,
+    pub(crate) orient_bits: u8,
+    pub(crate) event_id: std::sync::Arc<str>,
+    pub(crate) is_mate2: bool,
 }
 
 #[inline]
 pub(crate) fn sv_tag_from_alt(var_allele: &str) -> Option<SvTag> {
     if !var_allele.starts_with('<') || !var_allele.ends_with('>') {
-        return None;
+        return crate::output::vcf::is_bnd_alt(var_allele).then_some(SvTag::Bnd);
     }
     let bytes = var_allele.as_bytes();
     if var_allele.eq_ignore_ascii_case("<DEL>") {
@@ -512,18 +539,80 @@ pub(crate) fn sv_tag_from_alt(var_allele: &str) -> Option<SvTag> {
     }
 }
 
-pub(crate) type SingleAlleleBucketKey = (i32, Option<(i32, SvTag)>);
+pub(crate) type SingleAlleleSvSubKey = (i32, SvTag, Option<BndBucketMeta>);
+pub(crate) type SingleAlleleBucketKey = (i32, Option<SingleAlleleSvSubKey>);
+
+/// Minimum explicit indel size (`|REF| - |ALT|`) granted an orthogonal
+/// `SvTag::Del` / `SvTag::Ins` single-allele VCF sub-bucket when `--sv`
+/// (`SvMode::is_new_engine() && !no_sv`) is active alongside `multi_sv_enabled` (LR-A2).
+pub(crate) const EXPLICIT_SV_BUCKET_MIN_LEN_BP: usize = 50;
+
+/// Classify an explicit `>= 50 bp` deletion or insertion into its orthogonal
+/// `(discriminant, SvTag)` sub-bucket key:
+/// - Explicit deletions (`ref_len > alt_len`, `ref_len - alt_len >= 50`): `(end_pos, SvTag::Del)`
+/// - Explicit insertions (`alt_len > ref_len`, `alt_len - ref_len >= 50`): `(-svlen, SvTag::Ins)`
+///   (matching [`crate::variations::Variant::symbolic_sv_discriminant`] for `<INS>`).
+///
+/// Returns `None` for empty/`.` alleles, symbolic/BND alleles (handled by [`sv_tag_from_alt`]),
+/// and indels `< 50 bp` or SNVs/MNVs.
+#[inline]
+pub(crate) fn explicit_sv_bucket_disc_and_tag(
+    end_pos: i32,
+    ref_allele: &str,
+    var_allele: &str,
+) -> Option<(i32, SvTag)> {
+    if ref_allele.is_empty()
+        || var_allele.is_empty()
+        || var_allele == "."
+        || sv_tag_from_alt(var_allele).is_some()
+    {
+        return None;
+    }
+    let ref_len = ref_allele.len();
+    let alt_len = var_allele.len();
+    let diff = ref_len.abs_diff(alt_len);
+    if diff < EXPLICIT_SV_BUCKET_MIN_LEN_BP {
+        return None;
+    }
+    if ref_len > alt_len {
+        Some((end_pos, SvTag::Del))
+    } else {
+        let neg_svlen = i32::try_from(diff).unwrap_or(i32::MAX).saturating_neg();
+        Some((neg_svlen, SvTag::Ins))
+    }
+}
 
 #[inline]
 pub(crate) fn single_allele_sv_bucket(
     end_pos: i32,
     var_allele: &str,
     multi_sv_enabled: bool,
-) -> Option<(i32, SvTag)> {
+) -> Option<SingleAlleleSvSubKey> {
     if !multi_sv_enabled {
         return None;
     }
-    sv_tag_from_alt(var_allele).map(|tag| (end_pos, tag))
+    sv_tag_from_alt(var_allele).map(|tag| (end_pos, tag, None))
+}
+
+#[inline]
+pub(crate) fn single_allele_sv_bucket_with_explicit(
+    end_pos: i32,
+    ref_allele: &str,
+    var_allele: &str,
+    multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
+) -> Option<SingleAlleleSvSubKey> {
+    if !multi_sv_enabled {
+        return None;
+    }
+    if let Some(tag) = sv_tag_from_alt(var_allele) {
+        return Some((end_pos, tag, None));
+    }
+    if !explicit_sv_enabled {
+        return None;
+    }
+    explicit_sv_bucket_disc_and_tag(end_pos, ref_allele, var_allele)
+        .map(|(disc, tag)| (disc, tag, None))
 }
 
 #[inline]
@@ -549,6 +638,24 @@ pub(crate) fn single_allele_bucket_key_for_variant(
         v.symbolic_sv_discriminant(),
         &v.var_allele,
         multi_sv_enabled,
+    )
+}
+
+#[inline]
+pub(crate) fn single_allele_bucket_key_for_variant_with_explicit(
+    v: &crate::variations::Variant,
+    multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
+) -> SingleAlleleBucketKey {
+    (
+        v.start_pos,
+        single_allele_sv_bucket_with_explicit(
+            v.symbolic_sv_discriminant(),
+            &v.ref_allele,
+            &v.var_allele,
+            multi_sv_enabled,
+            explicit_sv_enabled,
+        ),
     )
 }
 
@@ -601,26 +708,58 @@ pub(crate) fn select_vcf_rows<T, K: Ord>(
 }
 
 #[inline]
+fn explicit_sv_buckets_enabled(config: &config::Config, multi_sv_enabled: bool) -> bool {
+    multi_sv_enabled && config.sv_mode.is_new_engine() && !config.no_sv
+}
+
+#[cfg(test)]
+#[inline]
 fn single_allele_sv_meta_opt(
     sv_disc: i32,
     var_allele: &str,
     multi_sv_enabled: bool,
 ) -> Option<Box<AllAllelesMeta>> {
-    if !multi_sv_enabled || sv_tag_from_alt(var_allele).is_none() {
+    single_allele_sv_meta_opt_with_explicit(sv_disc, "", var_allele, multi_sv_enabled, false)
+}
+
+#[inline]
+fn single_allele_sv_meta_opt_with_explicit(
+    sv_disc: i32,
+    ref_allele: &str,
+    var_allele: &str,
+    multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
+) -> Option<Box<AllAllelesMeta>> {
+    if !multi_sv_enabled {
         return None;
     }
-    Some(AllAllelesMeta::boxed(sv_disc, "", var_allele, 0))
+    if sv_tag_from_alt(var_allele).is_some() {
+        return Some(AllAllelesMeta::boxed(sv_disc, "", var_allele, 0));
+    }
+    if !explicit_sv_enabled {
+        return None;
+    }
+    let (disc, tag) = explicit_sv_bucket_disc_and_tag(sv_disc, ref_allele, var_allele)?;
+    let tag_alt = match tag {
+        SvTag::Del => "<DEL>",
+        SvTag::Ins => "<INS>",
+        _ => return None,
+    };
+    Some(AllAllelesMeta::boxed(disc, "", tag_alt, 0))
 }
 
 #[inline]
 fn single_allele_sv_meta_opt_for_variant(
     v: &crate::variations::Variant,
     multi_sv_enabled: bool,
+    explicit_sv_enabled: bool,
 ) -> Option<Box<AllAllelesMeta>> {
-    single_allele_sv_meta_opt(
+    single_allele_sv_meta_opt_with_explicit(
         v.symbolic_sv_discriminant(),
+        &v.ref_allele,
         &v.var_allele,
         multi_sv_enabled,
+        explicit_sv_enabled,
     )
 }
 
@@ -1424,6 +1563,222 @@ pub(crate) fn record_overlaps_region(
     read_start <= reg_end as i32 && read_end > reg_start as i32
 }
 
+struct TileSvSketchCollector<'a> {
+    sketch: &'a mut crate::sv_graph::TileSvSketch,
+    spans: &'a [(u32, crate::types::Pos1, crate::types::Pos1)],
+    name_to_tid: &'a indexmap::IndexMap<String, u32>,
+    off_fasta_tids: &'a std::collections::BTreeSet<u32>,
+}
+
+/// Per-invocation `--sv=local|graph|full` orchestration mode for
+/// [`run_pipeline_on_records_ext_with_sa`].
+enum LocalSvPipelineMode<'a> {
+    /// Single-sample / amplicon / `combineAnalysis` pass: when `config.sv_mode.is_new_engine() && !config.no_sv`,
+    /// allocates a tile-local [`crate::sv_local::LocalSvContext`], streams records as
+    /// [`crate::sv_collect::SampleColor::Tumor`], and runs [`crate::sv_local::run_local_sv_single`]
+    /// in [`PipelineTail::Full`].
+    AutoSingle {
+        sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    },
+    /// Single-sample `--sv=graph|full` tile pass: runs [`Self::AutoSingle`] while also observing
+    /// owned records into `sketch`.
+    AutoSingleWithSketch {
+        sketch: TileSvSketchCollector<'a>,
+        sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    },
+    /// Paired somatic pass (Pass 1 Tumor or Pass 2 Normal): streams records into the caller-owned
+    /// `ctx` with `color` (plus optional `--sv=graph|full` tile `sketch`) and defers SV
+    /// assembly/scoring to [`crate::sv_local::run_local_sv_somatic`] after Pass 2 completes.
+    SomaticDeferred {
+        ctx: &'a mut crate::sv_local::LocalSvContext,
+        color: crate::sv_collect::SampleColor,
+        sketch: Option<TileSvSketchCollector<'a>>,
+    },
+}
+
+/// Snaps split-tile SV collector bounds outward to the parent region's `1,024 bp`
+/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid padded by
+/// [`crate::sv_collect::DEFAULT_WINDOW_HALO_BP`] (`128 bp`) so every active window has
+/// identical genomic core and capture coordinates under tiled and untiled runs (`Tiled == Untiled`),
+/// returning `(sv_start, sv_end, logical_windows_capped)`.
+#[inline]
+fn align_local_sv_tile_bounds_with_cap(
+    raw_start: crate::types::Pos1,
+    raw_end: crate::types::Pos1,
+    parent_original_start: Option<crate::types::Pos1>,
+    parent_original_end: Option<crate::types::Pos1>,
+) -> (crate::types::Pos1, crate::types::Pos1, bool) {
+    let ws = crate::sv_collect::DEFAULT_WINDOW_SIZE_BP;
+    let halo = crate::sv_collect::DEFAULT_WINDOW_HALO_BP;
+    let max_wins = crate::sv_collect::MAX_LOGICAL_WINDOWS;
+    let mut capped = false;
+
+    let unpadded_start = match parent_original_start {
+        Some(orig_s) if raw_start.0 > orig_s.0 => {
+            let k = (raw_start.0 - orig_s.0) / ws;
+            crate::types::Pos1(orig_s.0.saturating_add(k.saturating_mul(ws)))
+        }
+        Some(orig_s) => orig_s,
+        None => raw_start,
+    };
+    let unpadded_end = match (parent_original_start, parent_original_end) {
+        (Some(orig_s), Some(orig_e)) if raw_end.0 >= orig_s.0 && raw_end.0 < orig_e.0 => {
+            let k = (raw_end.0 - orig_s.0) / ws;
+            let win_hi = orig_s
+                .0
+                .saturating_add(k.saturating_add(1).saturating_mul(ws))
+                .saturating_sub(1);
+            crate::types::Pos1(win_hi.min(orig_e.0))
+        }
+        (_, Some(orig_e)) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
+        _ => raw_end,
+    };
+
+    let mut sv_start = unpadded_start;
+    let mut sv_end = crate::types::Pos1(unpadded_end.0.max(sv_start.0));
+    if ((sv_end.0 - sv_start.0) / ws).saturating_add(1) > max_wins {
+        let max_span_minus_1 = max_wins.saturating_mul(ws).saturating_sub(1);
+        sv_end = crate::types::Pos1(
+            sv_start
+                .0
+                .saturating_add(max_span_minus_1)
+                .min(i32::MAX as u32),
+        );
+        capped = true;
+    }
+
+    // Pad `sv_start` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) snapped onto the parent
+    // `1,024 bp` grid (preserving exact `core_start = tile_start + w * 1,024` grid alignment).
+    if let Some(orig_s) = parent_original_start {
+        if sv_start.0 > orig_s.0 {
+            let padded_lo = sv_start.0.saturating_sub(halo);
+            let cand_start = if padded_lo > orig_s.0 {
+                let k_pad = (padded_lo - orig_s.0) / ws;
+                crate::types::Pos1(orig_s.0.saturating_add(k_pad.saturating_mul(ws)))
+            } else {
+                orig_s
+            };
+            let cand_wins = ((sv_end.0 - cand_start.0) / ws).saturating_add(1);
+            if cand_wins <= max_wins {
+                sv_start = cand_start;
+            } else if cand_start < sv_start {
+                capped = true;
+            }
+        }
+    }
+
+    // Pad `sv_end` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) clamped to `orig_e`.
+    if let (Some(_), Some(orig_e)) = (parent_original_start, parent_original_end) {
+        if sv_end.0 < orig_e.0 {
+            let cand_end = crate::types::Pos1(sv_end.0.saturating_add(halo).min(orig_e.0));
+            let cand_wins = ((cand_end.0 - sv_start.0) / ws).saturating_add(1);
+            if cand_wins <= max_wins {
+                sv_end = cand_end;
+            } else if cand_end > sv_end {
+                capped = true;
+            }
+        }
+    }
+
+    (
+        sv_start,
+        crate::types::Pos1(sv_end.0.max(sv_start.0)),
+        capped,
+    )
+}
+
+#[cfg(test)]
+#[inline]
+fn align_local_sv_tile_bounds(
+    raw_start: crate::types::Pos1,
+    raw_end: crate::types::Pos1,
+    parent_original_start: Option<crate::types::Pos1>,
+    parent_original_end: Option<crate::types::Pos1>,
+) -> (crate::types::Pos1, crate::types::Pos1) {
+    let (s, e, _) = align_local_sv_tile_bounds_with_cap(
+        raw_start,
+        raw_end,
+        parent_original_start,
+        parent_original_end,
+    );
+    (s, e)
+}
+
+/// Feeds a non-secondary, non-QC-fail mapped read (`(flags & 0x0304) == 0`) that was skipped
+/// before [`crate::sv_local::observe_record_for_local_sv`] directly into `ctx.sink_tracker`
+/// so `-Q` and `-t` filters never blind the collapsed-repeat sink guard (`Issue #229`).
+#[inline]
+fn observe_rejected_mapped_for_local_sv_sink(
+    ctx: &mut crate::sv_local::LocalSvContext,
+    record: &crate::bam::SamRecord,
+) {
+    if (record.flags & 0x0304) != 0 {
+        return;
+    }
+    if record.reference_name.as_deref() != Some(ctx.collector.chr()) {
+        return;
+    }
+    let Some(pos) = record.alignment_start else {
+        return;
+    };
+    if pos.0 == 0 || u64::from(pos.0) > i32::MAX as u64 {
+        return;
+    }
+    if record.sequence.is_empty() || record.sequence.as_slice() == b"*" {
+        return;
+    }
+    let raw_mapq = record.mapping_quality.unwrap_or(255);
+    let _ = ctx.sink_tracker.observe_read(pos, raw_mapq);
+}
+
+/// Evaluates amplicon segment ownership (`parse_cigar_with_amp_case_ext` / segment bounds)
+/// before admitting `record` into `LocalSvCollector` when `config.amplicon.is_some()`.
+#[inline]
+fn record_passes_amplicon_sv_gate(
+    record: &crate::bam::SamRecord,
+    region: &crate::regions::Region,
+    amp_params: Option<(i32, f64)>,
+    config: &config::Config,
+) -> bool {
+    let Some((distance_to_amplicon, overlap_fraction)) = amp_params else {
+        return true;
+    };
+    if (record.flags & 0x0004) != 0 {
+        return record
+            .alignment_start
+            .is_some_and(|p| p.0 >= region.start.0 && p.0 <= region.end.0);
+    }
+    if record.cigar.is_empty() {
+        return false;
+    }
+    let is_mate_ref_equal = crate::bam::mate_reference_is_equal(record);
+    !crate::cigar::parse::parse_cigar_with_amp_case_ext(
+        &record.cigar,
+        record,
+        is_mate_ref_equal,
+        region,
+        distance_to_amplicon,
+        overlap_fraction,
+        config.compat.eqx_cigar_read_length,
+        config.amplicon_single_primer,
+    )
+}
+
+#[inline]
+fn active_local_sv_ctx<'a, 'b>(
+    owned: &'a mut Option<crate::sv_local::LocalSvContext>,
+    external: &'a mut Option<&'b mut crate::sv_local::LocalSvContext>,
+) -> Option<&'a mut crate::sv_local::LocalSvContext>
+where
+    'b: 'a,
+{
+    if let Some(ctx) = owned.as_mut() {
+        Some(ctx)
+    } else {
+        external.as_deref_mut()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline wrapper forwarding per-tile pre-scan state"
@@ -1468,12 +1823,14 @@ fn run_pipeline_on_records_ext(
         parent_active_bam_limit,
         parent_live_read_counts,
         None,
+        LocalSvPipelineMode::AutoSingle { sv_caps: None },
+        None,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal pipeline implementation threading SA:Z split-read candidates"
+    reason = "internal pipeline implementation threading SA:Z split-read candidates and LocalSvContext"
 )]
 fn run_pipeline_on_records_ext_with_sa(
     bam_paths: &[String],
@@ -1495,6 +1852,8 @@ fn run_pipeline_on_records_ext_with_sa(
     parent_active_bam_limit: Option<usize>,
     parent_live_read_counts: Option<(u64, u64)>,
     out_sa_candidates: Option<&mut Vec<crate::sv::SaSvCandidate>>,
+    local_sv_mode: LocalSvPipelineMode<'_>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
 ) -> Result<crate::variations::VariationData, VardictError> {
     // Task 4 (streaming feed): one lazy pass per BAM, BAM1-then-BAM2, through
     // a single sequential preprocessor into a single CigarParser. Records are
@@ -1504,7 +1863,97 @@ fn run_pipeline_on_records_ext_with_sa(
     // `totalReads` and `duplicateReads` remain 0 at finalization (G2 parity).
     // `?` propagates I/O errors with the same Err semantics as the Vec path;
     // nothing is skipped or unwrapped.
-    let prefilter = crate::bam::BamPreFilter::from_config(config);
+    let local_sv_active = config.sv_mode.is_new_engine() && !config.no_sv;
+    let mapped_prefilter = crate::bam::BamPreFilter::from_config(config);
+    let (prefilter, hydrator_prefilter) = if local_sv_active {
+        let raw_mapped = mapped_prefilter.without_min_mapq();
+        (raw_mapped.with_allow_placed_oea(true), raw_mapped)
+    } else {
+        (mapped_prefilter, mapped_prefilter)
+    };
+    let amp_sv_params = config
+        .amplicon
+        .as_deref()
+        .map(crate::cigar::parse::parse_amp_param);
+    let mut owned_local_sv_ctx: Option<crate::sv_local::LocalSvContext> = None;
+    let mut ext_local_sv_ctx: Option<&mut crate::sv_local::LocalSvContext> = None;
+    let mut sketch_collector: Option<TileSvSketchCollector<'_>> = None;
+    let mut sv_color = crate::sv_collect::SampleColor::Tumor;
+    let (sv_start, sv_end) = if local_sv_active {
+        match local_sv_mode {
+            LocalSvPipelineMode::AutoSingle { sv_caps } => {
+                let (raw_s, raw_e) =
+                    ref_region.map_or((pileup_region.start, pileup_region.end), |rr| {
+                        (
+                            crate::types::Pos1(rr.start.0.min(pileup_region.start.0)),
+                            crate::types::Pos1(rr.end.0.max(pileup_region.end.0)),
+                        )
+                    });
+                let (s, e, wins_capped) = align_local_sv_tile_bounds_with_cap(
+                    raw_s,
+                    raw_e,
+                    parent_original_start,
+                    parent_original_end,
+                );
+                if wins_capped {
+                    if let Some(ref tel) = sv_caps {
+                        let loc = format!("{chr}:{}-{}", raw_s.0, raw_e.0);
+                        tel.record(
+                            crate::counters::SvCapCategory::LocalLogicalWindowsCapped,
+                            1,
+                            Some(&loc),
+                        );
+                    }
+                }
+                owned_local_sv_ctx = Some(
+                    crate::sv_local::new_local_sv_context(chr, s, e, config)?.with_sv_caps(sv_caps),
+                );
+                (s, e)
+            }
+            LocalSvPipelineMode::AutoSingleWithSketch { sketch, sv_caps } => {
+                let (raw_s, raw_e) =
+                    ref_region.map_or((pileup_region.start, pileup_region.end), |rr| {
+                        (
+                            crate::types::Pos1(rr.start.0.min(pileup_region.start.0)),
+                            crate::types::Pos1(rr.end.0.max(pileup_region.end.0)),
+                        )
+                    });
+                let (s, e, wins_capped) = align_local_sv_tile_bounds_with_cap(
+                    raw_s,
+                    raw_e,
+                    parent_original_start,
+                    parent_original_end,
+                );
+                if wins_capped {
+                    if let Some(ref tel) = sv_caps {
+                        let loc = format!("{chr}:{}-{}", raw_s.0, raw_e.0);
+                        tel.record(
+                            crate::counters::SvCapCategory::LocalLogicalWindowsCapped,
+                            1,
+                            Some(&loc),
+                        );
+                    }
+                }
+                owned_local_sv_ctx = Some(
+                    crate::sv_local::new_local_sv_context(chr, s, e, config)?.with_sv_caps(sv_caps),
+                );
+                sketch_collector = Some(sketch);
+                (s, e)
+            }
+            LocalSvPipelineMode::SomaticDeferred { ctx, color, sketch } => {
+                let bounds = (ctx.collector.tile_start(), ctx.collector.tile_end());
+                ext_local_sv_ctx = Some(ctx);
+                sv_color = color;
+                sketch_collector = sketch;
+                bounds
+            }
+        }
+    } else {
+        (pileup_region.start, pileup_region.end)
+    };
+    let main_q_start_1 = query_start.to_one_based().0;
+    let main_q_end_1 = query_end.0;
+
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for path in bam_paths {
         feeds.push(crate::bam::query_region_iter_with_prefilter(
@@ -1546,6 +1995,9 @@ fn run_pipeline_on_records_ext_with_sa(
         parser.splice = seed_splice;
     }
     let mut step_cursor = 0usize;
+    let track_sa_aux_drops = (local_sv_active || config.is_long_read_preset()) && !config.no_sv;
+    let track_mm_ml_aux_drops = config.methylation;
+    let mut feed_aux_cap_drops = 0u64;
     for (idx, mut feed) in feeds
         .into_iter()
         .enumerate()
@@ -1568,12 +2020,133 @@ fn run_pipeline_on_records_ext_with_sa(
         let mut cur_pos: Option<u32> = None;
         let mut same_start_ov_idx = 0usize;
 
+        if local_sv_active && sv_start.0 < main_q_start_1 {
+            if let Some(bam_path) = bam_paths.get(idx) {
+                let left_q_start = sv_start.to_zero_based();
+                let left_q_end = crate::types::Pos0(main_q_start_1.saturating_sub(1));
+                if left_q_start.0 < left_q_end.0 {
+                    let mut left_preproc = crate::bam::RecordPreprocessor::new();
+                    let mut left_dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
+                    let mut r_left = crate::bam::SamRecord::new();
+                    let mut left_feed = crate::bam::query_region_iter_with_prefilter(
+                        Path::new(bam_path),
+                        chr,
+                        left_q_start,
+                        left_q_end,
+                        config,
+                        prefilter,
+                    )?;
+                    let handle_left_record =
+                        |rec: &crate::bam::SamRecord,
+                         left_preproc: &mut crate::bam::RecordPreprocessor,
+                         owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
+                         ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
+                         -> Result<(), VardictError> {
+                            if (rec.flags & 0x0004) != 0 {
+                                if rec
+                                    .alignment_start
+                                    .is_some_and(|p| p.0 >= sv_start.0 && p.0 < main_q_start_1)
+                                    && record_passes_amplicon_sv_gate(
+                                        rec,
+                                        pileup_region,
+                                        amp_sv_params,
+                                        config,
+                                    )
+                                {
+                                    if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                                        crate::sv_local::observe_record_for_local_sv(
+                                            sv_ctx, rec, sv_color, config,
+                                        );
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            let passed = left_preproc.preprocess_record(rec, config);
+                            let in_left_only = rec
+                                .alignment_end
+                                .is_some_and(|e| e.0 >= sv_start.0 && e.0 < main_q_start_1);
+                            if in_left_only {
+                                if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                                    if passed
+                                        && record_passes_amplicon_sv_gate(
+                                            rec,
+                                            pileup_region,
+                                            amp_sv_params,
+                                            config,
+                                        )
+                                    {
+                                        crate::sv_local::observe_record_for_local_sv(
+                                            sv_ctx, rec, sv_color, config,
+                                        );
+                                    } else {
+                                        observe_rejected_mapped_for_local_sv_sink(sv_ctx, rec);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        };
+                    while left_feed.next_into(&mut r_left)? {
+                        if (r_left.flags & 0x0004) != 0 {
+                            handle_left_record(
+                                &r_left,
+                                &mut left_preproc,
+                                &mut owned_local_sv_ctx,
+                                &mut ext_local_sv_ctx,
+                            )?;
+                        } else {
+                            let handled_ext = left_dedup_hydrator.maybe_hydrate_record(
+                                &r_left,
+                                parent_original_start.map(|p| p.0),
+                                sv_start.0,
+                                Some(bam_path.as_str()),
+                                chr,
+                                config,
+                                hydrator_prefilter,
+                                |ext_rec| {
+                                    handle_left_record(
+                                        ext_rec,
+                                        &mut left_preproc,
+                                        &mut owned_local_sv_ctx,
+                                        &mut ext_local_sv_ctx,
+                                    )
+                                },
+                            )?;
+                            if !handled_ext {
+                                handle_left_record(
+                                    &r_left,
+                                    &mut left_preproc,
+                                    &mut owned_local_sv_ctx,
+                                    &mut ext_local_sv_ctx,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let owned_sketch_spans = sketch_collector.as_ref().map(|sk_col| sk_col.spans);
         let mut handle_record = |r: &crate::bam::SamRecord,
                                  preprocessor: &mut crate::bam::RecordPreprocessor,
                                  parser: &mut crate::cigar::parse::CigarParser<'_>,
-                                 any_passed: &mut bool|
-         -> Result<(), VardictError> {
-            if !max_rl_steps.is_empty()
+                                 any_passed: &mut bool,
+                                 owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
+                                 ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
+         -> Result<bool, VardictError> {
+            if local_sv_active && (r.flags & 0x0004) != 0 {
+                if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
+                    if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                        crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
+                    }
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            let passes_min_mapq = config
+                .map_qual
+                .is_none_or(|min_mq| u32::from(r.mapping_quality.unwrap_or(255)) >= min_mq);
+            if passes_min_mapq
+                && !max_rl_steps.is_empty()
                 && record_overlaps_region(r, pileup_region.start.0, pileup_region.end.0)
             {
                 let r_start = r.alignment_start.map(|p| p.0).unwrap_or(0);
@@ -1596,11 +2169,53 @@ fn run_pipeline_on_records_ext_with_sa(
                 }
                 same_start_ov_idx += 1;
             }
+            let in_main_sv_domain = r.alignment_end.is_none_or(|e| e.0 >= main_q_start_1);
             if preprocessor.preprocess_record(r, config) {
                 *any_passed = true;
+                if local_sv_active && in_main_sv_domain {
+                    if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                        if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
+                            crate::sv_local::observe_record_for_local_sv(
+                                sv_ctx, r, sv_color, config,
+                            );
+                            if let Some(ref mut sk_col) = sketch_collector {
+                                if let Some(aln_start) = r.alignment_start {
+                                    if sk_col.spans.iter().any(|&(prev_end, lo, hi)| {
+                                        crate::sv_graph::record_in_owned_span(r, prev_end, lo, hi)
+                                    }) {
+                                        let sink_tripped =
+                                            sv_ctx.sink_tracker.check_pos(aln_start).is_some();
+                                        let is_tumor =
+                                            sv_color == crate::sv_collect::SampleColor::Tumor;
+                                        let record_full_oea =
+                                            config.sv_mode == crate::config::SvMode::Full;
+                                        let name_map = sk_col.name_to_tid;
+                                        sk_col.sketch.observe_record_with_off_fasta(
+                                            r,
+                                            is_tumor,
+                                            record_full_oea,
+                                            sink_tripped,
+                                            sk_col.off_fasta_tids,
+                                            |name| name_map.get(name).copied(),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
+                        }
+                    }
+                }
                 parser.parse_cigar(r)?;
+                Ok(true)
+            } else if local_sv_active && in_main_sv_domain {
+                if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                    observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
+                }
+                Ok(false)
+            } else {
+                Ok(false)
             }
-            Ok(())
         };
 
         if config.is_long_read_preset() && !config.no_sv {
@@ -1625,7 +2240,7 @@ fn run_pipeline_on_records_ext_with_sa(
                             look_q_start,
                             look_q_end,
                             config,
-                            prefilter,
+                            mapped_prefilter,
                         )?;
                         while look_feed.next_into(&mut r_look)? {
                             if look_preproc.preprocess_record(&r_look, config) {
@@ -1643,32 +2258,182 @@ fn run_pipeline_on_records_ext_with_sa(
             // groups crossing `pileup_region.start > orig_start` are replayed identically.
             let mut dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
             loop {
-                let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
-                    &r,
-                    parent_original_start.map(|p| p.0),
-                    pileup_region.start.0,
-                    bam_paths.get(idx).map(String::as_str),
-                    chr,
-                    config,
-                    prefilter,
-                    |ext_rec| {
-                        handle_record(ext_rec, &mut preprocessor, &mut parser, &mut any_passed)
-                    },
-                )?;
-                if !handled_via_ext {
-                    handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
+                let rec_sa_dropped =
+                    feed_sv_caps.is_some() && track_sa_aux_drops && feed.last_sa_tag_dropped();
+                let rec_mm_ml_dropped = feed_sv_caps.is_some()
+                    && track_mm_ml_aux_drops
+                    && feed.last_mm_ml_tag_dropped();
+                let mut cur_rec_accepted = false;
+                // When local SV is active, placed OEA (`0x0004`) short-circuits directly into
+                // `sv_local` BEFORE `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`,
+                // and `parse_cigar`, leaving mapped pileup, depth, and duplicate statistics untouched.
+                if local_sv_active && (r.flags & 0x0004) != 0 {
+                    if record_passes_amplicon_sv_gate(&r, pileup_region, amp_sv_params, config) {
+                        cur_rec_accepted = true;
+                        if let Some(sv_ctx) =
+                            active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
+                        {
+                            crate::sv_local::observe_record_for_local_sv(
+                                sv_ctx, &r, sv_color, config,
+                            );
+                        }
+                    }
+                } else {
+                    let main_dedup_orig_start = parent_original_start.map(|p| p.0).or_else(|| {
+                        (local_sv_active && sv_start.0 < main_q_start_1).then_some(sv_start.0)
+                    });
+                    let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
+                        &r,
+                        main_dedup_orig_start,
+                        pileup_region.start.0,
+                        bam_paths.get(idx).map(String::as_str),
+                        chr,
+                        config,
+                        hydrator_prefilter,
+                        |ext_rec| {
+                            let ok = handle_record(
+                                ext_rec,
+                                &mut preprocessor,
+                                &mut parser,
+                                &mut any_passed,
+                                &mut owned_local_sv_ctx,
+                                &mut ext_local_sv_ctx,
+                            )?;
+                            if (rec_sa_dropped || rec_mm_ml_dropped)
+                                && ext_rec.alignment_start == r.alignment_start
+                                && ext_rec.flags == r.flags
+                                && ext_rec.name == r.name
+                            {
+                                cur_rec_accepted = ok;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if !handled_via_ext {
+                        cur_rec_accepted = handle_record(
+                            &r,
+                            &mut preprocessor,
+                            &mut parser,
+                            &mut any_passed,
+                            &mut owned_local_sv_ctx,
+                            &mut ext_local_sv_ctx,
+                        )?;
+                    }
+                }
+                // Count auxiliary-tag cap drops only on accepted, owned records so filtered
+                // secondary/QC-fail/duplicate reads never emit false warnings.
+                if cur_rec_accepted && (rec_sa_dropped || rec_mm_ml_dropped) {
+                    let in_owned_span = match owned_sketch_spans {
+                        Some(spans) => spans.iter().any(|&(prev_end, lo, hi)| {
+                            crate::sv_graph::record_in_owned_span(&r, prev_end, lo, hi)
+                        }),
+                        None => {
+                            let prev_end = parent_original_start
+                                .filter(|orig_s| pileup_region.start > *orig_s)
+                                .map_or(0, |_| pileup_region.start.0.saturating_sub(1));
+                            crate::sv_graph::record_in_owned_span(
+                                &r,
+                                prev_end,
+                                pileup_region.start,
+                                pileup_region.end,
+                            )
+                        }
+                    };
+                    if in_owned_span {
+                        if rec_sa_dropped {
+                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
+                        }
+                        if rec_mm_ml_dropped {
+                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
+                        }
+                    }
                 }
                 if !feed.next_into(&mut r)? {
                     break;
                 }
             }
         }
+
+        if local_sv_active && sv_end.0 > main_q_end_1 {
+            if let Some(bam_path) = bam_paths.get(idx) {
+                let right_q_start =
+                    crate::types::Pos1(main_q_end_1.saturating_add(1)).to_zero_based();
+                let right_q_end = crate::types::Pos0(sv_end.0);
+                if right_q_start.0 < right_q_end.0 {
+                    let mut right_preproc = crate::bam::RecordPreprocessor::new();
+                    if config.dedup {
+                        right_preproc.first_matching_position =
+                            preprocessor.first_matching_position;
+                        right_preproc
+                            .duplicates
+                            .clone_from(&preprocessor.duplicates);
+                    }
+                    let mut r_right = crate::bam::SamRecord::new();
+                    let mut right_feed = crate::bam::query_region_iter_with_prefilter(
+                        Path::new(bam_path),
+                        chr,
+                        right_q_start,
+                        right_q_end,
+                        config,
+                        prefilter,
+                    )?;
+                    while right_feed.next_into(&mut r_right)? {
+                        if r_right.alignment_start.is_some_and(|s| s.0 <= main_q_end_1) {
+                            continue;
+                        }
+                        if (r_right.flags & 0x0004) != 0 {
+                            if record_passes_amplicon_sv_gate(
+                                &r_right,
+                                pileup_region,
+                                amp_sv_params,
+                                config,
+                            ) {
+                                if let Some(sv_ctx) = active_local_sv_ctx(
+                                    &mut owned_local_sv_ctx,
+                                    &mut ext_local_sv_ctx,
+                                ) {
+                                    crate::sv_local::observe_record_for_local_sv(
+                                        sv_ctx, &r_right, sv_color, config,
+                                    );
+                                }
+                            }
+                        } else {
+                            let passed = right_preproc.preprocess_record(&r_right, config);
+                            if let Some(sv_ctx) =
+                                active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
+                            {
+                                if passed
+                                    && record_passes_amplicon_sv_gate(
+                                        &r_right,
+                                        pileup_region,
+                                        amp_sv_params,
+                                        config,
+                                    )
+                                {
+                                    crate::sv_local::observe_record_for_local_sv(
+                                        sv_ctx, &r_right, sv_color, config,
+                                    );
+                                } else {
+                                    observe_rejected_mapped_for_local_sv_sink(sv_ctx, &r_right);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Ports RecordPreprocessor.java:57-64 (`if (record == null)` advances at most one reader).
         // On split tiles (`parent_active_bam_limit.is_some()`), the parent-region pre-scan has
         // already computed the active reader limit across the full parent region (`AR-9`).
         if parent_active_bam_limit.is_none() && idx > 0 && !any_passed {
             break;
         }
+    }
+    if let (Some(sv_ctx), Some(sk_col)) = (owned_local_sv_ctx.as_ref(), sketch_collector.as_mut()) {
+        sk_col
+            .sketch
+            .prune_sunk_bins(|pos| sv_ctx.sink_tracker.check_pos(pos).is_some());
     }
     if config.compat.live_duprate {
         if let Some((parent_total, parent_dup)) = parent_live_read_counts {
@@ -1678,6 +2443,18 @@ fn run_pipeline_on_records_ext_with_sa(
         }
     }
     let (mut sa_candidates, _sa_seen_votes) = parser.take_sa_state();
+    let sa_cap_drops = parser.take_sa_cap_drops();
+    let total_aux_cap_drops = feed_aux_cap_drops.saturating_add(sa_cap_drops);
+    if total_aux_cap_drops > 0 {
+        if let Some(tel) = feed_sv_caps {
+            let loc = format!("{chr}:{}-{}", pileup_region.start.0, pileup_region.end.0);
+            tel.record(
+                crate::counters::SvCapCategory::BamAuxTagOrOeaCapped,
+                total_aux_cap_drops,
+                Some(&loc),
+            );
+        }
+    }
     let mut var_data = parser.into_variation_data_unrebalanced();
     var_data.split_parent_end = parent_original_end;
     if let Some(post_max) = post_pileup_max_read_length {
@@ -1707,17 +2484,40 @@ fn run_pipeline_on_records_ext_with_sa(
                     &mut var_data,
                 );
             }
-            crate::sv::find_all_sv_paths_with_sa(
-                &mut var_data,
-                &mut sa_candidates,
-                bam_paths,
-                reference,
-                chr,
-                chr_len,
-                pileup_region,
-                config,
-                chromosomes_lengths,
-            )?;
+            if local_sv_active {
+                if config.is_long_read_preset() {
+                    crate::sv::plant_sa_split_candidates(
+                        &mut var_data,
+                        &mut sa_candidates,
+                        reference,
+                        chr,
+                        chr_len,
+                        config,
+                    )?;
+                }
+                if let Some(ref sv_ctx) = owned_local_sv_ctx {
+                    crate::sv_local::run_local_sv_single(
+                        sv_ctx,
+                        &mut var_data,
+                        reference,
+                        chr,
+                        chr_len,
+                        config,
+                    )?;
+                }
+            } else {
+                crate::sv::find_all_sv_paths_with_sa(
+                    &mut var_data,
+                    &mut sa_candidates,
+                    bam_paths,
+                    reference,
+                    chr,
+                    chr_len,
+                    pileup_region,
+                    config,
+                    chromosomes_lengths,
+                )?;
+            }
             crate::realign::adj_snv(reference, chr, config, &mut var_data);
         }
     }
@@ -3654,13 +4454,15 @@ fn scan_multi_tile_max_read_lengths(
     Ok((steps_per_tile, cur_max, active_bam_limit, tot, dup))
 }
 
-const DEFAULT_VCF_SPILL_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
-
 fn write_spill_u8<W: std::io::Write>(w: &mut W, v: u8) -> std::io::Result<()> {
     w.write_all(&[v])
 }
 
 fn write_spill_i32<W: std::io::Write>(w: &mut W, v: i32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_spill_u32<W: std::io::Write>(w: &mut W, v: u32) -> std::io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
 
@@ -3700,6 +4502,12 @@ fn read_spill_i32<R: std::io::Read>(r: &mut R) -> std::io::Result<i32> {
     let mut buf = [0u8; 4];
     r.read_exact(&mut buf)?;
     Ok(i32::from_le_bytes(buf))
+}
+
+fn read_spill_u32<R: std::io::Read>(r: &mut R) -> std::io::Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
 }
 
 fn read_spill_u64<R: std::io::Read>(r: &mut R) -> std::io::Result<u64> {
@@ -3799,6 +4607,7 @@ struct AllAllelesIdentity {
     end_pos: i32,
     ref_allele: Box<str>,
     var_allele: Box<str>,
+    bnd: Option<BndBucketMeta>,
 }
 
 impl AllAllelesIdentity {
@@ -3808,6 +4617,7 @@ impl AllAllelesIdentity {
             end_pos,
             ref_allele: ref_allele.into(),
             var_allele: var_allele.into(),
+            bnd: None,
         })
     }
 
@@ -3817,6 +4627,37 @@ impl AllAllelesIdentity {
             end_pos,
             ref_allele: ref_allele.into_boxed_str(),
             var_allele: var_allele.into_boxed_str(),
+            bnd: None,
+        })
+    }
+
+    #[inline]
+    fn with_bnd(
+        end_pos: i32,
+        ref_allele: &str,
+        var_allele: &str,
+        bnd: BndBucketMeta,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            end_pos,
+            ref_allele: ref_allele.into(),
+            var_allele: var_allele.into(),
+            bnd: Some(bnd),
+        })
+    }
+
+    #[inline]
+    fn from_owned_with_bnd(
+        end_pos: i32,
+        ref_allele: String,
+        var_allele: String,
+        bnd: Option<BndBucketMeta>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            end_pos,
+            ref_allele: ref_allele.into_boxed_str(),
+            var_allele: var_allele.into_boxed_str(),
+            bnd,
         })
     }
 
@@ -3825,6 +4666,7 @@ impl AllAllelesIdentity {
         std::mem::size_of::<Self>()
             .saturating_add(self.ref_allele.len())
             .saturating_add(self.var_allele.len())
+            .saturating_add(self.bnd.as_ref().map_or(0, |b| b.event_id.len()))
     }
 }
 
@@ -3839,6 +4681,20 @@ impl AllAllelesMeta {
     fn boxed(end_pos: i32, ref_allele: &str, var_allele: &str, seq: u64) -> Box<Self> {
         Box::new(Self {
             id: AllAllelesIdentity::new(end_pos, ref_allele, var_allele),
+            seq,
+        })
+    }
+
+    #[inline]
+    fn boxed_with_bnd(
+        end_pos: i32,
+        ref_allele: &str,
+        var_allele: &str,
+        bnd: BndBucketMeta,
+        seq: u64,
+    ) -> Box<Self> {
+        Box::new(Self {
+            id: AllAllelesIdentity::with_bnd(end_pos, ref_allele, var_allele, bnd),
             seq,
         })
     }
@@ -3873,7 +4729,18 @@ fn write_all_alleles_meta<W: std::io::Write>(
             write_spill_i32(w, m.id.end_pos)?;
             write_spill_str(w, &m.id.ref_allele)?;
             write_spill_str(w, &m.id.var_allele)?;
-            write_spill_u64(w, m.seq)
+            write_spill_u64(w, m.seq)?;
+            match m.id.bnd {
+                None => write_spill_u8(w, 0),
+                Some(ref bnd) => {
+                    write_spill_u8(w, 1)?;
+                    write_spill_u32(w, bnd.mate_tid)?;
+                    write_spill_u32(w, bnd.mate_pos)?;
+                    write_spill_u8(w, bnd.orient_bits)?;
+                    write_spill_str(w, &bnd.event_id)?;
+                    write_spill_u8(w, u8::from(bnd.is_mate2))
+                }
+            }
         }
     }
 }
@@ -3888,8 +4755,30 @@ fn read_all_alleles_meta<R: std::io::Read>(
     let ref_allele = read_spill_str(r)?;
     let var_allele = read_spill_str(r)?;
     let seq = read_spill_u64(r)?;
+    let bnd = if read_spill_bool(r)? {
+        let mate_tid = read_spill_u32(r)?;
+        let mate_pos = read_spill_u32(r)?;
+        let orient_bits = read_spill_u8(r)?;
+        if crate::sv_graph::BndOrientation::from_orient_bits(orient_bits).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt spill BndOrientation bits {orient_bits:#x}"),
+            ));
+        }
+        let event_id = read_spill_str(r)?;
+        let is_mate2 = read_spill_bool(r)?;
+        Some(BndBucketMeta {
+            mate_tid,
+            mate_pos,
+            orient_bits,
+            event_id: std::sync::Arc::from(event_id),
+            is_mate2,
+        })
+    } else {
+        None
+    };
     Ok(Some(Box::new(AllAllelesMeta {
-        id: AllAllelesIdentity::from_owned(end_pos, ref_allele, var_allele),
+        id: AllAllelesIdentity::from_owned_with_bnd(end_pos, ref_allele, var_allele, bnd),
         seq,
     })))
 }
@@ -3906,14 +4795,22 @@ trait SpillableCandidate: Sized {
     fn single_allele_key(&self, multi_sv: bool) -> SingleAlleleBucketKey {
         let sp = self.start_pos();
         let sv_bkt = if multi_sv {
-            self.all_alleles_meta()
-                .and_then(|m| sv_tag_from_alt(&m.id.var_allele).map(|tag| (m.id.end_pos, tag)))
+            self.all_alleles_meta().and_then(|m| {
+                if let Some(ref bnd) = m.id.bnd {
+                    Some((m.id.end_pos, SvTag::Bnd, Some(bnd.clone())))
+                } else {
+                    sv_tag_from_alt(&m.id.var_allele).map(|tag| (m.id.end_pos, tag, None))
+                }
+            })
         } else {
             None
         };
         (sp, sv_bkt)
     }
     fn is_dot_alt_ref(&self) -> bool;
+    fn pass1_local_sv(&self) -> Option<crate::sv_pass2::ExistingLocalSv> {
+        None
+    }
     fn approx_heap_bytes(&self) -> usize;
     fn write_to<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()>;
     fn read_from<R: std::io::Read>(r: &mut R) -> std::io::Result<Option<Self>>;
@@ -3965,6 +4862,16 @@ impl SpillableCandidate for RawVcfCandidate {
                 rec.as_str().split('\t').nth(4) == Some(".")
             }
             _ => false,
+        }
+    }
+
+    #[inline]
+    fn pass1_local_sv(&self) -> Option<crate::sv_pass2::ExistingLocalSv> {
+        match &self.event {
+            crate::output::vcf::SingleVcfEvent::Record(rec) if !rec.type_snv => {
+                vcf_line_existing_local_sv(rec.as_str())
+            }
+            _ => None,
         }
     }
 
@@ -4135,6 +5042,14 @@ impl SpillableCandidate for SomaticVcfCandidate {
             let alt_col = cols.next();
             alt_col == Some(".") || (ref_col.is_some() && ref_col == alt_col)
         })
+    }
+
+    #[inline]
+    fn pass1_local_sv(&self) -> Option<crate::sv_pass2::ExistingLocalSv> {
+        match self.record.as_ref() {
+            Some(rec) if !rec.type_snv => vcf_line_existing_local_sv(rec.as_str()),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -4451,8 +5366,8 @@ where
                 heap.push(std::cmp::Reverse((next_key, run_idx)));
             }
         }
-        while let Some(&std::cmp::Reverse((next_key, next_run_idx))) = heap.peek() {
-            if next_key != bkey {
+        while let Some(&std::cmp::Reverse((ref next_key, next_run_idx))) = heap.peek() {
+            if *next_key != bkey {
                 break;
             }
             heap.pop();
@@ -4561,16 +5476,19 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         #[cfg(test)]
         let max_bytes = TEST_VCF_SPILL_BYTES_OVERRIDE
             .with(std::cell::Cell::get)
-            .unwrap_or(DEFAULT_VCF_SPILL_BYTES);
+            .unwrap_or_else(|| {
+                crate::sys_budget::SysBudget::detect(config.threads).vcf_spill_bytes
+            });
         #[cfg(not(test))]
-        let max_bytes = DEFAULT_VCF_SPILL_BYTES;
+        let max_bytes = crate::sys_budget::SysBudget::detect(config.threads).vcf_spill_bytes;
 
         let mut acc = Self::with_max_bytes(max_bytes);
         acc.max_records = TEST_VCF_MAX_MEM_RECORDS_OVERRIDE.with(std::cell::Cell::get);
         acc.vcf_all_alleles = config.vcf_all_alleles;
         acc.multi_sv_buckets = !config.vcf_all_alleles
             && (config.compat.canonical_sv_vcf_anchoring
-                || config.compat.standard_dup_symbolic_alt);
+                || config.compat.standard_dup_symbolic_alt
+                || config.sv_mode.is_graph_enabled());
         acc.prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
         acc.preserve_mixed_sex_contigs = config.compat.preserve_mixed_sex_contigs;
         acc.preferred_spill_parent = resolve_preferred_spill_parent(config.output_path.as_deref());
@@ -4599,6 +5517,29 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
             temp_dir: None,
             next_spill_id: 0,
         }
+    }
+
+    fn collect_final_local_svs(
+        &mut self,
+        name_to_tid: &indexmap::IndexMap<String, u32>,
+        pass_only: bool,
+    ) -> Result<std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>>, VardictError>
+    where
+        V: Clone,
+    {
+        let mut out: std::collections::BTreeMap<u32, Vec<crate::sv_pass2::ExistingLocalSv>> =
+            std::collections::BTreeMap::new();
+        self.visit_winners(|chr, cand| {
+            if let Some(sv) = cand.pass1_local_sv() {
+                if !pass_only || sv.is_pass {
+                    if let Some(&tid) = name_to_tid.get(chr) {
+                        out.entry(tid).or_default().push(sv);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn insert(&mut self, chr: &str, mut cand: V) -> Result<(), VardictError> {
@@ -4953,7 +5894,10 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
             if let Some(mem_map) = self.in_memory.get(&chr) {
                 if !mem_map.is_empty() {
                     let cloned_btree: std::collections::BTreeMap<SingleAlleleBucketKey, V> =
-                        mem_map.iter().map(|(k, v)| (*k, v.clone())).collect();
+                        mem_map
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
                     sources.push(RunSource::Mem(cloned_btree.into_values()));
                 }
             }
@@ -6180,6 +7124,75 @@ impl CallingMode {
 struct RunTelemetryCounters {
     regions_count: std::sync::atomic::AtomicUsize,
     tiles_count: std::sync::atomic::AtomicUsize,
+    sv_caps: std::sync::Arc<crate::counters::SvCapTelemetry>,
+}
+
+fn write_sv_cap_warning_to_stderr(sv_caps: &crate::counters::SvCapTelemetry) {
+    if let Some(msg) = sv_caps.format_stderr_warning() {
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(&mut stderr, msg.as_bytes())
+            .and_then(|()| std::io::Write::flush(&mut stderr));
+    }
+}
+
+fn record_graph_sketch_merge_caps(
+    graph: &mut crate::sv_graph::GlobalSvGraph,
+    sketch: crate::sv_graph::TileSvSketch,
+    plan: Option<&GraphSvRunPlan>,
+    telemetry: Option<&RunTelemetryCounters>,
+) {
+    if let Some(tel) = telemetry {
+        for (&missing_tid, &cnt) in sketch.off_fasta_skipped_by_tid() {
+            if cnt > 0 {
+                let cname = plan
+                    .and_then(|p| p.contigs.get(&missing_tid))
+                    .map(|(n, _)| n.as_str());
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::Pass2OffFastaPartnersSkipped,
+                    cnt,
+                    cname,
+                );
+            }
+        }
+    }
+    let prev_edges = graph.dropped_edges();
+    let prev_oea = graph.dropped_oea_anchors();
+    let prev_sa_segs = graph.dropped_sa_segments();
+    let tile_tid = sketch.tile_tid();
+    let owned_lo = sketch.owned_start().0;
+    let owned_hi = sketch.owned_end().0;
+    graph.merge_tile_sketch(sketch);
+    let delta_edges = graph.dropped_edges().saturating_sub(prev_edges);
+    let delta_oea = graph.dropped_oea_anchors().saturating_sub(prev_oea);
+    let delta_sa_segs = graph.dropped_sa_segments().saturating_sub(prev_sa_segs);
+    if delta_edges > 0 || delta_oea > 0 || delta_sa_segs > 0 {
+        if let Some(tel) = telemetry {
+            let loc = plan
+                .and_then(|p| p.contigs.get(&tile_tid))
+                .map(|(cname, _)| format!("{cname}:{owned_lo}-{owned_hi}"));
+            if delta_edges > 0 {
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::GraphDroppedEdges,
+                    delta_edges,
+                    loc.as_deref(),
+                );
+            }
+            if delta_oea > 0 {
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::GraphDroppedOeaAnchors,
+                    delta_oea,
+                    loc.as_deref(),
+                );
+            }
+            if delta_sa_segs > 0 {
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::BamAuxTagOrOeaCapped,
+                    delta_sa_segs,
+                    loc.as_deref(),
+                );
+            }
+        }
+    }
 }
 
 fn read_peak_rss_kb() -> u64 {
@@ -6239,6 +7252,22 @@ fn resolve_effective_config(
             return Err(VardictError::Parse(format!(
                 "--tile-size must be between 1 and {MAX_TILE_SIZE} (got {ts})"
             )));
+        }
+        if effective.sv_mode.is_new_engine() && !effective.no_sv {
+            let tile_halo_bp = effective.tile_halo_bp();
+            let max_sv_tile_size = crate::sv_collect::MAX_LOGICAL_WINDOWS
+                .saturating_mul(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP)
+                .saturating_sub(tile_halo_bp.saturating_mul(2))
+                .saturating_sub(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP);
+            if ts > max_sv_tile_size {
+                return Err(VardictError::Parse(format!(
+                    "--tile-size must be between 1 and {max_sv_tile_size} when --sv={} is active (got {ts}; limited by {} logical windows of {} bp with {} bp tile halo)",
+                    effective.sv_mode,
+                    crate::sv_collect::MAX_LOGICAL_WINDOWS,
+                    crate::sv_collect::DEFAULT_WINDOW_SIZE_BP,
+                    tile_halo_bp,
+                )));
+            }
         }
     }
     if effective
@@ -6313,6 +7342,7 @@ fn resolve_effective_config(
                     effective.zero_based_defined = true;
                 }
             }
+            effective.validate_sv_mode()?;
         }
     }
 
@@ -6331,6 +7361,17 @@ fn resolve_effective_config(
         effective.amplicon.is_some(),
         paired,
     );
+
+    if effective.sv_mode.is_graph_enabled()
+        && (mode == CallingMode::Amplicon
+            || effective.amplicon.is_some()
+            || effective.emit_intermediate)
+    {
+        return Err(VardictError::Unsupported(format!(
+            "--sv={} is not supported in amplicon mode (-a, --preset amplicon, or an 8-column amplicon BED) or with --emit-intermediate (use --sv=local)",
+            effective.sv_mode
+        )));
+    }
 
     if effective.pileup_sort {
         if !effective.pileup {
@@ -7329,16 +8370,32 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
             let exceptions_caught = effective
                 .exception_counter
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let json = format!(
-                "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {}\n}}\n",
-                mode.as_str(),
-                effective.threads,
-                regions_count,
-                tiles_count,
-                elapsed_ms,
-                peak_rss_kb,
-                exceptions_caught,
-            );
+            let json = if (effective.sv_mode.is_new_engine() && !effective.no_sv)
+                || telemetry.sv_caps.any_triggered()
+            {
+                format!(
+                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"sv_caps\": {}\n}}\n",
+                    mode.as_str(),
+                    effective.threads,
+                    regions_count,
+                    tiles_count,
+                    elapsed_ms,
+                    peak_rss_kb,
+                    exceptions_caught,
+                    telemetry.sv_caps.to_json_indented("  "),
+                )
+            } else {
+                format!(
+                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {}\n}}\n",
+                    mode.as_str(),
+                    effective.threads,
+                    regions_count,
+                    tiles_count,
+                    elapsed_ms,
+                    peak_rss_kb,
+                    exceptions_caught,
+                )
+            };
             pending.commit(json.as_bytes())
         };
 
@@ -7393,6 +8450,9 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
                 }
                 if let Some(pending) = pending_stats {
                     emit_stats(pending)?;
+                }
+                if telemetry.sv_caps.any_triggered() {
+                    write_sv_cap_warning_to_stderr(&telemetry.sv_caps);
                 }
                 Ok(())
             }
@@ -7478,6 +8538,1025 @@ fn parse_target_regions(
             "Either region (-R) or BED file must be specified".to_string(),
         ))
     }
+}
+
+#[derive(Clone, Debug)]
+struct TileSketchPlan {
+    tile_tid: u32,
+    prev_covered_end: u32,
+    min_pos: crate::types::Pos1,
+    max_pos: crate::types::Pos1,
+    spans: Box<[(u32, crate::types::Pos1, crate::types::Pos1)]>,
+}
+
+fn read_ordered_header_contigs(path: &Path) -> Result<Vec<(String, u64)>, VardictError> {
+    let is_cram = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cram"));
+    let header = if is_cram {
+        let mut reader = noodles::cram::io::reader::Builder::default()
+            .build_from_path(path)
+            .map_err(VardictError::Io)?;
+        reader.read_header().map_err(VardictError::Io)?
+    } else {
+        let mut reader = noodles::bam::io::reader::Builder
+            .build_from_path(path)
+            .map_err(VardictError::Io)?;
+        reader.read_header().map_err(VardictError::Io)?
+    };
+    let ref_seqs = header.reference_sequences();
+    let mut out = Vec::with_capacity(ref_seqs.len());
+    for (name, ref_seq) in ref_seqs.iter() {
+        out.push((
+            String::from_utf8_lossy(name).into_owned(),
+            ref_seq.length().get() as u64,
+        ));
+    }
+    Ok(out)
+}
+
+struct GraphSvRunPlan {
+    contigs: crate::sv_pass2::ContigTable,
+    name_to_tid: std::sync::Arc<indexmap::IndexMap<String, u32>>,
+    off_fasta_tids: std::sync::Arc<std::collections::BTreeSet<u32>>,
+    bed_intervals: std::collections::BTreeMap<u32, Vec<(u32, u32)>>,
+}
+
+impl GraphSvRunPlan {
+    fn build(
+        vcf_contigs: Option<&[(String, Option<u64>)]>,
+        bam_lists: &[&[String]],
+        regions: &[Vec<crate::regions::Region>],
+        config: &config::Config,
+    ) -> Result<Self, VardictError> {
+        let mut all_bam_lengths: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for &list in bam_lists {
+            for bam_path in list {
+                for (name, len_u64) in read_ordered_header_contigs(Path::new(bam_path))? {
+                    let entry = all_bam_lengths.entry(name).or_insert(0);
+                    *entry = (*entry).max(len_u64);
+                }
+            }
+        }
+
+        let mut contigs = crate::sv_pass2::ContigTable::new();
+        let mut name_to_tid: indexmap::IndexMap<String, u32> = indexmap::IndexMap::new();
+        if let Some(vc) = vcf_contigs {
+            for (name, opt_len) in vc {
+                if name_to_tid.contains_key(name) {
+                    continue;
+                }
+                let len_u64 = opt_len
+                    .or_else(|| all_bam_lengths.get(name).copied())
+                    .unwrap_or(0);
+                let len_u32 = u32::try_from(len_u64).unwrap_or(u32::MAX);
+                if let Ok(tid) = u32::try_from(contigs.len()) {
+                    contigs.insert(tid, (name.clone(), len_u32));
+                    name_to_tid.insert(name.clone(), tid);
+                }
+            }
+        }
+        let extra_raw: Vec<String> = all_bam_lengths
+            .keys()
+            .filter(|k| !name_to_tid.contains_key(k.as_str()))
+            .cloned()
+            .collect();
+        for name in crate::output::vcf::reorder_chromosomes_with_compat(
+            &extra_raw,
+            config.compat.preserve_mixed_sex_contigs,
+        ) {
+            let len_u64 = all_bam_lengths.get(&name).copied().unwrap_or(0);
+            let len_u32 = u32::try_from(len_u64).unwrap_or(u32::MAX);
+            if let Ok(tid) = u32::try_from(contigs.len()) {
+                contigs.insert(tid, (name.clone(), len_u32));
+                name_to_tid.insert(name, tid);
+            }
+        }
+
+        let mut off_fasta_tids = std::collections::BTreeSet::new();
+        if !config.reference.is_empty() {
+            let fai_contigs = crate::output::vcf::load_contigs_from_fai_checked(&config.reference)?;
+            if !fai_contigs.is_empty() {
+                let fai_names: std::collections::BTreeSet<String> =
+                    fai_contigs.into_iter().map(|(n, _)| n).collect();
+                for (&tid, (cname, _)) in &contigs {
+                    if !fai_names.contains(cname) {
+                        off_fasta_tids.insert(tid);
+                    }
+                }
+            }
+        }
+
+        let mut raw_bed: std::collections::BTreeMap<u32, Vec<(u32, u32)>> =
+            std::collections::BTreeMap::new();
+        for seg in regions {
+            for reg in seg {
+                if let Some(&tid) = name_to_tid.get(&reg.chr) {
+                    let (lo_i, hi_i) = crate::postprocess::amplicon::region_target_range_i32(reg);
+                    let lo = u32::try_from(lo_i.max(1)).unwrap_or(1);
+                    let hi = u32::try_from(hi_i.max(1)).unwrap_or(lo).max(lo);
+                    raw_bed.entry(tid).or_default().push((lo, hi));
+                }
+            }
+        }
+        let bed_intervals = raw_bed
+            .into_iter()
+            .map(|(tid, ivs)| (tid, crate::sv_graph::normalize_bed_intervals(&ivs)))
+            .collect();
+
+        Ok(Self {
+            contigs,
+            name_to_tid: std::sync::Arc::new(name_to_tid),
+            off_fasta_tids: std::sync::Arc::new(off_fasta_tids),
+            bed_intervals,
+        })
+    }
+}
+
+fn claim_uncovered_tile_spans(
+    covered: &mut std::collections::BTreeMap<u32, u32>,
+    tile_start: crate::types::Pos1,
+    tile_end: crate::types::Pos1,
+) -> Vec<(crate::types::Pos1, crate::types::Pos1)> {
+    let lo = tile_start.0.max(1);
+    let hi = tile_end.0.max(lo);
+
+    let mut merge_lo = lo;
+    let mut merge_hi = hi;
+    let mut to_remove: Vec<u32> = Vec::new();
+    let mut uncovered: Vec<(crate::types::Pos1, crate::types::Pos1)> = Vec::new();
+    let mut cur = lo;
+    let mut covered_past_hi = false;
+
+    let start_probe = match covered.range(..=lo).next_back() {
+        Some((&p_lo, &p_hi)) if p_hi.saturating_add(1) >= lo => p_lo,
+        _ => lo,
+    };
+
+    for (&c_lo, &c_hi) in covered.range(start_probe..=hi.saturating_add(1)) {
+        if c_hi.saturating_add(1) < lo || c_lo > hi.saturating_add(1) {
+            continue;
+        }
+        merge_lo = merge_lo.min(c_lo);
+        merge_hi = merge_hi.max(c_hi);
+        to_remove.push(c_lo);
+
+        if !covered_past_hi && c_hi >= cur && c_lo <= hi {
+            if c_lo > cur {
+                uncovered.push((crate::types::Pos1(cur), crate::types::Pos1(c_lo - 1)));
+            }
+            if c_hi >= hi {
+                covered_past_hi = true;
+            } else {
+                cur = c_hi + 1;
+            }
+        }
+    }
+
+    if !covered_past_hi && cur <= hi {
+        uncovered.push((crate::types::Pos1(cur), crate::types::Pos1(hi)));
+    }
+
+    if to_remove.len() == 1 && to_remove.first() == Some(&merge_lo) {
+        covered.insert(merge_lo, merge_hi);
+    } else {
+        for k in to_remove {
+            covered.remove(&k);
+        }
+        covered.insert(merge_lo, merge_hi);
+    }
+
+    uncovered
+}
+
+#[inline]
+fn prev_covered_end_before(
+    cov: &std::collections::BTreeMap<u32, u32>,
+    lo: crate::types::Pos1,
+) -> u32 {
+    if lo.0 <= 1 {
+        return 0;
+    }
+    if let Some((&c_lo, &c_hi)) = cov.range(..=lo.0).next_back() {
+        if c_lo < lo.0 && c_hi >= lo.0 - 1 {
+            return lo.0 - 1;
+        }
+    }
+    cov.range(..lo.0)
+        .next_back()
+        .map_or(0, |(_, &prev_hi)| prev_hi)
+}
+
+fn attach_tile_sketch_plans(
+    tile_batches: Vec<Vec<crate::regions::Tile>>,
+    plan_opt: Option<&GraphSvRunPlan>,
+) -> Vec<Vec<(crate::regions::Tile, Option<TileSketchPlan>)>> {
+    let Some(plan) = plan_opt else {
+        return tile_batches
+            .into_iter()
+            .map(|batch| batch.into_iter().map(|t| (t, None)).collect())
+            .collect();
+    };
+    let mut covered_by_chr: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<u32, u32>,
+    > = std::collections::BTreeMap::new();
+    type ClaimedTileEntry = (
+        crate::regions::Tile,
+        Option<(u32, Vec<(crate::types::Pos1, crate::types::Pos1)>)>,
+    );
+    let claimed_batches: Vec<Vec<ClaimedTileEntry>> = tile_batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|t| {
+                    let claimed = plan.name_to_tid.get(&t.chr).and_then(|&tile_tid| {
+                        let cov = covered_by_chr.entry(t.chr.clone()).or_default();
+                        let spans = claim_uncovered_tile_spans(cov, t.start, t.end);
+                        (!spans.is_empty()).then_some((tile_tid, spans))
+                    });
+                    (t, claimed)
+                })
+                .collect()
+        })
+        .collect();
+
+    claimed_batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|(t, claimed)| {
+                    let sk_plan = claimed.and_then(|(tile_tid, raw_spans)| {
+                        let cov = covered_by_chr.get(&t.chr)?;
+                        let spans_with_prev: Vec<(u32, crate::types::Pos1, crate::types::Pos1)> =
+                            raw_spans
+                                .into_iter()
+                                .map(|(lo, hi)| (prev_covered_end_before(cov, lo), lo, hi))
+                                .collect();
+                        let &(prev_covered_end, min_pos, _) = spans_with_prev.first()?;
+                        let max_pos = spans_with_prev.last()?.2;
+                        Some(TileSketchPlan {
+                            tile_tid,
+                            prev_covered_end,
+                            min_pos,
+                            max_pos,
+                            spans: spans_with_prev.into_boxed_slice(),
+                        })
+                    });
+                    (t, sk_plan)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn vcf_line_existing_local_sv(line: &str) -> Option<crate::sv_pass2::ExistingLocalSv> {
+    let mut cols = line.split('\t');
+    let _chrom = cols.next()?;
+    let pos_str = cols.next()?;
+    let _id = cols.next()?;
+    let ref_col = cols.next()?;
+    let alt_col = cols.next()?;
+    let _qual = cols.next()?;
+    let flt = cols.next()?;
+    let info_col = cols.next()?;
+
+    let pos_u32 = pos_str.parse::<u32>().ok().filter(|&p| p >= 1)?;
+    if alt_col.is_empty() || alt_col == "." || crate::output::vcf::is_bnd_alt(alt_col) {
+        return None;
+    }
+
+    let is_symbolic = alt_col.starts_with('<') && alt_col.ends_with('>');
+    let len_diff = ref_col.len().abs_diff(alt_col.len());
+    let is_large_equal_complex = !is_symbolic && ref_col.len() >= 30 && alt_col.len() >= 30;
+
+    let mut svtype: Option<&str> = None;
+    let mut end_opt: Option<u32> = None;
+    let mut svlen_opt: Option<i64> = None;
+    let mut status_opt: Option<&str> = None;
+    let mut type_opt: Option<&str> = None;
+
+    for tok in info_col.split(';') {
+        if let Some(st) = tok.strip_prefix("SVTYPE=") {
+            svtype = Some(st);
+        } else if let Some(es) = tok.strip_prefix("END=") {
+            end_opt = es.parse::<u32>().ok().filter(|&e| e >= 1);
+        } else if let Some(sl) = tok.strip_prefix("SVLEN=") {
+            svlen_opt = sl.parse::<i64>().ok();
+        } else if let Some(st) = tok.strip_prefix("STATUS=") {
+            status_opt = Some(st);
+        } else if let Some(ty) = tok.strip_prefix("TYPE=") {
+            type_opt = Some(ty);
+        }
+    }
+
+    if !is_symbolic && svtype.is_none() && len_diff < 30 && !is_large_equal_complex {
+        return None;
+    }
+    if svtype.is_some_and(|s| s.eq_ignore_ascii_case("BND")) {
+        return None;
+    }
+
+    let sym_inner = alt_col
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or("");
+    let sym_bytes = sym_inner.as_bytes();
+    let kind = if (is_symbolic
+        && (sym_inner.eq_ignore_ascii_case("INV")
+            || sym_bytes
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"INV"))))
+        || svtype.is_some_and(|s| {
+            s.eq_ignore_ascii_case("INV")
+                || s.as_bytes()
+                    .get(..3)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"INV"))
+        })
+        || type_opt == Some("Inversion")
+    {
+        crate::sv_pass2::LocalSvKind::Inv
+    } else if is_symbolic {
+        if sym_inner.eq_ignore_ascii_case("DEL")
+            || sym_bytes
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"DEL"))
+        {
+            crate::sv_pass2::LocalSvKind::DelLike
+        } else {
+            crate::sv_pass2::LocalSvKind::InsDupLike
+        }
+    } else if let Some(st) = svtype {
+        let st_bytes = st.as_bytes();
+        if st.eq_ignore_ascii_case("DEL")
+            || st_bytes
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"DEL"))
+        {
+            crate::sv_pass2::LocalSvKind::DelLike
+        } else if st.eq_ignore_ascii_case("INS")
+            || st.eq_ignore_ascii_case("DUP")
+            || st_bytes
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"DUP"))
+        {
+            crate::sv_pass2::LocalSvKind::InsDupLike
+        } else if alt_col.len() < ref_col.len() {
+            crate::sv_pass2::LocalSvKind::DelLike
+        } else if alt_col.len() > ref_col.len() {
+            crate::sv_pass2::LocalSvKind::InsDupLike
+        } else {
+            crate::sv_pass2::LocalSvKind::Inv
+        }
+    } else if alt_col.len() < ref_col.len() {
+        crate::sv_pass2::LocalSvKind::DelLike
+    } else if alt_col.len() > ref_col.len() {
+        crate::sv_pass2::LocalSvKind::InsDupLike
+    } else {
+        crate::sv_pass2::LocalSvKind::Inv
+    };
+
+    let sv_len_abs = if let Some(sl) = svlen_opt {
+        u32::try_from(sl.unsigned_abs()).unwrap_or(u32::MAX)
+    } else if let Some(e) = end_opt {
+        e.saturating_sub(pos_u32)
+    } else if !is_symbolic {
+        let diff_u32 = u32::try_from(len_diff).unwrap_or(u32::MAX);
+        if diff_u32 > 0 {
+            diff_u32
+        } else {
+            u32::try_from(ref_col.len()).unwrap_or(u32::MAX)
+        }
+    } else {
+        0
+    };
+
+    let end_u32 = if let Some(e) = end_opt {
+        e.max(pos_u32)
+    } else if !is_symbolic {
+        let ref_span = u32::try_from(ref_col.len().saturating_sub(1)).unwrap_or(0);
+        pos_u32.saturating_add(ref_span)
+    } else if kind == crate::sv_pass2::LocalSvKind::DelLike
+        || kind == crate::sv_pass2::LocalSvKind::Inv
+    {
+        pos_u32.saturating_add(sv_len_abs)
+    } else {
+        pos_u32
+    };
+
+    Some(crate::sv_pass2::ExistingLocalSv {
+        pos: crate::types::Pos1(pos_u32),
+        end_pos: crate::types::Pos1(end_u32),
+        sv_len_abs,
+        kind,
+        is_pass: flt == "PASS",
+        is_somatic_status: status_opt.is_some_and(|st| st.contains("Somatic")),
+    })
+}
+
+fn ensure_pass2_partner_contigs_in_header(
+    vcf_contigs: &mut Vec<(String, Option<u64>)>,
+    plan: &GraphSvRunPlan,
+    pass2_out: &crate::sv_pass2::Pass2Output,
+    config: &config::Config,
+) {
+    let mut existing: rustc_hash::FxHashSet<String> =
+        vcf_contigs.iter().map(|(c, _)| c.clone()).collect();
+    let mut missing_raw: Vec<String> = Vec::new();
+    for pair in &pass2_out.bnd_pairs {
+        if config.vcf_pass_only && !pair.bp1.is_pass() {
+            continue;
+        }
+        for cname in [
+            pair.bp1.chrom.as_str(),
+            pair.bp1.mate_chrom.as_str(),
+            pair.bp2.chrom.as_str(),
+            pair.bp2.mate_chrom.as_str(),
+        ] {
+            if !cname.is_empty()
+                && crate::reference::is_valid_contig_name_bytes(cname.as_bytes())
+                && existing.insert(cname.to_string())
+            {
+                missing_raw.push(cname.to_string());
+            }
+        }
+    }
+    for ins in &pass2_out.rescued_ins {
+        if config.vcf_pass_only && !ins.is_pass() {
+            continue;
+        }
+        let cname = ins.chrom.as_str();
+        if !cname.is_empty()
+            && crate::reference::is_valid_contig_name_bytes(cname.as_bytes())
+            && existing.insert(cname.to_string())
+        {
+            missing_raw.push(cname.to_string());
+        }
+    }
+    if missing_raw.is_empty() {
+        return;
+    }
+    for cname in crate::output::vcf::reorder_chromosomes_with_compat(
+        &missing_raw,
+        config.compat.preserve_mixed_sex_contigs,
+    ) {
+        let opt_len = plan
+            .name_to_tid
+            .get(&cname)
+            .and_then(|tid| plan.contigs.get(tid))
+            .and_then(|&(_, len)| (len > 0).then_some(u64::from(len)));
+        vcf_contigs.push((cname, opt_len));
+    }
+}
+
+fn variant_from_pass2_sample(
+    pos_i32: i32,
+    ref_str: &str,
+    alt_str: &str,
+    is_symbolic: bool,
+    sv_len: i32,
+    dp: u32,
+    vd: u32,
+    ref_fwd: u32,
+    ref_rev: u32,
+    alt_fwd: u32,
+    alt_rev: u32,
+    mean_qual: f64,
+    mean_mapq: f64,
+    sr: u32,
+    sp: u32,
+) -> crate::variations::Variant {
+    let mut v = crate::variations::Variant::new();
+    let dp_i = i32::try_from(dp).unwrap_or(i32::MAX);
+    let vd_i = i32::try_from(vd).unwrap_or(i32::MAX);
+    let rf_i = i32::try_from(ref_fwd).unwrap_or(i32::MAX);
+    let rr_i = i32::try_from(ref_rev).unwrap_or(i32::MAX);
+    let af_raw = i32::try_from(alt_fwd).unwrap_or(i32::MAX);
+    let ar_raw = i32::try_from(alt_rev).unwrap_or(i32::MAX);
+    let (af_i, ar_i) = if i64::from(af_raw) + i64::from(ar_raw) == i64::from(vd_i) {
+        (af_raw, ar_raw)
+    } else if af_raw == 0 && ar_raw == 0 {
+        (vd_i, 0)
+    } else {
+        let clamped_f = af_raw.min(vd_i);
+        (clamped_f, vd_i.saturating_sub(clamped_f))
+    };
+    let min_dp =
+        (i64::from(rf_i) + i64::from(rr_i) + i64::from(vd_i)).min(i64::from(i32::MAX)) as i32;
+    let eff_dp = dp_i.max(min_dp);
+    let freq = if eff_dp > 0 {
+        (f64::from(vd_i) / f64::from(eff_dp)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ref_bias = if rf_i <= 0 && rr_i <= 0 {
+        '0'
+    } else if rf_i > 0 && rr_i > 0 {
+        '2'
+    } else {
+        '1'
+    };
+    let alt_bias = if af_i <= 0 && ar_i <= 0 {
+        '0'
+    } else if af_i > 0 && ar_i > 0 {
+        '2'
+    } else {
+        '1'
+    };
+
+    v.start_pos = pos_i32;
+    v.end_pos = if is_symbolic {
+        pos_i32
+    } else {
+        pos_i32.saturating_add(i32::try_from(ref_str.len().saturating_sub(1)).unwrap_or(0))
+    };
+    v.ref_allele = ref_str.to_string();
+    v.var_allele = alt_str.to_string();
+    v.var_type = v.var_type();
+    v.total_pos_cov = eff_dp;
+    v.pos_coverage = vd_i;
+    v.ref_fwd_cov = rf_i;
+    v.ref_rev_cov = rr_i;
+    v.fwd = af_i;
+    v.rev = ar_i;
+    v.bias = format!("{ref_bias};{alt_bias}");
+    v.frequency = freq;
+    v.hi_freq = freq;
+    v.hicnt = vd_i;
+    v.hicov = eff_dp;
+    v.mean_position = if vd_i > 0 { 25.0 } else { 0.0 };
+    v.pstd = vd_i >= 2;
+    v.mean_quality = if mean_qual.is_finite() && mean_qual > 0.0 {
+        mean_qual
+    } else {
+        0.0
+    };
+    v.qstd = vd_i >= 2;
+    v.mean_mapping_quality = if mean_mapq.is_finite() && mean_mapq > 0.0 {
+        mean_mapq
+    } else {
+        0.0
+    };
+    v.hq_lq_ratio = if vd_i > 0 { f64::from(vd_i) * 2.0 } else { 0.0 };
+    v.left_seq = "0".to_string();
+    v.right_seq = "0".to_string();
+    if is_symbolic {
+        v.genotype = if sv_len > 0 {
+            Some(format!("<INS{sv_len}>"))
+        } else {
+            Some("<INS>".to_string())
+        };
+    }
+    v.sv = format!("{sr}-{sp}-1");
+    v
+}
+
+fn patch_vcf_line_filter_and_imprecise(
+    line: &str,
+    desired_filter: &str,
+    imprecise: bool,
+) -> Option<(String, usize, usize)> {
+    let flt = if desired_filter.is_empty() || desired_filter.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        "PASS"
+    } else {
+        desired_filter
+    };
+
+    let mut tabs = 0usize;
+    let mut filter_start = 0usize;
+    let mut orig_filter_end = 0usize;
+    let mut info_end = 0usize;
+    for (idx, b) in line.bytes().enumerate() {
+        if b == b'\t' {
+            tabs += 1;
+            if tabs == 6 {
+                filter_start = idx + 1;
+            } else if tabs == 7 {
+                orig_filter_end = idx;
+            } else if tabs == 8 {
+                info_end = idx;
+                break;
+            }
+        }
+    }
+    if tabs < 8 || filter_start >= orig_filter_end || orig_filter_end >= info_end {
+        return None;
+    }
+
+    let prefix = line.get(..filter_start)?;
+    let info_with_leading_tab = line.get(orig_filter_end..info_end)?;
+    let suffix_from_fmt_tab = line.get(info_end..)?;
+
+    let mut out = String::with_capacity(line.len().saturating_add(flt.len()).saturating_add(16));
+    out.push_str(prefix);
+    out.push_str(flt);
+    let new_filter_end = out.len();
+
+    if imprecise && !info_with_leading_tab.contains(";IMPRECISE") {
+        if let Some(split_off) = info_with_leading_tab.find(";SPLITREAD=") {
+            out.push_str(info_with_leading_tab.get(..split_off)?);
+            out.push_str(";IMPRECISE");
+            out.push_str(info_with_leading_tab.get(split_off..)?);
+        } else {
+            out.push_str(info_with_leading_tab);
+            out.push_str(";IMPRECISE");
+        }
+    } else {
+        out.push_str(info_with_leading_tab);
+    }
+    out.push_str(suffix_from_fmt_tab);
+
+    Some((out, filter_start, new_filter_end))
+}
+
+fn insert_pass2_single_into_vcf_acc(
+    pass2_out: &crate::sv_pass2::Pass2Output,
+    vcf_acc: &mut SpillableVcfAccumulator<RawVcfCandidate>,
+    config: &config::Config,
+) -> Result<(), VardictError> {
+    let exact_tie = config.compat.exact_binary_half_even;
+    let multi_sv = !config.vcf_all_alleles
+        && (config.compat.canonical_sv_vcf_anchoring
+            || config.compat.standard_dup_symbolic_alt
+            || config.sv_mode.is_graph_enabled());
+    let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
+    let mut scratch = String::with_capacity(512);
+
+    // 1. Atomic reciprocal `BND` pairs (`OFFTARGET_MATE` partner breakends are explicitly exempt
+    //    from `strict_region_bounds` so `MATEID` pairs never orphan).
+    for pair in &pass2_out.bnd_pairs {
+        for (bp_idx, bp) in [&pair.bp1, &pair.bp2].into_iter().enumerate() {
+            let inp = crate::output::vcf::BndVcfFormatInput {
+                chrom: &bp.chrom,
+                pos: bp.pos,
+                id: &bp.id,
+                ref_base: bp.ref_base,
+                alt: &bp.alt,
+                mate_id: &bp.mate_id,
+                event_id: &bp.event_id,
+                imprecise: bp.imprecise,
+                offtarget_mate: bp.offtarget_mate,
+                filter: &bp.filter,
+                qual: bp.qual,
+                dp: bp.dp,
+                vd: bp.vd,
+                ref_fwd: bp.ref_fwd,
+                ref_rev: bp.ref_rev,
+                alt_fwd: bp.alt_fwd,
+                alt_rev: bp.alt_rev,
+                mean_qual: bp.mean_qual,
+                mean_mapq: bp.mean_mapq,
+                sr: bp.sr,
+                sp: bp.sp,
+            };
+            let event = crate::output::vcf::build_single_bnd_vcf_event(&mut scratch, &inp, config);
+            if matches!(event, crate::output::vcf::SingleVcfEvent::Skip) {
+                continue;
+            }
+            let start_pos = i32::try_from(bp.pos.0.max(1)).unwrap_or(i32::MAX);
+            let af_4dp = if config.vcf_all_alleles {
+                canonical_af_4dp(bp.af(), exact_tie)
+            } else {
+                crate::types::round_half_even_compat(bp.af(), 4, exact_tie)
+            };
+            let ref_byte = [bp.ref_base.to_ascii_uppercase()];
+            let ref_s = std::str::from_utf8(&ref_byte).unwrap_or("N");
+            let bnd_meta = BndBucketMeta {
+                mate_tid: bp.mate_tid,
+                mate_pos: bp.mate_pos.0,
+                orient_bits: bp.orient.orient_bits(),
+                event_id: std::sync::Arc::from(bp.event_id.as_str()),
+                is_mate2: bp_idx == 1,
+            };
+            let all_alleles = Some(AllAllelesMeta::boxed_with_bnd(
+                start_pos, ref_s, &bp.alt, bnd_meta, 0,
+            ));
+            vcf_acc.insert(
+                &bp.chrom,
+                RawVcfCandidate {
+                    start_pos,
+                    af_4dp,
+                    event,
+                    all_alleles,
+                },
+            )?;
+        }
+    }
+
+    // 2. Rescued `SvMode::Full` EOF `*` unplaced-OEA insertions (`<INS>` or explicit `Insertion`).
+    for ins in &pass2_out.rescued_ins {
+        if config.vcf_pass_only && !ins.is_pass() {
+            continue;
+        }
+        let pos_i32 = i32::try_from(ins.pos.0.max(1)).unwrap_or(i32::MAX);
+        let ref_str = String::from_utf8_lossy(&ins.ref_allele).to_ascii_uppercase();
+        let is_sym = ins.is_symbolic_ins();
+        let alt_str = if is_sym {
+            "<INS>".to_string()
+        } else {
+            String::from_utf8_lossy(&ins.alt_allele).to_ascii_uppercase()
+        };
+        let v = variant_from_pass2_sample(
+            pos_i32,
+            &ref_str,
+            &alt_str,
+            is_sym,
+            ins.sv_len,
+            ins.dp,
+            ins.vd,
+            ins.ref_fwd,
+            ins.ref_rev,
+            ins.alt_fwd,
+            ins.alt_rev,
+            ins.mean_qual,
+            ins.mean_mapq,
+            ins.sr,
+            ins.sp,
+        );
+        let fisher = crate::stats::FisherExact::new_with_mode(
+            v.ref_fwd_cov,
+            v.ref_rev_cov,
+            v.fwd,
+            v.rev,
+            config.fisher,
+        );
+        let sbf = fisher.get_p_value();
+        let oddratio_buf = fisher.odds_ratio_buf();
+        let reg = crate::regions::Region {
+            chr: ins.chrom.clone(),
+            start: ins.pos,
+            end: ins.pos,
+            gene: ins.chrom.clone(),
+            amplicon: None,
+        };
+        let filters: Vec<String> = if ins.is_pass() || ins.filter.is_empty() {
+            Vec::new()
+        } else {
+            vec![ins.filter.clone()]
+        };
+        crate::output::vcf::format_vcf_record_into(
+            &mut scratch,
+            &v,
+            &reg,
+            config,
+            &filters,
+            sbf,
+            oddratio_buf.as_str(),
+            None,
+        );
+        let Some((patched_line, fs, fe)) =
+            patch_vcf_line_filter_and_imprecise(&scratch, &ins.filter, ins.imprecise)
+        else {
+            continue;
+        };
+        let Some(rec) = crate::output::vcf::SingleVcfRecord::from_parts_checked(
+            patched_line,
+            fs,
+            fe,
+            pos_i32,
+            false,
+            ins.is_pass(),
+            false,
+        ) else {
+            continue;
+        };
+        let af_4dp = if config.vcf_all_alleles {
+            canonical_af_4dp(v.frequency, exact_tie)
+        } else {
+            crate::types::round_half_even_compat(v.frequency, 4, exact_tie)
+        };
+        let sv_disc = v.symbolic_sv_discriminant();
+        let all_alleles = if config.vcf_all_alleles {
+            Some(AllAllelesMeta::from_owned_boxed(
+                sv_disc,
+                v.ref_allele,
+                v.var_allele,
+                0,
+            ))
+        } else {
+            single_allele_sv_meta_opt_with_explicit(
+                sv_disc,
+                &v.ref_allele,
+                &v.var_allele,
+                multi_sv,
+                explicit_sv,
+            )
+        };
+        vcf_acc.insert(
+            &ins.chrom,
+            RawVcfCandidate {
+                start_pos: pos_i32,
+                af_4dp,
+                event: crate::output::vcf::SingleVcfEvent::Record(rec),
+                all_alleles,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_pass2_somatic_into_vcf_acc(
+    pass2_out: &crate::sv_pass2::Pass2Output,
+    vcf_acc: &mut SpillableVcfAccumulator<SomaticVcfCandidate>,
+    config: &config::Config,
+) -> Result<(), VardictError> {
+    let exact_tie = config.compat.exact_binary_half_even;
+    let multi_sv = !config.vcf_all_alleles
+        && (config.compat.canonical_sv_vcf_anchoring
+            || config.compat.standard_dup_symbolic_alt
+            || config.sv_mode.is_graph_enabled());
+    let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
+    let mut scratch = String::with_capacity(512);
+
+    // 1. Atomic reciprocal somatic `BND` pairs (exempt from `strict_region_bounds`).
+    for pair in &pass2_out.bnd_pairs {
+        for (bp_idx, bp) in [&pair.bp1, &pair.bp2].into_iter().enumerate() {
+            if config.vcf_pass_only && !bp.is_pass() {
+                continue;
+            }
+            let som_inp = crate::output::vcf::SomaticBndVcfFormatInput {
+                tumor: crate::output::vcf::BndVcfFormatInput {
+                    chrom: &bp.chrom,
+                    pos: bp.pos,
+                    id: &bp.id,
+                    ref_base: bp.ref_base,
+                    alt: &bp.alt,
+                    mate_id: &bp.mate_id,
+                    event_id: &bp.event_id,
+                    imprecise: bp.imprecise,
+                    offtarget_mate: bp.offtarget_mate,
+                    filter: &bp.filter,
+                    qual: bp.qual,
+                    dp: bp.dp,
+                    vd: bp.vd,
+                    ref_fwd: bp.ref_fwd,
+                    ref_rev: bp.ref_rev,
+                    alt_fwd: bp.alt_fwd,
+                    alt_rev: bp.alt_rev,
+                    mean_qual: bp.mean_qual,
+                    mean_mapq: bp.mean_mapq,
+                    sr: bp.sr,
+                    sp: bp.sp,
+                },
+                status: &bp.status,
+                normal_dp: bp.normal_dp,
+                normal_vd: bp.normal_vd,
+                normal_ref_fwd: bp.normal_ref_fwd,
+                normal_ref_rev: bp.normal_ref_rev,
+                normal_alt_fwd: bp.normal_alt_fwd,
+                normal_alt_rev: bp.normal_alt_rev,
+                normal_mean_qual: bp.normal_mean_qual,
+                normal_mean_mapq: bp.normal_mean_mapq,
+            };
+            let rec =
+                crate::output::vcf::build_somatic_bnd_vcf_event(&mut scratch, &som_inp, config);
+            let start_pos = i32::try_from(bp.pos.0.max(1)).unwrap_or(i32::MAX);
+            let af_4dp = if config.vcf_all_alleles {
+                canonical_af_4dp(bp.af(), exact_tie)
+            } else {
+                crate::types::round_half_even_compat(bp.af(), 4, exact_tie)
+            };
+            let ref_byte = [bp.ref_base.to_ascii_uppercase()];
+            let ref_s = std::str::from_utf8(&ref_byte).unwrap_or("N");
+            let bnd_meta = BndBucketMeta {
+                mate_tid: bp.mate_tid,
+                mate_pos: bp.mate_pos.0,
+                orient_bits: bp.orient.orient_bits(),
+                event_id: std::sync::Arc::from(bp.event_id.as_str()),
+                is_mate2: bp_idx == 1,
+            };
+            let all_alleles = Some(AllAllelesMeta::boxed_with_bnd(
+                start_pos, ref_s, &bp.alt, bnd_meta, 0,
+            ));
+            vcf_acc.insert(
+                &bp.chrom,
+                SomaticVcfCandidate {
+                    start_pos,
+                    af_4dp,
+                    record: Some(rec),
+                    all_alleles,
+                },
+            )?;
+        }
+    }
+
+    // 2. Rescued `SvMode::Full` EOF `*` unplaced-OEA somatic insertions.
+    for ins in &pass2_out.rescued_ins {
+        if config.vcf_pass_only && !ins.is_pass() {
+            continue;
+        }
+        let pos_i32 = i32::try_from(ins.pos.0.max(1)).unwrap_or(i32::MAX);
+        let ref_str = String::from_utf8_lossy(&ins.ref_allele).to_ascii_uppercase();
+        let is_sym = ins.is_symbolic_ins();
+        let alt_str = if is_sym {
+            "<INS>".to_string()
+        } else {
+            String::from_utf8_lossy(&ins.alt_allele).to_ascii_uppercase()
+        };
+        let v1 = variant_from_pass2_sample(
+            pos_i32,
+            &ref_str,
+            &alt_str,
+            is_sym,
+            ins.sv_len,
+            ins.dp,
+            ins.vd,
+            ins.ref_fwd,
+            ins.ref_rev,
+            ins.alt_fwd,
+            ins.alt_rev,
+            ins.mean_qual,
+            ins.mean_mapq,
+            ins.sr,
+            ins.sp,
+        );
+        let v2 = variant_from_pass2_sample(
+            pos_i32,
+            &ref_str,
+            &alt_str,
+            is_sym,
+            ins.sv_len,
+            ins.normal_dp,
+            ins.normal_vd,
+            ins.normal_ref_fwd,
+            ins.normal_ref_rev,
+            ins.normal_alt_fwd,
+            ins.normal_alt_rev,
+            ins.normal_mean_qual,
+            ins.normal_mean_mapq,
+            ins.normal_sr,
+            ins.normal_sp,
+        );
+        let status = if ins.status.is_empty() {
+            "StrongSomatic".to_string()
+        } else {
+            ins.status.clone()
+        };
+        let status_somatic = status.contains("Somatic");
+        let sv = crate::postprocess::somatic::SomaticVariant {
+            variant1: v1,
+            variant2: Some(v2),
+            status,
+            sv1: format!("{}-{}-1", ins.sr, ins.sp),
+            sv2: format!("{}-{}-1", ins.normal_sr, ins.normal_sp),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let raw_rec = crate::output::vcf::format_paired_vcf_record(&sv, &ins.chrom, config);
+        let Some((patched_line, fs, fe)) =
+            patch_vcf_line_filter_and_imprecise(raw_rec.as_str(), &ins.filter, ins.imprecise)
+        else {
+            continue;
+        };
+        let Some(rec) = crate::output::vcf::PairedVcfRecord::from_parts_checked(
+            patched_line,
+            fs,
+            fe,
+            pos_i32,
+            false,
+            status_somatic,
+        ) else {
+            continue;
+        };
+        let af_4dp = if config.vcf_all_alleles {
+            canonical_af_4dp(sv.variant1.frequency, exact_tie)
+        } else {
+            crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie)
+        };
+        let sv_disc = sv.variant1.symbolic_sv_discriminant();
+        let all_alleles = if config.vcf_all_alleles {
+            Some(AllAllelesMeta::from_owned_boxed(
+                sv_disc,
+                sv.variant1.ref_allele,
+                sv.variant1.var_allele,
+                0,
+            ))
+        } else {
+            single_allele_sv_meta_opt_with_explicit(
+                sv_disc,
+                &sv.variant1.ref_allele,
+                &sv.variant1.var_allele,
+                multi_sv,
+                explicit_sv,
+            )
+        };
+        vcf_acc.insert(
+            &ins.chrom,
+            SomaticVcfCandidate {
+                start_pos: pos_i32,
+                af_4dp,
+                record: Some(rec),
+                all_alleles,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 type PreparedTilesAndSeeds = (
@@ -7607,7 +9686,7 @@ fn prepare_tiles_and_prescan(
     let tile_batches = crate::regions::batch_tiles(
         tiles,
         tile_size.min(crate::regions::MAX_UNSPLIT_BATCH_BP),
-        crate::regions::DEFAULT_MAX_BATCH_TILES,
+        crate::sys_budget::SysBudget::max_batch_tiles(flat_regions.len(), config.threads),
         config.threads,
     );
     Ok((tile_batches, multi_tile_seeds))
@@ -7662,23 +9741,10 @@ fn run_with_writer_inner<W: EngineWriter>(
             None
         };
 
-    let (tile_batches, multi_tile_seeds) = prepare_tiles_and_prescan(
-        config,
-        &bam_list,
-        None,
-        &chromosomes_lengths,
-        regions,
-        telemetry,
-    )?;
-
-    let config_clone = config.clone();
-    let chromosomes_lengths_clone = chromosomes_lengths.clone();
-    let strict_chr_bounds_clone = strict_chr_bounds;
-
     // Prevalidate VCF header & contigs before tile execution so malformed `.fai`
     // fails fast, but defer writing VCF header bytes until all tiles succeed so
     // mid-run BAM/CRAM errors never leave a valid-looking empty VCF on stdout.
-    let vcf_contigs = if !config.emit_intermediate && !config.splice {
+    let mut vcf_contigs = if !config.emit_intermediate && !config.splice {
         Some(
             crate::output::vcf::prevalidate_vcf_header_contigs(config, &chromosomes_lengths)
                 .map_err(VardictError::Io)?,
@@ -7689,6 +9755,45 @@ fn run_with_writer_inner<W: EngineWriter>(
         }
         None
     };
+
+    let graph_sv_plan = if config.sv_mode.is_graph_enabled() && !config.no_sv {
+        Some(GraphSvRunPlan::build(
+            vcf_contigs.as_deref(),
+            &[bam_list.as_slice()],
+            &regions,
+            config,
+        )?)
+    } else {
+        None
+    };
+    let graph_name_to_tid_worker = graph_sv_plan
+        .as_ref()
+        .map(|p| std::sync::Arc::clone(&p.name_to_tid));
+    let graph_off_fasta_tids_worker = graph_sv_plan
+        .as_ref()
+        .map(|p| std::sync::Arc::clone(&p.off_fasta_tids));
+
+    let (raw_tile_batches, multi_tile_seeds) = prepare_tiles_and_prescan(
+        config,
+        &bam_list,
+        None,
+        &chromosomes_lengths,
+        regions,
+        telemetry,
+    )?;
+    let tile_batches = attach_tile_sketch_plans(raw_tile_batches, graph_sv_plan.as_ref());
+
+    let config_clone = config.clone();
+    let chromosomes_lengths_clone = chromosomes_lengths.clone();
+    let strict_chr_bounds_clone = strict_chr_bounds;
+    let sv_caps_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
+        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+        .flatten();
+    let feed_sv_caps_worker = (((config.sv_mode.is_new_engine() || config.is_long_read_preset())
+        && !config.no_sv)
+        || config.methylation)
+        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+        .flatten();
 
     enum SimpleTileOutput {
         UnSplitVarBlock(String),
@@ -7825,6 +9930,7 @@ fn run_with_writer_inner<W: EngineWriter>(
             let multi_sv = !config.vcf_all_alleles
                 && (config.compat.canonical_sv_vcf_anchoring
                     || config.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
             if config.emit_intermediate {
                 let mut rows = Vec::with_capacity(variants.len());
                 let ids = build_simple_seam_split_var_identities(&variants);
@@ -7896,7 +10002,13 @@ fn run_with_writer_inner<W: EngineWriter>(
                                 0,
                             ))
                         } else {
-                            single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+                            single_allele_sv_meta_opt_with_explicit(
+                                sv_disc,
+                                &v.ref_allele,
+                                &v.var_allele,
+                                multi_sv,
+                                explicit_sv,
+                            )
                         };
                         Some(RawVcfCandidate {
                             start_pos,
@@ -7935,12 +10047,19 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
         };
 
+    let mut global_sv_graph = graph_sv_plan
+        .is_some()
+        .then(crate::sv_graph::GlobalSvGraph::new);
+
     // Process tiles in parallel, print variants in deterministic index order
     crate::runner::run_parallel_batched_for_bam_weighted(
         &config.bam,
         tile_batches,
         config.threads,
-        move |tile| -> Result<SimpleTileOutput, VardictError> {
+        move |(tile, sketch_plan)| -> Result<
+            (SimpleTileOutput, Option<crate::sv_graph::TileSvSketch>),
+            VardictError,
+        > {
             let _region_guard =
                 crate::runner::enter_worker_region(&tile.chr, tile.start.0, tile.end.0);
             let _cram_contig_pin =
@@ -7988,30 +10107,86 @@ fn run_with_writer_inner<W: EngineWriter>(
                 } else {
                     (&[] as &[MaxRlStep], None, None, None)
                 };
-            let var_data = run_pipeline_on_records_ext(
-                &bam_list,
-                &tile.chr,
-                pileup_region.start.to_zero_based(),
-                crate::types::Pos0(pileup_region.end.0),
-                Some(&bed_region),
-                &mut reference,
-                pileup_region,
-                if config_clone.splice {
-                    PipelineTail::Stop
-                } else {
-                    PipelineTail::Full
-                },
-                &config_clone,
-                &chromosomes_lengths_clone,
-                0,
-                None,
-                steps_slice,
-                post_max_rl,
-                parent_orig_start,
-                parent_orig_end,
-                parent_active_bams,
-                parent_read_counts,
-            )?;
+            let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                let tile_span = p.max_pos.0.saturating_sub(p.min_pos.0).saturating_add(1);
+                let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span);
+                crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
+                    .with_prev_covered_end(p.prev_covered_end)
+                    .with_tile_scale(tile_scale)
+            });
+            let var_data = match (
+                tile_sketch.as_mut(),
+                sketch_plan.as_ref(),
+                graph_name_to_tid_worker.as_deref(),
+                graph_off_fasta_tids_worker.as_deref(),
+            ) {
+                (Some(sk), Some(p), Some(name_map), Some(off_fasta)) => {
+                    run_pipeline_on_records_ext_with_sa(
+                        &bam_list,
+                        &tile.chr,
+                        pileup_region.start.to_zero_based(),
+                        crate::types::Pos0(pileup_region.end.0),
+                        Some(&bed_region),
+                        &mut reference,
+                        pileup_region,
+                        if config_clone.splice {
+                            PipelineTail::Stop
+                        } else {
+                            PipelineTail::Full
+                        },
+                        &config_clone,
+                        &chromosomes_lengths_clone,
+                        0,
+                        None,
+                        steps_slice,
+                        post_max_rl,
+                        parent_orig_start,
+                        parent_orig_end,
+                        parent_active_bams,
+                        parent_read_counts,
+                        None,
+                        LocalSvPipelineMode::AutoSingleWithSketch {
+                            sketch: TileSvSketchCollector {
+                                sketch: sk,
+                                spans: &p.spans,
+                                name_to_tid: name_map,
+                                off_fasta_tids: off_fasta,
+                            },
+                            sv_caps: sv_caps_worker.clone(),
+                        },
+                        feed_sv_caps_worker.as_ref(),
+                    )?
+                }
+                _ => run_pipeline_on_records_ext_with_sa(
+                    &bam_list,
+                    &tile.chr,
+                    pileup_region.start.to_zero_based(),
+                    crate::types::Pos0(pileup_region.end.0),
+                    Some(&bed_region),
+                    &mut reference,
+                    pileup_region,
+                    if config_clone.splice {
+                        PipelineTail::Stop
+                    } else {
+                        PipelineTail::Full
+                    },
+                    &config_clone,
+                    &chromosomes_lengths_clone,
+                    0,
+                    None,
+                    steps_slice,
+                    post_max_rl,
+                    parent_orig_start,
+                    parent_orig_end,
+                    parent_active_bams,
+                    parent_read_counts,
+                    None,
+                    LocalSvPipelineMode::AutoSingle {
+                        sv_caps: sv_caps_worker.clone(),
+                    },
+                    feed_sv_caps_worker.as_ref(),
+                )?,
+            };
 
             if config_clone.splice {
                 let mut rows = Vec::new();
@@ -8032,14 +10207,17 @@ fn run_with_writer_inner<W: EngineWriter>(
                         ),
                     });
                 }
-                return Ok(SimpleTileOutput::Lines {
-                    rows,
-                    is_split_tile: false,
-                    tile_start: tile.start,
-                    tile_end: tile.end,
-                    original_start: tile.original_start,
-                    original_end: tile.original_end,
-                });
+                return Ok((
+                    SimpleTileOutput::Lines {
+                        rows,
+                        is_split_tile: false,
+                        tile_start: tile.start,
+                        tile_end: tile.end,
+                        original_start: tile.original_start,
+                        original_end: tile.original_end,
+                    },
+                    tile_sketch,
+                ));
             }
 
             let builder_region = crate::regions::Region {
@@ -8109,16 +10287,23 @@ fn run_with_writer_inner<W: EngineWriter>(
                         chr_strict_slice,
                         Some((&reference, chr_len_i32)),
                     );
-                return Ok(SimpleTileOutput::SeamSplit {
-                    region: builder_region,
-                    variants,
-                    tile_start: tile.start,
-                    tile_end: tile.end,
-                    original_start: tile.original_start,
-                    original_end: tile.original_end,
-                });
+                return Ok((
+                    SimpleTileOutput::SeamSplit {
+                        region: builder_region,
+                        variants,
+                        tile_start: tile.start,
+                        tile_end: tile.end,
+                        original_start: tile.original_start,
+                        original_end: tile.original_end,
+                    },
+                    tile_sketch,
+                ));
             }
-            let variants = if is_split_tile
+            let multi_sv = !config_clone.vcf_all_alleles
+                && (config_clone.compat.canonical_sv_vcf_anchoring
+                    || config_clone.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(&config_clone, multi_sv);
+            let variants = if (is_split_tile || explicit_sv)
                 && !config_clone.emit_intermediate
                 && !config_clone.vcf_all_alleles
             {
@@ -8140,10 +10325,6 @@ fn run_with_writer_inner<W: EngineWriter>(
                     Some((&reference, chr_len_i32)),
                 )
             };
-
-            let multi_sv = !config_clone.vcf_all_alleles
-                && (config_clone.compat.canonical_sv_vcf_anchoring
-                    || config_clone.compat.standard_dup_symbolic_alt);
             if config_clone.emit_intermediate {
                 if !is_split_tile {
                     let mut block = String::with_capacity(variants.len().saturating_mul(256));
@@ -8168,7 +10349,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         }
                         block.push('\n');
                     }
-                    Ok(SimpleTileOutput::UnSplitVarBlock(block))
+                    Ok((SimpleTileOutput::UnSplitVarBlock(block), tile_sketch))
                 } else {
                     let mut rows = Vec::with_capacity(variants.len());
                     let ids = build_simple_split_var_identities(&variants, is_split_tile);
@@ -8199,14 +10380,17 @@ fn run_with_writer_inner<W: EngineWriter>(
                             payload: line,
                         });
                     }
-                    Ok(SimpleTileOutput::Lines {
-                        rows,
-                        is_split_tile,
-                        tile_start: tile.start,
-                        tile_end: tile.end,
-                        original_start: tile.original_start,
-                        original_end: tile.original_end,
-                    })
+                    Ok((
+                        SimpleTileOutput::Lines {
+                            rows,
+                            is_split_tile,
+                            tile_start: tile.start,
+                            tile_end: tile.end,
+                            original_start: tile.original_start,
+                            original_end: tile.original_end,
+                        },
+                        tile_sketch,
+                    ))
                 }
             } else if is_split_tile {
                 let exact_tie = config_clone.compat.exact_binary_half_even;
@@ -8242,7 +10426,13 @@ fn run_with_writer_inner<W: EngineWriter>(
                                 0,
                             ))
                         } else {
-                            single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+                            single_allele_sv_meta_opt_with_explicit(
+                                sv_disc,
+                                &v.ref_allele,
+                                &v.var_allele,
+                                multi_sv,
+                                explicit_sv,
+                            )
                         };
                         Some(RawVcfCandidate {
                             start_pos,
@@ -8253,15 +10443,18 @@ fn run_with_writer_inner<W: EngineWriter>(
                     };
                     rows.push(SplitVarRow { id, is_sv, payload });
                 }
-                Ok(SimpleTileOutput::SplitVcf {
-                    chr: builder_region.chr,
-                    rows,
-                    is_split_tile: true,
-                    tile_start: tile.start,
-                    tile_end: tile.end,
-                    original_start: tile.original_start,
-                    original_end: tile.original_end,
-                })
+                Ok((
+                    SimpleTileOutput::SplitVcf {
+                        chr: builder_region.chr,
+                        rows,
+                        is_split_tile: true,
+                        tile_start: tile.start,
+                        tile_end: tile.end,
+                        original_start: tile.original_start,
+                        original_end: tile.original_end,
+                    },
+                    tile_sketch,
+                ))
             } else {
                 let exact_tie = config_clone.compat.exact_binary_half_even;
                 let mut scratch = String::with_capacity(512);
@@ -8294,7 +10487,13 @@ fn run_with_writer_inner<W: EngineWriter>(
                             0,
                         ))
                     } else {
-                        single_allele_sv_meta_opt(sv_disc, &v.var_allele, multi_sv)
+                        single_allele_sv_meta_opt_with_explicit(
+                            sv_disc,
+                            &v.ref_allele,
+                            &v.var_allele,
+                            multi_sv,
+                            explicit_sv,
+                        )
                     };
                     records.push(RawVcfCandidate {
                         start_pos,
@@ -8303,13 +10502,19 @@ fn run_with_writer_inner<W: EngineWriter>(
                         all_alleles,
                     });
                 }
-                Ok(SimpleTileOutput::Vcf {
-                    chr: builder_region.chr,
-                    records,
-                })
+                Ok((
+                    SimpleTileOutput::Vcf {
+                        chr: builder_region.chr,
+                        records,
+                    },
+                    tile_sketch,
+                ))
             }
         },
-        |output| {
+        |(output, maybe_sketch)| {
+            if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
+                record_graph_sketch_merge_caps(graph, sketch, graph_sv_plan.as_ref(), telemetry);
+            }
             if !matches!(output, SimpleTileOutput::SeamSplit { .. }) {
                 if let Some((prev_reg, prev_held, prev_ts)) = simple_seam.take() {
                     let flushed = dedup_simple_seam_owned_vec(config, prev_held);
@@ -8504,7 +10709,12 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
             Ok(())
         },
-        SimpleTileOutput::approx_heap_bytes,
+        |(out, sk): &(SimpleTileOutput, Option<crate::sv_graph::TileSvSketch>)| {
+            out.approx_heap_bytes().saturating_add(
+                sk.as_ref()
+                    .map_or(0, crate::sv_graph::TileSvSketch::approx_bytes),
+            )
+        },
     )?;
     if let Some((prev_reg, prev_held, prev_ts)) = simple_seam.take() {
         let flushed = dedup_simple_seam_owned_vec(config, prev_held);
@@ -8532,6 +10742,28 @@ fn run_with_writer_inner<W: EngineWriter>(
         })?;
     }
 
+    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
+        if !plan.bed_intervals.is_empty() {
+            let existing_local_sv_positions =
+                vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
+            let mut pass2_ref = crate::reference::Reference::new();
+            let pass2_out = crate::sv_pass2::run_pass2_single_with_caps(
+                graph,
+                first_bam_spec,
+                &plan.contigs,
+                &plan.bed_intervals,
+                &existing_local_sv_positions,
+                &mut pass2_ref,
+                config,
+                telemetry.map(|t| t.sv_caps.as_ref()),
+            )?;
+            if let Some(ref mut contigs_hdr) = vcf_contigs {
+                ensure_pass2_partner_contigs_in_header(contigs_hdr, plan, &pass2_out, config);
+            }
+            insert_pass2_single_into_vcf_acc(&pass2_out, &mut vcf_acc, config)?;
+        }
+    }
+
     if vcf_contigs.is_some() && config.column_header {
         writer.emit_column_header(config)?;
     }
@@ -8553,6 +10785,7 @@ type AmpliconRegionResult = (
 /// (`AmpliconMode.java:79, 98`, `MHH-Bioinformatics-Hematology/vardictcpp#1`).
 /// The pileup runs over the amplicon region (start..end);
 /// the ToVarsBuilder calls variants over the insert region.
+#[cfg(test)]
 fn process_amplicon_region(
     bam: &str,
     region: &crate::regions::Region,
@@ -8561,14 +10794,38 @@ fn process_amplicon_region(
     seed_max_read_length: i32,
     seed_splice: rustc_hash::FxHashSet<String>,
 ) -> Result<AmpliconRegionResult, VardictError> {
+    process_amplicon_region_with_caps(
+        bam,
+        region,
+        config,
+        chromosomes_lengths,
+        seed_max_read_length,
+        seed_splice,
+        None,
+        None,
+    )
+}
+
+fn process_amplicon_region_with_caps(
+    bam: &str,
+    region: &crate::regions::Region,
+    config: &config::Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    seed_max_read_length: i32,
+    seed_splice: rustc_hash::FxHashSet<String>,
+    sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+) -> Result<AmpliconRegionResult, VardictError> {
     let bam_list = parse_colon_bams(bam, "No BAM files specified")?;
-    process_amplicon_region_bams(
+    process_amplicon_region_bams_with_caps(
         &bam_list,
         region,
         config,
         chromosomes_lengths,
         seed_max_read_length,
         seed_splice,
+        sv_caps,
+        feed_sv_caps,
     )
 }
 
@@ -8580,10 +10837,32 @@ fn process_amplicon_region_bams(
     seed_max_read_length: i32,
     seed_splice: rustc_hash::FxHashSet<String>,
 ) -> Result<AmpliconRegionResult, VardictError> {
+    process_amplicon_region_bams_with_caps(
+        bam_list,
+        region,
+        config,
+        chromosomes_lengths,
+        seed_max_read_length,
+        seed_splice,
+        None,
+        None,
+    )
+}
+
+fn process_amplicon_region_bams_with_caps(
+    bam_list: &[String],
+    region: &crate::regions::Region,
+    config: &config::Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    seed_max_read_length: i32,
+    seed_splice: rustc_hash::FxHashSet<String>,
+    sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+) -> Result<AmpliconRegionResult, VardictError> {
     // Ports AmpliconMode.java:61, 98 + SamView.java:20-21: query exact [region.start, region.end]
     // without a 500 bp halo so multi-BAM reader cutoffs and `-t` dedup match VarDictJava.
     let mut reference = crate::reference::Reference::new();
-    let var_data = run_pipeline_on_records(
+    let var_data = run_pipeline_on_records_ext_with_sa(
         bam_list,
         &region.chr,
         region.start.to_zero_based(),
@@ -8596,6 +10875,15 @@ fn process_amplicon_region_bams(
         chromosomes_lengths,
         seed_max_read_length,
         Some(seed_splice),
+        &[],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        LocalSvPipelineMode::AutoSingle { sv_caps },
+        feed_sv_caps,
     )?;
 
     // Variant calling over the insert region (amplicon insert bounds)
@@ -8861,6 +11149,14 @@ fn run_amplicon<W: EngineWriter>(
     let first_bam_owned = first_bam.to_string();
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
+    let sv_caps_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
+        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+        .flatten();
+    let feed_sv_caps_amp_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
 
     // H5: Process independent amplicon segments in parallel via `run_parallel_for_bam_weighted`,
     // streaming results into the consumer in exact BED segment order.
@@ -8882,13 +11178,15 @@ fn run_amplicon<W: EngineWriter>(
                         region.start.0,
                         region.end.0,
                     );
-                    let (aligned, next_splice, _max_rl) = process_amplicon_region(
+                    let (aligned, next_splice, _max_rl) = process_amplicon_region_with_caps(
                         &first_bam_owned,
                         region,
                         &config_clone,
                         &chromosomes_lengths_clone,
                         0,
                         std::mem::take(&mut splice),
+                        sv_caps_amp_worker.clone(),
+                        feed_sv_caps_amp_worker.as_ref(),
                     )?;
                     vars_per_amplicon.push(aligned);
                     splice = next_splice;
@@ -8970,7 +11268,8 @@ fn run_amplicon<W: EngineWriter>(
             let multi_sv = !config_clone.vcf_all_alleles
                 && (config_clone.compat.canonical_sv_vcf_anchoring
                     || config_clone.compat.standard_dup_symbolic_alt);
-            if !config_clone.emit_intermediate && !config_clone.vcf_all_alleles {
+            let explicit_sv = explicit_sv_buckets_enabled(&config_clone, multi_sv);
+            if !config_clone.emit_intermediate && !config_clone.vcf_all_alleles && !explicit_sv {
                 results = crate::postprocess::amplicon::amplicon_select_vcf_rows_for_config(
                     results,
                     &config_clone,
@@ -9023,7 +11322,13 @@ fn run_amplicon<W: EngineWriter>(
                             0,
                         ))
                     } else {
-                        single_allele_sv_meta_opt(sv_disc, &av.variant.var_allele, multi_sv)
+                        single_allele_sv_meta_opt_with_explicit(
+                            sv_disc,
+                            &av.variant.ref_allele,
+                            &av.variant.var_allele,
+                            multi_sv,
+                            explicit_sv,
+                        )
                     };
                     records.push(RawVcfCandidate {
                         start_pos,
@@ -9080,6 +11385,7 @@ fn run_amplicon<W: EngineWriter>(
                     let multi_sv = !config.vcf_all_alleles
                         && (config.compat.canonical_sv_vcf_anchoring
                             || config.compat.standard_dup_symbolic_alt);
+                    let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
                     if config.emit_intermediate {
                         let mut row_buf = String::new();
                         crate::postprocess::amplicon::amplicon_post_process_streaming_with_ref(
@@ -9161,10 +11467,12 @@ fn run_amplicon<W: EngineWriter>(
                                         0,
                                     ))
                                 } else {
-                                    single_allele_sv_meta_opt(
+                                    single_allele_sv_meta_opt_with_explicit(
                                         sv_disc,
+                                        &av.variant.ref_allele,
                                         &av.variant.var_allele,
                                         multi_sv,
+                                        explicit_sv,
                                     )
                                 };
                                 vcf_acc.insert(
@@ -9229,22 +11537,8 @@ fn run_somatic<W: EngineWriter>(
     } else {
         None
     };
-    let (tile_batches, multi_tile_seeds) = prepare_tiles_and_prescan(
-        config,
-        &bam1_bams,
-        Some(&bam2_bams),
-        &chromosomes_lengths,
-        regions,
-        telemetry,
-    )?;
 
-    let config_clone = config.clone();
-    let chromosomes_lengths_clone = chromosomes_lengths.clone();
-    let bam1_bams_for_combine = bam1_bams.clone();
-    let bam2_bams_for_combine = bam2_bams.clone();
-    let strict_chr_bounds_clone = strict_chr_bounds;
-
-    let vcf_contigs = if !config.emit_intermediate {
+    let mut vcf_contigs = if !config.emit_intermediate {
         Some(
             crate::output::vcf::prevalidate_vcf_header_contigs(config, &chromosomes_lengths)
                 .map_err(VardictError::Io)?,
@@ -9256,6 +11550,47 @@ fn run_somatic<W: EngineWriter>(
         }
         None
     };
+
+    let graph_sv_plan = if config.sv_mode.is_graph_enabled() && !config.no_sv {
+        Some(GraphSvRunPlan::build(
+            vcf_contigs.as_deref(),
+            &[bam1_bams.as_slice(), bam2_bams.as_slice()],
+            &regions,
+            config,
+        )?)
+    } else {
+        None
+    };
+    let graph_name_to_tid_worker = graph_sv_plan
+        .as_ref()
+        .map(|p| std::sync::Arc::clone(&p.name_to_tid));
+    let graph_off_fasta_tids_worker = graph_sv_plan
+        .as_ref()
+        .map(|p| std::sync::Arc::clone(&p.off_fasta_tids));
+
+    let (raw_tile_batches, multi_tile_seeds) = prepare_tiles_and_prescan(
+        config,
+        &bam1_bams,
+        Some(&bam2_bams),
+        &chromosomes_lengths,
+        regions,
+        telemetry,
+    )?;
+    let tile_batches = attach_tile_sketch_plans(raw_tile_batches, graph_sv_plan.as_ref());
+
+    let config_clone = config.clone();
+    let chromosomes_lengths_clone = chromosomes_lengths.clone();
+    let bam1_bams_for_combine = bam1_bams.clone();
+    let bam2_bams_for_combine = bam2_bams.clone();
+    let strict_chr_bounds_clone = strict_chr_bounds;
+    let sv_caps_som_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
+        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+        .flatten();
+    let feed_sv_caps_som_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
 
     enum SomaticTileOutput {
         UnSplitVarBlock(String),
@@ -9412,6 +11747,7 @@ fn run_somatic<W: EngineWriter>(
         let multi_sv = !config.vcf_all_alleles
             && (config.compat.canonical_sv_vcf_anchoring
                 || config.compat.standard_dup_symbolic_alt);
+        let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
         if config.emit_intermediate {
             let mut rows = Vec::with_capacity(somatic_variants.len());
             for (origin_pos, sv) in somatic_variants {
@@ -9503,7 +11839,13 @@ fn run_somatic<W: EngineWriter>(
                             0,
                         ))
                     } else {
-                        single_allele_sv_meta_opt(sv_disc, &sv.variant1.var_allele, multi_sv)
+                        single_allele_sv_meta_opt_with_explicit(
+                            sv_disc,
+                            &sv.variant1.ref_allele,
+                            &sv.variant1.var_allele,
+                            multi_sv,
+                            explicit_sv,
+                        )
                     };
                     Some(SomaticVcfCandidate {
                         start_pos,
@@ -9542,12 +11884,19 @@ fn run_somatic<W: EngineWriter>(
         }
     };
 
+    let mut global_sv_graph = graph_sv_plan
+        .is_some()
+        .then(crate::sv_graph::GlobalSvGraph::new);
+
     // Process tiles: run both BAMs through pipeline, then somatic postprocess
     crate::runner::run_parallel_batched_for_bam_weighted(
         &config.bam,
         tile_batches,
         config.threads,
-        move |tile| -> Result<SomaticTileOutput, VardictError> {
+        move |(tile, sketch_plan)| -> Result<
+            (SomaticTileOutput, Option<crate::sv_graph::TileSvSketch>),
+            VardictError,
+        > {
             let _region_guard =
                 crate::runner::enter_worker_region(&tile.chr, tile.start.0, tile.end.0);
             let _cram_contig_pin =
@@ -9620,8 +11969,47 @@ fn run_somatic<W: EngineWriter>(
             };
             let parent_orig_end = is_split_tile.then_some(tile.original_end);
 
+            let mut local_sv_ctx = if config_clone.sv_mode.is_new_engine() && !config_clone.no_sv {
+                let (sv_start, sv_end, wins_capped) = align_local_sv_tile_bounds_with_cap(
+                    bed_region.start,
+                    bed_region.end,
+                    parent_orig_start,
+                    parent_orig_end,
+                );
+                if wins_capped {
+                    if let Some(ref tel) = sv_caps_som_worker {
+                        let loc =
+                            format!("{}:{}-{}", tile.chr, bed_region.start.0, bed_region.end.0);
+                        tel.record(
+                            crate::counters::SvCapCategory::LocalLogicalWindowsCapped,
+                            1,
+                            Some(&loc),
+                        );
+                    }
+                }
+                Some(
+                    crate::sv_local::new_local_sv_context(
+                        &tile.chr,
+                        sv_start,
+                        sv_end,
+                        &config_clone,
+                    )?
+                    .with_sv_caps(sv_caps_som_worker.clone()),
+                )
+            } else {
+                None
+            };
+
+            let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                let tile_span = p.max_pos.0.saturating_sub(p.min_pos.0).saturating_add(1);
+                let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span);
+                crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
+                    .with_prev_covered_end(p.prev_covered_end)
+                    .with_tile_scale(tile_scale)
+            });
+
             let mut reference = crate::reference::Reference::new();
-            let mut var_data1 = run_pipeline_on_records_ext(
+            let mut var_data1 = run_pipeline_on_records_ext_with_sa(
                 &bam1_bams,
                 &tile.chr,
                 region_for_pileup.start.to_zero_based(),
@@ -9640,6 +12028,31 @@ fn run_somatic<W: EngineWriter>(
                 parent_orig_end,
                 active1,
                 counts1,
+                None,
+                match local_sv_ctx.as_mut() {
+                    Some(sv_ctx) => LocalSvPipelineMode::SomaticDeferred {
+                        ctx: sv_ctx,
+                        color: crate::sv_collect::SampleColor::Tumor,
+                        sketch: match (
+                            tile_sketch.as_mut(),
+                            sketch_plan.as_ref(),
+                            graph_name_to_tid_worker.as_deref(),
+                            graph_off_fasta_tids_worker.as_deref(),
+                        ) {
+                            (Some(sk), Some(p), Some(name_map), Some(off_fasta)) => {
+                                Some(TileSvSketchCollector {
+                                    sketch: sk,
+                                    spans: &p.spans,
+                                    name_to_tid: name_map,
+                                    off_fasta_tids: off_fasta,
+                                })
+                            }
+                            _ => None,
+                        },
+                    },
+                    None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
+                },
+                feed_sv_caps_som_worker.as_ref(),
             )?;
 
             let max_read_length_bam1 = var_data1.max_read_length;
@@ -9708,6 +12121,30 @@ fn run_somatic<W: EngineWriter>(
                 config_clone
                     .is_long_read_preset()
                     .then_some(&mut bam2_sa_candidates),
+                match local_sv_ctx.as_mut() {
+                    Some(sv_ctx) => LocalSvPipelineMode::SomaticDeferred {
+                        ctx: sv_ctx,
+                        color: crate::sv_collect::SampleColor::Normal,
+                        sketch: match (
+                            tile_sketch.as_mut(),
+                            sketch_plan.as_ref(),
+                            graph_name_to_tid_worker.as_deref(),
+                            graph_off_fasta_tids_worker.as_deref(),
+                        ) {
+                            (Some(sk), Some(p), Some(name_map), Some(off_fasta)) => {
+                                Some(TileSvSketchCollector {
+                                    sketch: sk,
+                                    spans: &p.spans,
+                                    name_to_tid: name_map,
+                                    off_fasta_tids: off_fasta,
+                                })
+                            }
+                            _ => None,
+                        },
+                    },
+                    None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
+                },
+                feed_sv_caps_som_worker.as_ref(),
             )?;
 
             // Use max of both BAMs' maxReadLength (SomaticPostProcessModule.java:64)
@@ -9719,6 +12156,22 @@ fn run_somatic<W: EngineWriter>(
                 Vec::new()
             };
             drop(bam2_sa_candidates);
+
+            if let Some(sv_ctx) = local_sv_ctx.take() {
+                if let Some(sk) = tile_sketch.as_mut() {
+                    sk.prune_sunk_bins(|pos| sv_ctx.sink_tracker.check_pos(pos).is_some());
+                }
+                crate::sv_local::run_local_sv_somatic(
+                    &sv_ctx,
+                    &ref_sites1,
+                    &mut aligned1,
+                    &mut var_data2,
+                    &mut reference,
+                    &builder_region,
+                    &chromosomes_lengths_clone,
+                    &config_clone,
+                )?;
+            }
 
             // Build aligned variants for BAM2 (aligned1 already built above).
             let builder2 = crate::tovars::ToVarsBuilder::new(
@@ -10129,16 +12582,19 @@ fn run_somatic<W: EngineWriter>(
                     &normal_sa_vetoes,
                     &config_clone,
                 );
-                return Ok(SomaticTileOutput::SeamSplit {
-                    region: builder_region,
-                    somatic_variants,
-                    splice,
-                    normal_sa_vetoes,
-                    tile_start: tile.start,
-                    tile_end: tile.end,
-                    original_start: tile.original_start,
-                    original_end: tile.original_end,
-                });
+                return Ok((
+                    SomaticTileOutput::SeamSplit {
+                        region: builder_region,
+                        somatic_variants,
+                        splice,
+                        normal_sa_vetoes,
+                        tile_start: tile.start,
+                        tile_end: tile.end,
+                        original_start: tile.original_start,
+                        original_end: tile.original_end,
+                    },
+                    tile_sketch,
+                ));
             }
             let mut somatic_variants =
                 crate::postprocess::somatic::somatic_post_process_owned_with_bounds_and_ref(
@@ -10163,6 +12619,7 @@ fn run_somatic<W: EngineWriter>(
             let multi_sv = !config_clone.vcf_all_alleles
                 && (config_clone.compat.canonical_sv_vcf_anchoring
                     || config_clone.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(&config_clone, multi_sv);
             if config_clone.emit_intermediate {
                 if !is_split_tile {
                     let block = format_unsplit_somatic_var_block(
@@ -10170,7 +12627,7 @@ fn run_somatic<W: EngineWriter>(
                         &builder_region,
                         &config_clone,
                     );
-                    Ok(SomaticTileOutput::UnSplitVarBlock(block))
+                    Ok((SomaticTileOutput::UnSplitVarBlock(block), tile_sketch))
                 } else {
                     let mut rows = Vec::with_capacity(somatic_variants.len());
                     for sv in somatic_variants {
@@ -10211,14 +12668,17 @@ fn run_somatic<W: EngineWriter>(
                             payload: line,
                         });
                     }
-                    Ok(SomaticTileOutput::Lines {
-                        rows,
-                        is_split_tile,
-                        tile_start: tile.start,
-                        tile_end: tile.end,
-                        original_start: tile.original_start,
-                        original_end: tile.original_end,
-                    })
+                    Ok((
+                        SomaticTileOutput::Lines {
+                            rows,
+                            is_split_tile,
+                            tile_start: tile.start,
+                            tile_end: tile.end,
+                            original_start: tile.original_start,
+                            original_end: tile.original_end,
+                        },
+                        tile_sketch,
+                    ))
                 }
             } else if is_split_tile {
                 let mut rows = Vec::with_capacity(somatic_variants.len());
@@ -10267,7 +12727,13 @@ fn run_somatic<W: EngineWriter>(
                                 0,
                             ))
                         } else {
-                            single_allele_sv_meta_opt(sv_disc, &sv.variant1.var_allele, multi_sv)
+                            single_allele_sv_meta_opt_with_explicit(
+                                sv_disc,
+                                &sv.variant1.ref_allele,
+                                &sv.variant1.var_allele,
+                                multi_sv,
+                                explicit_sv,
+                            )
                         };
                         Some(SomaticVcfCandidate {
                             start_pos,
@@ -10278,28 +12744,37 @@ fn run_somatic<W: EngineWriter>(
                     };
                     rows.push(SplitVarRow { id, is_sv, payload });
                 }
-                Ok(SomaticTileOutput::SplitVcf {
-                    chr: builder_region.chr,
-                    rows,
-                    is_split_tile: true,
-                    tile_start: tile.start,
-                    tile_end: tile.end,
-                    original_start: tile.original_start,
-                    original_end: tile.original_end,
-                })
+                Ok((
+                    SomaticTileOutput::SplitVcf {
+                        chr: builder_region.chr,
+                        rows,
+                        is_split_tile: true,
+                        tile_start: tile.start,
+                        tile_end: tile.end,
+                        original_start: tile.original_start,
+                        original_end: tile.original_end,
+                    },
+                    tile_sketch,
+                ))
             } else {
                 let candidates = build_unsplit_somatic_vcf_candidates(
                     somatic_variants,
                     &builder_region.chr,
                     &config_clone,
                 );
-                Ok(SomaticTileOutput::Vcf {
-                    chr: builder_region.chr,
-                    candidates,
-                })
+                Ok((
+                    SomaticTileOutput::Vcf {
+                        chr: builder_region.chr,
+                        candidates,
+                    },
+                    tile_sketch,
+                ))
             }
         },
-        |output| {
+        |(output, maybe_sketch)| {
+            if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
+                record_graph_sketch_merge_caps(graph, sketch, graph_sv_plan.as_ref(), telemetry);
+            }
             if !matches!(output, SomaticTileOutput::SeamSplit { .. }) {
                 if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) =
                     somatic_seam.take()
@@ -10553,7 +13028,12 @@ fn run_somatic<W: EngineWriter>(
             }
             Ok(())
         },
-        SomaticTileOutput::approx_heap_bytes,
+        |(out, sk): &(SomaticTileOutput, Option<crate::sv_graph::TileSvSketch>)| {
+            out.approx_heap_bytes().saturating_add(
+                sk.as_ref()
+                    .map_or(0, crate::sv_graph::TileSvSketch::approx_bytes),
+            )
+        },
     )?;
     if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) = somatic_seam.take() {
         let flushed = finalize_somatic_seam_owned_vec(config, &prev_sp, prev_held, &prev_vetoes);
@@ -10579,6 +13059,29 @@ fn run_somatic<W: EngineWriter>(
             }
             Ok(())
         })?;
+    }
+
+    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
+        if !plan.bed_intervals.is_empty() {
+            let existing_local_sv_positions =
+                vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
+            let mut pass2_ref = crate::reference::Reference::new();
+            let pass2_out = crate::sv_pass2::run_pass2_somatic_with_caps(
+                graph,
+                bam1_spec,
+                bam2_spec,
+                &plan.contigs,
+                &plan.bed_intervals,
+                &existing_local_sv_positions,
+                &mut pass2_ref,
+                config,
+                telemetry.map(|t| t.sv_caps.as_ref()),
+            )?;
+            if let Some(ref mut contigs_hdr) = vcf_contigs {
+                ensure_pass2_partner_contigs_in_header(contigs_hdr, plan, &pass2_out, config);
+            }
+            insert_pass2_somatic_into_vcf_acc(&pass2_out, &mut vcf_acc, config)?;
+        }
     }
 
     emit_paired_vcf_accumulator(vcf_acc, vcf_contigs.as_deref(), config, writer)
@@ -10655,19 +13158,27 @@ fn build_unsplit_somatic_vcf_candidates(
         // by `(end_pos, SvTag)`.
         let multi_sv =
             config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
+        let explicit_sv = explicit_sv_buckets_enabled(config, multi_sv);
         let prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
         select_vcf_rows(
             somatic_variants,
             exact_tie,
             prefer_nonref_zero,
             |sv| &sv.variant1,
-            |sv| single_allele_bucket_key_for_variant(&sv.variant1, multi_sv),
+            |sv| {
+                single_allele_bucket_key_for_variant_with_explicit(
+                    &sv.variant1,
+                    multi_sv,
+                    explicit_sv,
+                )
+            },
         )
         .into_iter()
         .map(|sv| {
             let start_pos = sv.variant1.start_pos;
             let af_4dp = crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
-            let all_alleles = single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv);
+            let all_alleles =
+                single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv, explicit_sv);
             let record = if crate::output::vcf::perl_row_skipped(&sv.variant1.ref_allele) {
                 None
             } else {
@@ -10761,6 +13272,7 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
 /// `BAM2` per amplicon with `BAM1`'s `maxReadLength`, runs an amplicon-aware
 /// `PositionPipelineFn` for `combineAnalysis`, and attaches `tumor_amplicon` and
 /// `normal_amplicon` [`crate::config::AmpliconConcordance`].
+#[cfg(test)]
 fn compute_somatic_amplicon_segment_variants(
     segment: &[crate::regions::Region],
     bam1_bams: &[String],
@@ -10768,6 +13280,34 @@ fn compute_somatic_amplicon_segment_variants(
     config: &config::Config,
     chromosomes_lengths: &HashMap<String, usize>,
     strict_chr_bounds: Option<&[(i32, i32)]>,
+) -> Result<
+    (
+        crate::regions::Region,
+        Vec<crate::postprocess::somatic::SomaticVariant>,
+    ),
+    VardictError,
+> {
+    compute_somatic_amplicon_segment_variants_with_caps(
+        segment,
+        bam1_bams,
+        bam2_bams,
+        config,
+        chromosomes_lengths,
+        strict_chr_bounds,
+        None,
+        None,
+    )
+}
+
+fn compute_somatic_amplicon_segment_variants_with_caps(
+    segment: &[crate::regions::Region],
+    bam1_bams: &[String],
+    bam2_bams: &[String],
+    config: &config::Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    strict_chr_bounds: Option<&[(i32, i32)]>,
+    sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
 ) -> Result<
     (
         crate::regions::Region,
@@ -10805,102 +13345,351 @@ fn compute_somatic_amplicon_segment_variants(
         }
     }
 
-    // 1. Run BAM1 (tumor) per amplicon (seed_max_read_length = 0), aggregate, and
-    //    drop `vars_per_amplicon_bam1` immediately before starting BAM2!
     let mut max_rl_per_amplicon: Vec<i32> = Vec::with_capacity(segment.len());
     let mut combined_max_rl: i32 = 0;
-    let (aligned1, tumor_concordance, splice1, mut seg_post_ref) = {
-        #[cfg(test)]
-        let _bam1_guard = {
-            LIVE_BAM1_VARS_LISTS.with(|c| c.set(c.get().saturating_add(1)));
-            Bam1VarsGuard
-        };
-        let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
-        let mut splice = rustc_hash::FxHashSet::default();
-        for region in segment {
-            let _region_guard =
-                crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
-            let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
-                bam1_bams,
-                region,
-                config,
-                chromosomes_lengths,
-                0,
-                std::mem::take(&mut splice),
-            )?;
-            max_rl_per_amplicon.push(max_rl);
-            combined_max_rl = combined_max_rl.max(max_rl);
-            vars_per_amplicon_bam1.push(aligned);
-            splice = next_splice;
-        }
-        let seg_post_ref = load_amplicon_segment_postprocess_ref(
-            segment,
-            &vars_per_amplicon_bam1,
-            config,
-            chromosomes_lengths,
-        )?;
-        let (agg1, conc1) = crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
-            config,
-            segment,
-            vars_per_amplicon_bam1,
-            &splice,
-            seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
-        );
-        (agg1, conc1, splice, seg_post_ref)
-    };
+    let local_sv_somatic_amp = config.sv_mode.is_new_engine() && !config.no_sv;
 
-    #[cfg(test)]
-    if config.threads <= 1 {
-        TEST_BAM1_LIVE_AT_BAM2_START.with(|c| c.set(Some(LIVE_BAM1_VARS_LISTS.with(|l| l.get()))));
-    }
+    let (aligned1, tumor_concordance, aligned2, normal_concordance, splice, mut seg_post_ref) =
+        if local_sv_somatic_amp {
+            let mut per_amp_bam1 = Vec::with_capacity(segment.len());
+            let mut splice = rustc_hash::FxHashSet::default();
+            for region in segment {
+                let _region_guard =
+                    crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
+                let (sv_s, sv_e, wins_capped) =
+                    align_local_sv_tile_bounds_with_cap(region.start, region.end, None, None);
+                if wins_capped {
+                    if let Some(tel) = sv_caps {
+                        let loc = format!("{}:{}-{}", region.chr, region.start.0, region.end.0);
+                        tel.record(
+                            crate::counters::SvCapCategory::LocalLogicalWindowsCapped,
+                            1,
+                            Some(&loc),
+                        );
+                    }
+                }
+                let mut sv_ctx =
+                    crate::sv_local::new_local_sv_context(&region.chr, sv_s, sv_e, config)?
+                        .with_sv_caps(sv_caps.cloned());
+                let mut reference = crate::reference::Reference::new();
+                let mut var_data1 = run_pipeline_on_records_ext_with_sa(
+                    bam1_bams,
+                    &region.chr,
+                    region.start.to_zero_based(),
+                    crate::types::Pos0(region.end.0),
+                    Some(region),
+                    &mut reference,
+                    region,
+                    PipelineTail::Full,
+                    config,
+                    chromosomes_lengths,
+                    0,
+                    Some(std::mem::take(&mut splice)),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    LocalSvPipelineMode::SomaticDeferred {
+                        ctx: &mut sv_ctx,
+                        color: crate::sv_collect::SampleColor::Tumor,
+                        sketch: None,
+                    },
+                    feed_sv_caps,
+                )?;
+                let builder_region = if let Some(ref amp) = region.amplicon {
+                    crate::regions::Region {
+                        chr: region.chr.clone(),
+                        start: amp.insert_start,
+                        end: amp.insert_end,
+                        gene: region.gene.clone(),
+                        amplicon: region.amplicon.clone(),
+                    }
+                } else {
+                    region.clone()
+                };
+                let aligned1_amp = crate::tovars::ToVarsBuilder::new(
+                    &reference,
+                    &builder_region,
+                    chromosomes_lengths,
+                    config,
+                )
+                .build_aligned_variants(&var_data1);
+                let max_rl = var_data1.max_read_length;
+                max_rl_per_amplicon.push(max_rl);
+                combined_max_rl = combined_max_rl.max(max_rl);
+                splice = std::mem::take(&mut var_data1.splice);
+                drop(var_data1);
+                per_amp_bam1.push((aligned1_amp, reference, sv_ctx));
+            }
 
-    // 2. Run BAM2 (normal) per amplicon seeded with BAM1's `max_rl_per_amplicon[i]`
-    //    (`AGENTS.md §8`, `MHH-Bioinformatics-Hematology/vardictcpp#1`), aggregate,
-    //    and drop `vars_per_amplicon_bam2` immediately!
-    let (aligned2, normal_concordance, splice) = {
-        let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
-        let mut splice = splice1;
-        for (idx, region) in segment.iter().enumerate() {
-            let _region_guard =
-                crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
-            let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
-            let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
-                bam2_bams,
-                region,
-                config,
-                chromosomes_lengths,
-                seed_rl,
-                std::mem::take(&mut splice),
-            )?;
-            combined_max_rl = combined_max_rl.max(max_rl);
-            vars_per_amplicon_bam2.push(aligned);
-            splice = next_splice;
-        }
-        if let Some((ref mut r, _)) = seg_post_ref {
-            ensure_left_align_ref_chunks(
-                r,
-                &last_region.chr,
-                &vars_per_amplicon_bam2,
-                config,
-                chromosomes_lengths,
-            )?;
-        } else {
-            seg_post_ref = load_amplicon_segment_postprocess_ref(
+            let empty_ref_sites: rustc_hash::FxHashMap<i32, crate::tovars::CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
+            let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
+            for (idx, (region, (mut aligned1_amp, mut reference, mut sv_ctx))) in
+                segment.iter().zip(per_amp_bam1).enumerate()
+            {
+                let _region_guard =
+                    crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
+                let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
+                let mut var_data2 = run_pipeline_on_records_ext_with_sa(
+                    bam2_bams,
+                    &region.chr,
+                    region.start.to_zero_based(),
+                    crate::types::Pos0(region.end.0),
+                    None,
+                    &mut reference,
+                    region,
+                    PipelineTail::Full,
+                    config,
+                    chromosomes_lengths,
+                    seed_rl,
+                    Some(std::mem::take(&mut splice)),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    LocalSvPipelineMode::SomaticDeferred {
+                        ctx: &mut sv_ctx,
+                        color: crate::sv_collect::SampleColor::Normal,
+                        sketch: None,
+                    },
+                    feed_sv_caps,
+                )?;
+                let max_rl2 = var_data2.max_read_length;
+                combined_max_rl = combined_max_rl.max(max_rl2);
+                splice = std::mem::take(&mut var_data2.splice);
+                let builder_region = if let Some(ref amp) = region.amplicon {
+                    crate::regions::Region {
+                        chr: region.chr.clone(),
+                        start: amp.insert_start,
+                        end: amp.insert_end,
+                        gene: region.gene.clone(),
+                        amplicon: region.amplicon.clone(),
+                    }
+                } else {
+                    region.clone()
+                };
+                crate::sv_local::run_local_sv_somatic(
+                    &sv_ctx,
+                    &empty_ref_sites,
+                    &mut aligned1_amp,
+                    &mut var_data2,
+                    &mut reference,
+                    &builder_region,
+                    chromosomes_lengths,
+                    config,
+                )?;
+                drop(sv_ctx);
+
+                let mut aligned2_amp = crate::tovars::ToVarsBuilder::new(
+                    &reference,
+                    &builder_region,
+                    chromosomes_lengths,
+                    config,
+                )
+                .build_aligned_variants(&var_data2);
+                drop(var_data2);
+
+                if config.compat.complex_non_conflicting_ref_depth {
+                    if crate::variations::canonical_left_align_enabled(config) {
+                        ensure_left_align_ref_chunks(
+                            &mut reference,
+                            &builder_region.chr,
+                            [&aligned1_amp, &aligned2_amp],
+                            config,
+                            chromosomes_lengths,
+                        )?;
+                    }
+                    crate::complex_ref::refresh_complex_ref_depths(
+                        bam1_bams,
+                        &builder_region.chr,
+                        &builder_region,
+                        Some(region),
+                        &mut reference,
+                        &mut aligned1_amp,
+                        &[],
+                        seed_rl,
+                        None,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                    crate::complex_ref::refresh_complex_ref_depths(
+                        bam2_bams,
+                        &builder_region.chr,
+                        &builder_region,
+                        Some(region),
+                        &mut reference,
+                        &mut aligned2_amp,
+                        &[],
+                        max_rl2,
+                        None,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                }
+                vars_per_amplicon_bam1.push(aligned1_amp);
+                vars_per_amplicon_bam2.push(aligned2_amp);
+            }
+
+            let mut seg_post_ref = load_amplicon_segment_postprocess_ref(
                 segment,
-                &vars_per_amplicon_bam2,
+                &vars_per_amplicon_bam1,
                 config,
                 chromosomes_lengths,
             )?;
-        }
-        let (agg2, conc2) = crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
-            config,
-            segment,
-            vars_per_amplicon_bam2,
-            &splice,
-            seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
-        );
-        (agg2, conc2, splice)
-    };
+            if let Some((ref mut r, _)) = seg_post_ref {
+                ensure_left_align_ref_chunks(
+                    r,
+                    &last_region.chr,
+                    &vars_per_amplicon_bam2,
+                    config,
+                    chromosomes_lengths,
+                )?;
+            } else {
+                seg_post_ref = load_amplicon_segment_postprocess_ref(
+                    segment,
+                    &vars_per_amplicon_bam2,
+                    config,
+                    chromosomes_lengths,
+                )?;
+            }
+            let (agg1, conc1) =
+                crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                    config,
+                    segment,
+                    vars_per_amplicon_bam1,
+                    &splice,
+                    seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                );
+            let (agg2, conc2) =
+                crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                    config,
+                    segment,
+                    vars_per_amplicon_bam2,
+                    &splice,
+                    seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                );
+            (agg1, conc1, agg2, conc2, splice, seg_post_ref)
+        } else {
+            // 1. Run BAM1 (tumor) per amplicon (seed_max_read_length = 0), aggregate, and
+            //    drop `vars_per_amplicon_bam1` immediately before starting BAM2!
+            let (aligned1, tumor_concordance, splice1, mut seg_post_ref) = {
+                #[cfg(test)]
+                let _bam1_guard = {
+                    LIVE_BAM1_VARS_LISTS.with(|c| c.set(c.get().saturating_add(1)));
+                    Bam1VarsGuard
+                };
+                let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
+                let mut splice = rustc_hash::FxHashSet::default();
+                for region in segment {
+                    let _region_guard = crate::runner::enter_worker_region(
+                        &region.chr,
+                        region.start.0,
+                        region.end.0,
+                    );
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                        bam1_bams,
+                        region,
+                        config,
+                        chromosomes_lengths,
+                        0,
+                        std::mem::take(&mut splice),
+                    )?;
+                    max_rl_per_amplicon.push(max_rl);
+                    combined_max_rl = combined_max_rl.max(max_rl);
+                    vars_per_amplicon_bam1.push(aligned);
+                    splice = next_splice;
+                }
+                let seg_post_ref = load_amplicon_segment_postprocess_ref(
+                    segment,
+                    &vars_per_amplicon_bam1,
+                    config,
+                    chromosomes_lengths,
+                )?;
+                let (agg1, conc1) =
+                    crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                        config,
+                        segment,
+                        vars_per_amplicon_bam1,
+                        &splice,
+                        seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                    );
+                (agg1, conc1, splice, seg_post_ref)
+            };
+
+            #[cfg(test)]
+            if config.threads <= 1 {
+                TEST_BAM1_LIVE_AT_BAM2_START
+                    .with(|c| c.set(Some(LIVE_BAM1_VARS_LISTS.with(|l| l.get()))));
+            }
+
+            // 2. Run BAM2 (normal) per amplicon seeded with BAM1's `max_rl_per_amplicon[i]`
+            //    (`AGENTS.md §8`, `MHH-Bioinformatics-Hematology/vardictcpp#1`), aggregate,
+            //    and drop `vars_per_amplicon_bam2` immediately!
+            let (aligned2, normal_concordance, splice) = {
+                let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
+                let mut splice = splice1;
+                for (idx, region) in segment.iter().enumerate() {
+                    let _region_guard = crate::runner::enter_worker_region(
+                        &region.chr,
+                        region.start.0,
+                        region.end.0,
+                    );
+                    let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                        bam2_bams,
+                        region,
+                        config,
+                        chromosomes_lengths,
+                        seed_rl,
+                        std::mem::take(&mut splice),
+                    )?;
+                    combined_max_rl = combined_max_rl.max(max_rl);
+                    vars_per_amplicon_bam2.push(aligned);
+                    splice = next_splice;
+                }
+                if let Some((ref mut r, _)) = seg_post_ref {
+                    ensure_left_align_ref_chunks(
+                        r,
+                        &last_region.chr,
+                        &vars_per_amplicon_bam2,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                } else {
+                    seg_post_ref = load_amplicon_segment_postprocess_ref(
+                        segment,
+                        &vars_per_amplicon_bam2,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                }
+                let (agg2, conc2) =
+                    crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                        config,
+                        segment,
+                        vars_per_amplicon_bam2,
+                        &splice,
+                        seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                    );
+                (agg2, conc2, splice)
+            };
+            (
+                aligned1,
+                tumor_concordance,
+                aligned2,
+                normal_concordance,
+                splice,
+                seg_post_ref,
+            )
+        };
 
     // 3. Build segment-bounding `Region` (`min(insert_start)..=max(insert_end)`) and
     //    amplicon-aware `PositionPipelineFn` for `combineAnalysis`.
@@ -11285,6 +14074,14 @@ fn run_somatic_amplicon<W: EngineWriter>(
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
     let strict_chr_worker = strict_chr_intervals;
+    let sv_caps_som_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
+        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+        .flatten();
+    let feed_sv_caps_som_amp_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     #[cfg(test)]
     let cram_probe_slot = TEST_CRAM_TH1_PROBE_SLOT.with(|s| s.borrow().clone());
 
@@ -11314,14 +14111,17 @@ fn run_somatic_amplicon<W: EngineWriter>(
                 let chr_strict_slice = strict_chr_worker
                     .as_ref()
                     .map(|m| m.get(chr_name).map_or(&[][..], Vec::as_slice));
-                let (segment_region, somatic_variants) = compute_somatic_amplicon_segment_variants(
-                    &segment,
-                    &bam1_bams,
-                    &bam2_bams,
-                    &config_clone,
-                    &chromosomes_lengths_clone,
-                    chr_strict_slice,
-                )?;
+                let (segment_region, somatic_variants) =
+                    compute_somatic_amplicon_segment_variants_with_caps(
+                        &segment,
+                        &bam1_bams,
+                        &bam2_bams,
+                        &config_clone,
+                        &chromosomes_lengths_clone,
+                        chr_strict_slice,
+                        sv_caps_som_amp_worker.as_ref(),
+                        feed_sv_caps_som_amp_worker.as_ref(),
+                    )?;
                 if config_clone.emit_intermediate {
                     let block = format_unsplit_somatic_var_block(
                         &somatic_variants,
@@ -14271,6 +17071,178 @@ mod tests {
     }
 
     #[test]
+    fn resolve_effective_config_allows_sv_local_and_rejects_graph_and_full() {
+        use crate::config::{SvMode, COMPAT_OFF, COMPAT_V1_3};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let amp8_bed = dir.path().join("amp8.bed");
+        std::fs::write(
+            &amp8_bed,
+            "chr7\t55259400\t55259600\tEGFR\t0\t+\t55259420\t55259580\n",
+        )
+        .unwrap();
+
+        let base_local = crate::config::Config {
+            reference: "hg19.fa".to_string(),
+            bam: "L861Q.bam".to_string(),
+            region: Some("chr7:55259400-55259600".to_string()),
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Local,
+            ..Default::default()
+        };
+
+        // 1. SvMode::Local passes resolve_effective_config across Simple, Somatic,
+        //    8-column auto-detected Amplicon, explicit -a Amplicon, and --emit-intermediate.
+        let (eff_simple, mode_simple, _) =
+            resolve_effective_config(&base_local).expect("Simple --sv=local must resolve");
+        assert_eq!(mode_simple, CallingMode::Simple);
+        assert_eq!(eff_simple.sv_mode, SvMode::Local);
+
+        let (eff_somatic, mode_somatic, _) = resolve_effective_config(&crate::config::Config {
+            bam: "tumor.bam|normal.bam".to_string(),
+            ..base_local.clone()
+        })
+        .expect("Somatic --sv=local must resolve");
+        assert_eq!(mode_somatic, CallingMode::Somatic);
+        assert_eq!(eff_somatic.sv_mode, SvMode::Local);
+
+        let (eff_amp8, mode_amp8, _) = resolve_effective_config(&crate::config::Config {
+            region: None,
+            bed: Some(amp8_bed.to_string_lossy().into_owned()),
+            ..base_local.clone()
+        })
+        .expect("8-column amplicon BED --sv=local must resolve");
+        assert_eq!(mode_amp8, CallingMode::Amplicon);
+        assert_eq!(eff_amp8.sv_mode, SvMode::Local);
+
+        let (eff_inter, mode_inter, _) = resolve_effective_config(&crate::config::Config {
+            emit_intermediate: true,
+            ..base_local.clone()
+        })
+        .expect("--emit-intermediate --sv=local must resolve");
+        assert_eq!(mode_inter, CallingMode::Simple);
+        assert!(eff_inter.emit_intermediate);
+        assert_eq!(eff_inter.sv_mode, SvMode::Local);
+
+        // 2. SvMode::Graph and SvMode::Full now resolve in Simple & Somatic VCF modes, while
+        //    8-column amplicon BED and --emit-intermediate still fail fast cleanly.
+        for (mode, label) in [(SvMode::Graph, "graph"), (SvMode::Full, "full")] {
+            let (eff_s, m_s, _) = resolve_effective_config(&crate::config::Config {
+                sv_mode: mode,
+                ..base_local.clone()
+            })
+            .expect("Simple VCF --sv=graph|full must resolve");
+            assert_eq!(m_s, CallingMode::Simple);
+            assert_eq!(eff_s.sv_mode, mode);
+
+            let (eff_som, m_som, _) = resolve_effective_config(&crate::config::Config {
+                sv_mode: mode,
+                bam: "tumor.bam|normal.bam".to_string(),
+                ..base_local.clone()
+            })
+            .expect("Somatic VCF --sv=graph|full must resolve");
+            assert_eq!(m_som, CallingMode::Somatic);
+            assert_eq!(eff_som.sv_mode, mode);
+
+            for (bad_cfg, exp_sub) in [
+                (
+                    crate::config::Config {
+                        region: None,
+                        bed: Some(amp8_bed.to_string_lossy().into_owned()),
+                        sv_mode: mode,
+                        ..base_local.clone()
+                    },
+                    "not supported in amplicon mode",
+                ),
+                (
+                    crate::config::Config {
+                        emit_intermediate: true,
+                        sv_mode: mode,
+                        ..base_local.clone()
+                    },
+                    "--emit-intermediate",
+                ),
+            ] {
+                let err = resolve_effective_config(&bad_cfg)
+                    .expect_err(&format!("--sv={label} invalid mode must fail fast"));
+                match err {
+                    VardictError::Unsupported(msg) => {
+                        assert!(
+                            msg.contains(&format!("--sv={label}")) && msg.contains(exp_sub),
+                            "expected '{exp_sub}' for --sv={label}, got: {msg}"
+                        );
+                    }
+                    other => {
+                        panic!("expected VardictError::Unsupported for --sv={label}, got {other:?}")
+                    }
+                }
+            }
+        }
+
+        // 3. Specific compatibility guard still fires on SvMode::Local when compat != COMPAT_OFF.
+        let err_v13 = resolve_effective_config(&crate::config::Config {
+            compat: COMPAT_V1_3,
+            ..base_local.clone()
+        })
+        .expect_err("compat=v1.3 + --sv=local must fail");
+        assert!(
+            matches!(err_v13, VardictError::Unsupported(ref m) if m.contains("requires --compat=off"))
+        );
+
+        // 4. align_local_sv_tile_bounds snaps split-tile bounds outward to parent 1024-bp grid
+        //    padded by DEFAULT_WINDOW_HALO_BP (128 bp) while preserving parent grid alignment.
+        assert_eq!(
+            align_local_sv_tile_bounds(
+                crate::types::Pos1(97_001),
+                crate::types::Pos1(200_000),
+                Some(crate::types::Pos1(1)),
+                Some(crate::types::Pos1(200_000)),
+            ),
+            (crate::types::Pos1(95_233), crate::types::Pos1(200_000))
+        );
+        assert_eq!(
+            align_local_sv_tile_bounds(
+                crate::types::Pos1(1),
+                crate::types::Pos1(103_000),
+                Some(crate::types::Pos1(1)),
+                Some(crate::types::Pos1(200_000)),
+            ),
+            (crate::types::Pos1(1), crate::types::Pos1(103_552))
+        );
+
+        // 5. resolve_effective_config rejects --tile-size exceeding MAX_LOGICAL_WINDOWS capacity
+        //    upfront when sv_mode.is_new_engine() (while leaving Legacy/Off untouched up to MAX_TILE_SIZE).
+        let max_local_ts = crate::sv_collect::MAX_LOGICAL_WINDOWS
+            * crate::sv_collect::DEFAULT_WINDOW_SIZE_BP
+            - 2 * base_local.tile_halo_bp()
+            - crate::sv_collect::DEFAULT_WINDOW_SIZE_BP;
+        assert!(
+            resolve_effective_config(&crate::config::Config {
+                tile_size: Some(max_local_ts),
+                ..base_local.clone()
+            })
+            .is_ok(),
+            "exact max_local_ts ({max_local_ts}) must resolve"
+        );
+        let err_ts = resolve_effective_config(&crate::config::Config {
+            tile_size: Some(max_local_ts + 1),
+            ..base_local.clone()
+        })
+        .expect_err("max_local_ts + 1 must fail in resolve_effective_config");
+        assert!(matches!(err_ts, VardictError::Parse(ref m) if m.contains("--tile-size")));
+
+        assert!(
+            resolve_effective_config(&crate::config::Config {
+                sv_mode: SvMode::Off,
+                tile_size: Some(50_000_000),
+                ..base_local
+            })
+            .is_ok(),
+            "--sv=off must keep accepting --tile-size up to MAX_TILE_SIZE"
+        );
+    }
+
+    #[test]
     fn resolve_effective_config_splicing_amplicon_and_zero_based() {
         let dir = tempfile::TempDir::new().unwrap();
         let amp8_bed = dir.path().join("amp8.bed");
@@ -14909,10 +17881,10 @@ mod tests {
         }
 
         // Verify zero bytes were truncated or mutated on any input/companion file
-        for (p, expected) in protected.iter().zip(snapshots.iter()) {
+        for (i, p) in protected.iter().enumerate() {
             assert_eq!(
                 &std::fs::read(p).unwrap(),
-                expected,
+                &snapshots[i],
                 "protected file {} was truncated or modified!",
                 p.display()
             );
@@ -20926,5 +23898,1913 @@ mod shared_helper_tests {
         assert_eq!(selected.len(), 2);
         assert_eq!(selected[0].payload, "second");
         assert_eq!(selected[1].payload, "third");
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `NIST GIAB HG008-T/N` breakend coordinates and alleles from
+    /// `scratch/m0/m0_bnd_ont.json`: `SV_1` (`chr1:23272628` `G]chr5:52747359]`), `SV_26`/`SV_93`
+    /// (`chr3:60261982` `T[chr11:106635327[` / `]chr3:60261982]TA`), and `SV_136`
+    /// (`chr18:63149579` `[chr20:63587770[T`).
+    ///
+    /// Verifies `SvTag::Bnd = 7`, binary spill serialization of `BndBucketMeta` (including
+    /// `is_mate2`), same-`POS` dual opposite-orientation (`t[p[` + `]p]t` to the same `mate_tid`)
+    /// preservation, and self-reciprocal (`is_mate2 = false` vs `true`) collision isolation on
+    /// BOTH `RawVcfCandidate` and `SomaticVcfCandidate` (`--vcf-all-alleles` OFF & ON,
+    /// `Spilled == Unspilled`).
+    #[test]
+    fn spillable_vcf_accumulator_bnd_tag7_codec_roundtrip_and_spilled_eq_unspilled() {
+        assert_eq!(SvTag::Bnd as u8, 7);
+        assert_eq!(sv_tag_from_alt("G]chr5:52747359]"), Some(SvTag::Bnd));
+        assert_eq!(sv_tag_from_alt("T[chr11:106635327["), Some(SvTag::Bnd));
+        assert_eq!(sv_tag_from_alt("]chr3:60261982]TA"), Some(SvTag::Bnd));
+        assert_eq!(sv_tag_from_alt("[chr20:63587770[T"), Some(SvTag::Bnd));
+
+        let sv1_pos: i32 = 23_272_628;
+
+        let mk_bnd_single = |pos: i32,
+                             id: &str,
+                             mate_id: &str,
+                             ref_a: &str,
+                             alt_a: &str,
+                             af: f64,
+                             mate_tid: u32,
+                             mate_pos: u32,
+                             orient_bits: u8,
+                             event_id: &str,
+                             is_mate2: bool|
+         -> RawVcfCandidate {
+            let prefix = format!("chr1\t{pos}\t{id}\t{ref_a}\t{alt_a}\t40\t");
+            let filter_start = prefix.len();
+            let filter_end = filter_start + 4;
+            let line = format!(
+                "{prefix}PASS\tTYPE=BND;SVTYPE=BND;MATEID={mate_id};EVENT={event_id}\tGT\t0/1"
+            );
+            let rec = crate::output::vcf::SingleVcfRecord::from_parts_checked(
+                line,
+                filter_start,
+                filter_end,
+                pos,
+                false,
+                true,
+                false,
+            )
+            .expect("valid BND SingleVcfRecord");
+            let bnd_meta = BndBucketMeta {
+                mate_tid,
+                mate_pos,
+                orient_bits,
+                event_id: std::sync::Arc::from(event_id),
+                is_mate2,
+            };
+            RawVcfCandidate {
+                start_pos: pos,
+                af_4dp: af,
+                event: crate::output::vcf::SingleVcfEvent::Record(rec),
+                all_alleles: Some(AllAllelesMeta::boxed_with_bnd(
+                    pos, ref_a, alt_a, bnd_meta, 0,
+                )),
+            }
+        };
+
+        let mk_bnd_somatic = |pos: i32,
+                              id: &str,
+                              mate_id: &str,
+                              ref_a: &str,
+                              alt_a: &str,
+                              af: f64,
+                              mate_tid: u32,
+                              mate_pos: u32,
+                              orient_bits: u8,
+                              event_id: &str,
+                              is_mate2: bool|
+         -> SomaticVcfCandidate {
+            let prefix = format!("chr1\t{pos}\t{id}\t{ref_a}\t{alt_a}\t40\t");
+            let filter_start = prefix.len();
+            let filter_end = filter_start + 4;
+            let line = format!(
+                "{prefix}PASS\tSTATUS=StrongSomatic;TYPE=BND;SVTYPE=BND;MATEID={mate_id};EVENT={event_id}\tGT\t0/1\t0/0"
+            );
+            let rec = crate::output::vcf::PairedVcfRecord::from_parts_checked(
+                line,
+                filter_start,
+                filter_end,
+                pos,
+                false,
+                true,
+            )
+            .expect("valid BND PairedVcfRecord");
+            let bnd_meta = BndBucketMeta {
+                mate_tid,
+                mate_pos,
+                orient_bits,
+                event_id: std::sync::Arc::from(event_id),
+                is_mate2,
+            };
+            SomaticVcfCandidate {
+                start_pos: pos,
+                af_4dp: af,
+                record: Some(rec),
+                all_alleles: Some(AllAllelesMeta::boxed_with_bnd(
+                    pos, ref_a, alt_a, bnd_meta, 0,
+                )),
+            }
+        };
+
+        let mk_plain_single = |chr: &str, pos: i32, r: &str, a: &str, info: &str, is_snv: bool| {
+            let prefix = format!("{chr}\t{pos}\t.\t{r}\t{a}\t35\t");
+            let fs = prefix.len();
+            let fe = fs + 4;
+            let line = format!("{prefix}PASS\t{info}\tGT\t0/1");
+            crate::output::vcf::SingleVcfRecord::from_parts_checked(
+                line, fs, fe, pos, is_snv, true, false,
+            )
+            .expect("valid test SingleVcfRecord")
+        };
+
+        let mk_plain_somatic = |chr: &str, pos: i32, r: &str, a: &str, info: &str, is_snv: bool| {
+            let prefix = format!("{chr}\t{pos}\t.\t{r}\t{a}\t35\t");
+            let fs = prefix.len();
+            let fe = fs + 4;
+            let line = format!("{prefix}PASS\tSTATUS=StrongSomatic;{info}\tGT\t0/1\t0/0");
+            crate::output::vcf::PairedVcfRecord::from_parts_checked(line, fs, fe, pos, is_snv, true)
+                .expect("valid test PairedVcfRecord")
+        };
+
+        // Co-located at `chr1:23272628` (`HG008 SV_1` anchor):
+        // - SNV `G>A` + symbolic `<DUP>` (`END=23273128`)
+        // - Dual opposite-orientation BNDs (`t[p[` `orient_bits=0` + `]p]t` `orient_bits=1`) to the
+        //   SAME `mate_tid = 4` (`chr5:52747359` & `chr5:52747359`, identical `POS` & `mate_pos`!)
+        // - `SV_136` `[chr20:63587770[G` (`orient_bits=3`, `mate_tid=19`)
+        // - Self-reciprocal `PlusPlus` (`orient_bits=2`) pair (`VRBND_4_1` `is_mate2=false` and
+        //   `VRBND_4_2` `is_mate2=true`) sharing identical `(pos, mate_tid, mate_pos, orient_bits, event_id)`!
+        let single_feed = vec![
+            mk_bnd_single(
+                sv1_pos,
+                "VRBND_3_1",
+                "VRBND_3_2",
+                "G",
+                "[chr20:63587770[G",
+                0.3500,
+                19,
+                63_587_770,
+                3,
+                "VRBND_3",
+                false,
+            ),
+            RawVcfCandidate {
+                start_pos: sv1_pos,
+                af_4dp: 0.5000,
+                event: crate::output::vcf::SingleVcfEvent::Record(mk_plain_single(
+                    "chr1", sv1_pos, "G", "A", "TYPE=SNV", true,
+                )),
+                all_alleles: None,
+            },
+            RawVcfCandidate {
+                start_pos: sv1_pos,
+                af_4dp: 0.4200,
+                event: crate::output::vcf::SingleVcfEvent::Record(mk_plain_single(
+                    "chr1",
+                    sv1_pos,
+                    "G",
+                    "<DUP>",
+                    "SVTYPE=DUP;END=23273128;SVLEN=500",
+                    false,
+                )),
+                all_alleles: single_allele_sv_meta_opt(23_273_128, "<DUP>", true),
+            },
+            mk_bnd_single(
+                sv1_pos,
+                "VRBND_1_1",
+                "VRBND_1_2",
+                "G",
+                "G[chr5:52747359[",
+                0.4500,
+                4,
+                52_747_359,
+                0,
+                "VRBND_1",
+                false,
+            ),
+            mk_bnd_single(
+                sv1_pos,
+                "VRBND_2_1",
+                "VRBND_2_2",
+                "G",
+                "]chr5:52747359]G",
+                0.2800,
+                4,
+                52_747_359,
+                1,
+                "VRBND_2",
+                false,
+            ),
+            mk_bnd_single(
+                sv1_pos,
+                "VRBND_4_1",
+                "VRBND_4_2",
+                "G",
+                "G]chr1:23272628]",
+                0.3100,
+                0,
+                23_272_628,
+                2,
+                "VRBND_4",
+                false,
+            ),
+            mk_bnd_single(
+                sv1_pos,
+                "VRBND_4_2",
+                "VRBND_4_1",
+                "G",
+                "G]chr1:23272628]",
+                0.3100,
+                0,
+                23_272_628,
+                2,
+                "VRBND_4",
+                true,
+            ),
+        ];
+
+        let somatic_feed = vec![
+            mk_bnd_somatic(
+                sv1_pos,
+                "VRBND_3_1",
+                "VRBND_3_2",
+                "G",
+                "[chr20:63587770[G",
+                0.3500,
+                19,
+                63_587_770,
+                3,
+                "VRBND_3",
+                false,
+            ),
+            SomaticVcfCandidate {
+                start_pos: sv1_pos,
+                af_4dp: 0.5000,
+                record: Some(mk_plain_somatic(
+                    "chr1", sv1_pos, "G", "A", "TYPE=SNV", true,
+                )),
+                all_alleles: None,
+            },
+            SomaticVcfCandidate {
+                start_pos: sv1_pos,
+                af_4dp: 0.4200,
+                record: Some(mk_plain_somatic(
+                    "chr1",
+                    sv1_pos,
+                    "G",
+                    "<DUP>",
+                    "SVTYPE=DUP;END=23273128;SVLEN=500",
+                    false,
+                )),
+                all_alleles: single_allele_sv_meta_opt(23_273_128, "<DUP>", true),
+            },
+            mk_bnd_somatic(
+                sv1_pos,
+                "VRBND_1_1",
+                "VRBND_1_2",
+                "G",
+                "G[chr5:52747359[",
+                0.4500,
+                4,
+                52_747_359,
+                0,
+                "VRBND_1",
+                false,
+            ),
+            mk_bnd_somatic(
+                sv1_pos,
+                "VRBND_2_1",
+                "VRBND_2_2",
+                "G",
+                "]chr5:52747359]G",
+                0.2800,
+                4,
+                52_747_359,
+                1,
+                "VRBND_2",
+                false,
+            ),
+            mk_bnd_somatic(
+                sv1_pos,
+                "VRBND_4_1",
+                "VRBND_4_2",
+                "G",
+                "G]chr1:23272628]",
+                0.3100,
+                0,
+                23_272_628,
+                2,
+                "VRBND_4",
+                false,
+            ),
+            mk_bnd_somatic(
+                sv1_pos,
+                "VRBND_4_2",
+                "VRBND_4_1",
+                "G",
+                "G]chr1:23272628]",
+                0.3100,
+                0,
+                23_272_628,
+                2,
+                "VRBND_4",
+                true,
+            ),
+        ];
+
+        for all_alleles_mode in [false, true] {
+            // 1. `RawVcfCandidate`:
+            let run_single = |max_bytes: usize, max_fanin: usize| -> (usize, Vec<String>) {
+                let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                    SpillableVcfAccumulator::with_limits(max_bytes, max_fanin);
+                acc.vcf_all_alleles = all_alleles_mode;
+                acc.multi_sv_buckets = !all_alleles_mode;
+                for mut c in single_feed.clone() {
+                    if all_alleles_mode && c.all_alleles.is_none() {
+                        c.all_alleles = Some(AllAllelesMeta::boxed(sv1_pos, "G", "A", 0));
+                    }
+                    acc.insert("chr1", c).unwrap();
+                }
+                let spills = acc.spilled_runs.get("chr1").map_or(0, Vec::len);
+                let mut lines = Vec::new();
+                acc.emit_all(|_chr, cand| {
+                    if let crate::output::vcf::SingleVcfEvent::Record(rec) = cand.event {
+                        lines.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                (spills, lines)
+            };
+
+            let (unspilled_runs, unspilled_lines) = run_single(usize::MAX, 64);
+            assert_eq!(unspilled_runs, 0);
+            assert_eq!(unspilled_lines.len(), 7);
+            for expected_id in [
+                "VRBND_1_1",
+                "VRBND_2_1",
+                "VRBND_3_1",
+                "VRBND_4_1",
+                "VRBND_4_2",
+            ] {
+                assert!(
+                    unspilled_lines
+                        .iter()
+                        .any(|l| l.split('\t').nth(2) == Some(expected_id)),
+                    "missing {expected_id} in RawVcfCandidate output (all_alleles={all_alleles_mode})"
+                );
+            }
+            let (spilled_runs, spilled_lines) = run_single(64, 2);
+            assert!(
+                spilled_runs >= 3,
+                "expected >= 3 disk spill runs (single, all_alleles={all_alleles_mode}), got {spilled_runs}"
+            );
+            assert_eq!(
+                spilled_lines, unspilled_lines,
+                "Spilled == Unspilled failed for RawVcfCandidate BND tag 7 (all_alleles={all_alleles_mode})"
+            );
+
+            // 2. `SomaticVcfCandidate`:
+            let run_somatic = |max_bytes: usize, max_fanin: usize| -> (usize, Vec<String>) {
+                let mut acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
+                    SpillableVcfAccumulator::with_limits(max_bytes, max_fanin);
+                acc.vcf_all_alleles = all_alleles_mode;
+                acc.multi_sv_buckets = !all_alleles_mode;
+                for mut c in somatic_feed.clone() {
+                    if all_alleles_mode && c.all_alleles.is_none() {
+                        c.all_alleles = Some(AllAllelesMeta::boxed(sv1_pos, "G", "A", 0));
+                    }
+                    acc.insert("chr1", c).unwrap();
+                }
+                let spills = acc.spilled_runs.get("chr1").map_or(0, Vec::len);
+                let mut lines = Vec::new();
+                acc.emit_all(|_chr, cand| {
+                    if let Some(rec) = cand.record {
+                        lines.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                (spills, lines)
+            };
+
+            let (som_unspilled_runs, som_unspilled_lines) = run_somatic(usize::MAX, 64);
+            assert_eq!(som_unspilled_runs, 0);
+            assert_eq!(som_unspilled_lines.len(), 7);
+            for expected_id in [
+                "VRBND_1_1",
+                "VRBND_2_1",
+                "VRBND_3_1",
+                "VRBND_4_1",
+                "VRBND_4_2",
+            ] {
+                assert!(
+                    som_unspilled_lines
+                        .iter()
+                        .any(|l| l.split('\t').nth(2) == Some(expected_id)),
+                    "missing {expected_id} in SomaticVcfCandidate output (all_alleles={all_alleles_mode})"
+                );
+            }
+            let (som_spilled_runs, som_spilled_lines) = run_somatic(64, 2);
+            assert!(
+                som_spilled_runs >= 3,
+                "expected >= 3 disk spill runs (somatic, all_alleles={all_alleles_mode}), got {som_spilled_runs}"
+            );
+            assert_eq!(
+                som_spilled_lines, som_unspilled_lines,
+                "Spilled == Unspilled failed for SomaticVcfCandidate BND tag 7 (all_alleles={all_alleles_mode})"
+            );
+        }
+
+        // Corrupt `orient_bits` (> 3) and corrupt `is_mate2` (> 1) in spill stream must fail with InvalidData.
+        let mut raw_bytes = Vec::new();
+        single_feed[0].write_to(&mut raw_bytes).unwrap();
+        let is_mate2_idx = raw_bytes.len() - 1;
+        assert_eq!(raw_bytes[is_mate2_idx], 0);
+        let orient_idx = raw_bytes.len() - (8 + "VRBND_3".len() + 2);
+        assert_eq!(raw_bytes[orient_idx], 3);
+
+        let mut bad_orient = raw_bytes.clone();
+        bad_orient[orient_idx] = 9;
+        let err_orient =
+            RawVcfCandidate::read_from(&mut std::io::Cursor::new(bad_orient)).unwrap_err();
+        assert_eq!(err_orient.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut bad_mate2 = raw_bytes;
+        bad_mate2[is_mate2_idx] = 2;
+        let err_mate2 =
+            RawVcfCandidate::read_from(&mut std::io::Cursor::new(bad_mate2)).unwrap_err();
+        assert_eq!(err_mate2.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// Real-data provenance:
+    /// - `C06-D4_MPN_CALRpos_SRR30868984.cram` (`GRCh38.d1.vd1.fa` `chr19:12943650-12943938`
+    ///   *CALR* exon 9): verbatim `52 bp` Type-1 deletion at `chr19:12943751` (`53 bp` REF
+    ///   `GCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA` -> `G`), `29 bp` sub-slice, and
+    ///   Type-2 `+5 bp` `TTGTC` insertion (`chr19:12943845` `A > ATTGTC`);
+    /// - `C08-D3_AML_ITDpos` (`GRCh38.d1.vd1.fa` `chr13:28033853-28034320` *FLT3* exon 14):
+    ///   verbatim `75 bp` ITD (`SRR15006376`, `chr13:28034081`), `57 bp` ITD (`SRR15006484`,
+    ///   `chr13:28034125`), `213 bp` symbolic `<DUP>` (`chr13:28033946..28034159`), and
+    ///   `SRR15006418` `-3 bp` `chr13:28034137 GAAA > G`;
+    /// - `NIST GIAB HG008-T/N` (`scratch/m0/m0_bnd_ont.json`): `SV_8` `<INV>`
+    ///   (`chr2:80401505..80401784`) and `SV_1`/`SV_26`/`SV_93`/`SV_8` `BND` alleles.
+    #[test]
+    fn vcf_line_local_sv_pos_recognizes_pass_local_svs_only() {
+        use crate::sv_pass2::{ExistingLocalSv, LocalSvKind};
+
+        // Verbatim `GRCh38.d1.vd1.fa` *CALR* exon 9 deletion alleles (`chr19:12943751`):
+        const CALR_52D_REF_53: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA";
+        const CALR_30D_REF_31: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAAG";
+        const CALR_29D_REF_30: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAA";
+        // Verbatim `C08-D3` *FLT3* exon 14 `57 bp` (`SRR15006484`) & `75 bp` (`SRR15006376`) ITD ALT alleles:
+        const FLT3_57_ITD_ALT_58: &str =
+            "TTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGT";
+        const FLT3_75_ITD_ALT_76: &str =
+            "GCATAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTA";
+
+        let mk_line = |chr: &str, pos: u32, ref_a: &str, alt_a: &str, flt: &str, info: &str| {
+            format!("{chr}\t{pos}\t.\t{ref_a}\t{alt_a}\t40\t{flt}\t{info}\tGT\t0/1")
+        };
+
+        // 1. Verbatim `CALR -52 bp` & `-30 bp` deletions -> `DelLike` with exact `end_pos` & `sv_len_abs`:
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_751,
+                CALR_52D_REF_53,
+                "G",
+                "PASS",
+                "STATUS=StrongSomatic;TYPE=Deletion"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(12_943_751),
+                end_pos: Pos1(12_943_803),
+                sv_len_abs: 52,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: true,
+            })
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_751,
+                CALR_30D_REF_31,
+                "G",
+                "PASS",
+                "TYPE=Deletion"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(12_943_751),
+                end_pos: Pos1(12_943_781),
+                sv_len_abs: 30,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: false,
+            })
+        );
+
+        // 2. Verbatim `FLT3 +57 bp` & `+75 bp` explicit insertions -> `InsDupLike`:
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr13",
+                28_034_125,
+                "T",
+                FLT3_57_ITD_ALT_58,
+                "PASS",
+                "STATUS=StrongSomatic;TYPE=Insertion"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(28_034_125),
+                end_pos: Pos1(28_034_125),
+                sv_len_abs: 57,
+                kind: LocalSvKind::InsDupLike,
+                is_pass: true,
+                is_somatic_status: true,
+            })
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr13",
+                28_034_081,
+                "G",
+                FLT3_75_ITD_ALT_76,
+                "PASS",
+                "STATUS=Germline;TYPE=Insertion"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(28_034_081),
+                end_pos: Pos1(28_034_081),
+                sv_len_abs: 75,
+                kind: LocalSvKind::InsDupLike,
+                is_pass: true,
+                is_somatic_status: false,
+            })
+        );
+
+        // 3. Symbolic `<DEL>`, `FLT3 +213 bp <DUP>`, `HG008 SV_8 <INV>`, and `SVTYPE=` records:
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_751,
+                "G",
+                "<DEL>",
+                "PASS",
+                "SVTYPE=DEL;END=12943803;SVLEN=-52"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(12_943_751),
+                end_pos: Pos1(12_943_803),
+                sv_len_abs: 52,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: false,
+            })
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr13",
+                28_033_946,
+                "C",
+                "<DUP>",
+                "PASS",
+                "STATUS=LikelySomatic;SVTYPE=DUP;END=28034159;SVLEN=213"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(28_033_946),
+                end_pos: Pos1(28_034_159),
+                sv_len_abs: 213,
+                kind: LocalSvKind::InsDupLike,
+                is_pass: true,
+                is_somatic_status: true,
+            })
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr2",
+                80_401_505,
+                "C",
+                "<INV>",
+                "PASS",
+                "SVTYPE=INV;END=80401784;SVLEN=279"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(80_401_505),
+                end_pos: Pos1(80_401_784),
+                sv_len_abs: 279,
+                kind: LocalSvKind::Inv,
+                is_pass: true,
+                is_somatic_status: false,
+            })
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr13",
+                28_034_137,
+                "GAAA",
+                "G",
+                "PASS",
+                "SAMPLE=C08_D3;SVTYPE=DEL;SVLEN=-3"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(28_034_137),
+                end_pos: Pos1(28_034_140),
+                sv_len_abs: 3,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: false,
+            })
+        );
+
+        // 4. Non-`PASS` Pass-1 calls (`f0.01`, `MAF0.05;P0.05`, `.`) record `is_pass == false`
+        //    so they never shadow `PASS` Pass-2 calls while still deduplicating non-`PASS` `-M` germline BNDs:
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_751,
+                CALR_52D_REF_53,
+                "G",
+                "MAF0.05;P0.05",
+                "STATUS=Germline;TYPE=Deletion"
+            )),
+            Some(ExistingLocalSv {
+                pos: Pos1(12_943_751),
+                end_pos: Pos1(12_943_803),
+                sv_len_abs: 52,
+                kind: LocalSvKind::DelLike,
+                is_pass: false,
+                is_somatic_status: false,
+            })
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr13",
+                28_034_081,
+                "G",
+                FLT3_75_ITD_ALT_76,
+                ".",
+                "TYPE=Insertion"
+            ))
+            .map(|s| s.is_pass),
+            Some(false)
+        );
+
+        // 5. `< 30 bp` indels (`CALR 29 bp` sub-slice, `CALR +5 bp TTGTC`, `FLT3 -3 bp` without SVTYPE) & SNVs -> `None`:
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_751,
+                CALR_29D_REF_30,
+                "G",
+                "PASS",
+                "TYPE=Deletion"
+            )),
+            None
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_845,
+                "A",
+                "ATTGTC",
+                "PASS",
+                "TYPE=Insertion"
+            )),
+            None
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr13",
+                28_034_137,
+                "GAAA",
+                "G",
+                "PASS",
+                "TYPE=Deletion"
+            )),
+            None
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line("chr1", 23_272_628, "G", "A", "PASS", "TYPE=SNV")),
+            None
+        );
+
+        // 6. Verbatim `HG008` BND records across all 4 bracketed orientations -> `None`:
+        for (chr, pos, ref_b, bnd_alt) in [
+            ("chr3", 60_261_982, "T", "T[chr11:106635327["),
+            ("chr1", 23_272_628, "G", "G]chr5:52747359]"),
+            ("chr2", 80_401_505, "C", "[chr2:80401784[ATGAGGC"),
+            ("chr11", 106_635_327, "C", "]chr3:60261982]C"),
+        ] {
+            assert_eq!(
+                vcf_line_existing_local_sv(&mk_line(
+                    chr,
+                    pos,
+                    ref_b,
+                    bnd_alt,
+                    "PASS",
+                    "TYPE=BND;SVTYPE=BND;MATEID=VRBND_1_2;EVENT=VRBND_1"
+                )),
+                None,
+                "expected BND alt {bnd_alt} to return None"
+            );
+        }
+
+        // Monomorphic "." ALT and zero pos -> `None`:
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line(
+                "chr19",
+                12_943_751,
+                "G",
+                ".",
+                "PASS",
+                "SVTYPE=DEL"
+            )),
+            None
+        );
+        assert_eq!(
+            vcf_line_existing_local_sv(&mk_line("chr19", 0, "G", "<DEL>", "PASS", "SVTYPE=DEL")),
+            None
+        );
+
+        // 7. `claim_uncovered_tile_spans` `BTreeMap<u32, u32>` disjoint non-adjacent interval map
+        //    matches sorted/unsorted/overlapping/adjacent/bridging spans on `GRCh38` *CALR*/*FLT3* exons:
+        let mut cov = std::collections::BTreeMap::new();
+        assert_eq!(
+            claim_uncovered_tile_spans(&mut cov, Pos1(12_943_650), Pos1(12_943_750)),
+            vec![(Pos1(12_943_650), Pos1(12_943_750))]
+        );
+        assert_eq!(
+            claim_uncovered_tile_spans(&mut cov, Pos1(12_943_850), Pos1(12_943_938)),
+            vec![(Pos1(12_943_850), Pos1(12_943_938))]
+        );
+        assert_eq!(cov.len(), 2);
+        // Contiguous middle span `[12943751, 12943849]` fills exact `±1` gap and coalesces into 1 entry:
+        assert_eq!(
+            claim_uncovered_tile_spans(&mut cov, Pos1(12_943_751), Pos1(12_943_849)),
+            vec![(Pos1(12_943_751), Pos1(12_943_849))]
+        );
+        assert_eq!(cov.len(), 1);
+        assert_eq!(cov.get(&12_943_650), Some(&12_943_938));
+        // Fully covered sub-span returns empty:
+        assert!(
+            claim_uncovered_tile_spans(&mut cov, Pos1(12_943_700), Pos1(12_943_800)).is_empty()
+        );
+        // Wide bridging span `[12943600, 12944000]` claims only the uncovered flanks:
+        assert_eq!(
+            claim_uncovered_tile_spans(&mut cov, Pos1(12_943_600), Pos1(12_944_000)),
+            vec![
+                (Pos1(12_943_600), Pos1(12_943_649)),
+                (Pos1(12_943_939), Pos1(12_944_000)),
+            ]
+        );
+        assert_eq!(cov.len(), 1);
+        assert_eq!(cov.get(&12_943_600), Some(&12_944_000));
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `NIST GIAB HG008-T/N` `SV_1` (`C03-D1_HG008_T_195x.cram`, `scratch/m0/m0_bnd_ont.json`)
+    /// `chr1` (`15..=101` `87M64S`, `17..=101` `85M66S`, plus spanning/proper-pair `R1` alignments)
+    /// and `chr5` (`36..=101` `66M85H`, `38..=101` `64M87H`) breakend records.
+    ///
+    /// Verifies Copilot 5064591156 end-to-end through two-pass [`attach_tile_sketch_plans`],
+    /// [`crate::sv_graph::record_in_owned_span`], and [`crate::sv_graph::TileSvSketch`]:
+    /// 1. Target starting at `Pos1(101)` (`chr1:101-201`) assigns `prev_covered_end == 0` and
+    ///    captures both upstream-starting `SV_1` split reads `15..=101` and `17..=101`;
+    /// 2. Split, gapped, overlapping, bridging, and out-of-order BED tiles enforce strict
+    ///    single-owner acceptance (`owner_count == 1` for every BED-overlapping read) and exact
+    ///    `Tiled == Untiled` cluster & `TlenHistogram` equivalence.
+    #[test]
+    fn two_pass_attach_tile_sketch_plans_hg008_sv1_target_101_and_bed_topologies_tiled_eq_untiled()
+    {
+        const SR17_SEQ: &[u8] = b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA";
+        const SR17_QUAL: &[u8] = b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        const SR15_SEQ: &[u8] = b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG";
+        const SR15_QUAL: &[u8] = b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F";
+        const SUPP36_SEQ: &[u8] =
+            b"TTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT";
+        const SUPP36_QUAL: &[u8] =
+            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F";
+        const SUPP38_SEQ: &[u8] =
+            b"CCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT";
+        const SUPP38_QUAL: &[u8] =
+            b"F:FFF:FF:F:FFF,F:FFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF,";
+
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        let mk_rec = |qname: &str,
+                      flags: u16,
+                      chr: &str,
+                      start: u32,
+                      end: u32,
+                      cigar: Vec<(u32, CigarKind)>,
+                      rnext: &str,
+                      pnext: u32,
+                      tlen: i32,
+                      seq: &[u8],
+                      qual: &[u8],
+                      sa: Option<&str>| {
+            crate::bam::SamRecord {
+                name: qname.as_bytes().to_vec(),
+                flags,
+                reference_name: Some(chr.to_string()),
+                alignment_start: Some(Pos1(start)),
+                alignment_end: Some(Pos1(end)),
+                mapping_quality: Some(60),
+                cigar,
+                mate_reference_name: Some(rnext.to_string()),
+                mate_alignment_start: Some(Pos1(pnext)),
+                template_length: tlen,
+                sequence: seq.to_vec(),
+                quality_scores: qual.to_vec(),
+                sa: sa.map(str::to_string),
+                mc: Some("151M".to_string()),
+                mq: Some(60),
+                ..crate::bam::SamRecord::default()
+            }
+        };
+
+        let reads = vec![
+            mk_rec(
+                "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                147,
+                "chr1",
+                17,
+                101,
+                vec![(85, CigarKind::Match), (66, CigarKind::SoftClip)],
+                "chr1",
+                1,
+                -101,
+                SR17_SEQ,
+                SR17_QUAL,
+                Some("chr5,36,+,66M85S,60,0;"),
+            ),
+            mk_rec(
+                "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                129,
+                "chr1",
+                15,
+                101,
+                vec![(87, CigarKind::Match), (64, CigarKind::SoftClip)],
+                "chr5",
+                1,
+                0,
+                SR15_SEQ,
+                SR15_QUAL,
+                Some("chr5,38,-,64M87S,60,0;"),
+            ),
+            mk_rec(
+                "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                2179,
+                "chr5",
+                36,
+                101,
+                vec![(66, CigarKind::Match), (85, CigarKind::HardClip)],
+                "chr1",
+                1,
+                0,
+                SUPP36_SEQ,
+                SUPP36_QUAL,
+                Some("chr1,17,-,85M66S,60,0;"),
+            ),
+            mk_rec(
+                "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                2193,
+                "chr5",
+                38,
+                101,
+                vec![(64, CigarKind::Match), (87, CigarKind::HardClip)],
+                "chr5",
+                1,
+                -101,
+                SUPP38_SEQ,
+                SUPP38_QUAL,
+                Some("chr1,15,+,87M64S,60,0;"),
+            ),
+            // Spanning proper-pair R1 reads across seams (`5..=155`, `45..=195`, `110..=200`):
+            mk_rec(
+                "HG008:PROPER_R1_5_155",
+                99,
+                "chr1",
+                5,
+                155,
+                vec![(151, CigarKind::Match)],
+                "=",
+                180,
+                326,
+                SR17_SEQ,
+                SR17_QUAL,
+                None,
+            ),
+            mk_rec(
+                "HG008:PROPER_R1_45_195",
+                99,
+                "chr1",
+                45,
+                195,
+                vec![(151, CigarKind::Match)],
+                "=",
+                200,
+                306,
+                SR15_SEQ,
+                SR15_QUAL,
+                None,
+            ),
+            mk_rec(
+                "HG008:PROPER_R1_110_200",
+                99,
+                "chr1",
+                110,
+                200,
+                vec![(91, CigarKind::Match)],
+                "=",
+                201,
+                242,
+                &SR17_SEQ[..91],
+                &SR17_QUAL[..91],
+                None,
+            ),
+        ];
+
+        let mut name_to_tid = indexmap::IndexMap::new();
+        name_to_tid.insert("chr1".to_string(), 0u32);
+        name_to_tid.insert("chr5".to_string(), 1u32);
+        let plan = GraphSvRunPlan {
+            contigs: crate::sv_pass2::contig_table_from_slice(&[
+                ("chr1".to_string(), 201),
+                ("chr5".to_string(), 201),
+            ]),
+            name_to_tid: std::sync::Arc::new(name_to_tid),
+            off_fasta_tids: std::sync::Arc::new(std::collections::BTreeSet::new()),
+            bed_intervals: std::collections::BTreeMap::new(),
+        };
+
+        let mk_tile = |chr: &str, lo: u32, hi: u32| crate::regions::Tile {
+            chr: chr.to_string(),
+            start: Pos1(lo),
+            end: Pos1(hi),
+            gene: "SV1".to_string(),
+            halo_start: Pos1(1),
+            halo_end: Pos1(201),
+            amplicon: None,
+            original_start: Pos1(lo),
+            original_end: Pos1(hi),
+        };
+
+        let eval_tiles = |tiles: Vec<(&str, u32, u32)>,
+                          expect_chr1_union: &[(u32, u32)]|
+         -> crate::sv_graph::GlobalSvGraph {
+            let batches = vec![tiles
+                .into_iter()
+                .map(|(c, lo, hi)| mk_tile(c, lo, hi))
+                .collect()];
+            let planned = attach_tile_sketch_plans(batches, Some(&plan));
+
+            // Verify EVERY `chr1` read overlapping `expect_chr1_union` is claimed by EXACTLY 1 tile:
+            for rec in &reads {
+                if rec.reference_name.as_deref() != Some("chr1") {
+                    continue;
+                }
+                let rs = rec.alignment_start.unwrap().0;
+                let re = rec.alignment_end.unwrap().0;
+                let overlaps_union = expect_chr1_union
+                    .iter()
+                    .any(|&(ulo, uhi)| rs <= uhi && re >= ulo);
+                let mut owners = 0usize;
+                for (t, sk_plan_opt) in &planned[0] {
+                    if t.chr != "chr1" {
+                        continue;
+                    }
+                    // Simulate BAM index overlap query `[t.start, t.end]`:
+                    if rs <= t.end.0 && re >= t.start.0 {
+                        if let Some(p) = sk_plan_opt {
+                            if p.spans.iter().any(|&(prev_end, lo, hi)| {
+                                crate::sv_graph::record_in_owned_span(rec, prev_end, lo, hi)
+                            }) {
+                                owners += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    owners,
+                    usize::from(overlaps_union),
+                    "read {} ({rs}..={re}) must have exact single owner ({}) across tiles",
+                    String::from_utf8_lossy(&rec.name),
+                    usize::from(overlaps_union)
+                );
+            }
+
+            let mut graph = crate::sv_graph::GlobalSvGraph::new();
+            for (t, sk_plan_opt) in &planned[0] {
+                let Some(p) = sk_plan_opt else {
+                    continue;
+                };
+                let mut sk = crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
+                    .with_prev_covered_end(p.prev_covered_end);
+                for rec in &reads {
+                    if rec.reference_name.as_deref() != Some(t.chr.as_str()) {
+                        continue;
+                    }
+                    let rs = rec.alignment_start.unwrap().0;
+                    let re = rec.alignment_end.unwrap().0;
+                    if rs <= t.end.0
+                        && re >= t.start.0
+                        && p.spans.iter().any(|&(prev_end, lo, hi)| {
+                            crate::sv_graph::record_in_owned_span(rec, prev_end, lo, hi)
+                        })
+                    {
+                        sk.observe_record(rec, true, false, false, |name| {
+                            plan.name_to_tid.get(name).copied()
+                        });
+                    }
+                }
+                graph.merge_tile_sketch(sk);
+            }
+            graph
+        };
+
+        // 1. 1-sided target starting right at `101` (`chr1:101-201`, off-BED `chr5`) captures `15..101` & `17..101`:
+        let g_target_101 = eval_tiles(vec![("chr1", 101, 201)], &[(101, 201)]);
+        let cands_101 = g_target_101.finalize_clusters(&std::collections::BTreeMap::new());
+        assert_eq!(cands_101.len(), 1);
+        assert_eq!(cands_101[0].tumor_sr, 2);
+        assert_eq!(cands_101[0].bp1_est, Pos1(101));
+
+        // 2. Full `[1..201]` coverage across Untiled, Split, Overlapping, Bridging, and Out-of-order BEDs -> `Tiled == Untiled`:
+        let g_untiled = eval_tiles(vec![("chr1", 1, 201), ("chr5", 1, 201)], &[(1, 201)]);
+        let base_cands = g_untiled.finalize_clusters(&std::collections::BTreeMap::new());
+        assert_eq!(base_cands.len(), 1);
+        assert_eq!(base_cands[0].tumor_sr, 2);
+
+        for (label, topo) in [
+            (
+                "split",
+                vec![
+                    ("chr1", 1, 16),
+                    ("chr1", 17, 100),
+                    ("chr1", 101, 201),
+                    ("chr5", 1, 37),
+                    ("chr5", 38, 201),
+                ],
+            ),
+            (
+                "overlapping",
+                vec![
+                    ("chr1", 1, 120),
+                    ("chr1", 80, 201),
+                    ("chr5", 1, 110),
+                    ("chr5", 35, 201),
+                ],
+            ),
+            (
+                "out_of_order_adjacent",
+                vec![
+                    ("chr5", 101, 201),
+                    ("chr1", 101, 201),
+                    ("chr1", 1, 100),
+                    ("chr5", 1, 100),
+                ],
+            ),
+            (
+                "out_of_order_overlapping_and_bridging",
+                vec![
+                    ("chr1", 60, 140),
+                    ("chr1", 130, 201),
+                    ("chr1", 1, 201),
+                    ("chr5", 101, 201),
+                    ("chr5", 1, 120),
+                ],
+            ),
+        ] {
+            let g_topo = eval_tiles(topo, &[(1, 201)]);
+            assert_eq!(
+                g_topo.tlen_hist(),
+                g_untiled.tlen_hist(),
+                "{label} TlenHistogram"
+            );
+            assert_eq!(
+                g_topo.finalize_clusters(&std::collections::BTreeMap::new()),
+                base_cands,
+                "{label} Tiled == Untiled clusters"
+            );
+        }
+
+        // 3. Gapped BEDs (`[10..40]` + `[101..201]`): in-order == out-of-order == split-gapped:
+        let g_gap_in = eval_tiles(
+            vec![("chr1", 10, 40), ("chr1", 101, 201), ("chr5", 101, 201)],
+            &[(10, 40), (101, 201)],
+        );
+        let g_gap_out = eval_tiles(
+            vec![("chr1", 101, 201), ("chr1", 10, 40), ("chr5", 101, 201)],
+            &[(10, 40), (101, 201)],
+        );
+        let g_gap_split = eval_tiles(
+            vec![
+                ("chr1", 101, 150),
+                ("chr1", 26, 40),
+                ("chr1", 151, 201),
+                ("chr1", 10, 25),
+                ("chr5", 101, 201),
+            ],
+            &[(10, 40), (101, 201)],
+        );
+        assert_eq!(g_gap_in.tlen_hist(), g_gap_out.tlen_hist());
+        assert_eq!(g_gap_in.tlen_hist(), g_gap_split.tlen_hist());
+        let gap_cands = g_gap_in.finalize_clusters(&std::collections::BTreeMap::new());
+        assert_eq!(gap_cands.len(), 1);
+        assert_eq!(
+            g_gap_out.finalize_clusters(&std::collections::BTreeMap::new()),
+            gap_cands
+        );
+        assert_eq!(
+            g_gap_split.finalize_clusters(&std::collections::BTreeMap::new()),
+            gap_cands
+        );
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C06-D4 SRR30868984` *CALR* exon 9 `52 bp` deletion (`chr19:12943751`, `53 bp` REF
+    /// -> `G`) and `30 bp` sub-slice, plus `C08-D3 SRR15006484` *FLT3* exon 14 `57 bp` ITD
+    /// (`chr13:28034125` `T` -> `58 bp` ALT) from `scratch/m0/m0_itd_calr.json`.
+    ///
+    /// Verifies Copilot 5064591166 (`SpillableVcfAccumulator::collect_final_local_svs` via
+    /// `visit_winners`):
+    /// 1. A Pass-1 local SV (`CALR -52 bp`, `AF = 0.1200`) displaced by a higher-AF co-located
+    ///    winner (`SNV` `G > A` at `AF = 0.5500` in default single-allele mode, or higher-AF
+    ///    duplicate-key record in `--vcf-all-alleles` mode) is **absent** from
+    ///    `collect_final_local_svs`;
+    /// 2. Undisplaced `FLT3 +57 bp` ITD and `pass_only` filtering behave identically across
+    ///    `Spilled == Unspilled` on BOTH `RawVcfCandidate` and `SomaticVcfCandidate`, without
+    ///    disturbing subsequent `emit_all`.
+    #[test]
+    fn collect_final_local_svs_excludes_displaced_svs_and_matches_spilled_eq_unspilled() {
+        use crate::sv_pass2::{ExistingLocalSv, LocalSvKind};
+
+        const CALR_52D_REF_53: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA";
+        const CALR_30D_REF_31: &str = "GCAGAGGACAAGGAGGATGATGAGGACAAAG";
+        const FLT3_57_ITD_ALT_58: &str =
+            "TTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGT";
+
+        let mut name_to_tid = indexmap::IndexMap::new();
+        name_to_tid.insert("chr13".to_string(), 0u32);
+        name_to_tid.insert("chr19".to_string(), 1u32);
+
+        let mk_single = |chr: &str,
+                         pos: i32,
+                         r: &str,
+                         a: &str,
+                         flt: &str,
+                         info: &str,
+                         is_snv: bool,
+                         af: f64,
+                         with_meta: bool|
+         -> RawVcfCandidate {
+            let prefix = format!("{chr}\t{pos}\t.\t{r}\t{a}\t40\t");
+            let fs = prefix.len();
+            let fe = fs + flt.len();
+            let line = format!("{prefix}{flt}\t{info}\tGT\t0/1");
+            let rec = crate::output::vcf::SingleVcfRecord::from_parts_checked(
+                line, fs, fe, pos, is_snv, true, false,
+            )
+            .expect("valid SingleVcfRecord");
+            let end_pos = pos + i32::try_from(r.len().saturating_sub(1)).unwrap_or(0);
+            RawVcfCandidate {
+                start_pos: pos,
+                af_4dp: af,
+                event: crate::output::vcf::SingleVcfEvent::Record(rec),
+                all_alleles: with_meta.then(|| AllAllelesMeta::boxed(end_pos, r, a, 0)),
+            }
+        };
+
+        let mk_somatic = |chr: &str,
+                          pos: i32,
+                          r: &str,
+                          a: &str,
+                          flt: &str,
+                          info: &str,
+                          is_snv: bool,
+                          is_som: bool,
+                          af: f64,
+                          with_meta: bool|
+         -> SomaticVcfCandidate {
+            let prefix = format!("{chr}\t{pos}\t.\t{r}\t{a}\t40\t");
+            let fs = prefix.len();
+            let fe = fs + flt.len();
+            let line = format!("{prefix}{flt}\t{info}\tGT\t0/1\t0/0");
+            let rec = crate::output::vcf::PairedVcfRecord::from_parts_checked(
+                line, fs, fe, pos, is_snv, is_som,
+            )
+            .expect("valid PairedVcfRecord");
+            let end_pos = pos + i32::try_from(r.len().saturating_sub(1)).unwrap_or(0);
+            SomaticVcfCandidate {
+                start_pos: pos,
+                af_4dp: af,
+                record: Some(rec),
+                all_alleles: with_meta.then(|| AllAllelesMeta::boxed(end_pos, r, a, 0)),
+            }
+        };
+
+        // 1. Default single-allele mode (`!vcf_all_alleles`, `multi_sv_buckets = true`):
+        //    - `chr19:12943751`: `CALR -52 bp` (`AF = 0.1200`, `PASS`) inserted FIRST, then displaced
+        //      by co-located `SNV` `G > A` (`AF = 0.5500`, `PASS`) -> MUST BE ABSENT!
+        //    - `chr19:12943760`: non-`PASS` `CALR -30 bp` (`FILTER = f0.01`, `AF = 0.0800`) ->
+        //      present when `pass_only == false`, absent when `pass_only == true`!
+        //    - `chr13:28034125`: undisplaced `FLT3 +57 bp` ITD (`AF = 0.3400`, `PASS`) -> PRESENT!
+        for pass_only in [false, true] {
+            let run_single_mode = |force_spill: bool| {
+                let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                    SpillableVcfAccumulator::with_limits(
+                        if force_spill { 64 } else { usize::MAX },
+                        2,
+                    );
+                acc.multi_sv_buckets = true;
+                acc.insert(
+                    "chr19",
+                    mk_single(
+                        "chr19",
+                        12_943_751,
+                        CALR_52D_REF_53,
+                        "G",
+                        "PASS",
+                        "TYPE=Deletion",
+                        false,
+                        0.1200,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr19",
+                    mk_single(
+                        "chr19", 12_943_751, "G", "A", "PASS", "TYPE=SNV", true, 0.5500, false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr19",
+                    mk_single(
+                        "chr19",
+                        12_943_760,
+                        CALR_30D_REF_31,
+                        "G",
+                        "f0.01",
+                        "TYPE=Deletion",
+                        false,
+                        0.0800,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr13",
+                    mk_single(
+                        "chr13",
+                        28_034_125,
+                        "T",
+                        FLT3_57_ITD_ALT_58,
+                        "PASS",
+                        "TYPE=Insertion",
+                        false,
+                        0.3400,
+                        false,
+                    ),
+                )
+                .unwrap();
+                if force_spill {
+                    assert!(
+                        acc.spilled_runs.get("chr19").map_or(0, Vec::len) >= 2,
+                        "displaced SV and displacing SNV must span separate disk spill runs"
+                    );
+                }
+                let finals = acc
+                    .collect_final_local_svs(&name_to_tid, pass_only)
+                    .unwrap();
+                let mut emitted = Vec::new();
+                acc.emit_all(|_chr, cand| {
+                    if let crate::output::vcf::SingleVcfEvent::Record(rec) = cand.event {
+                        emitted.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                (finals, emitted)
+            };
+
+            let (unspilled_svs, unspilled_emit) = run_single_mode(false);
+            let (spilled_svs, spilled_emit) = run_single_mode(true);
+            assert_eq!(spilled_svs, unspilled_svs, "Spilled == Unspilled local SVs");
+            assert_eq!(spilled_emit, unspilled_emit, "Spilled == Unspilled VCF");
+            assert_eq!(
+                unspilled_svs.get(&0),
+                Some(&vec![ExistingLocalSv {
+                    pos: Pos1(28_034_125),
+                    end_pos: Pos1(28_034_125),
+                    sv_len_abs: 57,
+                    kind: LocalSvKind::InsDupLike,
+                    is_pass: true,
+                    is_somatic_status: false,
+                }])
+            );
+            // Displaced `chr19:12943751` `CALR -52 bp` MUST be absent!
+            let chr19_svs = unspilled_svs.get(&1).cloned().unwrap_or_default();
+            assert!(
+                !chr19_svs.iter().any(|s| s.pos == Pos1(12_943_751)),
+                "displaced CALR -52 bp SV at 12943751 must be absent from collect_final_local_svs"
+            );
+            assert_eq!(chr19_svs.len(), usize::from(!pass_only));
+
+            // Paired somatic (`SomaticVcfCandidate`) check:
+            let run_somatic_mode = |force_spill: bool| {
+                let mut acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
+                    SpillableVcfAccumulator::with_limits(
+                        if force_spill { 64 } else { usize::MAX },
+                        2,
+                    );
+                acc.multi_sv_buckets = true;
+                acc.insert(
+                    "chr19",
+                    mk_somatic(
+                        "chr19",
+                        12_943_751,
+                        CALR_52D_REF_53,
+                        "G",
+                        "PASS",
+                        "STATUS=StrongSomatic;TYPE=Deletion",
+                        false,
+                        true,
+                        0.1200,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr19",
+                    mk_somatic(
+                        "chr19",
+                        12_943_751,
+                        "G",
+                        "A",
+                        "PASS",
+                        "STATUS=StrongSomatic;TYPE=SNV",
+                        true,
+                        true,
+                        0.5500,
+                        false,
+                    ),
+                )
+                .unwrap();
+                acc.insert(
+                    "chr13",
+                    mk_somatic(
+                        "chr13",
+                        28_034_125,
+                        "T",
+                        FLT3_57_ITD_ALT_58,
+                        "PASS",
+                        "STATUS=StrongSomatic;TYPE=Insertion",
+                        false,
+                        true,
+                        0.3400,
+                        false,
+                    ),
+                )
+                .unwrap();
+                if force_spill {
+                    assert!(acc.spilled_runs.get("chr19").map_or(0, Vec::len) >= 2);
+                }
+                acc.collect_final_local_svs(&name_to_tid, pass_only)
+                    .unwrap()
+            };
+            let som_unspilled = run_somatic_mode(false);
+            let som_spilled = run_somatic_mode(true);
+            assert_eq!(som_spilled, som_unspilled);
+            assert!(!som_unspilled.contains_key(&1));
+            assert_eq!(som_unspilled.get(&0).map(Vec::len), Some(1));
+        }
+
+        // 2. `--vcf-all-alleles` mode (`vcf_all_alleles = true`): duplicate `AllAllelesKey` where a
+        //    `PASS` `CALR -52 bp` (`AF = 0.1200`) is displaced by a higher-AF non-`PASS` duplicate
+        //    (`AF = 0.4500`, `FILTER = P0.05`) -> under `pass_only = true`, the displaced `PASS` copy
+        //    is absent (`Spilled == Unspilled`)!
+        let run_all_alleles = |force_spill: bool| {
+            let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                SpillableVcfAccumulator::with_limits(if force_spill { 64 } else { usize::MAX }, 2);
+            acc.vcf_all_alleles = true;
+            acc.insert(
+                "chr19",
+                mk_single(
+                    "chr19",
+                    12_943_751,
+                    CALR_52D_REF_53,
+                    "G",
+                    "PASS",
+                    "TYPE=Deletion",
+                    false,
+                    0.1200,
+                    true,
+                ),
+            )
+            .unwrap();
+            acc.insert(
+                "chr19",
+                mk_single(
+                    "chr19",
+                    12_943_751,
+                    CALR_52D_REF_53,
+                    "G",
+                    "P0.05",
+                    "TYPE=Deletion",
+                    false,
+                    0.4500,
+                    true,
+                ),
+            )
+            .unwrap();
+            if force_spill {
+                assert!(acc.spilled_runs.get("chr19").map_or(0, Vec::len) >= 2);
+            }
+            (
+                acc.collect_final_local_svs(&name_to_tid, true).unwrap(),
+                acc.collect_final_local_svs(&name_to_tid, false).unwrap(),
+            )
+        };
+        let (aa_pass_unspilled, aa_all_unspilled) = run_all_alleles(false);
+        let (aa_pass_spilled, aa_all_spilled) = run_all_alleles(true);
+        assert_eq!(aa_pass_spilled, aa_pass_unspilled);
+        assert_eq!(aa_all_spilled, aa_all_unspilled);
+        assert!(
+            !aa_pass_unspilled.contains_key(&1),
+            "displaced PASS copy must not survive under pass_only=true"
+        );
+        assert_eq!(
+            aa_all_unspilled
+                .get(&1)
+                .and_then(|v| v.first())
+                .map(|s| s.is_pass),
+            Some(false)
+        );
+    }
+
+    /// Real-data provenance: `HG008 C15-D3` Revio HiFi somatic locus `SV_125`
+    /// (`chr16:50928456-50928624`, explicit `-168 bp DEL`, `VD=45/105`, `AF=0.4286`,
+    /// `StrongSomatic PASS`) co-located with `+42 bp` `StrongLOH` VNTR insertion
+    /// (`VD=104/105`, `AF=0.9905`), plus `SV_80` (`+587 bp`) & `SV_100` (`+268 bp`) sizes
+    /// from `p4_rca/rca-hifi-ont-bnd.md`.
+    ///
+    /// Verifies LR-A2:
+    /// 1. Under `--sv=local|graph|full` (`SvMode::is_new_engine() && !no_sv`) && `multi_sv`,
+    ///    explicit `>= 50 bp` deletions/insertions receive orthogonal `SvTag::Del` / `SvTag::Ins`
+    ///    sub-buckets in `select_vcf_rows`, `build_unsplit_somatic_vcf_candidates`, and
+    ///    `SpillableVcfAccumulator` (`Spilled == Unspilled`), rescuing `SV_125` alongside `+42 bp`.
+    /// 2. Under `--sv` omitted (`SvMode::Legacy`, even with `COMPAT_OFF`), `SvMode::Off`,
+    ///    `no_sv = true`, or `multi_sv = false`, explicit `>= 50 bp` indels stay in `(pos, None)`
+    ///    (100% Legacy-identical).
+    /// 3. Boundary (`49 bp` vs `50 bp`), MNV (`abs_diff == 0`), multi-SV separation, and
+    ///    explicit-vs-symbolic `<INS>` `-svlen` bucket equivalence hold cleanly.
+    #[test]
+    fn lr_a2_explicit_50bp_sv_orthogonal_buckets_under_sv_mode_and_legacy_unchanged() {
+        let pos: i32 = 50_928_456;
+        let mk_var = |start: i32, ref_a: String, var_a: String, af: f64| -> Variant {
+            let mut v = Variant::new();
+            v.start_pos = start;
+            v.end_pos = start + (ref_a.len() as i32) - 1;
+            v.ref_allele = ref_a;
+            v.var_allele = var_a;
+            v.frequency = af;
+            v.pos_coverage = 45;
+            v.total_pos_cov = 105;
+            v.hicnt = 45;
+            v.hicov = 105;
+            v.mean_quality = 39.0;
+            v.mean_mapping_quality = 60.0;
+            v.mean_position = 1500.0;
+            v.hq_lq_ratio = 45.0;
+            v.var_type = v.var_type_cow().into_owned();
+            v
+        };
+        let mk_som = |v: Variant, status: &str| crate::postprocess::somatic::SomaticVariant {
+            variant1: v,
+            variant2: None,
+            status: status.to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+
+        // Co-located +42 bp VNTR StrongLOH (AF=0.9905) and SV_125 -168 bp DEL (AF=0.4286)
+        let vntr_42 = mk_var(pos, "A".to_string(), format!("A{}", "G".repeat(42)), 0.9905);
+        let sv125_del168 = mk_var(
+            pos,
+            format!("A{}", "C".repeat(168)),
+            "A".to_string(),
+            0.4286,
+        );
+        let del49 = mk_var(pos, format!("A{}", "C".repeat(49)), "A".to_string(), 0.3000);
+        let del50 = mk_var(pos, format!("A{}", "C".repeat(50)), "A".to_string(), 0.3000);
+        let ins49 = mk_var(pos, "A".to_string(), format!("A{}", "T".repeat(49)), 0.3000);
+        let ins50 = mk_var(pos, "A".to_string(), format!("A{}", "T".repeat(50)), 0.3000);
+        let mnv60 = mk_var(pos, "A".repeat(60), "G".repeat(60), 0.3000);
+        let del300 = mk_var(
+            pos,
+            format!("A{}", "T".repeat(300)),
+            "A".to_string(),
+            0.2500,
+        );
+        let ins268 = mk_var(
+            pos,
+            "A".to_string(),
+            format!("A{}", "T".repeat(268)),
+            0.2100,
+        );
+        let ins587 = mk_var(
+            pos,
+            "A".to_string(),
+            format!("A{}", "T".repeat(587)),
+            0.2286,
+        );
+        let mut sym_ins587 = mk_var(pos, "A".to_string(), "<INS>".to_string(), 0.2286);
+        sym_ins587.genotype = Some("A/<INS587>".to_string());
+        sym_ins587.description = "+<ins587>".to_string();
+
+        // 1. Boundary & classification checks on `single_allele_bucket_key_for_variant_with_explicit`
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&vntr_42, true, true),
+            (pos, None)
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&del49, true, true),
+            (pos, None),
+            "49bp DEL (< 50bp) must stay in scalar bucket"
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&ins49, true, true),
+            (pos, None),
+            "49bp INS (< 50bp) must stay in scalar bucket"
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&mnv60, true, true),
+            (pos, None),
+            "60bp MNV (abs_diff == 0) must stay in scalar bucket"
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&del50, true, true),
+            (pos, Some((pos + 50, SvTag::Del, None)))
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&ins50, true, true),
+            (pos, Some((-50, SvTag::Ins, None)))
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&sv125_del168, true, true),
+            (pos, Some((50_928_624, SvTag::Del, None)))
+        );
+        // Explicit +587 bp INS and symbolic <INS587> share the exact same (-587, SvTag::Ins) bucket.
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&ins587, true, true),
+            single_allele_bucket_key_for_variant_with_explicit(&sym_ins587, true, true)
+        );
+        // When explicit_sv_enabled == false OR multi_sv_enabled == false, explicit >=50bp collapses.
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&sv125_del168, true, false),
+            (pos, None)
+        );
+        assert_eq!(
+            single_allele_bucket_key_for_variant_with_explicit(&sv125_del168, false, true),
+            (pos, None)
+        );
+
+        // 2. Legacy (--sv omitted, under BOTH COMPAT_VARDICTJAVA and COMPAT_OFF), SvMode::Off,
+        //    no_sv=true, and multi_sv=false: build_unsplit_somatic_vcf_candidates + SpillableVcfAccumulator
+        //    must stay 100% unchanged (SV_125 shadowed by higher-AF +42bp VNTR).
+        for (sv_mode, compat, no_sv) in [
+            (
+                config::SvMode::Legacy,
+                config::COMPAT_VARDICTJAVA_1_8_3,
+                false,
+            ),
+            (config::SvMode::Legacy, config::COMPAT_OFF, false),
+            (config::SvMode::Off, config::COMPAT_OFF, true),
+            (config::SvMode::Full, config::COMPAT_OFF, true),
+            (
+                config::SvMode::Full,
+                config::COMPAT_VARDICTJAVA_1_8_3,
+                false,
+            ),
+        ] {
+            let mut cfg = config::Config::default();
+            cfg.sv_mode = sv_mode;
+            cfg.compat = compat;
+            cfg.no_sv = no_sv;
+            cfg.vcf_all_alleles = false;
+
+            let cands = build_unsplit_somatic_vcf_candidates(
+                vec![
+                    mk_som(vntr_42.clone(), "StrongLOH"),
+                    mk_som(sv125_del168.clone(), "StrongSomatic"),
+                ],
+                "chr16",
+                &cfg,
+            );
+            assert_eq!(
+                cands.len(),
+                1,
+                "Legacy/non-SV/non-multi_sv must keep single-allele collapse (sv_mode={sv_mode:?}, compat_anchor={}, no_sv={no_sv})",
+                compat.canonical_sv_vcf_anchoring
+            );
+            assert_eq!(cands[0].af_4dp, 0.9905);
+            assert!(
+                cands[0].all_alleles.is_none(),
+                "non-SV scalar winner must not carry SV AllAllelesMeta"
+            );
+        }
+
+        // 3. Active --sv=local|graph|full with COMPAT_OFF: rescues SV_125 alongside +42bp VNTR,
+        //    separates all 5 co-located alleles (+42bp, -168bp, -300bp, +268bp, +587bp), and
+        //    preserves Spilled == Unspilled across SpillableVcfAccumulator for BOTH
+        //    SomaticVcfCandidate and RawVcfCandidate.
+        for sv_mode in [
+            config::SvMode::Local,
+            config::SvMode::Graph,
+            config::SvMode::Full,
+        ] {
+            let mut cfg = config::Config::default();
+            cfg.compat = config::COMPAT_OFF;
+            cfg.sv_mode = sv_mode;
+            cfg.no_sv = false;
+            cfg.vcf_all_alleles = false;
+
+            let som_inputs = vec![
+                mk_som(vntr_42.clone(), "StrongLOH"),
+                mk_som(sv125_del168.clone(), "StrongSomatic"),
+                mk_som(del300.clone(), "StrongSomatic"),
+                mk_som(ins268.clone(), "StrongSomatic"),
+                mk_som(ins587.clone(), "StrongSomatic"),
+            ];
+            let cands = build_unsplit_somatic_vcf_candidates(som_inputs, "chr16", &cfg);
+            assert_eq!(
+                cands.len(),
+                5,
+                "--sv={sv_mode} must emit +42bp scalar plus all 4 explicit >=50bp SVs orthogonally"
+            );
+
+            // Feed those candidates into SpillableVcfAccumulator (both unspilled and disk-spilled)
+            let run_som_acc = |force_spill: bool| -> Vec<String> {
+                let mut acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
+                    SpillableVcfAccumulator::from_config(&cfg);
+                if force_spill {
+                    acc.max_bytes = 64;
+                    acc.max_fanin = 2;
+                }
+                for c in cands.clone() {
+                    acc.insert("chr16", c).unwrap();
+                }
+                if force_spill {
+                    assert!(
+                        acc.spilled_runs.get("chr16").map_or(0, Vec::len) >= 2,
+                        "expected >= 2 spill runs under --sv={sv_mode}"
+                    );
+                }
+                let mut lines = Vec::new();
+                acc.emit_all(|_chr, winner| {
+                    if let Some(rec) = winner.record {
+                        lines.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                lines
+            };
+            let som_unspilled = run_som_acc(false);
+            let som_spilled = run_som_acc(true);
+            assert_eq!(
+                som_spilled, som_unspilled,
+                "SomaticVcfCandidate Spilled == Unspilled failed for explicit >=50bp SVs (--sv={sv_mode})"
+            );
+            assert_eq!(som_unspilled.len(), 5);
+            // Verify SV_125 (-168 bp DEL, REF len 169, ALT "A") is present alongside +42 bp VNTR!
+            assert!(
+                som_unspilled.iter().any(|l| {
+                    let mut cols = l.split('\t');
+                    cols.nth(3).is_some_and(|r| r.len() == 169) && cols.next() == Some("A")
+                }),
+                "SV_125 (-168bp DEL) must be emitted under --sv={sv_mode}"
+            );
+            assert!(
+                som_unspilled.iter().any(|l| {
+                    let mut cols = l.split('\t');
+                    cols.nth(3) == Some("A") && cols.next().is_some_and(|a| a.len() == 43)
+                }),
+                "co-located +42bp VNTR must also be emitted under --sv={sv_mode}"
+            );
+
+            // Also verify RawVcfCandidate (single-sample / split-tile accumulator path)
+            // preserves both +42bp and SV_125 across unspilled and spilled runs.
+            let reg = crate::regions::Region {
+                chr: "chr16".to_string(),
+                start: crate::types::Pos1(pos as u32),
+                end: crate::types::Pos1((pos + 200) as u32),
+                gene: "chr16".to_string(),
+                amplicon: None,
+            };
+            let multi_sv = !cfg.vcf_all_alleles
+                && (cfg.compat.canonical_sv_vcf_anchoring || cfg.compat.standard_dup_symbolic_alt);
+            let explicit_sv = explicit_sv_buckets_enabled(&cfg, multi_sv);
+            let mk_raw = |v: &Variant| {
+                let mut scratch = String::new();
+                let event =
+                    crate::output::vcf::build_single_vcf_event(&mut scratch, v, &reg, &cfg, None);
+                RawVcfCandidate {
+                    start_pos: v.start_pos,
+                    af_4dp: crate::types::round_half_even_compat(
+                        v.frequency,
+                        4,
+                        cfg.compat.exact_binary_half_even,
+                    ),
+                    event,
+                    all_alleles: single_allele_sv_meta_opt_for_variant(v, multi_sv, explicit_sv),
+                }
+            };
+            let raw_cands = vec![mk_raw(&vntr_42), mk_raw(&sv125_del168), mk_raw(&ins587)];
+            let run_raw_acc = |force_spill: bool| -> Vec<String> {
+                let mut acc: SpillableVcfAccumulator<RawVcfCandidate> =
+                    SpillableVcfAccumulator::from_config(&cfg);
+                if force_spill {
+                    acc.max_bytes = 64;
+                    acc.max_fanin = 2;
+                }
+                for c in raw_cands.clone() {
+                    acc.insert("chr16", c).unwrap();
+                }
+                let mut lines = Vec::new();
+                acc.emit_all(|_chr, winner| {
+                    if let crate::output::vcf::SingleVcfEvent::Record(rec) = winner.event {
+                        lines.push(rec.as_str().to_string());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                lines
+            };
+            let raw_unspilled = run_raw_acc(false);
+            let raw_spilled = run_raw_acc(true);
+            assert_eq!(raw_spilled, raw_unspilled);
+            assert_eq!(
+                raw_unspilled.len(),
+                3,
+                "RawVcfCandidate must preserve +42bp, -168bp DEL, and +587bp INS under --sv={sv_mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_sv_off_stays_silent_and_sa_drop_cap_is_tiled_and_thread_deterministic() {
+        use noodles::sam::alignment::io::Write as _;
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(fixture_path).unwrap());
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut gz, &mut raw).unwrap();
+        let mut pten_ref = None;
+        let mut pten_sam = None;
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("REF\tsrr13224675_pten\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                pten_ref = Some(cols[3].to_string());
+            } else if let Some(rest) = line.strip_prefix("SAM\tsrr13224675_pten\t") {
+                if pten_sam.is_none() {
+                    pten_sam = Some(rest.to_string());
+                }
+            }
+        }
+        let pten_ref = pten_ref.expect("pten ref");
+        let pten_sam = pten_sam.expect("pten sam");
+        let ref_len = pten_ref.len();
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("pten.fa");
+        let ref_fai = dir.path().join("pten.fa.fai");
+        std::fs::write(&ref_fa, format!(">chr10\n{pten_ref}\n")).unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr10\t{ref_len}\t7\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let mut cols: Vec<String> = pten_sam.split('\t').take(11).map(String::from).collect();
+        cols[1] = "0".to_string();
+        cols[6] = "*".to_string();
+        cols[7] = "0".to_string();
+        cols[8] = "0".to_string();
+        let over_sa = "chr10,120,+,50M,60,0;".repeat(13_000);
+        assert!(over_sa.len() > 262_144);
+        let r_boundary = {
+            let mut c = cols.clone();
+            c[0] = "r_boundary_over_sa".to_string();
+            c[3] = "100".to_string();
+            c.push(format!("SA:Z:{over_sa}"));
+            c.join("\t")
+        };
+        let r_clean = {
+            let mut c = cols;
+            c[0] = "r_clean".to_string();
+            c[3] = "61".to_string();
+            c.join("\t")
+        };
+        let sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr10\tLN:{ref_len}\n{r_clean}\n{r_boundary}\n"
+        );
+        let mut sr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let hdr = sr.read_header().unwrap();
+        let bam_path = dir.path().join("pten_caps.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&hdr).unwrap();
+            for rec in sr.records() {
+                bw.write_alignment_record(&hdr, &rec.unwrap()).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI index");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let target_region = format!("chr10:50-{}", ref_len.min(350));
+
+        // 1. Legacy `--sv=off` without long-read or methylation stays silent (no `"sv_caps"` key).
+        let legacy_stats = dir.path().join("legacy_stats.json");
+        let legacy_out = dir.path().join("legacy.var");
+        let legacy_cfg = config::Config {
+            bam: bam_path.to_string_lossy().into_owned(),
+            reference: ref_fa.to_string_lossy().into_owned(),
+            region: Some(target_region.clone()),
+            output_path: Some(legacy_out.to_string_lossy().into_owned()),
+            stats_json_path: Some(legacy_stats.to_string_lossy().into_owned()),
+            sv_mode: config::SvMode::Legacy,
+            threads: 1,
+            ..Default::default()
+        };
+        run(&legacy_cfg).unwrap();
+        let legacy_json = std::fs::read_to_string(&legacy_stats).unwrap();
+        assert!(
+            !legacy_json.contains("\"sv_caps\""),
+            "SvMode::Legacy must omit sv_caps when no cap triggered: {legacy_json}"
+        );
+
+        // 2. Under `--sv=local`, untiled (-th 1), split-tiled (-th 1), and split-tiled (-th 4)
+        //    must all report identical `bam_aux_tag_or_oea_capped = 1`.
+        let mut counts = Vec::new();
+        for (label, threads, tile_size) in [
+            ("untiled_t1", 1usize, 0u32),
+            ("tiled_t1", 1usize, 100u32),
+            ("tiled_t4", 4usize, 100u32),
+        ] {
+            let stats_p = dir.path().join(format!("{label}.json"));
+            let out_p = dir.path().join(format!("{label}.var"));
+            let cfg = config::Config {
+                bam: bam_path.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                region: Some(target_region.clone()),
+                output_path: Some(out_p.to_string_lossy().into_owned()),
+                stats_json_path: Some(stats_p.to_string_lossy().into_owned()),
+                sv_mode: config::SvMode::Local,
+                compat: config::COMPAT_OFF,
+                threads,
+                tile_size: (tile_size > 0).then_some(tile_size),
+                ..Default::default()
+            };
+            run(&cfg).unwrap();
+            let text = std::fs::read_to_string(&stats_p).unwrap();
+            assert!(
+                text.contains("\"bam_aux_tag_or_oea_capped\": 1"),
+                "{label} expected bam_aux_tag_or_oea_capped == 1, got: {text}"
+            );
+            counts.push(text.contains("\"bam_aux_tag_or_oea_capped\": 1"));
+        }
+        assert_eq!(counts, vec![true, true, true]);
+
+        // 3. `--preset hifi --sv=off` must stay silent on unused oversized SA:Z tags.
+        let hifi_off_stats = dir.path().join("hifi_off_stats.json");
+        let hifi_off_out = dir.path().join("hifi_off.vcf");
+        let mut hifi_off_cfg = config::Config::from_preset(config::WorkflowPreset::Hifi);
+        hifi_off_cfg.bam = bam_path.to_string_lossy().into_owned();
+        hifi_off_cfg.reference = ref_fa.to_string_lossy().into_owned();
+        hifi_off_cfg.region = Some(target_region);
+        hifi_off_cfg.output_path = Some(hifi_off_out.to_string_lossy().into_owned());
+        hifi_off_cfg.stats_json_path = Some(hifi_off_stats.to_string_lossy().into_owned());
+        hifi_off_cfg.no_sv = true;
+        hifi_off_cfg.sv_mode = config::SvMode::Legacy;
+        hifi_off_cfg.threads = 1;
+        run(&hifi_off_cfg).unwrap();
+        let hifi_off_json = std::fs::read_to_string(&hifi_off_stats).unwrap();
+        assert!(
+            !hifi_off_json.contains("\"sv_caps\""),
+            "--preset hifi --sv=off must omit sv_caps when SA:Z is unused: {hifi_off_json}"
+        );
     }
 }

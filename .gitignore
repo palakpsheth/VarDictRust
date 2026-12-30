@@ -35,6 +35,8 @@
 .omo/
 .opencode/
 .superpowers/
+.swarm/
+.swarm-worktrees/
 /docs/superpowers/
 
 # Repository-specific Agent Skills are tracked in-tree

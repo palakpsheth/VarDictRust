@@ -212,20 +212,7 @@ struct CommonFieldFlags {
     reconcile_strand_hq: bool,
     nonnegative_subtracted_means: bool,
     is_ref_allele: bool,
-}
-
-#[inline]
-fn sample_sd_from_m2(m2: f64, cnt: i32) -> f64 {
-    if cnt <= 1 || !m2.is_finite() || m2 <= 0.0 {
-        0.0
-    } else {
-        let sd = (m2 / f64::from(cnt - 1)).max(0.0).sqrt();
-        if sd.is_finite() {
-            sd
-        } else {
-            0.0
-        }
-    }
+    weak_split_inv_floor: i32,
 }
 
 /// Fill the fields shared by every create_variant/create_insertion record
@@ -265,10 +252,10 @@ fn fill_common_fields(
     }
     tvref.mean_position = pmean;
     tvref.pstd = cnt.pstd;
-    tvref.pstd_sd = sample_sd_from_m2(cnt.p_m2, cnt.cnt);
+    tvref.pstd_sd = cnt.sample_pstd_sd();
     tvref.mean_quality = qmean;
     tvref.qstd = cnt.qstd;
-    tvref.qstd_sd = sample_sd_from_m2(cnt.q_m2, cnt.cnt);
+    tvref.qstd_sd = cnt.sample_qstd_sd();
     tvref.mean_mapping_quality = mqmean;
     tvref.hq_lq_ratio = hicnt as f64 / if locnt != 0 { locnt as f64 } else { 0.5 };
     tvref.shift3 = 0;
@@ -366,6 +353,10 @@ fn fill_common_fields(
         tvref.alt_meth_sum = cnt.meth_prob_sum;
         tvref.alt_meth_cnt = cnt.meth_cnt;
     }
+    tvref.weak_unpaired_split_inv = !flags.is_ref_allele
+        && cnt.weak_unpaired_split_inv
+        && tvref.pos_coverage < flags.weak_split_inv_floor;
+    tvref.long_unpaired_split_inv = !flags.is_ref_allele && cnt.long_unpaired_split_inv;
 }
 
 enum SortedKeySlice<'a> {
@@ -515,12 +506,7 @@ fn merge_variation_into_ref(
         dst.pstd = dst.pstd || src.pstd || dst.pp != src.pp;
         dst.qstd = dst.qstd || src.qstd || dst.pq != src.pq;
     }
-    dst.p_m2 = crate::variations::util::chan_combine_m2(
-        dst.cnt, dst.pmean, dst.p_m2, src.cnt, src.pmean, src.p_m2,
-    );
-    dst.q_m2 = crate::variations::util::chan_combine_m2(
-        dst.cnt, dst.qmean, dst.q_m2, src.cnt, src.qmean, src.q_m2,
-    );
+    crate::variations::util::combine_pos_qual_moments(dst, src);
     dst.cnt = dst.cnt.saturating_add(src.cnt);
     dst.fwd = dst.fwd.saturating_add(src.fwd);
     dst.rev = dst.rev.saturating_add(src.rev);
@@ -1707,6 +1693,7 @@ impl<'a> ToVarsBuilder<'a> {
                 reconcile_strand_hq,
                 nonnegative_subtracted_means: self.config.compat.nonnegative_subtracted_means,
                 is_ref_allele,
+                weak_split_inv_floor: self.config.weak_split_inv_floor(),
             },
         );
         tvref
@@ -2139,6 +2126,7 @@ impl<'a> ToVarsBuilder<'a> {
                                 .compat
                                 .nonnegative_subtracted_means,
                             is_ref_allele: false,
+                            weak_split_inv_floor: self.config.weak_split_inv_floor(),
                         },
                     );
                     if local_amp && !reconcile_dp {
@@ -10207,5 +10195,66 @@ mod tests {
             ref_t.q_m2,
             all_five.q_m2
         );
+    }
+
+    #[test]
+    fn merge_variation_into_ref_zero_count_dst_discards_residual_means() {
+        let mut src = Variation::new();
+        for &(is_rev, tp, q, mq, nm) in &[
+            (false, 10, 30.0, 60, 0.0),
+            (true, 20, 34.0, 60, 1.0),
+            (false, 30, 36.0, 60, 1.0),
+            (true, 40, 40.0, 60, 2.0),
+        ] {
+            src.add_cnt(is_rev, tp, q, mq, nm, 22.5);
+        }
+
+        let mut dst = Variation::new();
+        assert_eq!((dst.cnt, dst.extracnt, dst.fwd, dst.rev), (0, 0, 0, 0));
+        dst.pmean = 5.0;
+        dst.qmean = 12.5;
+        dst.mqmean = 30.0;
+        dst.nm = 2.0;
+        dst.p_m2 = 9.0;
+        dst.q_m2 = 4.0;
+
+        merge_variation_into_ref(&mut dst, &src);
+
+        assert_eq!(dst.cnt, src.cnt);
+        assert_eq!(dst.fwd, src.fwd);
+        assert_eq!(dst.rev, src.rev);
+        assert_eq!(dst.extracnt, src.extracnt);
+        assert_eq!(dst.pmean, src.pmean);
+        assert_eq!(dst.qmean, src.qmean);
+        assert_eq!(dst.mqmean, src.mqmean);
+        assert_eq!(dst.nm, src.nm);
+        assert_eq!(dst.p_m2, src.p_m2);
+        assert_eq!(dst.q_m2, src.q_m2);
+        assert_eq!(dst.sample_pstd_sd(), src.sample_pstd_sd());
+        assert_eq!(dst.sample_qstd_sd(), src.sample_qstd_sd());
+
+        // Single-read src into a zero-count dst with residual means also clears residual means
+        // and clamps m2 to 0.0 without leaking dst's stale sums.
+        let mut src_one = Variation::new();
+        src_one.add_cnt(false, 25, 37.0, 60, 1.0, 22.5);
+        src_one.p_m2 = -1.0;
+        src_one.q_m2 = f64::NAN;
+        let mut dst_one = Variation::new();
+        dst_one.pmean = 7.0;
+        dst_one.qmean = 11.0;
+        dst_one.mqmean = 20.0;
+        dst_one.nm = 3.0;
+
+        merge_variation_into_ref(&mut dst_one, &src_one);
+
+        assert_eq!(dst_one.cnt, 1);
+        assert_eq!(dst_one.pmean, src_one.pmean);
+        assert_eq!(dst_one.qmean, src_one.qmean);
+        assert_eq!(dst_one.mqmean, src_one.mqmean);
+        assert_eq!(dst_one.nm, src_one.nm);
+        assert_eq!(dst_one.p_m2, 0.0);
+        assert_eq!(dst_one.q_m2, 0.0);
+        assert_eq!(dst_one.sample_pstd_sd(), 0.0);
+        assert_eq!(dst_one.sample_qstd_sd(), 0.0);
     }
 }

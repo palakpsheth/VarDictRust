@@ -2666,6 +2666,9 @@ mod concurrency {
             .into_owned();
         for compat in [
             vardictrust_core::config::COMPAT_VARDICTJAVA_1_8_3,
+            vardictrust_core::config::COMPAT_V1_3,
+            vardictrust_core::config::CompatProfile::without_switch(59)
+                .expect("without_switch(59)"),
             vardictrust_core::config::COMPAT_OFF,
         ] {
             let oob_untiled_cfg = Config {
@@ -2690,14 +2693,24 @@ mod concurrency {
             oob_tiled_cfg.threads = 4;
             let oob_u_vcf = run_core_vcf(&oob_untiled_cfg).expect("out-of-BED INV untiled VCF");
             let oob_t_vcf = run_core_vcf(&oob_tiled_cfg).expect("out-of-BED INV tiled VCF");
-            assert!(
-                oob_u_vcf
-                    .lines()
-                    .any(|l| l.starts_with("20\t196117")
-                        && l.contains(";DP=107;")
-                        && l.contains(";SPLITREAD=2;")),
-                "expected DP=107 (unhydrated out-of-BED bp=1961372) on INV in NA12878.chrom20.INVSimpleSV untiled VCF ({compat:?})"
-            );
+            if compat.sv_filter_weak_unpaired_split_inv {
+                // Switch #60 (`sv_filter_weak_unpaired_split_inv`) suppresses the `VD=2,
+                // SPLITREAD=2, SPANPAIR=0` weak unpaired split-read `<INV>` at `20:1961170`
+                // before `ensure_split_tile_sv_pos_piled`, preserving `Tiled == Untiled`.
+                assert!(
+                    !oob_u_vcf.lines().any(|l| l.starts_with("20\t196117")),
+                    "expected Switch #60 to suppress weak unpaired VD=2 SPLITREAD=2 SPANPAIR=0 INV at 20:1961170 ({compat:?})"
+                );
+            } else {
+                assert!(
+                    oob_u_vcf
+                        .lines()
+                        .any(|l| l.starts_with("20\t196117")
+                            && l.contains(";DP=107;")
+                            && l.contains(";SPLITREAD=2;")),
+                    "expected DP=107 (unhydrated out-of-BED bp=1961372) on INV in NA12878.chrom20.INVSimpleSV untiled VCF ({compat:?})"
+                );
+            }
             assert_eq!(
                 oob_t_vcf, oob_u_vcf,
                 "out-of-BED bp > orig_end must NOT be hydrated on split tiles ({compat:?})"
@@ -3865,7 +3878,11 @@ mod vcf_all_alleles_and_compat_off {
     use std::process::{Command, Stdio};
     use vardictrust_core::config::{VcfThreshold, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-    fn write_multi_contig_fasta(dir: &Path, stem: &str, contigs: &[(&str, &[u8])]) -> PathBuf {
+    pub(super) fn write_multi_contig_fasta(
+        dir: &Path,
+        stem: &str,
+        contigs: &[(&str, &[u8])],
+    ) -> PathBuf {
         let fa_path = dir.join(format!("{stem}.fa"));
         let fai_path = dir.join(format!("{stem}.fa.fai"));
         let mut fa_bytes = Vec::new();
@@ -3888,7 +3905,7 @@ mod vcf_all_alleles_and_compat_off {
         fa_path
     }
 
-    fn write_multi_contig_bam(
+    pub(super) fn write_multi_contig_bam(
         path: &Path,
         contigs: &[(&str, usize)],
         mut recs: Vec<RecordBuf>,
@@ -3931,7 +3948,7 @@ mod vcf_all_alleles_and_compat_off {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mk_contig_rec(
+    pub(super) fn mk_contig_rec(
         name: &str,
         ref_id: usize,
         flags: Flags,
@@ -11180,12 +11197,14 @@ mod vcf_all_alleles_and_compat_off {
     #[test]
     fn compat_all_switches_four_law_isolation_matrix() {
         use std::time::{Duration, Instant};
-        use vardictrust_core::config::{CompatProfile, VcfThreshold, COMPAT_SWITCH_COUNT};
+        use vardictrust_core::config::{
+            CompatProfile, VcfThreshold, COMPAT_SWITCH_COUNT, COMPAT_V1_3,
+        };
         use vardictrust_core::types::round_half_even_compat;
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 57);
+        assert_eq!(COMPAT_SWITCH_COUNT, 63);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -14112,8 +14131,1109 @@ mod vcf_all_alleles_and_compat_off {
             (fa57, bam57_t, bam57_n)
         };
 
+        /// Real-data provenance:
+        /// - Staged clinical MPN amplicon CRAMs `/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/a1_cram/C06-D4_MPN_SRR15461539.cram`
+        ///   (`SRR15461539.{2157,4115,4616,5077,5820,6438,7776,11929,12632,96984,340570}`, plus WT spanning pairs `SRR15461539.{87,123514}`)
+        ///   and `C06-D4_MPN_SRR15461538.cram` (`SRR15461538.{5357,173851}`) at *JAK2* V617F
+        ///   (`GRCh38` `chr9:5073601-5073900`, `offset = 5_073_600`, so `local 165..=180` ==
+        ///   `chr9:5073765-5073780 = TATGTGTCTGTGGAGA` and `local 170` == `chr9:5073770 G>T`).
+        fn build_switch58_mpn_fixtures(
+            dir: &std::path::Path,
+        ) -> (
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ) {
+            type RealCigRead58<'a> = (&'a str, u16, usize, &'a [(usize, Kind)], &'a [u8], &'a [u8]);
+            let ref58: &[u8] = b"AGGAGAAAGTGCATCTTTATTATGGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTCAGGATCACAGCTAGGTGTCAGTGTAAACTATAATTTAACAGG";
+            assert_eq!(ref58.len(), 300);
+            assert_eq!(&ref58[164..180], b"TATGTGTCTGTGGAGA");
+            let fa58 = write_multi_contig_fasta(dir, "m_w58", &[("chr9", ref58)]);
+
+            let mk_ascii_rec = |qname: &str,
+                                flag: u16,
+                                start_1: usize,
+                                cigar_ops: &[(usize, Kind)],
+                                seq: &[u8],
+                                qual_ascii: &[u8]|
+             -> RecordBuf {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qname,
+                    0,
+                    if (flag & 0x10) != 0 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    None,
+                )
+            };
+
+            let wt_reads: [RealCigRead58<'_>; 4] = [
+                (
+                    "SRR15461539.123514_r1",
+                    163,
+                    11,
+                    &[(151, Kind::Match)],
+                    b"GCATCTTTATTATGGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATG",
+                    b"CCCCCFFFFFFFGGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGGGGGHHHHHHHHHHHHHHHGHHHHHFHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHGHHGHHHHHHHG",
+                ),
+                (
+                    "SRR15461539.123514_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC",
+                    b"HGHHHHHHHHHHHHHHHHHHHHHGHHHHGHHHHHGHHHHHGHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHGHHHHFHGGGGGGGGGGFFFFFFFBBBBB",
+                ),
+                (
+                    "SRR15461539.87_r1",
+                    99,
+                    24,
+                    &[(148, Kind::Match)],
+                    b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGT",
+                    b"?ABBBBBFBBFFGGGGGGGGGGHGHHHHHGBFFFGEFHHCFFGFFHEAFGGHHHGHFFHHHHHGGGGGHFHHFFGFGHHGHHHB4D3FEBE122FBGBFGFBEEFC2/GGHDGGBGFFAGBGHHEFHHHGF2DGHGHHEFBGFGFHFG",
+                ),
+                (
+                    "SRR15461539.87_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTGTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC",
+                    b"HHFFGBFHGHFGFFHGHGCFGG>>11112EHFHGE1F/ACEF@12FHHF1BFFGHHGBG>C0FBFFFFFHHEFCGHHHHGHHHFHHHHFFHFGFA1121BEHGCGAEHFD1BGHHGB1B000B01111B333F3F3GFGFFB111B11111",
+                ),
+            ];
+
+            let r2157_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGAAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT".as_slice(),
+                b"BB@BBBBFABFFBGFGGGGGGGHGBFGBHHHHFFGFEGFHFGHFHFAGFFHEBGHHFHGHHGHGGGGEF3DD5D@@@EF4FE44B@B3BB3B334@44444@B3F3E/GFHGFHBFCDF/2FG?GBFGF/FFBGGF3B?B22F?FFGG".as_slice(),
+            );
+            let r2157_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"GBHFHHHHHHHFHHHHHHHFGHHHHHHGHGFGHFHHHHGGGHHHHFHGHGHHHHHHGHGFHFHHHHHHHHHGGGHFGHFHHFFGHHGFGGGGBHHHHHHGGHHFEHGHHHHHGFHGHGHHHGGGHHHHHFGGGGGGGGGFFFFFFFAAA3A".as_slice(),
+            );
+            let r4115_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT".as_slice(),
+                b"CCCCCCCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIHHHIIGGGGGHEHHHFEFHHFHHHHHGHGGGGFHHHFHHHHHHHHGGFEEHHHHHHHHHGHEFGHHHHHHHGHHBHFGGHFDC?FGGHHH".as_slice(),
+            );
+            let r4115_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHGGGHHHHHHHHHHHHHHHIIHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHGGGGGGGGGGFFFFFFFCCCCC".as_slice(),
+            );
+            let r5357_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGTAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT".as_slice(),
+                b"EEDECDEFECFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIHIIIGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHGHHHHHHGHHHHGHHGHHH".as_slice(),
+            );
+            let r5357_r2 = (
+                b"AAGTAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"HHFHHGHHHHHHHHHHHHGHHHHHGHGHGHHHHHHHHHHHGHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHGGGHHHHHHHGHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHGHHHHHGHHHHHHGGGGGGGGGGFFFFFFFDCDCC".as_slice(),
+            );
+            let r96984_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCCG".as_slice(),
+                b"BBBBBBCFBBFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIHHGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHGHHHHHHHHHHGHHHHHHHH2E".as_slice(),
+            );
+            let r96984_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHGF3HHHHHGGGHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHGHHHHHHGGGGGGGGGGFFFFFFFCCBBC".as_slice(),
+            );
+            let r340570_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCCG".as_slice(),
+                b"AAAAAA@BAACFGGGDGBDBAGGHHHFFHFBB1FHHHHGHCHHHHG0CGFEGHGFHEHGBHHHGGCE@>1DDFE@2FFB2B@FG21B1@FGF0>B2EFGHHHEF1>FEHFF1FGFFHFHHFDEBGFG/FF2FDGDH>DGH0B0GGBD>2FC".as_slice(),
+            );
+            let r340570_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCCGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"DHGDHHHF4GFHHHHHGHHHDGGHHHHFHGGHHHGHHHFGGFHHHFGHHGHHHGFF3GGCHGEGGGHHHFGEA1GBAEHGFHHGHHHBHGGCF2HGFHHGHHGFG2GF5FHHHHHFHEBBHEGHHFAHHGGEGGGGFGGFDDD@FFABBBA".as_slice(),
+            );
+            let r173851_r1 = (
+                b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGCCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTT".as_slice(),
+                b"BBBBBBAFBAFFGGGGGGGGGGHHFHHHHHHHHFHHFGHHHFFHHEAHHHFHFHHHBHFHHHHGGGGGH3FD5333BFBDGGFFGB33332B?23444444433B32/BGHGH44?F?BE?FHBG4GHHGHB3B32??23BB2?3BGGF22".as_slice(),
+            );
+            let r173851_r2 = (
+                b"AAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTTCTGTGGAGACGAGAGTAAGTAAAACTACAGGCTTTCTAATGCCTTTCTCAGAGCATCTGTTTTTGTTTATATAGAAAATTCAGTTTC".as_slice(),
+                b"FHHGHGHHFHFFGHHFHGGHHHFFFHGF4B?BGGGEHHHG1HHFHHFGGHHHFFHEFHFFHFFGFHHBGEFFGGHBHHFEHHHHHHHHGGEFHHHGHHHEHHFHHHFHFGFHHGFBFFFCFHGHFFHHDFFGGGEDFGFBFFFFFFBBBBB".as_slice(),
+            );
+
+            // 1) Primary 4-Law matrix BAM (`bam58`): 9 distinct verbatim `SRR15461539` majority `2S`
+            //    ("TT") R1s + 2 minority `5S` ("TTCCG") R1s (`2/11 = 18.2% < 20%`) + 5 V617F
+            //    spanning R2s + 1 `GTCT>TTCC` MNP R2 + WT pairs.
+            let bam58 = dir.join("m_w58.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                let maj_2s_r1s: [(&str, u16, &[u8], &[u8]); 9] = [
+                    ("SRR15461539.2157_r1", 163, r2157_r1.0, r2157_r1.1),
+                    ("SRR15461539.4115_r1", 163, r4115_r1.0, r4115_r1.1),
+                    (
+                        "SRR15461539.4616_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCCTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"DCCCEDDFECFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIIGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHGHHGHHHHHHHHHGHHHHH",
+                    ),
+                    (
+                        "SRR15461539.5077_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCCCCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIHIHGGGGGFGHHHHHHHHHHHHHHHHHHHHHHHHHHGGHHHHHHHHGHHHHHHHHHHHHGGHHHHHGHHGHHHHHHHGHHHHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.5820_r1",
+                        99,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCCABFCBFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIHGGGGGHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHGHHHHHHHHHHHHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.6438_r1",
+                        99,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"DEDDDBCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIIGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHGHHHHHHHHHHHHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.7776_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"BBBBBBBFBBFFGGGGGGFFGGGGHGHGHGGHHHHHHHHHHHGHHHHHHHHHHHGHHHHHHHHGGGGGGFHHHFGHHHHFHHHHFHEGHGHGHGHGHHHHHEHHHGHHHHHHDGHHHHGGCHGHGFGHHGGFFHHHHGGHGHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.11929_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGATGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCCBAFBCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHGGGGGGGHHHGHHHHHHHHHHHHHHHHHHHHHHHHHHHGHHHGHHHHHHHHGHHHHGGHHHHFHHHGHHHHHHHGHGGHHHHHHH",
+                    ),
+                    (
+                        "SRR15461539.12632_r1",
+                        163,
+                        b"GGCAGAGAGAATTTTCTGAACTATTTATGGACAACAGTCAAACAACAATTCTTTGTACTTTTTTTTTTCCTTAGTCTTTCTTTGAAGCAGCAAGTATGGTGAGCAAGCTTTCTCACAAGCATTTGGTTTTAAATTATGGAGTATGTTT",
+                        b"CCCCDCCFCCFFGGGGGGGGGGHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHIIIIIGGGGGHHHHHFHHHHHHHHHHHHHGHHHHHHHHHHHGHHHHHHHHHHHHHHHHHHGHGHHHGHHHHGGGHHHHHHHGHHHHHHHH",
+                    ),
+                ];
+                for (qn, fl, sq, ql) in maj_2s_r1s {
+                    recs.push(mk_ascii_rec(qn, fl, 24, &[(148, Kind::Match)], sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.2157_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r2157_r2.0,
+                    r2157_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.4115_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r4115_r2.0,
+                    r4115_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.5357_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r5357_r2.0,
+                    r5357_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.173851_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r173851_r2.0,
+                    r173851_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_r1",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (5, Kind::SoftClip)],
+                    r96984_r1.0,
+                    r96984_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r96984_r2.0,
+                    r96984_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_r1",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (5, Kind::SoftClip)],
+                    r340570_r1.0,
+                    r340570_r1.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_r2",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58, &[("chr9", ref58.len())], recs).expect("m_w58");
+            }
+
+            // 2) Negative control (a-3'): genuine 4-bp MNP (`2` spanning `340570_r2` reads) +
+            //    `sc3v` where `3/3` reads cover `0..4` (`"TTCC"`) and `1/3` read (`96984_r1`)
+            //    carries a minority tail base past `mnt_len = 4` (`keep = 4 >= mnt_len` -> STILL folds into MNP (`VD=5`) under `COMPAT_OFF`!).
+            let bam58_neg_mnp3 = dir.join("m_w58_neg_mnp3.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m1",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m2",
+                    99,
+                    109,
+                    &[(150, Kind::Match)],
+                    &r340570_r2.0[1..],
+                    &r340570_r2.1[1..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_4s_a",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (4, Kind::SoftClip)],
+                    &r96984_r1.0[..150],
+                    &r96984_r1.1[..150],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_4s_b",
+                    163,
+                    25,
+                    &[(145, Kind::Match), (4, Kind::SoftClip)],
+                    &r340570_r1.0[1..150],
+                    &r340570_r1.1[1..150],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.96984_5s_tail",
+                    99,
+                    24,
+                    &[(146, Kind::Match), (5, Kind::SoftClip)],
+                    r96984_r1.0,
+                    r96984_r1.1,
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_neg_mnp3, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_neg_mnp3");
+            }
+
+            // 3) `SOFTCLIPS5END` (`right_pos = 174`) both ways using verbatim `340570_r2` suffixes:
+            //    - `bam58_sc5_hijack`: `3 x 2S85M` ("CC") + `2 x 5S85M` ("TTTCC") + `1` spanning `340570_r2` -> hijacked in `COMPAT_V1_3` (`VD=6`), suppressed in `only_switch(57)` & `COMPAT_OFF`!
+            //    - `bam58_neg_mnp5`: `2` spanning `340570_r2` + `2 x 4S85M` ("TTCC") + `1 x 5S85M` ("TTTCC") -> `keep = 4` BEFORE reverse -> STILL folds into MNP (`VD=5`) under `COMPAT_OFF`!
+            let bam58_sc5_hijack = dir.join("m_w58_sc5_hijack.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_span",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                for k in 0..3usize {
+                    let fl = if k % 2 == 0 { 99 } else { 147 };
+                    recs.push(mk_ascii_rec(
+                        &format!("SRR15461539.340570_2s_{k}"),
+                        fl,
+                        174,
+                        &[(2, Kind::SoftClip), (85, Kind::Match)],
+                        &r340570_r2.0[64..],
+                        &r340570_r2.1[64..],
+                    ));
+                }
+                for k in 0..2usize {
+                    let fl = if k == 0 { 99 } else { 147 };
+                    recs.push(mk_ascii_rec(
+                        &format!("SRR15461539.340570_5s_{k}"),
+                        fl,
+                        174,
+                        &[(5, Kind::SoftClip), (85, Kind::Match)],
+                        &r340570_r2.0[61..],
+                        &r340570_r2.1[61..],
+                    ));
+                }
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_sc5_hijack, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_sc5_hijack");
+            }
+            let bam58_neg_mnp5 = dir.join("m_w58_neg_mnp5.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m1",
+                    147,
+                    108,
+                    &[(151, Kind::Match)],
+                    r340570_r2.0,
+                    r340570_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_m2",
+                    99,
+                    109,
+                    &[(150, Kind::Match)],
+                    &r340570_r2.0[1..],
+                    &r340570_r2.1[1..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_4s_a",
+                    99,
+                    174,
+                    &[(4, Kind::SoftClip), (85, Kind::Match)],
+                    &r340570_r2.0[62..],
+                    &r340570_r2.1[62..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_4s_b",
+                    147,
+                    174,
+                    &[(4, Kind::SoftClip), (85, Kind::Match)],
+                    &r340570_r2.0[62..],
+                    &r340570_r2.1[62..],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.340570_5s_tail",
+                    99,
+                    174,
+                    &[(5, Kind::SoftClip), (85, Kind::Match)],
+                    &r340570_r2.0[61..],
+                    &r340570_r2.1[61..],
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_neg_mnp5, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_neg_mnp5");
+            }
+
+            // 4) Switch #58 v1.3-first preservation check (`bam58_neg_1s`): `1S` cluster (`6 x 146M1S "T"`)
+            //    + `2 x 3S` reads (`146M3S "TTC"`, `pmean = 12 <= 5 * 8`, full `1..3` ref match)
+            //    + `2` spanning V617F R2s mirrors `HG002.GRCh38.2x250.bam` `chr20:10020970`
+            //    (`HISEQ1:93:H2YHMBCXX:1:1110:9946:2834` `4S246M` `"ATTA"` & `D00360:96:H2YLYBCXX:1:1108:2120:43490` `1S248M` `"A"`)
+            //    and is preserved (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
+            let bam58_neg_1s = dir.join("m_w58_neg_1s.bam");
+            {
+                let mut recs = Vec::new();
+                for (qn, fl, st, cg, sq, ql) in wt_reads {
+                    recs.push(mk_ascii_rec(qn, fl, st, cg, sq, ql));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461539.2157_r2",
+                    83,
+                    108,
+                    &[(151, Kind::Match)],
+                    r2157_r2.0,
+                    r2157_r2.1,
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.5357_r2",
+                    99,
+                    109,
+                    &[(150, Kind::Match)],
+                    &r5357_r2.0[1..],
+                    &r5357_r2.1[1..],
+                ));
+                for (idx, (sq, ql, fl)) in [
+                    (r2157_r1.0, r2157_r1.1, 163u16),
+                    (r2157_r1.0, r2157_r1.1, 99u16),
+                    (r4115_r1.0, r4115_r1.1, 163u16),
+                    (r4115_r1.0, r4115_r1.1, 99u16),
+                    (r5357_r1.0, r5357_r1.1, 99u16),
+                    (r5357_r1.0, r5357_r1.1, 163u16),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let off = idx % 2;
+                    recs.push(mk_ascii_rec(
+                        &format!("mpn_1s_{idx}"),
+                        fl,
+                        24 + off,
+                        &[(146 - off, Kind::Match), (1, Kind::SoftClip)],
+                        &sq[off..147],
+                        &ql[off..147],
+                    ));
+                }
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.173851_3s_a",
+                    163,
+                    24,
+                    &[(146, Kind::Match), (3, Kind::SoftClip)],
+                    &r173851_r1.0[..149],
+                    &r173851_r1.1[..149],
+                ));
+                recs.push(mk_ascii_rec(
+                    "SRR15461538.173851_3s_b",
+                    99,
+                    25,
+                    &[(145, Kind::Match), (3, Kind::SoftClip)],
+                    &r173851_r1.0[1..149],
+                    &r173851_r1.1[1..149],
+                ));
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&bam58_neg_1s, &[("chr9", ref58.len())], recs)
+                    .expect("m_w58_neg_1s");
+            }
+
+            (
+                fa58,
+                bam58,
+                bam58_neg_mnp3,
+                bam58_neg_mnp5,
+                bam58_sc5_hijack,
+                bam58_neg_1s,
+            )
+        }
+        let (fa58, bam58, bam58_neg_mnp3, bam58_neg_mnp5, bam58_sc5_hijack, bam58_neg_1s) =
+            build_switch58_mpn_fixtures(dir.path());
+
+        // Switch 59 (index 58, `sv_filter_proper_pair_and_dovetail_dup` — Issue #231 Part 1 / #214 Group 1):
+        // Real-data provenance: NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa`
+        // `chr21:17606601-17606960`, `chr22:20007066-20007415`, `chr21:23610291-23610640`,
+        // `chr22:19726926-19727275`), replaying verbatim proper-pair / same-start / mis-signed FR /
+        // adapter-dovetail read pairs (`D00360:95:H2YWMBCXX:2:1212:10882:53750` `83/163` at
+        // `chr21:17606640`, `D00360:95:H2YWMBCXX:1:2103:3652:31653` `83/163` at `chr21:17606658`,
+        // `HISEQ1:93:H2YHMBCXX:1:2203:7386:60885` `147/99` at `chr22:20007105/20007106`,
+        // `D00360:97:H2YVMBCXX:2:2204:15615:66832` unflagged `81/161` at `chr21:23610331`,
+        // `D00360:94:H2YT5BCXX:2:1101:10702:13815` mis-signed `81/161` at `chr22:19726969/19726966`,
+        // plus `HISEQ1:93:H2YHMBCXX:2:1105:1863:26249` at `chr21:15031928` — `83/163` same-start
+        // `12S238M`/`238M12S` in HG002 with `0x0002` cleared and 1 bp trimmed/shifted to unflagged
+        // `81/161` `12S238M`/`237M12S` at `chr21:15031928/15031929` to isolate `12 == SEED_2`
+        // boundary-anchored adapter dovetails).
+        type Switch59DupFixtures = (
+            PathBuf,
+            PathBuf,
+            [(&'static str, PathBuf, PathBuf, &'static str); 4],
+        );
+        fn build_switch59_hg002_dup_fixtures(dir: &Path) -> Switch59DupFixtures {
+            let mk_pe_ascii = |qname: &str,
+                               flag: u16,
+                               start_1: usize,
+                               cigar_ops: &[(usize, Kind)],
+                               seq: &[u8],
+                               qual_ascii: &[u8],
+                               mate_start_1: usize,
+                               tlen: i32|
+             -> RecordBuf {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qname,
+                    0,
+                    Flags::from(flag),
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    Some((0, mate_start_1, tlen)),
+                )
+            };
+
+            // Species A (primary 4-law matrix BAM): `chr21:17606601-17606960` (`360 bp`),
+            // `83/163` inward proper pairs at `chr21:17606640` (local `40`) & `17606658` (local `58`).
+            let ref59_a: &[u8] = b"CTTACAAATTATATATAAATATAGATGCTTAAACAGAGACTATGCTTCAACAAAATCTGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTCTAGAATAGATTCTTGGGAGACTTACTGTTCAAAAGGTATGAATATTTTTATAGATCTTGATAATATTGCCAAATTGCTCTCTACAAGTATCTT";
+            assert_eq!(ref59_a.len(), 360);
+            let fa59_a = write_multi_contig_fasta(dir, "m_w59_a", &[("chr21", ref59_a)]);
+            let bam59_a = dir.join("m_w59_a.bam");
+            {
+                let seq_53750 = b"CTATGCTTCAACAAAATCTGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTC";
+                let q83_53750 = b"HHHECH?HCIIHGHGIHIIHIHHHHEIIHHEHCHIHIIIHEHIIGHHHIIIIHIHIIIGFHEGIHHHHIIIIIIIIIIHFHGGIIHHHHHHHIIIIIIIHIIHIIIIIHIIHIIIIIIIIIHIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHHIHHGD<<CIIIIIIIIIIIIIIIIIIHHDDDDD";
+                let q163_53750 = b"DDDDDIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIHIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIHEHIIIIIIHIIIIHHIIIIIHIGHIGIIIIIHIIIIIIIIIIIHHHHEHHHIIHIHHIIIIIIIGIIIIHCEHEHIIGEE?@GFHHI0FGHFHIHGHIIIIIIIIIIHHEHIHIFHCHHIIH/C@CHHIHHIHIG";
+                let seq83_31653 = b"TGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTCTAGAATAGATTCTTGGGAGACTTACTGTTCAAAAG";
+                let q83_31653 = b"HEGIIHEFHIHEHHFEEFHEIHIHHHHHGEFIIHFEHIIIHHHIIHHHFHIHIIIIIIHHHGC?HHHIGIIIHHHIHIHHGIIIIIHIIGIIIIHHHGHHIIFHIIIHHIIIIIIIIIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIHIIIIIIIHHC<<<<<IIIIIIIIIHHIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIHIIIIIIIIIIDDDDD";
+                let seq163_31653 = b"TGCATACCTTACATGTTTTGTACTATTTTTTTTCACTCTACATACTACTTATCCATTAACTACTCTTCAAAAACAAAATTTTAAAAGTTGCATAAAAATATTCTATCATTTACTTAATGTTGACAGTTTAGTTCTTTCCATTTTTGCAATTACAAAGTGTAAGAGACATCCATATTCATACATGTTCGTCTGCATTTCTAATTATACTTCTAGAATAGATTCTTGGGAGACTTACTGTTCAAAAGAGATT";
+                let q163_31653 = b"DDDDDGHHIIHIGIIHHIIIIIIIIIIIIIIIIIIIIIIIHIIIHIHIIIIIIIHIIIIIHHHIIIIGHGHHGDHHHFHIHIHGHHHHIIIIGHHHHIIIIDGHHIFHIGHEHIGHFHHHHFCHHHHIIG1GH1FHHCCFHHIIIH?H1FGFGCC?GH?GHFGHHEHHIC0CHIIIIHIGH0GEHH/CH/C9CEHIIHHHHEHHH?9GHCH/:C/D7F/AG-8G---A-77FG7AF-9F88-77----6-";
+                let mut recs = Vec::with_capacity(12);
+                for rep in 0..3usize {
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:2:1212:10882:53750_{rep}"),
+                        83,
+                        40,
+                        &[(228, Kind::Match)],
+                        seq_53750,
+                        q83_53750,
+                        40,
+                        228,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:2:1212:10882:53750_{rep}"),
+                        163,
+                        40,
+                        &[(228, Kind::Match)],
+                        seq_53750,
+                        q163_53750,
+                        40,
+                        -228,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:1:2103:3652:31653_{rep}"),
+                        83,
+                        58,
+                        &[(245, Kind::Match)],
+                        seq83_31653,
+                        q83_31653,
+                        58,
+                        245,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:95:H2YWMBCXX:1:2103:3652:31653_{rep}"),
+                        163,
+                        58,
+                        &[(245, Kind::Match), (5, Kind::SoftClip)],
+                        seq163_31653,
+                        q163_31653,
+                        58,
+                        -245,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_a, &[("chr21", ref59_a.len())], recs)
+                    .expect("m_w59_a");
+            }
+
+            // Species B: `chr22:20007066-20007415` (`350 bp`), `HISEQ1:93:H2YHMBCXX:1:2203:7386:60885`
+            // (`147/99` `68S182M`/`183M67S` proper-pair adapter read-through at `chr22:20007105/20007106` == local `40`/`41`).
+            let ref59_b: &[u8] = b"CAACATGGCACAACCCTGTCTGTACAAAAAATACAAAAATTAGCCAGGCATGGCCGGGAGCGGTGGCTCACACCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTCAGGAGTTCGACACCAGCCTGGACATGGTGAAATCCCATCTCTATTAAAAAAAAAAATTTAAAAATTAGCTGGTGATGGTGGCAGGCACCTGTAATCCCAGCTACTCGGGAGGTTGAGGCAGGAGAATTGCTTGAACGTGGGAGGTGAAGGTTGCAGTGAGCCAAGAATGCGCCACTGCACCCCAGTCTGGGTGACAGAGCGAGACTCCGTCTCAAAACAAACAAACA";
+            assert_eq!(ref59_b.len(), 350);
+            let fa59_b = write_multi_contig_fasta(dir, "m_w59_b", &[("chr22", ref59_b)]);
+            let bam59_b = dir.join("m_w59_b.bam");
+            {
+                let seq147 = b"TTTTTTTTTTTTAATGATACGGCGACCACCGAGATCTACACTCTTTCCCTCACGACGCTCTTCCGATCTTAGCCAGGCATGGCCGGGAGCGGTGGCTCACACCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTCAGGAGTTCGACACCAGCCTGGACATGGTGAAATCCCATCTCTATTAAAAAAAAAAATTTAAAAATTAGCTGGTGATGGTGGCAGGCACCTGTAATCCC";
+                let q147 = b"6+35+D:E@-@6-@-HF@>D@+<@--85-F6@8CHHEF@-@-G@?EE8B.8>DB7,.FBHEHIHFHHGAGHHHEIHHHH?IIIIIIHHIHHFIHHEHE?IIIIIIHIHIIIGIIIIIGHHHHIIHIIIIIIIHIIIIIIIIFHIIIIHHHIHGIHIIIIIHIHHIIIIGIHIIHIIGHIHIIIIHHHHIIIIHHIHHIHHIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIHIIIIIDBDDD";
+                let seq99 = b"TAGCCAGGCATGGCCGGGAGCGGTGGCTCACACCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTCAGGAGTTCGACACCAGCCTGGACATGGTGAAATCCCATCTCTATTAAAAAAAAAAATTTAAAAATTAGCTGGTGATGGTGGCAGGCACCTGTAATCCCAGATCGGAAGAGCACACGTCTGAACTCCAGTCACACTTGAATCTCGTATGCCGTCTTCTGCTTGAAAAA";
+                let q99 = b"DDDDDICHHIHIHIIGIIIIIIIIIIIIIIIIIIGHIIIIIHIIIIIIIIIIIIIHIIIIIIHGIIIIIHHIIIIIIGIIIHIIIIHIIIHIHIIIIIIHIFHIIIIIIIIIIIIHIIIIIIIGIIIIIIIIGDEHHIIHHHHIIIIICHHIIIIFHHIIIHIIIIIDHGIIIHIICHHIHIIH@FHHIIIIHGIGHHHHHHHHHHIIIIIIGHICGFGHEH8-F-FGHHIHED@CFHHHHFFHHCHHII";
+                let mut recs_b = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs_b.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:1:2203:7386:60885_{rep}"),
+                        147,
+                        40,
+                        &[(68, Kind::SoftClip), (182, Kind::Match)],
+                        seq147,
+                        q147,
+                        41,
+                        184,
+                    ));
+                    recs_b.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:1:2203:7386:60885_{rep}"),
+                        99,
+                        41,
+                        &[(183, Kind::Match), (67, Kind::SoftClip)],
+                        seq99,
+                        q99,
+                        40,
+                        -184,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_b, &[("chr22", ref59_b.len())], recs_b)
+                    .expect("m_w59_b");
+            }
+
+            // Species E: `chr21:15031889-15032238` (`350 bp`), `HISEQ1:93:H2YHMBCXX:2:1105:1863:26249`
+            // (`83/163` same-start `12S238M`/`238M12S` in HG002 at `chr21:15031928`, with `0x0002`
+            // cleared to unflagged `81/161` and the forward mate 1 bp trimmed/shifted to `237M12S`
+            // `...AGATCGGAAGAG` at local `41` == `chr21:15031929` vs `12S238M` `CTCTTCCGATCT...`
+            // at local `40` == `chr21:15031928`), strictly isolating `is_overlapping_adapter_dovetail`
+            // (`0x0002 == 0`, `start != mate_start`, `read_dir_num * (start - mate_start) == +1 > 0`,
+            // `12 == SEED_2 < 16` boundary-anchored core match).
+            let ref59_e: &[u8] = b"GGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTTTTGATTTTTAGCTCAAAGCCAAGCCATTAATAACAAAGCCAGAACTATGACTATCCAAAACAAGAACTCTTC";
+            assert_eq!(ref59_e.len(), 350);
+            let fa59_e = write_multi_contig_fasta(dir, "m_w59_e", &[("chr21", ref59_e)]);
+            let bam59_e = dir.join("m_w59_e.bam");
+            {
+                let seq83 = b"CTCTTCCGATCTCTCTGAAAAGTGCTGAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGT";
+                let q83 = b".F>8--B..-B.869..@HB669.69..:DD7:7.ED:....//@ECGD/HCHF</F<</<///EE@H=E<EG<000IHIHCCHGC@HD?D1EHHHEGCGHHGGCCG<CD<11?HIIHGF?=EEC@HHFC?CHDC@D1<<11C1<C<11<DC@D1@1HGCCEGCHH@CH@C1EG<<1CCGD11F1D1<C1D<D<@CC<1C@C@C<@<<FCC<CC@F<<<<@IIFIHGEHF<1CD1EF<<@HH?HFD@DDD";
+                let seq163 = b"CTCTGAAAAGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTAGATCGGAAGAG";
+                let q163 = b"?DADDEHHIIHIIIIIIIIIGHHHHHHIIIHHEHIIIIGHIIIHHHHIIHHHGHIIHHHEHDHHECHHIIIIIICFHHII?CGHIGH1DGHFHHHHHHEHICFHIIEEHHHD<EHHIFHHEHHHHEEHHGHHIIIIHEHH?GH111<CHHFH?GH?GEEHCFCGH<<C@0DDF@D0D<C0DGHEDDHC?GC</E:<DHG/CC@G/D/8D.:DEFGHIHDBCA@.8FGCHA.68BHIGH?E8F---@AD-8";
+                assert_eq!(&seq83[..12], b"CTCTTCCGATCT");
+                assert_eq!(&seq163[238..], b"AGATCGGAAGAG");
+                let mut recs_e = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs_e.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_{rep}"),
+                        81,
+                        40,
+                        &[(12, Kind::SoftClip), (238, Kind::Match)],
+                        seq83,
+                        q83,
+                        41,
+                        238,
+                    ));
+                    recs_e.push(mk_pe_ascii(
+                        &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_{rep}"),
+                        161,
+                        41,
+                        &[(237, Kind::Match), (12, Kind::SoftClip)],
+                        &seq163[1..],
+                        &q163[1..],
+                        40,
+                        -238,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_e, &[("chr21", ref59_e.len())], recs_e)
+                    .expect("m_w59_e");
+            }
+
+            // Species C: `chr21:23610291-23610640` (`350 bp`), `D00360:97:H2YVMBCXX:2:2204:15615:66832`
+            // unflagged `81/161` (`0x0002 == 0`) same-start (`chr21:23610331` == local `41`).
+            let ref59_c: &[u8] = b"GAAGACACAGAGACACTGGAAGAATGACATGCAAGAACGGAGGCAGAGATTGGAGTAAGGCATCTACAAGCCAAGGAATGCCAAGGAATGCTGGCTGTCACCAGAAGCTAAGAGAGAGGCATGCAACAGATTCTCTTTCCAAATTCTCAGAAGGAACCAACTCGCTGATACCTTGATATTGAACTTCTAGCCTCCGGAACTGTGAGACAATAAATTTATGTTGCTTTAAGCCATCCATCATGTAGTACTCATACCCTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTGGTGGGGGGGCGGAGTCTCGCTCTGTCGCCCAGGCTGGAGTGCAGTGGCACCGTCTCGGCTCA";
+            assert_eq!(ref59_c.len(), 350);
+            let fa59_c = write_multi_contig_fasta(dir, "m_w59_c", &[("chr21", ref59_c)]);
+            let bam59_c = dir.join("m_w59_c.bam");
+            {
+                let seq81 = b"CGTGTGCACTTTCGATCTAGGCAGAGAGTGGAGTAAGGCATCTAAAAGCCAAGGAAATCCAAGGAATGCTGGCTGTCACCAAAAGCTAAAAGAGAGGCATGCAACAGAATCTCTTTCCAAATTCTCAGAAGGAACCAACCCGCTGACACCTTGATATTTAACTTCTAGCCTCCGGAACTGTGAGACAATAAATTTATGTTGCTTTAAGCCATCCATCATGCAATACTCAGTACCCTCTTTTTTTTTTTTT";
+                let q81 = b",5-86-6-58--F8-EB-6?B68--.66FB6.EEF8.....6.6.6B..B86..B;...79;.A99.;...FB8:...-...CD.@C@;/D<///<<<///<EG@ED<0D<0<@D<CD0G@<0CC<1?GE?HHHDECC</C1@@F<1<1D1<<D<1?<1CHEF1G1<0C<0DD1C?E@D<1FC1FE@C<EHD?HG<<1F@11C<D<<11G<1?<<111<11?H@FD1CC1<D0HC<0DHHHD?HHDDDAD";
+                let seq161 = b"AGGCAGAGATTGGAGTAAGGCATCTACAAGCCAAGGAATGCCAAGGAATGCTGGCTGTCACCAGAAGCTAAGAGAGAGGCATGCAACAGATTCTCTTTCCAAATTCTCAGAAGGAACCAACTCGCTGACACCTTGATATTGAACTTCTAGCCTCCGGAACTGTGAGACAATAAATTTATGTTGCTTTAAGCCATCCATCATGCAATACTCAGTACCCTCTTTTTTTTTTTTTAGTTTGGANGAACCTCTT";
+                let q161 = b"DDDD@HHIIIHHIGIHHHHIHIIIIIIIHHHGHIIIHIIIIIIIIGGIHIHGHIIIHIIIIHIIHIIGIIIIIIHIIHGGHHHIGHFHIGIIGGIEIIIGHFHHIHIIIGHIIIHHHHEHDHEHIIIIIHCHIIIHIIIIIIIIHIIHIGIIIIIHHHIHIIHIFECEHHIIIIHEHIIIHHCHIIHHHHHHHHHHHIHHH?H?GH?FGEHHHHICFHIGFHHEHHHH:DD+-6---6--#--10-4-6-";
+                let mut recs = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:97:H2YVMBCXX:2:2204:15615:66832_{rep}"),
+                        81,
+                        41,
+                        &[
+                            (18, Kind::SoftClip),
+                            (211, Kind::Match),
+                            (1, Kind::Insertion),
+                            (20, Kind::Match),
+                        ],
+                        seq81,
+                        q81,
+                        41,
+                        236,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:97:H2YVMBCXX:2:2204:15615:66832_{rep}"),
+                        161,
+                        41,
+                        &[
+                            (211, Kind::Match),
+                            (1, Kind::Insertion),
+                            (20, Kind::Match),
+                            (18, Kind::SoftClip),
+                        ],
+                        seq161,
+                        q161,
+                        41,
+                        -236,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_c, &[("chr21", ref59_c.len())], recs)
+                    .expect("m_w59_c");
+            }
+
+            // Species D: `chr22:19726926-19727275` (`350 bp`), `D00360:94:H2YT5BCXX:2:1101:10702:13815`
+            // unflagged `81/161` (`chr22:19726969` == local `44`, `pnext = 41`, `tlen = +226`),
+            // isolating `is_overlapping_missigned_fr` (`0x0002 == 0`, `start != mate_start`, non-adapter clip).
+            let ref59_d: &[u8] = b"TGTGGACGCCGTGAGGACGCTGTCGGGGTGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGTCGGGGCTGTGAGGGCGCTGTGGACGCGGTGAGGGCGCTGTGGACGCGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGCGGACATTAAGGACGCTGTGGACGCGGTGACGACACTGTGGGGACGGTGAGGACGCTGTGGACGCCGTGAGGACGCTGTCGGGGCGGTGAGGACGCTGTCGGGGAGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGTGGGGGCGGTGAGGGCGCTGCGGACGTTGAGGACGCTGTGGACGCGGTGAGGACACTGTGGGGACAGTGA";
+            assert_eq!(ref59_d.len(), 350);
+            let fa59_d = write_multi_contig_fasta(dir, "m_w59_d", &[("chr22", ref59_d)]);
+            let bam59_d = dir.join("m_w59_d.bam");
+            {
+                let seq161 = b"TGTGGGGGCGGTGAGGACGCTGTCGGGGCTGTGAGGGCGCTGTGGACGCGGTGAGGGCGCTGTGGGCGCGGGGGGGACGCTGTGGGGGCGGGGAGGACGCTGAGGACAGGAAGGACGCTGTGGGCGCGGTGACGACGCTGTGGGGACGGGGAGGACGCTGTGGAGGCAGTGAGGACGCTGGCGGGGCGGTGGGGACGCTGTCGGGGCGGTGAGGACGCTGGGGTCGGGGGTGGGTCGTGTGGGGCGAGGG";
+                let q161 = b"DDDDDIIIIIIHHIIIHIIIIIIIIIIIH/DDHFHH0GHHIIEHH?FH/C//C1FEHHHD?C<CE0<E/CH/<//</<DCHD0<GHCC/DD/</<D0<//0:0<D0<11100<ED0C/00<0@00D</D////://-//E@/:G-8-:8-:-?<..:-88:GH..9..96A9;B--?<--,-,75=,75,,5=5-,7,885-87<,,,7,5--8--5,-5,8++5+3,,++++,+-66---46+-+++55";
+                let seq81 = b"GGGGGGCGGAGGGGTGCTGTTCCGATCGTGGGGGGGCGGTGGGGACGCTGTCGGGGCGGTGAGGGCGCTGTGGACGCGGTGAGGGCGCTGTGGACGCGGTGAGGACGCTGTGGGGGCGGTGAGGACGCTGCGGACATTAAGGACGCTGTGGACGCGGTGACGACACTGTGGGGACGGTGAGGACGCTGTGGACGCCGTGAGGACGCTGTCGGGGCGGTGAGGACGCTGTCGGGGAGGTGAGGACGCTG";
+                let q81 = b"76,7--5-88,8-@588-,--=<BB,,,6,,,HD<C<C>68-,85,A,?E6,?EDC@.GCHC?-HCHFBB.E?8-C=GGIHHDE?/ED@EGCD//HD/EFD/DEE<HG@HCDF?D/D@D1E@CD0DHE<?<HEDE?D<10CDC/1C0C0EC</C0G@HHECHF@CCCDFEHCD<CEGIHEEECEED1G=C<<?HE1HHHHEHHHHDGIE<IHIIIIHHHHIHIIIIIIIIIIIIIIIIIIIIIDDDDD";
+                let mut recs = Vec::with_capacity(12);
+                for rep in 0..6usize {
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:94:H2YT5BCXX:2:1101:10702:13815_{rep}"),
+                        161,
+                        41,
+                        &[(220, Kind::Match), (30, Kind::SoftClip)],
+                        seq161,
+                        q161,
+                        44,
+                        226,
+                    ));
+                    recs.push(mk_pe_ascii(
+                        &format!("D00360:94:H2YT5BCXX:2:1101:10702:13815_{rep}"),
+                        81,
+                        44,
+                        &[(31, Kind::SoftClip), (217, Kind::Match)],
+                        seq81,
+                        q81,
+                        41,
+                        226,
+                    ));
+                }
+                write_multi_contig_bam(&bam59_d, &[("chr22", ref59_d.len())], recs)
+                    .expect("m_w59_d");
+            }
+
+            (
+                fa59_a,
+                bam59_a,
+                [
+                    ("chr22:20007105_147_99", fa59_b, bam59_b, "chr22:1-350"),
+                    ("chr21:23610331_81_161", fa59_c, bam59_c, "chr21:1-350"),
+                    (
+                        "chr22:19726969_missigned_fr",
+                        fa59_d,
+                        bam59_d,
+                        "chr22:1-350",
+                    ),
+                    (
+                        "chr21:15031928_12s_dovetail",
+                        fa59_e,
+                        bam59_e,
+                        "chr21:1-350",
+                    ),
+                ],
+            )
+        }
+        let (fa59_a, bam59_a, sw59_extra_species) = build_switch59_hg002_dup_fixtures(dir.path());
+
+        // Switch 60 (index 59, `sv_filter_weak_unpaired_split_inv` — Issue #231 Part 1 / #214 Group 2):
+        // Real-data provenance: NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa`
+        // `chr21:17628701-17628920` + `chr21:17661275-17661554` symbolic `<INV>` at `chr21:17628803`
+        // via `D00360:96:H2YLYBCXX:1:1204:9812:23393`, plus `chr21:19959901-19960230` explicit-`<INV>`
+        // `TYPE=Complex` at `chr21:19959975` via `D00360:97:H2YVMBCXX:1:2105:14554:66103` and
+        // `find_inv_sub_paths` `scv.cnt == 1` singleton soft-clip rescue suppression).
+        type Switch60InvFixtures = (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf);
+        fn build_switch60_hg002_inv_fixtures(dir: &Path) -> Switch60InvFixtures {
+            let mk_pe_ascii = |qname: &str,
+                               flag: u16,
+                               start_1: usize,
+                               cigar_ops: &[(usize, Kind)],
+                               seq: &[u8],
+                               qual_ascii: &[u8],
+                               mate: Option<(usize, usize, i32)>|
+             -> RecordBuf {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qname,
+                    0,
+                    Flags::from(flag),
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    mate,
+                )
+            };
+
+            // 1) Symbolic `<INV>` (`chr21:17628803`, `VD=2, 1F/1R`):
+            //    Concatenated verbatim `chr21:17628701-17628920` (`220 bp`) +
+            //    verbatim `chr21:17661275-17661554` (`280 bp`) = `500 bp` (local `103` == `chr21:17628803`).
+            let mut ref60_sym = Vec::with_capacity(500);
+            ref60_sym.extend_from_slice(
+                b"CCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCAT",
+            );
+            ref60_sym.extend_from_slice(
+                b"CTGTACTTGGGGTTGCATTGTCTAAAATCAAAAGCAATGGTTTTTAATCTTTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCGGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATTAACCAGGCGTGGTGGCGGGC",
+            );
+            assert_eq!(ref60_sym.len(), 500);
+            let fa60_sym = write_multi_contig_fasta(dir, "m_w60_sym", &[("chr21", &ref60_sym)]);
+            let bam60_sym = dir.join("m_w60_sym.bam");
+            {
+                let seq_23393 = b"TTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCAGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATATTTTTGGCCAGGCACGGTGGCTCACGCCTGTAATCCCA";
+                let q83_23393 = b"FIIHEHH@FHEHIIIHHCIHG?GGHFHHIIIIHHEHHHHHFHEHFHHFEHE?IIIIIIHHIIIIIIIIHIIIIIHHIHHIIIIGIIHGIIIGIIIHIHIIIIHHHIHIHIIGHHIIGIHHIIIIIIIIHGIHIIIIIIIIIIIIIIIIIHHHIIHIIIIIGIIIIIIIIIIHIHIIIIIHHHGHIIGIIIIIIHHIIIIHIIIIIIIIIIIHIIIIIIIHHIIIIIIIIGIGIIIIIIIIIIHDDDDD";
+                let q99_23393 = b"DDDDDHIIIIIIIIIIGIGIIIIIIIIHHIIIIIIIHIIIIIIIIIIIHIIIIHHIIIIIIGIIHGHHHIIIIIHIHIIIIIIIIIIIGIIIIIHIIHHHIIIIIIIIIIIIIIIIIHIGIIIIIIIIHHIIGIHHGIIHIHIHHHIIIIHIHIIIGIIIHGIIIGIIIIHHIHHIIIIIHIIIIIIIIHHIIIIII?EHEFHHFHEHFHHHHHEHHIIIIHHFHGG?GHICHHIHIIHEHF@HHEHIIF";
+                let mut recs = vec![
+                    mk_pe_ascii(
+                        "D00360:96:H2YLYBCXX:1:1204:9812:23393_r",
+                        83,
+                        271,
+                        &[(209, Kind::Match), (39, Kind::SoftClip)],
+                        seq_23393,
+                        q83_23393,
+                        Some((0, 238, -242)),
+                    ),
+                    mk_pe_ascii(
+                        "D00360:96:H2YLYBCXX:1:1204:9812:23393_f",
+                        99,
+                        273,
+                        &[(207, Kind::Match), (37, Kind::SoftClip)],
+                        &seq_23393[2..246],
+                        &q99_23393[2..246],
+                        Some((0, 238, -240)),
+                    ),
+                ];
+                for (wi, ws) in [15usize, 30, 280, 290].into_iter().enumerate() {
+                    let (fl, tlen) = if wi % 2 == 1 {
+                        (147u16, -180)
+                    } else {
+                        (99u16, 180)
+                    };
+                    recs.push(mk_contig_rec(
+                        &format!("w60_sym_wt_{wi}"),
+                        0,
+                        Flags::from(fl),
+                        ws,
+                        &[(180, Kind::Match)],
+                        ref60_sym[ws - 1..ws - 1 + 180].to_vec(),
+                        [39u8; 180].to_vec(),
+                        Some((0, ws, tlen)),
+                    ));
+                }
+                write_multi_contig_bam(&bam60_sym, &[("chr21", ref60_sym.len())], recs)
+                    .expect("m_w60_sym");
+            }
+
+            // 2) Explicit `<INV>` `TYPE=Complex` (`chr21:19959975` on `chr21:19959901-19960230`, `330 bp`,
+            //    `D00360:97:H2YVMBCXX:1:2105:14554:66103` `83/163` `158M38S`/`156M36S` at local `79`/`81`) +
+            //    `find_inv_sub_paths` `scv.cnt == 1` across `softp != 0` and `softp == 0` scan branches.
+            let ref60_cpx: &[u8] = b"AGCCAGTTTTCCCAGCACCATTTATTAAACAGGGAATCCTTTCCCCATTTCTTGTTTTTGTCAGGTTTGTCAAAGATCAGATGGTTGTAGATATGTGGCATTATTTCTGAGGGCTCTGTTCTGTTCCATTGATCTATATCTCTGTTTTGGTACCAGTACCATGCTGTTTTGGTTACAGTAGCCTTGTAGTATAGTTTGAAGTCAGGTAGCGTGATGCCTCCAGCTTTGTTCTTTTGGCTTAGGATTGACTTGGTGATGCGGGCTCTTTTTTGGTTCCATATGAACTTTAAAGTAGTTTTTTCCAATTCTGTGAAGAAAGTCATTGGTAGC";
+            assert_eq!(ref60_cpx.len(), 330);
+            let fa60_cpx = write_multi_contig_fasta(dir, "m_w60_cpx", &[("chr21", ref60_cpx)]);
+            let seq_66103 = b"AGATGGTTGTAGATATGTGGCATTATTTCTGAGGGCTCTGTTCTGTTCCATTGATCTATATCTCTGTTTTGGTACCAGTACCATGCTGTTTTGGTTACAGTAGCCTTGTAGTATAGTTTGAAGTCAGGTAGCGTGATGCCTCCAGCTTTGTTCTTTTGACAAACCTGACAAAAACAAGAAATGGGGAAAGGATTCC";
+            let q83_66103 = b"HHGDHIHIIHG@IIIHHGHIHHIIIIHIIHHHHHHIHCHEIGHIIIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIHHIHIIIIIIGIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIHHIIIHIIIIIIIIHHIIIIIIIIIIIIIIDDDDD";
+            let q163_66103 = b"DADDDHFHHIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIHIIIHIHHIHHHHHHIIIIIIFHIIIIIIIIHIIHHEGHIHIIIIIHIHHIIIIIGIIIIIIHIGHIIIIIIIIHIIIIIIIIIIIIIHHHHHHHIIGIEHCCHEED0DGHIIHHHHHIIHECHHHFHG";
+
+            let wt_cpx_recs = || -> Vec<RecordBuf> {
+                [15usize, 30, 110, 140]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(wi, ws)| {
+                        let (fl, tlen) = if wi % 2 == 1 {
+                            (147u16, -180)
+                        } else {
+                            (99u16, 180)
+                        };
+                        mk_contig_rec(
+                            &format!("w60_cpx_wt_{wi}"),
+                            0,
+                            Flags::from(fl),
+                            ws,
+                            &[(180, Kind::Match)],
+                            ref60_cpx[ws - 1..ws - 1 + 180].to_vec(),
+                            [39u8; 180].to_vec(),
+                            Some((0, ws, tlen)),
+                        )
+                    })
+                    .collect()
+            };
+
+            let bam60_cpx = dir.join("m_w60_cpx.bam");
+            {
+                let mut recs = wt_cpx_recs();
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103",
+                    83,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q83_66103,
+                    Some((0, 79, 158)),
+                ));
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103",
+                    163,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q163_66103,
+                    Some((0, 79, -158)),
+                ));
+                write_multi_contig_bam(&bam60_cpx, &[("chr21", ref60_cpx.len())], recs)
+                    .expect("m_w60_cpx");
+            }
+
+            // Sub-12bp opposite-breakpoint rescue clip at local `75` (`chr21:19959975`, `74M10S`,
+            // `< SEED_2 = 12` so it cannot seed an SV on its own, only rescued by `find_inv_sub_paths` -> `realigndel`):
+            let mk_sub12_rescue_clip = || -> RecordBuf {
+                let mut seq_r = Vec::with_capacity(84);
+                seq_r.extend_from_slice(&ref60_cpx[..74]);
+                seq_r.extend_from_slice(b"AGAACAAAGC");
+                mk_contig_rec(
+                    "w60_sub12_opp75",
+                    0,
+                    Flags::from(163u16),
+                    1,
+                    &[(74, Kind::Match), (10, Kind::SoftClip)],
+                    seq_r,
+                    [39u8; 84].to_vec(),
+                    Some((0, 1, 84)),
+                )
+            };
+
+            // Sub-guard B1 (`find_inv_sub_paths` `softp != 0` with `scv.cnt == 1 < minr = 2`):
+            // 2 FF reads (`flag = 65`, `mlen < -3 * eff_max_rl` -> `svfinv3.cnt = 2 >= 2`),
+            // one carrying the `38S` clip at `237` (`softp = 237`), plus 1 sub-12bp `74M10S` rescue clip at `75`.
+            let bam60_sub_softp = dir.join("m_w60_sub_softp.bam");
+            {
+                let mut recs = wt_cpx_recs();
+                recs.push(mk_sub12_rescue_clip());
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103_ff_clip",
+                    65,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q83_66103,
+                    Some((0, 42, -620)),
+                ));
+                recs.push(mk_contig_rec(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103_ff_noclip",
+                    0,
+                    Flags::from(65u16),
+                    75,
+                    &[(150, Kind::Match)],
+                    ref60_cpx[74..224].to_vec(),
+                    [39u8; 150].to_vec(),
+                    Some((0, 40, -615)),
+                ));
+                write_multi_contig_bam(&bam60_sub_softp, &[("chr21", ref60_cpx.len())], recs)
+                    .expect("m_w60_sub_softp");
+            }
+
+            // Sub-guard B2 (`find_inv_sub_paths` `softp == 0` `2*max_read_length` scan with `scv.cnt == 1 < minr = 2`):
+            // 2 unclipped FF reads (`flag = 65`, `softp = 0`, `svfinv3.cnt = 2 >= 2`) + 1 proper-pair `158M38S` read (`scv.cnt == 1`)
+            // + 1 sub-12bp `74M10S` rescue clip at `75`.
+            let bam60_sub_scan = dir.join("m_w60_sub_scan.bam");
+            {
+                let mut recs = wt_cpx_recs();
+                recs.push(mk_sub12_rescue_clip());
+                for idx in 0..2usize {
+                    let st = 73 + idx * 2;
+                    recs.push(mk_contig_rec(
+                        &format!("w60_ff_unclipped_{idx}"),
+                        0,
+                        Flags::from(65u16),
+                        st,
+                        &[(150, Kind::Match)],
+                        ref60_cpx[st - 1..st - 1 + 150].to_vec(),
+                        [39u8; 150].to_vec(),
+                        Some((0, 40 + idx, -615)),
+                    ));
+                }
+                recs.push(mk_pe_ascii(
+                    "D00360:97:H2YVMBCXX:1:2105:14554:66103_single",
+                    99,
+                    79,
+                    &[(158, Kind::Match), (38, Kind::SoftClip)],
+                    seq_66103,
+                    q83_66103,
+                    Some((0, 79, 158)),
+                ));
+                write_multi_contig_bam(&bam60_sub_scan, &[("chr21", ref60_cpx.len())], recs)
+                    .expect("m_w60_sub_scan");
+            }
+
+            (
+                fa60_sym,
+                bam60_sym,
+                fa60_cpx,
+                bam60_cpx,
+                bam60_sub_softp,
+                bam60_sub_scan,
+            )
+        }
+        let (fa60_sym, bam60_sym, fa60_cpx, bam60_cpx, bam60_sub_softp, bam60_sub_scan) =
+            build_switch60_hg002_inv_fixtures(dir.path());
+        let fa61 = write_multi_contig_fasta(
+            dir.path(),
+            "m_w61_hg002",
+            &[("chr21", super::issue231_sw61_sw62_fixtures::SW61_REF)],
+        );
+        let bam61 = dir.path().join("m_w61_hg002.bam");
+        super::issue231_sw61_sw62_fixtures::write_raw_tuple_bam(
+            &bam61,
+            "chr21",
+            super::issue231_sw61_sw62_fixtures::SW61_REF.len(),
+            super::issue231_sw61_sw62_fixtures::SW61_READS,
+            false,
+        );
+        let fa62 = write_multi_contig_fasta(
+            dir.path(),
+            "m_w62_20398",
+            &[("chr21", super::issue231_sw61_sw62_fixtures::SW62_20398_REF)],
+        );
+        let bam62 = dir.path().join("m_w62_20398.bam");
+        super::issue231_sw61_sw62_fixtures::write_raw_tuple_bam(
+            &bam62,
+            "chr21",
+            super::issue231_sw61_sw62_fixtures::SW62_20398_REF.len(),
+            super::issue231_sw61_sw62_fixtures::SW62_20398_READS,
+            false,
+        );
+
+        // Switch 63 (index 62, `somatic_likely_requires_tumor_af_gt_normal`):
+        // Verbatim GRCh38.d1.vd1.fa chr22:50220810-50220920 (len 111), G>A at offset 54 (1-based pos 55).
+        // Provenance QNAMEs from SEQC2 FFX_IL_T_24h_1.slice.bam / FFX_IL_N_24h_2.slice.bam:
+        // K00169R:81:HNH35BBXX:2:2218:22810:45097 (tumor) & K00169R:81:HNH35BBXX:6:2208:29873:1103 (normal).
+        let (fa63, bam63_t, bam63_n) = {
+            let ref63: &[u8] = b"TGGCCGGGCGGGAGCCATGTCTGACACAGACTCCCCCAAGCTGATGCTGGCATCGGACACGTGTCCATGGGTGTTCCACCGTGGCCGGGTGGGAGCCACGTCCGACACGTT";
+            let mut alt63 = ref63.to_vec();
+            alt63[54] = b'A';
+            let fa63 = write_multi_contig_fasta(dir.path(), "m_w63_ffx", &[("chr22", ref63)]);
+            let mk_r = |name: &str, rev: bool, alt: bool| {
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    1,
+                    &[(ref63.len(), Kind::Match)],
+                    if alt { alt63.clone() } else { ref63.to_vec() },
+                    vec![35u8; ref63.len()],
+                    None,
+                )
+            };
+            let mut t_recs = Vec::with_capacity(100);
+            let mut n_recs = Vec::with_capacity(100);
+            for k in 0..100usize {
+                t_recs.push(mk_r(
+                    &if k == 0 {
+                        "K00169R:81:HNH35BBXX:2:2218:22810:45097".to_string()
+                    } else {
+                        format!("w63_t_{k}")
+                    },
+                    k % 2 == 1,
+                    k < 2,
+                ));
+                n_recs.push(mk_r(
+                    &if k == 0 {
+                        "K00169R:81:HNH35BBXX:6:2208:29873:1103".to_string()
+                    } else {
+                        format!("w63_n_{k}")
+                    },
+                    k % 2 == 1,
+                    k < 3,
+                ));
+            }
+            let bam63_t = dir.path().join("m_w63_ffx_t.bam");
+            let bam63_n = dir.path().join("m_w63_ffx_n.bam");
+            write_multi_contig_bam(&bam63_t, &[("chr22", ref63.len())], t_recs)
+                .expect("write m_w63_ffx_t.bam");
+            write_multi_contig_bam(&bam63_n, &[("chr22", ref63.len())], n_recs)
+                .expect("write m_w63_ffx_n.bam");
+            (fa63, bam63_t, bam63_n)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 57 switches across the 4 laws!
+        // Exhaustively execute all 63 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -14746,6 +15866,78 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                57 => Config {
+                    reference: fa58.to_string_lossy().into_owned(),
+                    bam: bam58.to_string_lossy().into_owned(),
+                    sample: "S_W58".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr9:145-195".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                58 => Config {
+                    reference: fa59_a.to_string_lossy().into_owned(),
+                    bam: bam59_a.to_string_lossy().into_owned(),
+                    sample: "S_W59".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-360".to_string()),
+                    min_reads: 1,
+                    sv_min_len: 100,
+                    vcf_min_splitreads: 0,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                59 => Config {
+                    reference: fa60_sym.to_string_lossy().into_owned(),
+                    bam: bam60_sym.to_string_lossy().into_owned(),
+                    sample: "S_W60".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-500".to_string()),
+                    min_reads: 2,
+                    sv_min_len: 250,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                60 => Config {
+                    reference: fa61.to_string_lossy().into_owned(),
+                    bam: bam61.to_string_lossy().into_owned(),
+                    sample: "S_W61".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:200-300".to_string()),
+                    min_reads: 2,
+                    vcf_min_vd: Some(VcfThreshold::new(4)),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                61 => Config {
+                    reference: fa62.to_string_lossy().into_owned(),
+                    bam: bam62.to_string_lossy().into_owned(),
+                    sample: "S_W62".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-1602".to_string()),
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                62 => Config {
+                    reference: fa63.to_string_lossy().into_owned(),
+                    bam: format!("{}|{}", bam63_t.display(), bam63_n.display()),
+                    sample: "W63_T|W63_N".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr22:20-90".to_string()),
+                    fisher: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -15094,6 +16286,64 @@ mod vcf_all_alleles_and_compat_off {
                                 .any(|f| f == "pSTD")
                         })
                     }
+                    57 => {
+                        // Switch 58 blocks minority 5S tail `"TTCCG"` from hijacking the
+                        // majority 2S `"TT"` *JAK2* V617F soft-clip cluster into `GTCT>TTCC`
+                        // and allows `adj_snv` minority-tail fallback (< 20%, pmean <= 5*cnt)
+                        // to rescue all 11 `sc3v` reads (9x 2S + 2x 5S) into `chr9:170 G>T` (`VD=16`).
+                        !rows
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t"))
+                            && rows.iter().any(|r| {
+                                r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=16;")
+                            })
+                    }
+                    58 => {
+                        // Switch 59 suppresses proper-pair (`0x0002` non-disjoint-outward),
+                        // same-start, mis-signed overlapping FR, and adapter-carrying overlapping
+                        // dovetail reads from seeding false `<DUP>` calls in `svfdup`/`svrdup`.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
+                            && !var_s.lines().any(|l| l.contains("<dup"))
+                    }
+                    59 => {
+                        // Switch 60 suppresses weak unpaired split-read `<INV>` calls (`cnt < minr + 3`)
+                        // lacking discordant `FF`/`RR` pair or short-span reciprocal soft-clip support.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=INV") || r.contains("\t<INV>\t"))
+                            && !var_s
+                                .lines()
+                                .any(|l| l.contains("<inv") || l.contains("\t<INV>\t"))
+                    }
+                    60 => {
+                        // Switch 61 bounds single-sample VCF `hi_check` by `AF` (`hicnt * min(hiaf, af) >= 0.5`),
+                        // filtering `HG002 chr21:16373691 GGG>AGC` (`DP=9, VD=2, AF=0.2222, HIAF=1.0`) as `v4`.
+                        rows.iter().any(|r| {
+                            r.starts_with("chr21\t242\t.\tGGG\tAGC\t")
+                                && r.split('\t').nth(6) == Some("v4")
+                        })
+                    }
+                    61 => {
+                        // Switch 62 suppresses long-span (`> 3 * eff_max_rl`) unpaired split-only `<INV>` calls
+                        // of any read count (`VD=6 >= 5`, `SPANPAIR=0`) on paired non-amplicon short-read runs.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=INV") || r.contains("\t<INV>\t"))
+                            && !var_s
+                                .lines()
+                                .any(|l| l.contains("<inv") || l.contains("\t<INV>\t"))
+                    }
+                    62 => {
+                        // Switch 63 reclassifies T_AF <= N_AF (`chr22:55 G>A`, T=2/100=0.02 vs N=3/100=0.03)
+                        // from `LikelySomatic` to `Germline` under `COMPAT_OFF` / `only_switch(62)`.
+                        rows.iter().any(|r| {
+                            r.starts_with("chr22\t55\t.\tG\tA\t")
+                                && r.contains("STATUS=Germline;")
+                                && !r.contains("STATUS=LikelySomatic;")
+                        })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -15244,6 +16494,244 @@ mod vcf_all_alleles_and_compat_off {
                     COMPAT_SWITCH_COUNT - 1
                 );
             }
+
+            if i == 57 {
+                // Verify `COMPAT_V1_3` is permanently frozen at switches `1..=57`
+                // (`!COMPAT_V1_3.adjust_mnp_sclip_min_span_support`):
+                const {
+                    assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13)
+                        && extract_variants(&vcf_v13)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=12;")),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy MNP sclip hijack (VD=12), got:\n{vcf_v13}"
+                );
+
+                // Verify `SOFTCLIPS5END` (`right_pos = 174`) hijack suppression under `only_switch(57)`
+                // and `COMPAT_OFF` vs frozen `COMPAT_V1_3`:
+                let mk_w58_sub = |bam_path: &std::path::Path, prof: CompatProfile| -> Config {
+                    let mut c = base_cfg.clone();
+                    c.bam = bam_path.to_string_lossy().into_owned();
+                    c.compat = prof;
+                    c
+                };
+                let vcf_sc5_v13 =
+                    run_core_vcf(&mk_w58_sub(&bam58_sc5_hijack, COMPAT_V1_3)).expect("sc5 v1.3");
+                let vcf_sc5_only =
+                    run_core_vcf(&mk_w58_sub(&bam58_sc5_hijack, only_i)).expect("sc5 only_57");
+                let vcf_sc5_off =
+                    run_core_vcf(&mk_w58_sub(&bam58_sc5_hijack, COMPAT_OFF)).expect("sc5 off");
+                assert!(
+                    extract_variants(&vcf_sc5_v13)
+                        .iter()
+                        .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=6;")),
+                    "{sw_label}: SOFTCLIPS5END frozen COMPAT_V1_3 must hijack 2S+5S cluster into GTCT>TTCC:\n{vcf_sc5_v13}"
+                );
+                assert!(
+                    !extract_variants(&vcf_sc5_only)
+                        .iter()
+                        .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t"))
+                        && !extract_variants(&vcf_sc5_off)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t")),
+                    "{sw_label}: SOFTCLIPS5END must truncate BEFORE reverse and block minority 5S hijack:\nONLY:\n{vcf_sc5_only}\nOFF:\n{vcf_sc5_off}"
+                );
+
+                // Negative control (a): genuine MNP with minority tail past `mnt_len` STILL folds
+                // into MNP under `COMPAT_OFF` across both `SOFTCLIPS3END` and `SOFTCLIPS5END`:
+                for (lbl, neg_bam) in [
+                    ("SOFTCLIPS3END", bam58_neg_mnp3.as_path()),
+                    ("SOFTCLIPS5END", bam58_neg_mnp5.as_path()),
+                ] {
+                    let vcf_neg_mnp =
+                        run_core_vcf(&mk_w58_sub(neg_bam, COMPAT_OFF)).expect("neg_mnp COMPAT_OFF");
+                    assert!(
+                        extract_variants(&vcf_neg_mnp)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tGTCT\tTTCC\t") && r.contains(";VD=5;")),
+                        "{sw_label} negative control (a) {lbl}: genuine MNP with minority tail past mnt_len must STILL fold into MNP (VD=5) under COMPAT_OFF:\n{vcf_neg_mnp}"
+                    );
+                }
+
+                // v1.3-first preservation (`bam58_neg_1s`, mirrors `HG002.GRCh38.2x250.bam` `chr20:10020970`
+                // `HISEQ1:93:H2YHMBCXX:1:1110:9946:2834` `4S246M` `"ATTA"` & `D00360:96:H2YLYBCXX:1:1108:2120:43490` `1S248M` `"A"`):
+                // valid full-ref-matching `1S+3S` cluster stays rescued (`VD=10`) under `COMPAT_V1_3`, `only_switch(57)`, and `COMPAT_OFF`.
+                let vcf_1s_v13 =
+                    run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_V1_3)).expect("1s v1.3");
+                let vcf_1s_only =
+                    run_core_vcf(&mk_w58_sub(&bam58_neg_1s, only_i)).expect("1s only_57");
+                let vcf_1s_off =
+                    run_core_vcf(&mk_w58_sub(&bam58_neg_1s, COMPAT_OFF)).expect("1s off");
+                for (lbl, vcf_s) in [
+                    ("COMPAT_V1_3", &vcf_1s_v13),
+                    ("only_switch(57)", &vcf_1s_only),
+                    ("COMPAT_OFF", &vcf_1s_off),
+                ] {
+                    assert!(
+                        extract_variants(vcf_s)
+                            .iter()
+                            .any(|r| r.starts_with("chr9\t170\t.\tG\tT\t") && r.contains(";VD=10;")),
+                        "{sw_label} v1.3-first preservation {lbl}: valid full-ref-matching 6x1S+2x3S must remain rescued (VD=10), got:\n{vcf_s}"
+                    );
+                }
+            }
+
+            if i == 58 {
+                // Verify `COMPAT_V1_3` remains frozen (`!COMPAT_V1_3.sv_filter_proper_pair_and_dovetail_dup`):
+                const {
+                    assert!(!COMPAT_V1_3.sv_filter_proper_pair_and_dovetail_dup);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy proper-pair <DUP>, got:\n{vcf_v13}"
+                );
+
+                // Verify all 4 remaining verbatim HG002 false-`<DUP>` species across
+                // `COMPAT_V1_3`, `without_switch(58)`, `only_switch(58)`, and `COMPAT_OFF`:
+                for (species_lbl, sp_fa, sp_bam, sp_reg) in &sw59_extra_species {
+                    let mk_sp = |prof: CompatProfile| -> Config {
+                        Config {
+                            reference: sp_fa.to_string_lossy().into_owned(),
+                            bam: sp_bam.to_string_lossy().into_owned(),
+                            sample: "S_W59_SP".to_string(),
+                            sample_explicit: true,
+                            region: Some((*sp_reg).to_string()),
+                            min_reads: 1,
+                            sv_min_len: 100,
+                            vcf_min_splitreads: 0,
+                            freq: 0.01,
+                            af_threshold: 0.01,
+                            compat: prof,
+                            ..Config::default()
+                        }
+                    };
+                    for (tier_lbl, prof) in
+                        [("COMPAT_V1_3", COMPAT_V1_3), ("without_switch(58)", loo_i)]
+                    {
+                        let vcf_legacy_sp =
+                            run_core_vcf(&mk_sp(prof)).expect("sw59 extra legacy VCF");
+                        assert!(
+                            extract_variants(&vcf_legacy_sp)
+                                .iter()
+                                .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t")),
+                            "{sw_label} species {species_lbl} under {tier_lbl} must emit legacy false <DUP>, got:\n{vcf_legacy_sp}"
+                        );
+                    }
+                    for (tier_lbl, prof) in
+                        [("only_switch(58)", only_i), ("COMPAT_OFF", COMPAT_OFF)]
+                    {
+                        let c = mk_sp(prof);
+                        let var_sp = run_core_var(&c).expect("sw59 extra active .var");
+                        let vcf_sp = run_core_vcf(&c).expect("sw59 extra active VCF");
+                        assert!(
+                            target_holds(&var_sp, &vcf_sp),
+                            "{sw_label} species {species_lbl} under {tier_lbl} must suppress false <DUP>, got:\nVAR:\n{var_sp}\nVCF:\n{vcf_sp}"
+                        );
+                    }
+                }
+            }
+
+            if i == 59 {
+                // Verify `COMPAT_V1_3` remains frozen (`!COMPAT_V1_3.sv_filter_weak_unpaired_split_inv`):
+                const {
+                    assert!(!COMPAT_V1_3.sv_filter_weak_unpaired_split_inv);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy weak unpaired symbolic <INV>, got:\n{vcf_v13}"
+                );
+
+                // Verify explicit-`<INV>` (`TYPE=Complex`, `HG002 chr21:19959975`) AND
+                // `find_inv_sub_paths` `scv.cnt == 1` (`softp != 0` and `softp == 0` scan) suppression:
+                for (sub_lbl, sub_bam) in [
+                    ("chr21:19959975_explicit_complex_inv", bam60_cpx.as_path()),
+                    ("find_inv_sub_paths_softp_cnt1", bam60_sub_softp.as_path()),
+                    ("find_inv_sub_paths_scan_cnt1", bam60_sub_scan.as_path()),
+                ] {
+                    let mk_sub60 = |prof: CompatProfile| -> Config {
+                        Config {
+                            reference: fa60_cpx.to_string_lossy().into_owned(),
+                            bam: sub_bam.to_string_lossy().into_owned(),
+                            sample: "S_W60_SUB".to_string(),
+                            sample_explicit: true,
+                            region: Some("chr21:1-330".to_string()),
+                            chimeric: true,
+                            min_reads: 2,
+                            sv_min_len: 250,
+                            freq: 0.01,
+                            af_threshold: 0.01,
+                            compat: prof,
+                            ..Config::default()
+                        }
+                    };
+                    for (tier_lbl, prof) in
+                        [("COMPAT_V1_3", COMPAT_V1_3), ("without_switch(59)", loo_i)]
+                    {
+                        let vcf_leg = run_core_vcf(&mk_sub60(prof)).expect("sw60 sub legacy VCF");
+                        assert!(
+                            extract_variants(&vcf_leg).iter().any(|r| {
+                                r.contains(";TYPE=Complex;")
+                                    || r.contains("SVTYPE=INV")
+                                    || r.contains("\t<INV>\t")
+                            }),
+                            "{sw_label} {sub_lbl} under {tier_lbl} must emit legacy explicit/split inversion, got:\n{vcf_leg}"
+                        );
+                    }
+                    for (tier_lbl, prof) in
+                        [("only_switch(59)", only_i), ("COMPAT_OFF", COMPAT_OFF)]
+                    {
+                        let vcf_act = run_core_vcf(&mk_sub60(prof)).expect("sw60 sub active VCF");
+                        assert!(
+                            extract_variants(&vcf_act).is_empty(),
+                            "{sw_label} {sub_lbl} under {tier_lbl} must suppress weak unpaired/singleton-clip inversion, got:\n{vcf_act}"
+                        );
+                    }
+                }
+            }
+
+            if i == 60 {
+                const {
+                    assert!(!COMPAT_V1_3.hi_check_bounded_by_af);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy unbounded hi_check PASS, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 61 {
+                const {
+                    assert!(!COMPAT_V1_3.sv_filter_long_unpaired_split_inv);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy long unpaired split <INV>, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 62 {
+                const {
+                    assert!(!COMPAT_V1_3.somatic_likely_requires_tumor_af_gt_normal);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must retain legacy T_AF<=N_AF LikelySomatic, got:\n{vcf_v13}"
+                );
+            }
         }
 
         assert!(
@@ -15251,9 +16739,13 @@ mod vcf_all_alleles_and_compat_off {
             "every switch 0..{COMPAT_SWITCH_COUNT} must be exercised with zero skips: {exercised:?}"
         );
         let elapsed = t0.elapsed();
+        eprintln!(
+            "[compat_all_switches_four_law_isolation_matrix] {COMPAT_SWITCH_COUNT} switches x 4 laws finished in {:.2}s",
+            elapsed.as_secs_f64()
+        );
         assert!(
-            elapsed < Duration::from_secs(120),
-            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix hung (> 120s): {elapsed:?}"
+            elapsed < Duration::from_secs(190),
+            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix exceeded 190s budget: {elapsed:?}"
         );
     }
 
@@ -24886,8 +26378,9 @@ mod vcf_all_alleles_and_compat_off {
             );
         }
 
-        // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`) and `COMPAT_OFF` (`##VarDictRustCompat=off`)
-        // must produce identical variant rows AND exact `Tiled == Untiled` parity!
+        // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`, permanently frozen at `1..=57`) and
+        // `COMPAT_OFF` (`##VarDictRustCompat=off`, `1..=63`) must produce identical variant rows
+        // on this Switch 54/55 locus AND exact `Tiled == Untiled` parity!
         let vcf_v13_untiled = run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 0)).expect("v1.3 untiled");
         let vcf_v13_tiled =
             run_core_vcf(&mk_cfg(COMPAT_V1_3, Some(120), 0)).expect("v1.3 120bp tiled");
@@ -24902,7 +26395,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (1..=57) and COMPAT_OFF (1..=57) variant rows must match identically at the default vcf_pstd_filter"
+            "COMPAT_V1_3 (frozen 1..=57) and COMPAT_OFF (1..=63) variant rows must match on this Switch 54/55 locus at default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(
@@ -25470,6 +26963,7410 @@ mod issue204_switch42_consensus_tags {
             sob(&off_dup),
             1.0,
             "duplicate MI must invalidate all consensus state: {off_dup}"
+        );
+    }
+}
+
+mod issue231_switches_59_60 {
+    use super::vcf_all_alleles_and_compat_off::{
+        mk_contig_rec, write_multi_contig_bam, write_multi_contig_fasta,
+    };
+    use super::*;
+    use noodles::sam::alignment::record::Flags;
+    use std::path::{Path, PathBuf};
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa` `chr21:15030551-15032150`, `1,600 bp`),
+    ///   replaying verbatim outward discordant `81/161` `<DUP>` reads spanning `chr21:15030866..15031589`
+    ///   (`HISEQ1:93:H2YHMBCXX:1:1112:3433:81837`, `D00360:96:H2YLYBCXX:2:2207:13522:43842`,
+    ///   `D00360:94:H2YT5BCXX:2:1113:5085:80244`, `HISEQ1:93:H2YHMBCXX:1:2101:10231:96875`,
+    ///   `D00360:94:H2YT5BCXX:2:2212:14119:26440`) alongside flanking `0x0002` `83/163` proper-pair
+    ///   reads (`D00360:97:H2YVMBCXX:2:1201:5947:63676` at `chr21:15030580` and
+    ///   `D00360:95:H2YWMBCXX:2:1110:8507:18367` at `chr21:15030598`).
+    #[test]
+    fn switch59_preserves_hg002_chr21_15030866_discordant_dup_while_stripping_flanking_proper_pairs(
+    ) {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF, COMPAT_V1_3};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_chr21: &[u8] = b"CTCTTAATTAAGAATTGAAAATAAACATATTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGATCACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTATATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAAT";
+        assert_eq!(ref_chr21.len(), 1_600);
+        let fa = write_multi_contig_fasta(dir.path(), "hg002_dup59", &[("chr21", ref_chr21)]);
+        let bam = dir.path().join("hg002_dup59.bam");
+
+        let mk_pe = |qname: &str,
+                     flag: u16,
+                     pos_chr21: usize,
+                     ops: &[(usize, Kind)],
+                     seq: &[u8],
+                     qual_ascii: &[u8],
+                     pnext_chr21: usize,
+                     tlen: i32|
+         -> RecordBuf {
+            let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+            mk_contig_rec(
+                qname,
+                0,
+                Flags::from(flag),
+                pos_chr21 - 15_030_550,
+                ops,
+                seq.to_vec(),
+                phred,
+                Some((0, pnext_chr21 - 15_030_550, tlen)),
+            )
+        };
+
+        let mut recs = Vec::new();
+        // Flanking upstream `0x0002` `83/163` proper-pair cluster (`chr21:15030580` & `15030598`,
+        // local `30` & `48`, disjoint from `15030872..15031589` by `> 1.5 * 250 = 375 bp`):
+        for rep in 0..4usize {
+            recs.push(mk_pe(
+                &format!("D00360:97:H2YVMBCXX:2:1201:5947:63676_{rep}"),
+                83,
+                15_030_580,
+                &[(247, Kind::Match)],
+                b"TTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTAT",
+                b"@@C@CHHFC:CHHCE@HIHHEHIHHFCCEHHEFGHFHEHIIGHEHHF@EHHIIIIIIHEGC?HFEHF@F?IHEHIHCHEHIHFHCHFHIIHHIIHHCHIHCIIHHECIHIIIIIIHIHIHHHIIHIIIHIIHHIHIIHHHIIHHHFIIIIIHIHGHIIHIHIGIIHIIIGHHIIIIGHIHIHIIIHIIHIIHIHHGIHIIIIIIIIHIIIIIIIIHHIIIHHIIIIIGHHGIHIIGHIIIIHDDDDD",
+                15_030_580,
+                247,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:97:H2YVMBCXX:2:1201:5947:63676_{rep}"),
+                163,
+                15_030_580,
+                &[(247, Kind::Match)],
+                b"TTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTAT",
+                b"DDDDDIIIIHHIIIGIIFHIIHIFHIHHHIIHIIIIIIIIIHHIIIIIIHHIIIHGHHHHHFHIIIIGHHHIIIIIIIIHIHIIIHHGHIHIIHFDCHHGGDHHHIIHIIHIIHIIIGHHIIIIEHHIGIIHCHGHFHIGHIIHIIFHFF<FHCGECHHIIGCFHHHHHIIIGECE@C@HHIGHCHGGCHCCGHEGHH@?@HHIIHGFDFH.FFHEEH@EHHIIHCDHHIGEHHEE-AAEHE-GHII",
+                15_030_580,
+                -247,
+            ));
+        }
+        for rep in 0..3usize {
+            recs.push(mk_pe(
+                &format!("D00360:95:H2YWMBCXX:2:1110:8507:18367_{rep}"),
+                83,
+                15_030_598,
+                &[(150, Kind::Match)],
+                b"TACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAG",
+                b"HIIIHIHIIIIIIIIIIIIHIIIHIIIIIIIIIIIIGIGIIIIHIHFHHIHEIIHIIIHHHIIIIIGIIIIIIIIIIIHIIIIIHGIIIIIIIIHIIIIHIIIIIIIIIIIIIHEEIIIIIIIIIIIIIIIIIIIIIIIIIIIIHDDDDD",
+                15_030_598,
+                150,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:95:H2YWMBCXX:2:1110:8507:18367_{rep}"),
+                163,
+                15_030_598,
+                &[(150, Kind::Match)],
+                b"TACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAG",
+                b"DDDDDIIIIIIIIHIIIIIIIIIHIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIHIIHGIIHIIFGCHHHHIIIIIIIHIIGHIIIIIIFHHIIIIIGIIIHIHHHIIIIIIIIIHEHIIFHIEGHHIHIIIIHIIII",
+                15_030_598,
+                -150,
+            ));
+        }
+
+        // True discordant outward `81/161` `<DUP>` reads spanning `chr21:15030866..15031589`:
+        for rep in 0..2usize {
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_{rep}"),
+                81,
+                15_030_872,
+                &[(155, Kind::Match), (2, Kind::Insertion), (93, Kind::Match)],
+                b"TGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATG",
+                b".GAHGFB6.@CH@@-=C,6CC<A@.@CGBG@7876.H@D=ECHG?GC@C<HH@C/F<DCEEIHCIHEE</G<//EFIHIHHHFHCEFFH=EGHHFGHEHFHHE@?G@FEIIHHEEIHHFHCGC1D<1D1HC<?<D11HHEEHFFGF?GCEHHEF?HHHEFGIHIHHHHCC1HHIGECG?GIHHGHFHEHEGIHHFHEHIIIIIGIIHHHIIIIIIIIIIIHEIIIIIIIIIHIIIIIIIIIIHHIDDDDD",
+                15_031_579,
+                957,
+            ));
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_{rep}"),
+                161,
+                15_031_579,
+                &[(225, Kind::Match), (25, Kind::SoftClip)],
+                b"TCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTTTACACTCTGGAAGGCGCTCGGAGGGTCACCACATTCCCTTTCTATGTGAGTACACTCTGGAAGGCACTCGGAGGAGCACCACCTTCCCTTTCCATGTGATCACAATCTGGAAGGGGCTCGGAGGATCACCGAAATCCCCTCCCACGTGTCTACAC",
+                b"DDDDDIIIIIIIHIIIIIIHHIIIIIHHHIIIIHHIIIIIIHHE1CC@GE?@<1D?<FD1C?C0CCC/EECE@<1CF?1CEEHIC@C@G@<DF111<1<<11111FEEHEC//</?C?E/<D?F0<<F0FHHEHEHE0CCE<C/////C0/D//<G/DEF<///..-:CH...:.....;FE@...;.6.8.....B86.888.6..8--5,7-,,,,58--88--5,,-8---5---6-,-56----66",
+                15_030_872,
+                -957,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:96:H2YLYBCXX:2:2207:13522:43842_{rep}"),
+                81,
+                15_031_143,
+                &[(250, Kind::Match)],
+                b"GGAGGTTCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTC",
+                b"@@-58-@8886..HHIHEGA86.A8CHG?A.@B.BE?IHHHHEDE?G6F8.HHHG@HCD??H?HFIH?HFEEHFCFIHG//EGEHFIIHFHEHFG=G?D0HIHHHIIIHH?FFIHHHEEHIHHHGIHG?E?HFHHFHHFGC<H<E?<1<CHIIIIHIIHGEF@EFCG?CFHHEFCHHHC@1@CGFCHCGF?CHDECIIIGIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIHIIIIIIIIIHDDDDD",
+                15_031_589,
+                696,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_{rep}"),
+                81,
+                15_031_151,
+                &[(250, Kind::Match)],
+                b"ACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATC",
+                b"88-86@?IHEFB-B.@BEEB.B8.B888.AFFB-A,HFA.B8.HHHGGF@A..BEG@CG?HEC.EHIIHF?E:FEFC//HFC0/G/C/HCG?EHHEHIIHD00C@EHGG@HHCG1H?CHFCGGCHEHHCHH@C0HEE?IIIIIIIIIHGIIGGIHIHIIIIIIHIIFIIHHHIHHFHIIHIIHIIIHIIIIHIIIIHEIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_539,
+                638,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_{rep}"),
+                161,
+                15_031_539,
+                &[(250, Kind::Match)],
+                b"GGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGTTCACCACATTCCCTTTCTATGTGTATAAACTCTGGAAGGCGCTCGGAGGGTCACCTCATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTGGGATGTTCACAACGTTCCCATTCTATGTGTATACACTTTGGAAGGC",
+                b"DDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIH/CEHIGIHIIIIIIIHHEHHHEECHF1FEHEH1DHHHEHHHIEHHIGIH<DH/CDCD0<FC111<<1C<11<<1D11DGH?1<1C1D111<F1G?<00<..0<<<.<-<<////<<.;..7...7....7.:8@GEB.6.BA.@.8-9,,,,,8..-..8....8,-8.-6.8-8@-8EE6F-6@FEC@6--6-6@E-",
+                15_031_151,
+                -638,
+            ));
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_{rep}"),
+                81,
+                15_031_188,
+                &[(250, Kind::Match)],
+                b"CGTTCTGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGG",
+                b"-6-@8-E@H@A6-8.?G8.FF6?HG?FF8B.HIIIH?FA.@C?IHEHGHHGE8.CCEEHEHGD.C?IHEEFEDGHCHHHHC@HGCGD<<</IIIHIHIHH?GCGIHHIHH@HEEF?HHHHHIIIHHHEHHFHHGIIIHH@HHHIIIHHEIHE?HIIIIIHEIIIHHIIIIIHHIIIIHG@FHIIIIIIIIIIIIIIIIIIIIHIHIIIIIGIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_523,
+                585,
+            ));
+            recs.push(mk_pe(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_{rep}"),
+                161,
+                15_031_523,
+                &[(233, Kind::Match), (17, Kind::SoftClip)],
+                b"ATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGTTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTCGGAGGATCACCACATTCGCTTTCTATGTGTATACACCCTGGAGGGCGGTCGGAGGATCACCACTTTCTCTGTATATGTGT",
+                b"DDDDDIIIIIIIHIIIIIIIIIIIIIIIIIGIIIIHIIIHIIIIIIIIIIIIIIIIIIGIIHHIIGDC/<CDHHHI@H1FHCGEHIFC@FGE?G@GHHFC1<<<<<1<<GHCCGE1<0<D1<1<C<1FEHIHGHIFE?CH0<FH<CFEHCHH000<@/<FHIH//<</</<<,<7..:..CF?879A.-99-...8AB.A....8..-.6A..878,+,,++,7+--6-866-------6---6----6-",
+                15_031_188,
+                -585,
+            ));
+            recs.push(mk_pe(
+                &format!("D00360:94:H2YT5BCXX:2:2212:14119:26440_{rep}"),
+                161,
+                15_031_574,
+                &[(1, Kind::SoftClip), (194, Kind::Match), (51, Kind::SoftClip)],
+                b"GTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTCTCTATGTGTATACACTCGGGAAGGCGCTCGGAGGCTCACGACATTCCCTCTCTAGAGCTATACACACGGGCAGGGGCTCGGACGCGCACAGCATTCCACTTCTAC",
+                b"DDDDDIIHIIIIHIGHGIHHHIIIIHIIIHHIIIIIC@FH?C1FHHF@?C1CCC1CC1<DFHHHE1//<GCCEC/01<CC1CG<1<1<<G1<@GHF1<11<1<DDGH11<1DHH<<C/<EED///<<@FCEHF?0<<00D0/<DF//////</<<C/</<--<CH.---:??7,7..8;B.8?,-...6..8.6B..........88-,7,,,56,6,7-7,7,+,++,++---66----------",
+                15_030_866,
+                -958,
+            ));
+        }
+        write_multi_contig_bam(&bam, &[("chr21", ref_chr21.len())], recs).expect("hg002_dup59");
+
+        let mk_cfg = |compat: CompatProfile| -> Config {
+            Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: bam.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1600".to_string()),
+                min_reads: 2,
+                sv_min_len: 150,
+                vcf_min_splitreads: 0,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            }
+        };
+
+        let dup_positions = |vcf: &str| -> Vec<i32> {
+            extract_variants(vcf)
+                .into_iter()
+                .filter(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
+                .map(|r| r.split('\t').nth(1).unwrap().parse::<i32>().unwrap())
+                .collect()
+        };
+
+        let pos_v13 = dup_positions(&run_core_vcf(&mk_cfg(COMPAT_V1_3)).expect("v1.3"));
+        assert!(
+            pos_v13.iter().any(|&p| p < 100) && pos_v13.iter().any(|&p| p >= 280),
+            "frozen COMPAT_V1_3 must call BOTH flanking false proper-pair <DUP> (<100) and real discordant <DUP> (>=280), got {pos_v13:?}"
+        );
+
+        for prof in [CompatProfile::only_switch(58).unwrap(), COMPAT_OFF] {
+            let pos_act = dup_positions(&run_core_vcf(&mk_cfg(prof)).expect("sw59 active"));
+            assert!(
+                pos_act.iter().all(|&p| p >= 280) && !pos_act.is_empty(),
+                "Switch 59 must strip flanking 0x0002 proper-pair false <DUP> while preserving real HG002 chr21:15030866..15031589 discordant <DUP>, got {pos_act:?}"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - FDA SEQC2 `HCC1395.bam` (`SRP162370 / SRR7890879`, `GRCh38` `chr4:1025951-1026450`, `500 bp`),
+    ///   replaying 7 verbatim primary `pp=0` (`81/161` and `145/97`, `|TLEN|=4..44`) short BWA-MEM
+    ///   outward `<DUP>` read pairs at `chr4:1026083` (`SRR7890879.696554`, `2366294`, `5961342`,
+    ///   `25494307`, `29035135`, `29593417`, `35108051`).
+    #[test]
+    fn switch59_preserves_seqc2_hcc1395_chr4_1026083_short_bwa_mem_dup() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_chr4: &[u8] = b"ACACACGTGCACAGGCGCAGATATGCTGCCTGGACACACGCAGATATGCTGTCTAGTCACACACACACGCAGACATGCTGTCCGGACACACACACGCATGCACAGATATGCTGTCCGGACACACACACGCACGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACACACGTGCAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACGCAGACTGACGTGCTTTTGGGAGGGTGTGCCGTGAAGCCTGCAGTACGTGTGCCGTGAGGCTCATAGTTGATGAGGGACTTTCCCTGCTCCACCGTCACTCCCCCAACTCTGCCCGCCTCTGTCCCCGCCTCAGTCCCCG";
+        assert_eq!(ref_chr4.len(), 500);
+        let fa = write_multi_contig_fasta(dir.path(), "hcc1395_dup59", &[("chr4", ref_chr4)]);
+        let bam = dir.path().join("hcc1395_dup59.bam");
+
+        type HccRead<'a> = (
+            &'a str,
+            u16,
+            usize,
+            &'a [(usize, Kind)],
+            usize,
+            i32,
+            &'a [u8],
+            &'a [u8],
+        );
+        let hcc_pairs: [HccRead<'_>; 14] = [
+            ("SRR7890879.696554", 81, 1_026_083, &[(58, Kind::SoftClip), (92, Kind::Match)], 1_026_219, 44, b"CACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGAT", b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.696554", 161, 1_026_219, &[(92, Kind::Match), (58, Kind::SoftClip)], 1_026_083, -44, b"ACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.2366294", 145, 1_026_083, &[(55, Kind::SoftClip), (95, Kind::Match)], 1_026_201, 23, b"ACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACCCAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATG", b"-A-FJAJJ<JJFF7A--)F<)<7<7FJF7A<-JFAAAJJJAFFJJJJFF<JA<FJJFJAJF-JJFJFJJJJJJ7FJFFJA-FJJAJJF7<-FJJFFAJF7F7FJFJFF-<JJJJJJJJJJJJJJJJFFAJAFJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.2366294", 97, 1_026_201, &[(110, Kind::Match), (40, Kind::SoftClip)], 1_026_083, -23, b"CAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGAT", b"AAAFFFFFJJJJJJJAJJJJJJJFJF-F<JJJJJFFAAJ-FJFJJJJ<JJJA-FAJJJJJJJJJJJ<AJFJJJJJ<F<7FFJJJJFJJFJ7FFJJJJJAJJJJJJ<JJJJFJJFAF<FJJJAJJJJJ-FJAJJJJFFJJJFJAJJJFJAJ"),
+            ("SRR7890879.5961342", 81, 1_026_083, &[(62, Kind::SoftClip), (88, Kind::Match)], 1_026_189, 18, b"CACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCAC", b"JJJJJJJJFJJJJJJJJJJJJJJJJJJJFJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.5961342", 161, 1_026_189, &[(122, Kind::Match), (28, Kind::SoftClip)], 1_026_083, -18, b"TGCACACACGTGCAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCAC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJFJJJJJJJJJJJJJFJJJJJJJJJJJJJ"),
+            ("SRR7890879.25494307", 145, 1_026_083, &[(38, Kind::SoftClip), (112, Kind::Match)], 1_026_223, 28, b"CTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACA", b"JJJFJJJJJJFAJJJJJJJJJJJJFFJJJJJJJJJJJJJJJJJJFJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.25494307", 97, 1_026_223, &[(88, Kind::Match), (62, Kind::SoftClip)], 1_026_083, -28, b"ACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTG", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.29035135", 145, 1_026_083, &[(30, Kind::SoftClip), (120, Kind::Match)], 1_026_215, 12, b"ACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACACACGTGCA", b"JJJJJFJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJFJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFFFAA"),
+            ("SRR7890879.29035135", 97, 1_026_215, &[(96, Kind::Match), (54, Kind::SoftClip)], 1_026_083, -12, b"GGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.29593417", 145, 1_026_083, &[(51, Kind::SoftClip), (99, Kind::Match)], 1_026_198, 16, b"GCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGT", b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.29593417", 97, 1_026_198, &[(113, Kind::Match), (37, Kind::SoftClip)], 1_026_083, -16, b"GTGCAGATATGCTGTCCGGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+            ("SRR7890879.35108051", 145, 1_026_083, &[(22, Kind::SoftClip), (128, Kind::Match)], 1_026_215, 4, b"GGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACACACATGTGCACAGATATGCTGTCTGGACATGCACACACGTGCAGATATGCT", b"JFJJJJJJJJJJJJJJJJFJJJJFFJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJFJJF<JFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ("SRR7890879.35108051", 97, 1_026_215, &[(96, Kind::Match), (54, Kind::SoftClip)], 1_026_083, -4, b"GGATACACACGCACGCACACATGCAGATATGCTGCCTGGGCACACACTTCCGGACACACATGCACACACAGGTGCAGATATGCTGCCTGGACACACACACAGATAATGCTGCCTCAACACTCACACACGTGCAGATATTGCCTGGACACA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+        ];
+
+        let recs: Vec<RecordBuf> = hcc_pairs
+            .into_iter()
+            .map(|(qn, fl, pos, ops, pnext, tlen, sq, ql)| {
+                let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                mk_contig_rec(
+                    qn,
+                    0,
+                    Flags::from(fl),
+                    pos - 1_025_950,
+                    ops,
+                    sq.to_vec(),
+                    phred,
+                    Some((0, pnext - 1_025_950, tlen)),
+                )
+            })
+            .collect();
+        write_multi_contig_bam(&bam, &[("chr4", ref_chr4.len())], recs).expect("hcc1395_dup59");
+
+        for sv_min_len in [150u32, 1_000] {
+            let mk_cfg = |compat: CompatProfile| -> Config {
+                Config {
+                    reference: fa.to_string_lossy().into_owned(),
+                    bam: bam.to_string_lossy().into_owned(),
+                    sample: "HCC1395".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr4:1-500".to_string()),
+                    min_reads: 2,
+                    sv_min_len,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    compat,
+                    ..Config::default()
+                }
+            };
+            let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF");
+            let vcf_wo59 =
+                run_core_vcf(&mk_cfg(CompatProfile::without_switch(58).unwrap())).expect("wo59");
+            let rows_off = extract_variants(&vcf_off);
+            assert_eq!(
+                rows_off,
+                extract_variants(&vcf_wo59),
+                "SEQC2 HCC1395 chr4:1026083 short BWA-MEM <DUP> (sv_min_len={sv_min_len}) must be 100% preserved under COMPAT_OFF"
+            );
+            assert!(
+                rows_off.iter().any(|r| {
+                    r.starts_with("chr4\t132\t")
+                        && (r.contains("SVTYPE=DUP") || r.contains(";TYPE=Insertion;"))
+                }),
+                "expected chr4:1026082 (local 132) tandem duplication call for sv_min_len={sv_min_len}, got:\n{vcf_off}"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002.GRCh38.2x250.bam` (`GRCh38_GIABv3.fa` `chr21:15030551-15032150`, `1,600 bp`),
+    ///   replaying the disjoint outward RF `<DUP>` pairs spanning `chr21:15030866..15031589` with
+    ///   `0x0002` (`PROPERLY_SEGMENTED`, `83/163`) stamped as when `bwa mem` `pes[RF]` infers an RF
+    ///   orientation model (`mend < start` for `read_dir_num == 1`, `end < mate_start` for `-1`).
+    #[test]
+    fn switch59_preserves_bwa_mem_pes_rf_disjoint_outward_proper_pair_dup() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_chr21: &[u8] = b"CTCTTAATTAAGAATTGAAAATAAACATATTACCAAAGCAAAGGCAGTACAAATATAGAGTTCTAATAAGTTAAATGGTAAAATTATGCTCCCAATGACTACATATTTAACAATGTTCTACAGAATAAGTGCTCACTCAGAGGGAGGAAAACATGGAAGGAGGGAGAGAGGAGGATAGGTGGTAAGGAGGGAAGAAGGGAGGTCCCAAGGCCAAATAAATTCAGGAAATGATGATTTAAGTTAAAATAGATCACGACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGATCACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTATATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAAT";
+        let fa = write_multi_contig_fasta(dir.path(), "pes_rf_dup59", &[("chr21", ref_chr21)]);
+        let bam = dir.path().join("pes_rf_dup59.bam");
+
+        let mk_rf_pp = |qname: &str,
+                        flag_rf_pp: u16,
+                        pos_chr21: usize,
+                        ops: &[(usize, Kind)],
+                        seq: &[u8],
+                        qual_ascii: &[u8],
+                        pnext_chr21: usize,
+                        tlen: i32|
+         -> RecordBuf {
+            let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+            mk_contig_rec(
+                qname,
+                0,
+                Flags::from(flag_rf_pp),
+                pos_chr21 - 15_030_550,
+                ops,
+                seq.to_vec(),
+                phred,
+                Some((0, pnext_chr21 - 15_030_550, tlen)),
+            )
+        };
+
+        let mut recs = Vec::new();
+        for rep in 0..2usize {
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_rf_{rep}"),
+                83,
+                15_030_872,
+                &[(155, Kind::Match), (2, Kind::Insertion), (93, Kind::Match)],
+                b"TGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATG",
+                b".GAHGFB6.@CH@@-=C,6CC<A@.@CGBG@7876.H@D=ECHG?GC@C<HH@C/F<DCEEIHCIHEE</G<//EFIHIHHHFHCEFFH=EGHHFGHEHFHHE@?G@FEIIHHEEIHHFHCGC1D<1D1HC<?<D11HHEEHFFGF?GCEHHEF?HHHEFGIHIHHHHCC1HHIGECG?GIHHGHFHEHEGIHHFHEHIIIIIGIIHHHIIIIIIIIIIIHEIIIIIIIIIHIIIIIIIIIIHHIDDDDD",
+                15_031_579,
+                957,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:1112:3433:81837_rf_{rep}"),
+                163,
+                15_031_579,
+                &[(225, Kind::Match), (25, Kind::SoftClip)],
+                b"TCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTTTACACTCTGGAAGGCGCTCGGAGGGTCACCACATTCCCTTTCTATGTGAGTACACTCTGGAAGGCACTCGGAGGAGCACCACCTTCCCTTTCCATGTGATCACAATCTGGAAGGGGCTCGGAGGATCACCGAAATCCCCTCCCACGTGTCTACAC",
+                b"DDDDDIIIIIIIHIIIIIIHHIIIIIHHHIIIIHHIIIIIIHHE1CC@GE?@<1D?<FD1C?C0CCC/EECE@<1CF?1CEEHIC@C@G@<DF111<1<<11111FEEHEC//</?C?E/<D?F0<<F0FHHEHEHE0CCE<C/////C0/D//<G/DEF<///..-:CH...:.....;FE@...;.6.8.....B86.888.6..8--5,7-,,,,58--88--5,,-8---5---6-,-56----66",
+                15_030_872,
+                -957,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_rf_{rep}"),
+                83,
+                15_031_151,
+                &[(250, Kind::Match)],
+                b"ACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATC",
+                b"88-86@?IHEFB-B.@BEEB.B8.B888.AFFB-A,HFA.B8.HHHGGF@A..BEG@CG?HEC.EHIIHF?E:FEFC//HFC0/G/C/HCG?EHHEHIIHD00C@EHGG@HHCG1H?CHFCGGCHEHHCHH@C0HEE?IIIIIIIIIHGIIGGIHIHIIIIIIHIIFIIHHHIHHFHIIHIIHIIIHIIIIHIIIIHEIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_539,
+                638,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("D00360:94:H2YT5BCXX:2:1113:5085:80244_rf_{rep}"),
+                163,
+                15_031_539,
+                &[(250, Kind::Match)],
+                b"GGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGTTCACCACATTCCCTTTCTATGTGTATAAACTCTGGAAGGCGCTCGGAGGGTCACCTCATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTGGGATGTTCACAACGTTCCCATTCTATGTGTATACACTTTGGAAGGC",
+                b"DDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIH/CEHIGIHIIIIIIIHHEHHHEECHF1FEHEH1DHHHEHHHIEHHIGIH<DH/CDCD0<FC111<<1C<11<<1D11DGH?1<1C1D111<F1G?<00<..0<<<.<-<<////<<.;..7...7....7.:8@GEB.6.BA.@.8-9,,,,,8..-..8....8,-8.-6.8-8@-8EE6F-6@FEC@6--6-6@E-",
+                15_031_151,
+                -638,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_rf_{rep}"),
+                83,
+                15_031_188,
+                &[(250, Kind::Match)],
+                b"CGTTCTGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTGTGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGG",
+                b"-6-@8-E@H@A6-8.?G8.FF6?HG?FF8B.HIIIH?FA.@C?IHEHGHHGE8.CCEEHEHGD.C?IHEEFEDGHCHHHHC@HGCGD<<</IIIHIHIHH?GCGIHHIHH@HEEF?HHHHHIIIHHHEHHFHHGIIIHH@HHHIIIHHEIHE?HIIIIIHEIIIHHIIIIIHHIIIIHG@FHIIIIIIIIIIIIIIIIIIIIHIHIIIIIGIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD",
+                15_031_523,
+                585,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("HISEQ1:93:H2YHMBCXX:1:2101:10231:96875_rf_{rep}"),
+                163,
+                15_031_523,
+                &[(233, Kind::Match), (17, Kind::SoftClip)],
+                b"ATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGTTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTCGGAGGATCACCACATTCGCTTTCTATGTGTATACACCCTGGAGGGCGGTCGGAGGATCACCACTTTCTCTGTATATGTGT",
+                b"DDDDDIIIIIIIHIIIIIIIIIIIIIIIIIGIIIIHIIIHIIIIIIIIIIIIIIIIIIGIIHHIIGDC/<CDHHHI@H1FHCGEHIFC@FGE?G@GHHFC1<<<<<1<<GHCCGE1<0<D1<1<C<1FEHIHGHIFE?CH0<FH<CFEHCHH000<@/<FHIH//<</</<<,<7..:..CF?879A.-99-...8AB.A....8..-.6A..878,+,,++,7+--6-866-------6---6----6-",
+                15_031_188,
+                -585,
+            ));
+            recs.push(mk_rf_pp(
+                &format!("D00360:94:H2YT5BCXX:2:2212:14119:26440_rf_{rep}"),
+                163,
+                15_031_574,
+                &[(1, Kind::SoftClip), (194, Kind::Match), (51, Kind::SoftClip)],
+                b"GTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTCTCTATGTGTATACACTCGGGAAGGCGCTCGGAGGCTCACGACATTCCCTCTCTAGAGCTATACACACGGGCAGGGGCTCGGACGCGCACAGCATTCCACTTCTAC",
+                b"DDDDDIIHIIIIHIGHGIHHHIIIIHIIIHHIIIIIC@FH?C1FHHF@?C1CCC1CC1<DFHHHE1//<GCCEC/01<CC1CG<1<1<<G1<@GHF1<11<1<DDGH11<1DHH<<C/<EED///<<@FCEHF?0<<00D0/<DF//////</<<C/</<--<CH.---:??7,7..8;B.8?,-...6..8.6B..........88-,7,,,56,6,7-7,7,+,++,++---66----------",
+                15_030_866,
+                -958,
+            ));
+        }
+        write_multi_contig_bam(&bam, &[("chr21", ref_chr21.len())], recs).expect("pes_rf_dup59");
+
+        let mk_cfg = |compat: CompatProfile| -> Config {
+            Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: bam.to_string_lossy().into_owned(),
+                sample: "HG002_PES_RF".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1600".to_string()),
+                min_reads: 2,
+                sv_min_len: 150,
+                vcf_min_splitreads: 0,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            }
+        };
+
+        let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF");
+        let vcf_wo59 =
+            run_core_vcf(&mk_cfg(CompatProfile::without_switch(58).unwrap())).expect("wo59");
+        assert_eq!(
+            extract_variants(&vcf_off),
+            extract_variants(&vcf_wo59),
+            "bwa mem pes[RF] disjoint outward 0x0002 <DUP> must be 100% preserved under COMPAT_OFF"
+        );
+        assert!(
+            extract_variants(&vcf_off)
+                .iter()
+                .any(|r| r.contains("SVTYPE=DUP") && r.contains("\t<DUP>\t")),
+            "expected disjoint outward 0x0002 <DUP> call, got:\n{vcf_off}"
+        );
+
+        // Regression: touching 1-bp half-open `bwa mem pes[RF]` `0x0002` pair with soft-clipped
+        // reverse mate (`MC:Z:60S190M` at `start = 300 -> end = 490`, forward mate `230M20S` at
+        // `start = 490 -> end = 720`, touching at half-open `490` with `0 bp` overlap). Without
+        // deriving `mate_end` from `record.mc` (`490` instead of `300 + 250 = 550 > 490`) and
+        // half-open `<=`, the forward mate at `490` would be asymmetrically dropped!
+        {
+            use noodles::sam::alignment::record::data::field::Tag;
+            use noodles::sam::alignment::record_buf::data::field::Value as AuxValue;
+            let bam_touch = dir.path().join("pes_rf_touch_mc.bam");
+            let mut touch_recs = Vec::with_capacity(8);
+            for rep in 0..4usize {
+                let mut rev_seq = ref_chr21[900..960].to_vec();
+                rev_seq.extend_from_slice(&ref_chr21[299..489]);
+                let mut r83 = mk_contig_rec(
+                    &format!("pes_rf_touch_mc_{rep}"),
+                    0,
+                    Flags::from(83u16),
+                    300,
+                    &[(60, Kind::SoftClip), (190, Kind::Match)],
+                    rev_seq,
+                    [39u8; 250].to_vec(),
+                    Some((0, 490, 420)),
+                );
+                r83.data_mut()
+                    .insert(Tag::MATE_CIGAR, AuxValue::String("230M20S".into()));
+                touch_recs.push(r83);
+
+                let mut fwd_seq = ref_chr21[489..719].to_vec();
+                fwd_seq.extend_from_slice(&ref_chr21[299..319]);
+                let mut r163 = mk_contig_rec(
+                    &format!("pes_rf_touch_mc_{rep}"),
+                    0,
+                    Flags::from(163u16),
+                    490,
+                    &[(230, Kind::Match), (20, Kind::SoftClip)],
+                    fwd_seq,
+                    [39u8; 250].to_vec(),
+                    Some((0, 300, -420)),
+                );
+                r163.data_mut()
+                    .insert(Tag::MATE_CIGAR, AuxValue::String("60S190M".into()));
+                touch_recs.push(r163);
+            }
+            write_multi_contig_bam(&bam_touch, &[("chr21", ref_chr21.len())], touch_recs)
+                .expect("pes_rf_touch_mc");
+            let run_touch = |compat: CompatProfile| -> Vec<String> {
+                let mut c = mk_cfg(compat);
+                c.bam = bam_touch.to_string_lossy().into_owned();
+                extract_variants(&run_core_vcf(&c).expect("run_touch"))
+            };
+            let touch_off = run_touch(COMPAT_OFF);
+            assert_eq!(
+                touch_off,
+                run_touch(CompatProfile::without_switch(58).unwrap()),
+                "touching half-open bwa mem pes[RF] 0x0002 pair with MC:Z:60S190M must preserve both mates symmetrically"
+            );
+            assert!(
+                touch_off
+                    .iter()
+                    .any(|r| r.contains("SVTYPE=DUP") && r.contains("\t<DUP>\t")),
+                "expected touching half-open pes[RF] <DUP> call, got: {touch_off:?}"
+            );
+        }
+
+        // Regression: `CigarModifier`-trimmed adapter dovetail fallback (`16S -> 14S` losing leading `AG` prefix)
+        // on verbatim `GRCh38` `chr21:15031889-15032238` (`350 bp`, where `ref_trim[266..276] == b"AGTCAAAGGG"`).
+        // Unflagged `161` forward reads (`start = 41`, `226M16S`, `pnext = 40`, `tlen = -227`, `0x0002 == 0`)
+        // carry a 16 bp TruSeq Universal clip `AGATCGGAAGAGCACA` right at `idx0 = 266` (`AG`), so
+        // `CigarModifier` absorbs the 2 matching `AG` bases into `M` (`228M14S`), leaving shifted 14 bp
+        // `ATCGGAAGAGCACA` (`>= 12`) in `cigar_elements` while `&record.cigar` retains the intact `16S`
+        // TruSeq core. Paired with `81` reverse mates carrying `12S` `CTCTTCCGATCT` (`svrdup` empty, so
+        // `svfdup` alone would emit `<DUP>` unless `161` hits the raw `&record.cigar` fallback), the
+        // fallback MUST fire and suppress the false `<DUP>`.
+        let ref_trim: &[u8] = b"GGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGAAAGGTGCTCAAAGGACACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTTGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTTGGAGGACACCATCATTCATCTGAGATGCTCCCACTCATCTCTGAAGTAATCCTAAGTTCAAAGTGGAGGAAGGAAGTAGGTCAGTGATAGTTTGACCCAAAGGGGTAATTTTGAGTCAAAGGGTTTTGATTTTTAGCTCAAAGCCAAGCCATTAATAACAAAGCCAGAACTATGACTATCCAAAACAAGAACTCTTC";
+        assert_eq!(&ref_trim[266..272], b"AGTCAA");
+        let fa_trim =
+            write_multi_contig_fasta(dir.path(), "trim16_14s_dup59", &[("chr21", ref_trim)]);
+        let bam_trim = dir.path().join("trim16_14s_dup59.bam");
+        let mut fwd_seq = ref_trim[40..266].to_vec();
+        fwd_seq.extend_from_slice(b"AGATCGGAAGAGCACA");
+        assert_eq!(fwd_seq.len(), 242);
+        let mut rev_seq = b"CTCTTCCGATCT".to_vec();
+        rev_seq.extend_from_slice(&ref_trim[39..265]);
+        assert_eq!(rev_seq.len(), 238);
+        let mut trim_recs = Vec::with_capacity(12);
+        for rep in 0..6usize {
+            trim_recs.push(mk_contig_rec(
+                &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_trim_{rep}"),
+                0,
+                Flags::from(81u16),
+                40,
+                &[(12, Kind::SoftClip), (226, Kind::Match)],
+                rev_seq.clone(),
+                [38u8; 238].to_vec(),
+                Some((0, 41, 227)),
+            ));
+            trim_recs.push(mk_contig_rec(
+                &format!("HISEQ1:93:H2YHMBCXX:2:1105:1863:26249_trim_{rep}"),
+                0,
+                Flags::from(161u16),
+                41,
+                &[(226, Kind::Match), (16, Kind::SoftClip)],
+                fwd_seq.clone(),
+                [38u8; 242].to_vec(),
+                Some((0, 40, -227)),
+            ));
+        }
+        write_multi_contig_bam(&bam_trim, &[("chr21", ref_trim.len())], trim_recs)
+            .expect("trim16_14s_dup59");
+        let run_trim = |compat: CompatProfile| -> Vec<String> {
+            let vcf = run_core_vcf(&Config {
+                reference: fa_trim.to_string_lossy().into_owned(),
+                bam: bam_trim.to_string_lossy().into_owned(),
+                sample: "HG002_TRIM_16_14S".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-350".to_string()),
+                min_reads: 1,
+                sv_min_len: 100,
+                vcf_min_splitreads: 0,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            })
+            .expect("trim16_14s run");
+            extract_variants(&vcf)
+        };
+        assert!(
+            run_trim(CompatProfile::without_switch(58).unwrap())
+                .iter()
+                .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t")),
+            "baseline without_switch(58) must emit false <DUP> on 16S->14S trimmed adapter dovetail"
+        );
+        for prof in [CompatProfile::only_switch(58).unwrap(), COMPAT_OFF] {
+            let rows = run_trim(prof);
+            assert!(
+                rows.iter()
+                    .all(|r| !r.contains("SVTYPE=DUP") && !r.contains("\t<DUP>\t")),
+                "Switch 59 &record.cigar fallback must suppress 16S->14S modify_cigar-trimmed adapter dovetail <DUP>, got: {rows:?}"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `GRCh38_GIABv3.fa` `chr21:17628501-17630900` (`2,400 bp` window surrounding
+    ///   `HG002` `chr21:17628803`), exercising Switch 60's 3 single-sample TP exemptions:
+    ///   (1) pair-backed `cnt = 3` `<INV>` (`InvPairIndex` over unused discordant `FF`/`RR` pairs),
+    ///   (2) short-span (`51..=3*eff_max_rl`) bilateral reciprocal soft-clip `<INV>` within `tol = extra.len() + complement_walk_shift + 2`, and
+    ///   (3) `--preset hifi` (`WorkflowPreset::Hifi`) unpaired long-read `<INV>` exemption.
+    #[test]
+    fn switch60_preserves_pair_backed_short_bilateral_clip_and_hifi_long_read_inversions() {
+        use vardictrust_core::config::{CompatProfile, WorkflowPreset, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_2400: &[u8] = b"CAGTTCTTTTTTTTTTTTGAGACGGAGTCTCGCTCTGTCGTCCAGGCTGGAATGCAGTGGCGTGATCTCGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCGATTTTCCTGTCTTAGCCTCCCGAGTAGCTGGAATTACAGGCGCACGCCACCACGCCCAGCTAATTTTTTTGTATTTTTAGTAGAGATGGTGTTTCACCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCATGGAGGGCAATCTGCTTTACTAGGTCTACTGATTTAAATGTTGATCTCATCCAAAAACACCCTCACAGACTCACCCTGAATGATGCTGGGCTAAATAGTTGGGCATCCTATGGCCAGTCAAGTTGACATATACAATTAACCATCACAGTCTCTGTCTTCAAGGAGCTTACAACTTACTGGGGGTAAGAGACAAGGAGGCCAATGAATCACAGCACTTTGGGAGGCCGAGGTGGGCCGATCACTTGAAGCCAGGAGTTTGAGACCAGTCTGGCCAACATAGCAAAACCCCATTTCTACTAAAAATACAAAAATTAGCTGGGTATGGTGATGCAGGCCTGTAGTCCCAGCTGCTCAGGAGGCTGAAGTGGAAGGATCGCTTGAACCTGGGAGGCGGAGAGTGCAGTGAGCCAAGATGGCACCACTGTACTCCAGCCTGGGCGACAGAGAGAGAGAGAGAGACTGTGTCTCAAAAAAAAAAAAAAAAAAAATTAAAAAATTAGCCATGTATGTTGGTATATGCCTGTAGTCCCAGCTACTTAGGAGGCTGATGTCGGAGGATTACCTGAGTCCAGGAGGTTGAGGCTGTGGTTAGCTGTGATTGTGCCACTGCACTCCAGCCTGGGAACAGAGTGAGACCCTGTCTCAAACAAAACAAAACAAAACAAAACCCAAAAAGAAGCAAAAAACAAAACAGACAAATAAAATTGCAACTTGTAATTCATACTCCAATATAGGTCTTTATTTTAATTCTATGAAAACATCAAATGGAGGAGCTGGGCATGGTGGTGGATGCCTGTAATACCAGCTACTTGGAGGCTGAGGCAGGAAGATCACTTGAGCCCAGGAGTTTGAGACCAGTTTGGGCAACATAGTGAGACCCTGGCGCTATAAACAAACAAACAAATAAGCAAATAAATAAATAAATAAATAAAACAAAGTGGAGAGTGATAAACTCTGCCTGTGGAGAAAGGTGAAGTCAATAACGTTACAGGGAAAATAGTTTCTGTTTAGGAAAACACCAAGATGGGCCATTTTATTTATGGCTATCAAGCTATCTGAGCATTGCCAGAATAACCCAGGATGTCTCCAAACTGCCCCAGGTGGGAGGTAAATGGGCTTCCGGGTGTTGGATGTAGTTGGGACATTAAGAGTGAGATTCTAAGAAATCAAGGCTACCCAAAAATATATTGGGCTCTTTCTTGAATTAAAAAAAGACAGTCGAATGAAAGTTTCTAAGATTCAGGATTTATCAAGAGACCTAAGAACAGGAATATGTTATTTTTTACTTCCAAATTAGAAAATTGTATGAAGTGAAAAATTTTAAACATATCCAAAAATAGAGAGCAAAGCACAATGAAGCCCAATATCCATCGAGATTTAAAATTACCAAGATTGTGTCACACTTGCGTAATTGCTTTTTCTTTCTTTGCTAAATATTTGAAAACAAATCTTAGAAATCCTGTCATTTCACTCCTACATACTTCAAGATGCATCCCTAAAAAATATGGTCTTTTAAAAATTCATAATGCCATTTTTACATCTAACAAAATTAATAGTAATTCCTGGTATTTTTGGTATTATGGAATAGCCAGCAATATTAAAATATCCCTGACTGTCTAAAATATTTCTGTATACTGTTGGTTAGTTGAATGGTAACGCAAAGTCCACATATTTAAATGTTTTGACTCTCCTGTCTTTTAAATGTAGAGAAGACTTCCTTCTTCCTTCTTCTTTTTTTTTTTTTTTTTTGGTTTCTCATGGTATTGATTTGTTGAAGAAAATGCATCTATTGTCATTAAAAATGTTCCATATATTGAATTTGTTATAATATTCATTTTAAGTTATTTTTCTGCAATATAATCTACATTTCACTGTATTGTTTCAGAAATTCTGCTTCCTACTCAGCTTTAAGTCAAAGGTAATTATGGGAGCAAAGGAACTTAGGAGATACTTTCCAGGAAGGTAATGGATTACAGAAAAG";
+        assert_eq!(ref_2400.len(), 2_400);
+        let fa = write_multi_contig_fasta(dir.path(), "chr21_sw60_tp", &[("chr21", ref_2400)]);
+
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => other,
+                })
+                .collect()
+        };
+
+        let base_wt = || -> Vec<RecordBuf> {
+            let mut v = Vec::new();
+            for (wi, ws) in [240usize, 260, 350, 370, 770, 790, 1090, 1740, 1760]
+                .into_iter()
+                .enumerate()
+            {
+                let (fl, tlen) = if wi % 2 == 1 {
+                    (147u16, -130)
+                } else {
+                    (99u16, 130)
+                };
+                v.push(mk_contig_rec(
+                    &format!("wt_{wi}"),
+                    0,
+                    Flags::from(fl),
+                    ws,
+                    &[(130, Kind::Match)],
+                    ref_2400[ws - 1..ws - 1 + 130].to_vec(),
+                    [39u8; 130].to_vec(),
+                    Some((0, ws, tlen)),
+                ));
+            }
+            v
+        };
+
+        // (A) Pair-backed `cnt = 3` `<INV>` (`301..=1800`, `span = 1500`):
+        //     `3` 5'-clipped reads at `p5 = 1801` (`cnt = 3 < minr + 3 = 5`) + `2` FF reads in `svfinv5`.
+        let mk_unpaired_long_3 = || -> Vec<RecordBuf> {
+            let mut v = base_wt();
+            for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+                let mlen = 130 - slen;
+                let mut seq = rc(&ref_2400[300..300 + slen]);
+                seq.extend_from_slice(&ref_2400[1800..1800 + mlen]);
+                let (fl, tlen) = if k % 2 == 1 {
+                    (147u16, -130)
+                } else {
+                    (99u16, 130)
+                };
+                v.push(mk_contig_rec(
+                    &format!("inv_p5_1801_{k}"),
+                    0,
+                    Flags::from(fl),
+                    1801,
+                    &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                    seq,
+                    [38u8 + (k as u8); 130].to_vec(),
+                    Some((0, 1801, tlen)),
+                ));
+            }
+            v
+        };
+        let bam_unpaired = dir.path().join("inv_unpaired_3.bam");
+        write_multi_contig_bam(
+            &bam_unpaired,
+            &[("chr21", ref_2400.len())],
+            mk_unpaired_long_3(),
+        )
+        .expect("inv_unpaired_3");
+
+        let mut pair_backed_recs = mk_unpaired_long_3();
+        for k in 0..2usize {
+            let st = 210 + k * 5;
+            pair_backed_recs.push(mk_contig_rec(
+                &format!("inv_ff_65_{k}"),
+                0,
+                Flags::from(65u16),
+                st,
+                &[(120, Kind::Match)],
+                ref_2400[st - 1..st - 1 + 120].to_vec(),
+                [39u8; 120].to_vec(),
+                Some((0, 1690 + k * 4, 1590)),
+            ));
+        }
+        let bam_pair_backed = dir.path().join("inv_pair_backed_3.bam");
+        write_multi_contig_bam(
+            &bam_pair_backed,
+            &[("chr21", ref_2400.len())],
+            pair_backed_recs,
+        )
+        .expect("inv_pair_backed_3");
+
+        let mk_chr21_cfg =
+            |bam_p: &Path, prof: CompatProfile, preset: Option<WorkflowPreset>| -> Config {
+                Config {
+                    reference: fa.to_string_lossy().into_owned(),
+                    bam: bam_p.to_string_lossy().into_owned(),
+                    sample: "SW60_TP".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr21:1-2400".to_string()),
+                    min_reads: 2,
+                    sv_min_len: 200,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    preset,
+                    compat: prof,
+                    ..Config::default()
+                }
+            };
+        let run_chr21 =
+            |bam_p: &Path, prof: CompatProfile, preset: Option<WorkflowPreset>| -> String {
+                run_core_vcf(&mk_chr21_cfg(bam_p, prof, preset)).expect("run_chr21")
+            };
+
+        assert!(
+            extract_variants(&run_chr21(&bam_unpaired, COMPAT_OFF, None)).is_empty(),
+            "unpaired long-span cnt=3 <INV> must be suppressed under COMPAT_OFF"
+        );
+        for prof in [CompatProfile::only_switch(59).unwrap(), COMPAT_OFF] {
+            let vcf_pb = run_chr21(&bam_pair_backed, prof, None);
+            assert!(
+                extract_variants(&vcf_pb)
+                    .iter()
+                    .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+                "pair-backed cnt=3 <INV> must be preserved via InvPairIndex, got:\n{vcf_pb}"
+            );
+        }
+
+        // (B) Short-span (`821..=1140`, `span = 320` in `2*eff_max_rl..=3*eff_max_rl`) bilateral reciprocal-clip `<INV>`:
+        let build_short_inv_bam = |stem: &str, opp_p3_opt: Option<usize>| -> PathBuf {
+            let mut v = base_wt();
+            for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+                let mlen = 130 - slen;
+                let mut seq = rc(&ref_2400[820..820 + slen]);
+                seq.extend_from_slice(&ref_2400[1140..1140 + mlen]);
+                let (fl, tlen) = if k % 2 == 1 {
+                    (147u16, -130)
+                } else {
+                    (99u16, 130)
+                };
+                v.push(mk_contig_rec(
+                    &format!("short_p5_{k}"),
+                    0,
+                    Flags::from(fl),
+                    1141,
+                    &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                    seq,
+                    [38u8 + (k as u8); 130].to_vec(),
+                    Some((0, 1141, tlen)),
+                ));
+            }
+            if let Some(opp_p3) = opp_p3_opt {
+                for (k, slen) in [14usize, 15].into_iter().enumerate() {
+                    let mlen = 130 - slen;
+                    let st = opp_p3 - mlen;
+                    let mut seq = ref_2400[st - 1..opp_p3 - 1].to_vec();
+                    seq.extend_from_slice(&rc(&ref_2400[1140 - slen..1140]));
+                    let (fl, tlen) = if k % 2 == 1 {
+                        (147u16, -130)
+                    } else {
+                        (99u16, 130)
+                    };
+                    v.push(mk_contig_rec(
+                        &format!("short_opp_p3_{k}"),
+                        0,
+                        Flags::from(fl),
+                        st,
+                        &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                        seq,
+                        [38u8 + (k as u8); 130].to_vec(),
+                        Some((0, st, tlen)),
+                    ));
+                }
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_2400.len())], v).expect(stem);
+            p
+        };
+
+        let bam_short_unilateral = build_short_inv_bam("short_unilateral", None);
+        let bam_short_bilateral = build_short_inv_bam("short_bilateral", Some(821));
+        let bam_short_tol_edge = build_short_inv_bam("short_tol_edge", Some(819));
+        let bam_short_out_of_tol = build_short_inv_bam("short_out_of_tol", Some(855));
+
+        assert!(
+            extract_variants(&run_chr21(&bam_short_unilateral, COMPAT_OFF, None)).is_empty(),
+            "unilateral short cnt=3 <INV> must be suppressed under COMPAT_OFF"
+        );
+        assert!(
+            extract_variants(&run_chr21(&bam_short_out_of_tol, COMPAT_OFF, None)).is_empty(),
+            "out-of-tolerance decoy clip must NOT exempt unilateral short cnt=3 <INV>"
+        );
+        for (lbl, bp_bam) in [
+            ("exact_reciprocal", &bam_short_bilateral),
+            ("within_dynamic_tol", &bam_short_tol_edge),
+        ] {
+            let vcf_bi = run_chr21(bp_bam, COMPAT_OFF, None);
+            assert!(
+                extract_variants(&vcf_bi)
+                    .iter()
+                    .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+                "short bilateral reciprocal-clip <INV> ({lbl}) must be preserved under COMPAT_OFF, got:\n{vcf_bi}"
+            );
+        }
+
+        // (C) `--preset hifi` (`WorkflowPreset::Hifi`) unpaired `cnt = 3` `<INV>` exemption:
+        let vcf_hifi = run_chr21(&bam_unpaired, COMPAT_OFF, Some(WorkflowPreset::Hifi));
+        assert!(
+            extract_variants(&vcf_hifi)
+                .iter()
+                .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+            "--preset hifi must exempt unpaired cnt=3 <INV> under COMPAT_OFF, got:\n{vcf_hifi}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002.GRCh38.2x250.bam` `D00360:96:H2YLYBCXX:1:1204:9812:23393` symbolic `<INV>`
+    ///   on concatenated verbatim `GRCh38` `chr21:17628701-17628920` (`220 bp`) +
+    ///   `chr21:17661275-17661554` (`280 bp`) (`500 bp` total), plus `chr21:19959901-19960230`
+    ///   (`330 bp`, `D00360:97:H2YVMBCXX:1:2105:14554:66103` explicit short `<INV>`), verifying
+    ///   paired somatic symmetry and edge guards under `COMPAT_OFF` (`min_reads = 2`,
+    ///   `weak_split_inv_floor = 5`):
+    ///   `(T=6, N=3)` -> `Germline`; `(T=3, N=3)` -> `Germline`; `(T=3, N=6)` -> `Germline`;
+    ///   `(T=3, N=0)` / `(T=0, N=3)` -> suppressed; `(T=3, N=empty)` / `(T=empty, N=3)`
+    ///   (`calling_for_one_sample`) -> suppressed; multi-clip `anchor_has_inv` (`cnt=2+2=4 < 5`
+    ///   shared anchor) -> suppressed; `is_noise` + `Switch 56` low-Q normal explicit `<INV>` -> suppressed.
+    #[test]
+    fn switch60_paired_somatic_symmetry_preserves_germline_and_suppresses_weak_solo_calls() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF};
+
+        let dir = TempDir::new().expect("tempdir");
+        let mut ref_sym = Vec::with_capacity(500);
+        ref_sym.extend_from_slice(
+            b"CCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCAT",
+        );
+        ref_sym.extend_from_slice(
+            b"CTGTACTTGGGGTTGCATTGTCTAAAATCAAAAGCAATGGTTTTTAATCTTTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCGGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATTAACCAGGCGTGGTGGCGGGC",
+        );
+        let fa = write_multi_contig_fasta(dir.path(), "som_sw60", &[("chr21", &ref_sym)]);
+        let seq_23393 = b"TTGTTTTTCTCCAGTCTTTGGGACATTTCTGTCATAAACCTTCCAGTATGCTTGGGAAGATAGAAAAGGATGTTTATGGTGTGGCGTGGTGGCTCACGCCTCTAATCCCAGCACTTTGGAAGGCCGAGGCAGGCAGATCATCAGGTCAAGAGATCGAGACCATCCTGGCTAACATGGTGAAACCCCGTCTCTACTAAAAATAAAAAAATATTTTTGGCCAGGCACGGTGGCTCACGCCTGTAATCCCA";
+        let q83_23393 = b"FIIHEHH@FHEHIIIHHCIHG?GGHFHHIIIIHHEHHHHHFHEHFHHFEHE?IIIIIIHHIIIIIIIIHIIIIIHHIHHIIIIGIIHGIIIGIIIHIHIIIIHHHIHIHIIGHHIIGIHHIIIIIIIIHGIHIIIIIIIIIIIIIIIIIHHHIIHIIIIIGIIIIIIIIIIHIHIIIIIHHHGHIIGIIIIIIHHIIIIHIIIIIIIIIIIHIIIIIIIHHIIIIIIIIGIGIIIIIIIIIIHDDDDD";
+        let q99_23393 = b"DDDDDHIIIIIIIIIIGIGIIIIIIIIHHIIIIIIIHIIIIIIIIIIIHIIIIHHIIIIIIGIIHGHHHIIIIIHIHIIIIIIIIIIIGIIIIIHIIHHHIIIIIIIIIIIIIIIIIHIGIIIIIIIIHHIIGIHHGIIHIHIHHHIIIIHIHIIIGIIIHGIIIGIIIIHHIHHIIIIIHIIIIIIIIHHIIIIII?EHEFHHFHEHFHHHHHEHHIIIIHHFHGG?GHICHHIHIIHEHF@HHEHIIF";
+
+        let build_sample_bam = |stem: &str, inv_cnt: usize| -> PathBuf {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 25, 40, 275, 282, 290].into_iter().enumerate() {
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_wt_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(180, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 180].to_vec(),
+                    [39u8; 180].to_vec(),
+                    None,
+                ));
+            }
+            for k in 0..inv_cnt {
+                let trim = k % 3;
+                let st = 271 + trim;
+                let mlen = 209 - trim;
+                let slen = 39 - trim;
+                let (fl, ql) = if k % 2 == 0 {
+                    (83u16, &q83_23393[trim..248 - trim])
+                } else {
+                    (99u16, &q99_23393[trim..248 - trim])
+                };
+                let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_inv_{k}"),
+                    0,
+                    Flags::from(fl),
+                    st,
+                    &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                    seq_23393[trim..248 - trim].to_vec(),
+                    phred,
+                    Some((0, 238, -242)),
+                ));
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect(stem);
+            p
+        };
+
+        let bam0 = build_sample_bam("som_vd0", 0);
+        let bam3 = build_sample_bam("som_vd3", 3);
+        let bam6 = build_sample_bam("som_vd6", 6);
+
+        let run_paired = |t_bam: &Path, n_bam: &Path, compat: CompatProfile| -> Vec<String> {
+            let vcf = run_core_vcf(&Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", t_bam.display(), n_bam.display()),
+                sample: "TUMOR|NORMAL".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-500".to_string()),
+                min_reads: 2,
+                sv_min_len: 250,
+                fisher: true,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            })
+            .expect("paired somatic run");
+            extract_variants(&vcf)
+        };
+
+        let wo60 = CompatProfile::without_switch(59).unwrap();
+
+        // Matched germline pairs: `(T=6, N=3)`, `(T=3, N=3)`, `(T=3, N=6)` MUST all emit `STATUS=Germline;`:
+        for (lbl, tb, nb) in [
+            ("T=6,N=3", &bam6, &bam3),
+            ("T=3,N=3", &bam3, &bam3),
+            ("T=3,N=6", &bam3, &bam6),
+        ] {
+            let rows = run_paired(tb, nb, COMPAT_OFF);
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Germline;")),
+                "Switch 60 paired somatic ({lbl}) must preserve matched Germline <INV>, got: {rows:?}"
+            );
+        }
+
+        // Unmatched weak solo `(T=3, N=0)` (`StrongSomatic` without Switch 60) -> SUPPRESSED under `COMPAT_OFF`:
+        assert!(
+            run_paired(&bam3, &bam0, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=StrongSomatic;")),
+            "baseline without_switch(59) must emit StrongSomatic for (T=3, N=0)"
+        );
+        assert!(
+            run_paired(&bam3, &bam0, COMPAT_OFF)
+                .iter()
+                .all(|r| !r.contains("\t<INV>\t")),
+            "COMPAT_OFF must suppress weak unpaired solo tumor (T=3, N=0) StrongSomatic <INV>"
+        );
+
+        // Unmatched weak solo `(T=0, N=3)` (`StrongLOH` without Switch 60) -> SUPPRESSED under `COMPAT_OFF`:
+        assert!(
+            run_paired(&bam0, &bam3, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=StrongLOH;")),
+            "baseline without_switch(59) must emit StrongLOH for (T=0, N=3)"
+        );
+        assert!(
+            run_paired(&bam0, &bam3, COMPAT_OFF)
+                .iter()
+                .all(|r| !r.contains("\t<INV>\t")),
+            "COMPAT_OFF must suppress weak unpaired solo normal (T=0, N=3) StrongLOH <INV>"
+        );
+
+        // Regression 1: `calling_for_one_sample` (`SampleSpecific` when counterpart BAM has `DP == 0`
+        // `(T=3, N=empty)` and `Deletion` `(T=empty, N=3)`):
+        let bam_empty = dir.path().join("som_empty.bam");
+        write_multi_contig_bam(&bam_empty, &[("chr21", ref_sym.len())], Vec::new())
+            .expect("som_empty");
+        assert!(
+            run_paired(&bam3, &bam_empty, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=SampleSpecific;")),
+            "baseline without_switch(59) must emit SampleSpecific <INV> for (T=3, N=empty)"
+        );
+        assert!(
+            run_paired(&bam_empty, &bam3, wo60)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Deletion;")),
+            "baseline without_switch(59) must emit Deletion <INV> for (T=empty, N=3)"
+        );
+        for prof in [CompatProfile::only_switch(59).unwrap(), COMPAT_OFF] {
+            assert!(
+                run_paired(&bam3, &bam_empty, prof)
+                    .iter()
+                    .all(|r| !r.contains("\t<INV>\t")),
+                "Switch 60 must suppress SampleSpecific weak <INV> when normal DP==0 (T=3, N=empty)"
+            );
+            assert!(
+                run_paired(&bam_empty, &bam3, prof)
+                    .iter()
+                    .all(|r| !r.contains("\t<INV>\t")),
+                "Switch 60 must suppress Deletion weak <INV> when tumor DP==0 (T=empty, N=3)"
+            );
+        }
+
+        // Regression 2: Paired-somatic multi-clip `anchor_has_inv` self-poisoning:
+        // Two weak `cnt = 2` split-read clips sharing anchor `p_adj = 103` (both (a) two distinct
+        // 3' clips at `p3 = 480` and `p3 = 486` anchoring at `103` with `VD = 2` each, and (b)
+        // `p5 = 103` `cnt = 2` + `p3 = 480` `cnt = 2` on `read_len = 110` where `span = 377 > 3 * 110 = 330`
+        // merges into the same `vn` with combined `cnt = 4 < weak_split_inv_floor = 5`) MUST stay suppressed!
+        let rc_sym = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => other,
+                })
+                .collect()
+        };
+        let build_multiclip_bam = |stem: &str, same_vn_5_and_3: bool| -> PathBuf {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 30, 55, 290, 340, 380].into_iter().enumerate() {
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_wt_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(110, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 110].to_vec(),
+                    [39u8; 110].to_vec(),
+                    None,
+                ));
+            }
+            for k in 0..2usize {
+                let slen = 35;
+                let mlen = 110 - slen;
+                let st_a = 480 - mlen;
+                let mut seq_a = ref_sym[st_a - 1..479].to_vec();
+                seq_a.extend_from_slice(&rc_sym(&ref_sym[102..102 + slen]));
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_p3_480_{k}"),
+                    0,
+                    if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    st_a,
+                    &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                    seq_a,
+                    [38u8 + (k as u8); 110].to_vec(),
+                    None,
+                ));
+                if same_vn_5_and_3 {
+                    let mut seq_5 = rc_sym(&ref_sym[479 - slen..479]);
+                    seq_5.extend_from_slice(&ref_sym[102..102 + mlen]);
+                    recs.push(mk_contig_rec(
+                        &format!("{stem}_p5_103_{k}"),
+                        0,
+                        if k % 2 == 1 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        103,
+                        &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                        seq_5,
+                        [38u8 + (k as u8); 110].to_vec(),
+                        None,
+                    ));
+                } else {
+                    let st_b = 486 - mlen;
+                    let mut seq_b = ref_sym[st_b - 1..485].to_vec();
+                    seq_b.extend_from_slice(&rc_sym(&ref_sym[102..102 + slen]));
+                    recs.push(mk_contig_rec(
+                        &format!("{stem}_p3_486_{k}"),
+                        0,
+                        if k % 2 == 1 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st_b,
+                        &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                        seq_b,
+                        [38u8 + (k as u8); 110].to_vec(),
+                        None,
+                    ));
+                }
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect(stem);
+            p
+        };
+        let bam_wt110 = {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 30, 55, 290, 340, 380].into_iter().enumerate() {
+                recs.push(mk_contig_rec(
+                    &format!("wt110_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(110, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 110].to_vec(),
+                    [39u8; 110].to_vec(),
+                    None,
+                ));
+            }
+            let p = dir.path().join("som_wt110.bam");
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect("som_wt110");
+            p
+        };
+        for (lbl, mc_bam) in [
+            (
+                "distinct_vn_cnt2_plus_cnt2",
+                build_multiclip_bam("mc_distinct", false),
+            ),
+            (
+                "merged_vn_cnt2_plus_cnt2_eq_4",
+                build_multiclip_bam("mc_merged4", true),
+            ),
+        ] {
+            assert!(
+                run_paired(&mc_bam, &bam_wt110, wo60)
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=StrongSomatic;")),
+                "baseline without_switch(59) must emit StrongSomatic <INV> on {lbl}"
+            );
+            let off_t = run_paired(&mc_bam, &bam_wt110, COMPAT_OFF);
+            assert!(
+                off_t.iter().all(|r| !r.contains("\t<INV>\t")),
+                "COMPAT_OFF must suppress multi-clip anchor_has_inv weak <INV> in tumor ({lbl}), got: {off_t:?}"
+            );
+            let off_n = run_paired(&bam_wt110, &mc_bam, COMPAT_OFF);
+            assert!(
+                off_n.iter().all(|r| !r.contains("\t<INV>\t")),
+                "COMPAT_OFF must suppress multi-clip anchor_has_inv weak <INV> in normal ({lbl}), got: {off_n:?}"
+            );
+        }
+
+        // Regression 3: Paired-somatic `is_noise` + `Switch 56` (`somatic_is_noise_indel_strong`)
+        // on explicit `<INV>` (`!var_allele.contains('<')`, `TYPE=Complex`, `span = 377 < sv_min_len = 500`
+        // on the same verbatim `GRCh38` `chr21` `ref_sym` + `D00360:96:H2YLYBCXX:1:1204:9812:23393`):
+        // At `min_reads = 1` (`weak_split_inv_floor = 4`, `base_qual = 22.5`), Tumor has `cnt = 3 < 4`
+        // HQ explicit `<INV>` reads (`39S/39S/38S`, consensus `39S`); Normal has `cnt = 1` low-quality
+        // (`Phred = 15`: `> 12` so `CigarParser` records all `39S` bases, `< 22.5` with `AF < 2 * lofreq`
+        // and `VD == 1` so `v2nt.is_noise()` zeroes Normal and `Switch 56` returns `STRONG_SOMATIC`).
+        let build_explicit_inv_bam = |stem: &str, inv_cnt: usize, low_q_clip: bool| -> PathBuf {
+            let mut recs = Vec::new();
+            for (wi, ws) in [15usize, 20, 25, 30, 40, 50, 275, 282, 290]
+                .into_iter()
+                .enumerate()
+            {
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_wt_{wi}"),
+                    0,
+                    if wi % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    ws,
+                    &[(180, Kind::Match)],
+                    ref_sym[ws - 1..ws - 1 + 180].to_vec(),
+                    [39u8; 180].to_vec(),
+                    None,
+                ));
+            }
+            for k in 0..inv_cnt {
+                let trim = usize::from(k == 2);
+                let st = 271 + trim;
+                let mlen = 209 - trim;
+                let slen = 39 - trim;
+                let fl = if k % 2 == 0 { 83u16 } else { 99u16 };
+                let phred: Vec<u8> = if low_q_clip {
+                    let mut q = vec![39u8; mlen];
+                    q.extend(std::iter::repeat_n(15u8, slen));
+                    q
+                } else {
+                    let ql = if k % 2 == 0 {
+                        &q83_23393[trim..248 - trim]
+                    } else {
+                        &q99_23393[trim..248 - trim]
+                    };
+                    ql.iter().map(|b| b.saturating_sub(33)).collect()
+                };
+                recs.push(mk_contig_rec(
+                    &format!("{stem}_exp_inv_{k}"),
+                    0,
+                    Flags::from(fl),
+                    st,
+                    &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                    seq_23393[trim..248 - trim].to_vec(),
+                    phred,
+                    Some((0, 238, -242)),
+                ));
+            }
+            let p = dir.path().join(format!("{stem}.bam"));
+            write_multi_contig_bam(&p, &[("chr21", ref_sym.len())], recs).expect(stem);
+            p
+        };
+        let bam_exp_t3 = build_explicit_inv_bam("exp_t3_hq", 3, false);
+        let bam_exp_n1_noise = build_explicit_inv_bam("exp_n1_noise", 1, true);
+        let bam_exp_n3_hq = build_explicit_inv_bam("exp_n3_hq", 3, false);
+        let run_exp_paired = |n_bam: &Path, compat: CompatProfile| -> Vec<String> {
+            let vcf = run_core_vcf(&Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", bam_exp_t3.display(), n_bam.display()),
+                sample: "TUMOR|NORMAL".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-500".to_string()),
+                min_reads: 1,
+                sv_min_len: 500,
+                lofreq: 0.20,
+                fisher: true,
+                vcf_all_alleles: true,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            })
+            .expect("exp paired run");
+            extract_variants(&vcf)
+        };
+        let wo60_noise_rows = run_exp_paired(&bam_exp_n1_noise, wo60);
+        assert!(
+            wo60_noise_rows
+                .iter()
+                .any(|r| r.contains(";TYPE=Complex;") && r.contains("STATUS=StrongSomatic;")),
+            "baseline without_switch(59) (Switch 56 active) must promote is_noise-zeroed normal explicit <INV> to StrongSomatic, got: {wo60_noise_rows:?}"
+        );
+        let off_noise_rows = run_exp_paired(&bam_exp_n1_noise, COMPAT_OFF);
+        assert!(
+            !off_noise_rows.iter().any(|r| r.contains(";TYPE=Complex;")),
+            "COMPAT_OFF must suppress weak explicit <INV> promoted to StrongSomatic via normal is_noise + Switch 56, got: {off_noise_rows:?}"
+        );
+        let off_hq_rows = run_exp_paired(&bam_exp_n3_hq, COMPAT_OFF);
+        assert!(
+            off_hq_rows
+                .iter()
+                .any(|r| r.contains(";TYPE=Complex;") && r.contains("STATUS=Germline;")),
+            "COMPAT_OFF must preserve matched HQ (T=3, N=3) explicit <INV> as Germline, got: {off_hq_rows:?}"
+        );
+
+        // Regression 4: Direct `somatic_post_process_at` invariants:
+        // (a) `Switch 36` split-anchor `Germline` preservation: weak `T=3` (`weak_unpaired_split_inv = true`)
+        //     at pileup pos `103` + backed `N=6` at shifted pileup pos `104` normalizing to `(105, TGTCC, GGACA)`
+        //     must reconcile to `Germline` under `COMPAT_OFF` instead of prematurely dropping `T=3` into `StrongLOH`;
+        // (b) `only_switch(59)` (`!run_trailing_v2`) `entry_passes`: a solo-suppressed tumor weak `<INV>` at `103`
+        //     must NOT block a co-located normal `StrongLOH` SNV at `103`;
+        // (c) `WorkflowPreset::Hifi` (`is_long_read_preset()`) exempts `weak_unpaired_split_inv` in `somatic_post_process_at`.
+        {
+            use vardictrust_core::config::WorkflowPreset;
+            use vardictrust_core::javamap::JavaHashMap;
+            use vardictrust_core::postprocess::somatic::somatic_post_process_at;
+            use vardictrust_core::regions::Region;
+            use vardictrust_core::types::Pos1;
+            use vardictrust_core::variations::{Variant, Vars};
+
+            let mk_v = |pos: i32,
+                        end: i32,
+                        desc: &str,
+                        r_al: &str,
+                        v_al: &str,
+                        vt: &str,
+                        vd: i32,
+                        dp: i32,
+                        weak: bool|
+             -> Variant {
+                let mut v = Variant::default();
+                v.start_pos = pos;
+                v.end_pos = end;
+                v.description = desc.to_string();
+                v.ref_allele = r_al.to_string();
+                v.var_allele = v_al.to_string();
+                v.var_type = vt.to_string();
+                v.pos_coverage = vd;
+                v.hicnt = vd;
+                v.total_pos_cov = dp;
+                v.hicov = dp;
+                v.fwd = vd / 2;
+                v.rev = vd - v.fwd;
+                v.ref_fwd_cov = (dp - vd) / 2;
+                v.ref_rev_cov = (dp - vd) - v.ref_fwd_cov;
+                v.frequency = (vd as f64) / (dp as f64);
+                v.hi_freq = v.frequency;
+                v.mean_position = 25.0;
+                v.mean_quality = 38.0;
+                v.mean_mapping_quality = 60.0;
+                v.hq_lq_ratio = 20.0;
+                v.pstd = true;
+                v.qstd = true;
+                v.weak_unpaired_split_inv = weak;
+                v
+            };
+
+            let reg = Region {
+                chr: "chr21".to_string(),
+                start: Pos1(1),
+                end: Pos1(500),
+                gene: String::new(),
+                amplicon: None,
+            };
+            let splice = rustc_hash::FxHashSet::default();
+
+            // (a) Split-anchor `Switch 36` + `Switch 60` (both `SampleSpecific + Deletion` when
+            //     counterpart lacks locus coverage AND `StrongSomatic + StrongLOH` when both loci
+            //     have WT reference depth, plus solo `SampleSpecific` explicit `<INV>` suppression):
+            let mut m1 = JavaHashMap::default();
+            let mut v1_103 = Vars::default();
+            v1_103.variants.push(mk_v(
+                103,
+                109,
+                "-7^AAGGACA",
+                "AATGTCC",
+                "AAGGACA",
+                "Complex",
+                3,
+                10,
+                true,
+            ));
+            m1.insert(103, v1_103);
+            let mut m2 = JavaHashMap::default();
+            let mut v2_104 = Vars::default();
+            v2_104.variants.push(mk_v(
+                104,
+                109,
+                "-6^AGGACA",
+                "ATGTCC",
+                "AGGACA",
+                "Complex",
+                6,
+                12,
+                false,
+            ));
+            m2.insert(104, v2_104);
+            let split_cfg = Config {
+                min_reads: 2,
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let empty_m2 = JavaHashMap::default();
+            assert!(
+                somatic_post_process_at(&split_cfg, &reg, &m1, &empty_m2, &splice, None, 150)
+                    .is_empty(),
+                "unmatched solo SampleSpecific weak explicit <INV> must still be suppressed post-Switch 36"
+            );
+            let split_out_one =
+                somatic_post_process_at(&split_cfg, &reg, &m1, &m2, &splice, None, 150);
+            assert_eq!(split_out_one.len(), 1);
+            assert_eq!(
+                split_out_one[0].status, "Germline",
+                "Switch 36 must reconcile split-anchor SampleSpecific T=3 + Deletion N=6 explicit <INV> to Germline"
+            );
+            m1.insert(
+                104,
+                Vars {
+                    ref_variant: Some(mk_v(104, 104, "A", "A", "A", "", 0, 10, false)),
+                    ..Vars::default()
+                },
+            );
+            m2.insert(
+                103,
+                Vars {
+                    ref_variant: Some(mk_v(103, 103, "A", "A", "A", "", 0, 12, false)),
+                    ..Vars::default()
+                },
+            );
+            let split_out_both =
+                somatic_post_process_at(&split_cfg, &reg, &m1, &m2, &splice, None, 150);
+            assert_eq!(split_out_both.len(), 1);
+            assert_eq!(
+                split_out_both[0].status, "Germline",
+                "Switch 36 must reconcile split-anchor StrongSomatic T=3 + StrongLOH N=6 explicit <INV> to Germline before Switch 60 filtering"
+            );
+
+            // (b) `only_switch(59)` (`!run_trailing_v2`) `entry_passes` + (c) `Hifi` preset exemption:
+            let mut b1 = JavaHashMap::default();
+            let mut tv = Vars::default();
+            tv.variants.push(mk_v(
+                103,
+                479,
+                "-377^A<inv277>T",
+                "A",
+                "<INV>",
+                "INV",
+                3,
+                10,
+                true,
+            ));
+            b1.insert(103, tv);
+            let mut b2 = JavaHashMap::default();
+            let mut nv = Vars::default();
+            nv.variants
+                .push(mk_v(103, 103, "G", "A", "G", "SNV", 5, 10, false));
+            b2.insert(103, nv);
+
+            let only60_cfg = Config {
+                min_reads: 2,
+                compat: CompatProfile::only_switch(59).unwrap(),
+                ..Config::default()
+            };
+            let only60_out =
+                somatic_post_process_at(&only60_cfg, &reg, &b1, &b2, &splice, None, 150);
+            assert!(
+                only60_out
+                    .iter()
+                    .any(|s| s.status == "StrongLOH" && s.variant1.var_allele == "G")
+                    && only60_out.iter().all(|s| s.variant1.var_allele != "<INV>"),
+                "only_switch(59) must suppress solo tumor weak <INV> without blocking co-located normal StrongLOH SNV, got: {only60_out:?}"
+            );
+
+            let hifi_cfg = Config {
+                min_reads: 2,
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let hifi_out = somatic_post_process_at(&hifi_cfg, &reg, &b1, &b2, &splice, None, 150);
+            assert!(
+                hifi_out
+                    .iter()
+                    .any(|s| s.status == "StrongSomatic" && s.variant1.var_allele == "<INV>"),
+                "WorkflowPreset::Hifi must exempt weak_unpaired_split_inv in somatic_post_process_at"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `GRCh38_GIABv3.fa` `chr21:17628501-17630900` (`2,400 bp`), verifying
+    ///   `Switch 50` + `Switch 60` seam-straddling `Tiled == Untiled` conservation (`tile_size = 450`
+    ///   vs `None`, multi-threaded `threads = 2`) when discordant `FF` pair support or short-span
+    ///   reciprocal soft-clip support resides in a remote tile outside `bam_piled_spans` alongside
+    ///   an unsupported cross-tile `cnt = 3` `<INV>`.
+    #[test]
+    fn switch60_split_tile_seam_conserves_tiled_equals_untiled() {
+        use vardictrust_core::config::COMPAT_OFF;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_2400: &[u8] = b"CAGTTCTTTTTTTTTTTTGAGACGGAGTCTCGCTCTGTCGTCCAGGCTGGAATGCAGTGGCGTGATCTCGGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGCGATTTTCCTGTCTTAGCCTCCCGAGTAGCTGGAATTACAGGCGCACGCCACCACGCCCAGCTAATTTTTTTGTATTTTTAGTAGAGATGGTGTTTCACCATGTTGGCCAGACTGGTCTCGAACTCCTGACCTCAGGCAATCCGCCCTCCTCGGCCTCCCAAAGTGTTGGGATTACAGGCGTGAGCCACCGTGCCCGGCCAATGTCCCAGTTCTTAGAAAGTAATCAGGCAGCAAGAATTCTCTCTCACTTGGGAGAGGGTCAGCCTTTTTGTTCTGCTGAGACCTTCAACTGATTAGAGGAGTCATATCCACAGCATGGAGGGCAATCTGCTTTACTAGGTCTACTGATTTAAATGTTGATCTCATCCAAAAACACCCTCACAGACTCACCCTGAATGATGCTGGGCTAAATAGTTGGGCATCCTATGGCCAGTCAAGTTGACATATACAATTAACCATCACAGTCTCTGTCTTCAAGGAGCTTACAACTTACTGGGGGTAAGAGACAAGGAGGCCAATGAATCACAGCACTTTGGGAGGCCGAGGTGGGCCGATCACTTGAAGCCAGGAGTTTGAGACCAGTCTGGCCAACATAGCAAAACCCCATTTCTACTAAAAATACAAAAATTAGCTGGGTATGGTGATGCAGGCCTGTAGTCCCAGCTGCTCAGGAGGCTGAAGTGGAAGGATCGCTTGAACCTGGGAGGCGGAGAGTGCAGTGAGCCAAGATGGCACCACTGTACTCCAGCCTGGGCGACAGAGAGAGAGAGAGAGACTGTGTCTCAAAAAAAAAAAAAAAAAAAATTAAAAAATTAGCCATGTATGTTGGTATATGCCTGTAGTCCCAGCTACTTAGGAGGCTGATGTCGGAGGATTACCTGAGTCCAGGAGGTTGAGGCTGTGGTTAGCTGTGATTGTGCCACTGCACTCCAGCCTGGGAACAGAGTGAGACCCTGTCTCAAACAAAACAAAACAAAACAAAACCCAAAAAGAAGCAAAAAACAAAACAGACAAATAAAATTGCAACTTGTAATTCATACTCCAATATAGGTCTTTATTTTAATTCTATGAAAACATCAAATGGAGGAGCTGGGCATGGTGGTGGATGCCTGTAATACCAGCTACTTGGAGGCTGAGGCAGGAAGATCACTTGAGCCCAGGAGTTTGAGACCAGTTTGGGCAACATAGTGAGACCCTGGCGCTATAAACAAACAAACAAATAAGCAAATAAATAAATAAATAAATAAAACAAAGTGGAGAGTGATAAACTCTGCCTGTGGAGAAAGGTGAAGTCAATAACGTTACAGGGAAAATAGTTTCTGTTTAGGAAAACACCAAGATGGGCCATTTTATTTATGGCTATCAAGCTATCTGAGCATTGCCAGAATAACCCAGGATGTCTCCAAACTGCCCCAGGTGGGAGGTAAATGGGCTTCCGGGTGTTGGATGTAGTTGGGACATTAAGAGTGAGATTCTAAGAAATCAAGGCTACCCAAAAATATATTGGGCTCTTTCTTGAATTAAAAAAAGACAGTCGAATGAAAGTTTCTAAGATTCAGGATTTATCAAGAGACCTAAGAACAGGAATATGTTATTTTTTACTTCCAAATTAGAAAATTGTATGAAGTGAAAAATTTTAAACATATCCAAAAATAGAGAGCAAAGCACAATGAAGCCCAATATCCATCGAGATTTAAAATTACCAAGATTGTGTCACACTTGCGTAATTGCTTTTTCTTTCTTTGCTAAATATTTGAAAACAAATCTTAGAAATCCTGTCATTTCACTCCTACATACTTCAAGATGCATCCCTAAAAAATATGGTCTTTTAAAAATTCATAATGCCATTTTTACATCTAACAAAATTAATAGTAATTCCTGGTATTTTTGGTATTATGGAATAGCCAGCAATATTAAAATATCCCTGACTGTCTAAAATATTTCTGTATACTGTTGGTTAGTTGAATGGTAACGCAAAGTCCACATATTTAAATGTTTTGACTCTCCTGTCTTTTAAATGTAGAGAAGACTTCCTTCTTCCTTCTTCTTTTTTTTTTTTTTTTTTGGTTTCTCATGGTATTGATTTGTTGAAGAAAATGCATCTATTGTCATTAAAAATGTTCCATATATTGAATTTGTTATAATATTCATTTTAAGTTATTTTTCTGCAATATAATCTACATTTCACTGTATTGTTTCAGAAATTCTGCTTCCTACTCAGCTTTAAGTCAAAGGTAATTATGGGAGCAAAGGAACTTAGGAGATACTTTCCAGGAAGGTAATGGATTACAGAAAAG";
+        let fa = write_multi_contig_fasta(dir.path(), "seam_sw60", &[("chr21", ref_2400)]);
+        let bam = dir.path().join("seam_sw60.bam");
+
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    other => other,
+                })
+                .collect()
+        };
+
+        let mut recs = Vec::new();
+        for (wi, ws) in [290usize, 310, 760, 780, 1100, 1200, 1550]
+            .into_iter()
+            .enumerate()
+        {
+            let (fl, tlen) = if wi % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_wt_{wi}"),
+                0,
+                Flags::from(fl),
+                ws,
+                &[(130, Kind::Match)],
+                ref_2400[ws - 1..ws - 1 + 130].to_vec(),
+                [39u8; 130].to_vec(),
+                Some((0, ws, tlen)),
+            ));
+        }
+
+        // 1) Cross-tile pair-backed `cnt = 3` `<INV>` (`341..=800`, `span = 460 > 3 * 130 = 390`):
+        //    `3` 5'-clipped reads at `801` (Tile 2: `451..900`, FASTA halo `331..1020`), backed by
+        //    `2` FF `65` reads at `225..350` (Tile 1: `1..450`, outside Tile 2's `curseg`).
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[340..340 + slen]);
+            seq.extend_from_slice(&ref_2400[800..800 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_pb_p5_{k}"),
+                0,
+                Flags::from(fl),
+                801,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 801, tlen)),
+            ));
+        }
+        for k in 0..2usize {
+            let st = 225 + k * 5;
+            recs.push(mk_contig_rec(
+                &format!("seam_pb_ff_{k}"),
+                0,
+                Flags::from(65u16),
+                st,
+                &[(120, Kind::Match)],
+                ref_2400[st - 1..st - 1 + 120].to_vec(),
+                [39u8; 120].to_vec(),
+                Some((0, 690 + k * 4, 585)),
+            ));
+        }
+
+        // 2) Cross-tile short bilateral `cnt = 3` `<INV>` (`821..=1140`, `span = 320 <= 3 * 130 = 390`):
+        //    `3` 3'-clipped reads (`28..30S`) at `p3 = 821` (Tile 2: `451..900`), backed by
+        //    `2` reciprocal 5'-clipped reads (`14..15S`, `12 <= len < 17`) at `p5 = 1141`
+        //    (Tile 3: `901..1350`, outside Tile 2's `curseg` and past `orig_end = 1000` in the out-of-BED check).
+        for (k, slen) in [14usize, 15].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[820..820 + slen]);
+            seq.extend_from_slice(&ref_2400[1140..1140 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_bi_p5_{k}"),
+                0,
+                Flags::from(fl),
+                1141,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 1141, tlen)),
+            ));
+        }
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let st = 821 - mlen;
+            let mut seq = ref_2400[st - 1..820].to_vec();
+            seq.extend_from_slice(&rc(&ref_2400[1140 - slen..1140]));
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_bi_opp_p3_{k}"),
+                0,
+                Flags::from(fl),
+                st,
+                &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, st, tlen)),
+            ));
+        }
+
+        // 3) Cross-tile unsupported `cnt = 3` `<INV>` (`1241..=1590`):
+        //    `3` 5'-clipped reads at `p5 = 1591` (Tile 4: `1351..1800`, FASTA halo `1231..1920`)
+        //    matching `1241` in Tile 3 with zero pair/reciprocal support -> must be suppressed in BOTH.
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[1240..1240 + slen]);
+            seq.extend_from_slice(&ref_2400[1590..1590 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_unsup_p5_{k}"),
+                0,
+                Flags::from(fl),
+                1591,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 1591, tlen)),
+            ));
+        }
+
+        // 4) Seam-adjacent consumed opposite soft-clip (`realign_indels` sets `soft_clips_3_end[1365].used = true`):
+        //    On Tile 4 (`1351..1800`, `14 bp` inside the `1350 | 1351` seam so `[1365 - probe_pad, 1365 + probe_pad]`
+        //    crosses into Tile 3), `3` 3'-clipped overhang reads (`105M25S` ending at `1364`) realign into the
+        //    real `18 bp` deletion `1365..=1382`, marking `soft_clips_3_end[1365].used = true`. A weak `cnt = 3`
+        //    short-span (`span = 286 <= 390`) 5'-clipped `<INV>` at `p5 = 1651` targeting `opp_bp = 1365` MUST
+        //    respect the authoritative in-tile `.used = true` state and stay suppressed in BOTH tiled and untiled!
+        for k in 0..3usize {
+            let mlen = 105 - k;
+            let slen = 25 + k;
+            let st = 1365 - mlen;
+            let mut del_seq = ref_2400[st - 1..1364].to_vec();
+            del_seq.extend_from_slice(&ref_2400[1382..1382 + slen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_consumed_del18_p3_1365_{k}"),
+                0,
+                Flags::from(fl),
+                st,
+                &[(mlen, Kind::Match), (slen, Kind::SoftClip)],
+                del_seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, st, tlen)),
+            ));
+        }
+        for (k, slen) in [28usize, 29, 30].into_iter().enumerate() {
+            let mlen = 130 - slen;
+            let mut seq = rc(&ref_2400[1364..1364 + slen]);
+            seq.extend_from_slice(&ref_2400[1650..1650 + mlen]);
+            let (fl, tlen) = if k % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            recs.push(mk_contig_rec(
+                &format!("seam_consumed_weak_inv_p5_1651_{k}"),
+                0,
+                Flags::from(fl),
+                1651,
+                &[(slen, Kind::SoftClip), (mlen, Kind::Match)],
+                seq,
+                [38u8 + (k as u8); 130].to_vec(),
+                Some((0, 1651, tlen)),
+            ));
+        }
+
+        write_multi_contig_bam(&bam, &[("chr21", ref_2400.len())], recs).expect("seam_sw60");
+
+        let untiled_cfg = Config {
+            reference: fa.to_string_lossy().into_owned(),
+            bam: bam.to_string_lossy().into_owned(),
+            sample: "SEAM_SW60".to_string(),
+            sample_explicit: true,
+            region: Some("chr21:1-2400".to_string()),
+            min_reads: 2,
+            sv_min_len: 200,
+            freq: 0.01,
+            af_threshold: 0.01,
+            threads: 1,
+            tile_size: None,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mut tiled_cfg = untiled_cfg.clone();
+        tiled_cfg.tile_size = Some(450);
+        tiled_cfg.threads = 2;
+
+        let var_untiled = run_core_var(&untiled_cfg).expect("untiled .var");
+        let vcf_untiled = run_core_vcf(&untiled_cfg).expect("untiled .vcf");
+        let var_tiled = run_core_var(&tiled_cfg).expect("tiled .var");
+        let vcf_tiled = run_core_vcf(&tiled_cfg).expect("tiled .vcf");
+
+        assert_eq!(
+            var_tiled, var_untiled,
+            "Switch 60 split-tile seam .var must match untiled byte-for-byte"
+        );
+        assert_eq!(
+            vcf_tiled, vcf_untiled,
+            "Switch 60 split-tile seam .vcf must match untiled byte-for-byte"
+        );
+        let inv_starts: Vec<i32> = extract_variants(&vcf_tiled)
+            .into_iter()
+            .filter(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t"))
+            .map(|r| r.split('\t').nth(1).unwrap().parse::<i32>().unwrap())
+            .collect();
+        assert!(
+            inv_starts.len() == 2 && inv_starts.iter().all(|&p| p < 1_000),
+            "expected exactly the 2 supported cross-tile <INV> calls (<1000) and zero unsupported 1241..1590 / consumed-clip 1365..1650 <INV>s, got {inv_starts:?}:\n{vcf_tiled}"
+        );
+        assert!(
+            extract_variants(&vcf_tiled)
+                .iter()
+                .any(|r| r.contains(";TYPE=Deletion;")),
+            "expected realigned 18 bp deletion from consumed 3' clip at 1365 to be emitted:\n{vcf_tiled}"
+        );
+
+        // Paired-somatic split-tile `Tiled == Untiled` conservation (`seam_sw60.bam|seam_sw60_norm.bam`):
+        let bam_norm = dir.path().join("seam_sw60_norm.bam");
+        let mut norm_recs = Vec::new();
+        for (wi, ws) in [290usize, 310, 760, 780, 1100, 1200, 1300, 1320, 1550, 1580]
+            .into_iter()
+            .enumerate()
+        {
+            let (fl, tlen) = if wi % 2 == 1 {
+                (147u16, -130)
+            } else {
+                (99u16, 130)
+            };
+            norm_recs.push(mk_contig_rec(
+                &format!("seam_norm_wt_{wi}"),
+                0,
+                Flags::from(fl),
+                ws,
+                &[(130, Kind::Match)],
+                ref_2400[ws - 1..ws - 1 + 130].to_vec(),
+                [39u8; 130].to_vec(),
+                Some((0, ws, tlen)),
+            ));
+        }
+        write_multi_contig_bam(&bam_norm, &[("chr21", ref_2400.len())], norm_recs)
+            .expect("seam_sw60_norm");
+        let mut som_u_cfg = untiled_cfg.clone();
+        som_u_cfg.bam = format!("{}|{}", bam.display(), bam_norm.display());
+        som_u_cfg.sample = "SEAM_T|SEAM_N".to_string();
+        som_u_cfg.fisher = true;
+        let mut som_t_cfg = som_u_cfg.clone();
+        som_t_cfg.tile_size = Some(450);
+        som_t_cfg.threads = 2;
+        let som_var_u = run_core_var(&som_u_cfg).expect("paired seam untiled .var");
+        let som_var_t = run_core_var(&som_t_cfg).expect("paired seam tiled .var");
+        let som_vcf_u = run_core_vcf(&som_u_cfg).expect("paired seam untiled .vcf");
+        let som_vcf_t = run_core_vcf(&som_t_cfg).expect("paired seam tiled .vcf");
+        assert_eq!(
+            som_var_t, som_var_u,
+            "Paired-somatic Switch 60 split-tile seam .var must match untiled byte-for-byte"
+        );
+        assert_eq!(
+            som_vcf_t, som_vcf_u,
+            "Paired-somatic Switch 60 split-tile seam .vcf must match untiled byte-for-byte"
+        );
+        let som_inv_starts: Vec<i32> = extract_variants(&som_vcf_t)
+            .into_iter()
+            .filter(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t"))
+            .map(|r| r.split('\t').nth(1).unwrap().parse::<i32>().unwrap())
+            .collect();
+        assert_eq!(
+            som_inv_starts, inv_starts,
+            "Paired-somatic Switch 60 split-tile seam must preserve the 2 supported <INV>s and suppress both unsupported & consumed-clip <INV>s"
+        );
+
+        // Out-of-BED far breakpoint (`bp = 1140 > orig_end = 1000`) with reciprocal 5' clips at
+        // `1141`: both untiled and `tile_size = Some(150)` preserve the `cnt = 3` `<INV>` at
+        // `820..825` byte-for-byte without hydrating out-of-BED `ref_coverage`.
+        let mut oob_u_cfg = untiled_cfg.clone();
+        oob_u_cfg.region = Some("chr21:700-1000".to_string());
+        oob_u_cfg.chimeric = true;
+        let mut oob_t_cfg = oob_u_cfg.clone();
+        oob_t_cfg.tile_size = Some(150);
+        oob_t_cfg.threads = 2;
+        let oob_u_vcf = run_core_vcf(&oob_u_cfg).expect("oob untiled .vcf");
+        let oob_t_vcf = run_core_vcf(&oob_t_cfg).expect("oob tiled .vcf");
+        assert!(
+            extract_variants(&oob_u_vcf)
+                .iter()
+                .any(|r| r.contains("SVTYPE=INV") && r.contains("\t<INV>\t")),
+            "expected out-of-BED reciprocal-clip <INV> preserved in chr21:700-1000:\n{oob_u_vcf}"
+        );
+        assert_eq!(
+            oob_t_vcf, oob_u_vcf,
+            "out-of-BED reciprocal-clip <INV> must conserve tiled == untiled byte-for-byte"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.INVSV.bam`
+    ///   (`VarDictJava/testdata/fastas/hg19.fa`, `chr20:46841555-46845755`) and
+    ///   `NA21144.chrom11.INV5Disc.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`, `11:57970876-57971275`),
+    ///   verifying real `<INV>` calls remain 100% intact under 63-switch `COMPAT_OFF`.
+    #[test]
+    fn switch60_preserves_colo829_invsv_and_na21144_inv5disc_real_bams_under_compat_off() {
+        use vardictrust_core::config::{CompatProfile, COMPAT_OFF, COMPAT_SWITCH_COUNT};
+
+        ensure_fastas_converted();
+        let ws = data_root();
+        let hg19_fa = ws.join("VarDictJava/testdata/fastas/hg19.fa");
+        let hs38_fa = ws.join("VarDictJava/testdata/fastas/hs38DH.fa");
+        let bam_dir =
+            ws.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+        let colo_inv_bam = bam_dir.join("Colo829.chr20.INVSV.bam");
+        let na21144_inv_bam = bam_dir.join("NA21144.chrom11.INV5Disc.bam");
+        assert!(
+            hg19_fa.is_file()
+                && hs38_fa.is_file()
+                && colo_inv_bam.is_file()
+                && na21144_inv_bam.is_file(),
+            "expected git-tracked Colo829.chr20.INVSV.bam & NA21144.chrom11.INV5Disc.bam via data_root"
+        );
+
+        let pre_sw59_62 = CompatProfile::from_mask(
+            ((1u64 << COMPAT_SWITCH_COUNT) - 1)
+                & !((1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61)),
+        );
+
+        for (lbl, fa_p, bam_p, reg) in [
+            (
+                "Colo829.chr20.INVSV.bam",
+                &hg19_fa,
+                &colo_inv_bam,
+                "chr20:46841555-46845755",
+            ),
+            (
+                "NA21144.chrom11.INV5Disc.bam",
+                &hs38_fa,
+                &na21144_inv_bam,
+                "11:57970876-57971275",
+            ),
+        ] {
+            let mk_cfg = |compat: CompatProfile| -> Config {
+                Config {
+                    reference: fa_p.to_string_lossy().into_owned(),
+                    bam: bam_p.to_string_lossy().into_owned(),
+                    sample: "REAL_INV".to_string(),
+                    sample_explicit: true,
+                    region: Some(reg.to_string()),
+                    zero_based: true,
+                    zero_based_defined: true,
+                    freq: 0.001,
+                    af_threshold: 0.001,
+                    threads: 1,
+                    compat,
+                    ..Config::default()
+                }
+            };
+            let vcf_off = run_core_vcf(&mk_cfg(COMPAT_OFF)).expect("COMPAT_OFF real INV BAM");
+            let vcf_pre = run_core_vcf(&mk_cfg(pre_sw59_62)).expect("pre-sw59..62 real INV BAM");
+            let rows_off = extract_variants(&vcf_off);
+            assert!(
+                rows_off
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("SVTYPE=INV")),
+                "{lbl} under COMPAT_OFF must preserve real <INV> call, got:\n{vcf_off}"
+            );
+            assert_eq!(
+                rows_off,
+                extract_variants(&vcf_pre),
+                "{lbl} VCF calls under 63-switch COMPAT_OFF must remain 100% intact"
+            );
+        }
+    }
+}
+
+mod issue231_sw61_sw62_fixtures {
+    use super::vcf_all_alleles_and_compat_off::{
+        mk_contig_rec, write_multi_contig_bam, write_multi_contig_fasta,
+    };
+    use super::{extract_variants, run_core_vcf};
+    use noodles::sam::alignment::record::cigar::op::Kind;
+    use noodles::sam::alignment::record::Flags;
+    use noodles::sam::alignment::record_buf::RecordBuf;
+    use std::path::Path;
+    use tempfile::TempDir;
+    use vardictrust_core::config::{CompatProfile, Config, COMPAT_OFF, COMPAT_V1_3};
+
+    // Real-data provenance:
+    // - Switch #61 (`sw61`): verbatim GRCh38 `chr21:16373450-16374000` + 9 verbatim
+    //   `HG002.GRCh38.2x250.bam` reads (out-of-window `mpos` clamped on 3/9 reads) reproducing
+    //   `chr21:16373691 GGG>AGC` (`DP=9, VD=2, AF=0.2222, HIAF=1.0000, HICNT=2, HICOV=2`; `PASS`
+    //   under `v1.3` -> `v4` under `only_switch(60)`/`COMPAT_OFF` with `--vcf-min-vd 4`).
+    // - Switch #62 (`sw62_20398`): verbatim GRCh38 `chr21:20398400-20399400 + 20449100-20449700`
+    //   (`1602 bp`, `span=1029 > 3*250=750`) + 6 verbatim `HG002.GRCh38.2x250.bam` split reads
+    //   (`chr21:20398634 -> 20449362`, `VD=6 >= 5, SPANPAIR=0`). `SW62_20398_RECIP_3S` (`recip_3s`)
+    //   is a chimeric real-read derivation from `HG002.GRCh38.2x250.bam`
+    //   `HISEQ1:93:H2YHMBCXX:1:1113:5910:81019` (`chr21:20398419`, `216M4I30M`, clamped `mpos`) and
+    //   `HISEQ1:93:H2YHMBCXX:2:2109:20966:6052` (`chr21:20398431`, `222M4I20M4S`): retains verbatim
+    //   216/204-bp aligned prefixes and 250-bp quals with `_rc` suffix, rewritten CIGARs
+    //   `216M34S`/`204M46S`, and `revcomp(GRCh38 chr21:20449329-20449362)` /
+    //   `revcomp(chr21:20449317-20449362)` spliced into the 34/46-bp 3' soft-clips to model a
+    //   reciprocal inversion junction.
+    // - Switch #62 (`sw62_22445`): verbatim GRCh38 `chr21:22444780-22445780 + 22461380-22461980`
+    //   (`1602 bp`, `span=1015 > 750`) + 6 verbatim `HG002.GRCh38.2x250.bam` split reads
+    //   (`chr21:22445027 -> 22461641`, `mpos` clamped on 3/6 reads) + 4 verbatim
+    //   `HG002 chr21:22445022` poly-A/low-complexity clips.
+    // - Switch #62 (`sw62_hg008`): verbatim GRCh38 `chr16:35610000-35610600 + 35611450-35611750`
+    //   (`902 bp`, `span=615 > 3*151=453`, relabeled `chr16` -> `chr21` for the test contig) +
+    //   6 verbatim `HG008-T.slice.bam` & 6 `HG008-N.slice.bam` split reads
+    //   (`chr16:35610163 -> 35611627`, `SPANPAIR=0`, `mpos` clamped on 6/6 T & 6/6 N clips + 3/3 T ref)
+    //   + 3 ref reads each.
+    #[allow(clippy::type_complexity)]
+    pub(super) type RawReadTuple = (
+        &'static str,
+        u16,
+        usize,
+        u8,
+        &'static [(usize, Kind)],
+        usize,
+        i32,
+        &'static [u8],
+        &'static [u8],
+    );
+
+    pub(super) fn write_raw_tuple_bam(
+        path: &Path,
+        contig: &str,
+        contig_len: usize,
+        reads: &[RawReadTuple],
+        strip_paired: bool,
+    ) {
+        let recs: Vec<RecordBuf> = reads
+            .iter()
+            .map(|&(qn, fl, pos, mq, cig, mpos, tlen, seq, qual)| {
+                let eff_fl = if strip_paired { 0u16 } else { fl };
+                let mate = if strip_paired {
+                    None
+                } else {
+                    Some((0usize, mpos, tlen))
+                };
+                let phred: Vec<u8> = qual.iter().map(|b| b.saturating_sub(33)).collect();
+                let mut r = mk_contig_rec(
+                    qn,
+                    0,
+                    Flags::from(eff_fl),
+                    pos,
+                    cig,
+                    seq.to_vec(),
+                    phred,
+                    mate,
+                );
+                *r.mapping_quality_mut() = noodles::sam::alignment::record::MappingQuality::new(mq);
+                r
+            })
+            .collect();
+        write_multi_contig_bam(path, &[(contig, contig_len)], recs).expect("write raw tuple bam");
+    }
+
+    pub(super) const SW61_REF: &[u8] = b"GTACCTGTAATCTCAGCTACTCAGGAGGCTGAGTCAGGAGAATCGCTTGAACCTGGGAGGTGGAGGTTGCAGTGAACCAAGATTGCACCACTGCACTCCAGCCTAGGTGACAAAACAAGACTCCATCTCAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCCGGGGGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAAGCTAGTAGTGGTAGAAAGATTGAAATGGCGGAAAGGAGTTACAATATCGGCTATTCTTTCTGGGCAAAGTGATTTGGAATTGTCCTCCAACAAGCATTTGTTTTTTGAAAAGTTATTCCACTGAAAGTTGACATAATGAAAATCATAAGAAAAATCATCTATGGGTGTACCAAAGTCCTAGCGGTTCTTTAGAGCCC";
+    pub(super) const SW61_READS: &[RawReadTuple] = &[
+        ("D00360:96:H2YLYBCXX:2:1113:3262:2764", 99u16, 189usize, 70u8, &[(51, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (195, Kind::Match)], 204usize, 262i32, b"GGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAAGCTAGTAGTGGTAGAAAGATTGAAATGGCGGAAAGGAGTTACAATATCGGCTATTCTTTCTGGGCAAAGTGATTTGGAATTGTCC", b"D@?@@<<@HFHHHCEGE@GHH<CC?CGHCGGHHGHHIGHFHHHHIIGHEHHHHCHIHD<DH<<EHIIHHIHIIEHH?DF@D@GEEHIIIGIHICHHHHEHHHCDD@1DHHFHG@DDGFHIE?D@HHIIEEHHIIIIIGHHIGFHHHHHGHHHC@HFHHIIIIIDEHH/DFDDGDAEHHIHFIG@HHIH@HCF@G<?EHDAAAEFHHCHEHHFHH,C-EHGHHFEEHEGH@E-8-88FH-8@B@?FHH@--"),
+        ("HISEQ1:93:H2YHMBCXX:1:2102:19967:56304", 163u16, 229usize, 70u8, &[(10, Kind::Match), (1, Kind::Deletion), (240, Kind::Match)], 359usize, 380i32, b"GAGGTACATTCGAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGATCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATGCTTTTAAGCTAGTAGTGGTAGAAAGATTGAAATGGCGGAAAGGAGTTACAATATCGGCTATTCTTTCTGGGCAAAGTGATTTGGAATTCTCCTCCAACAAGCATTTGTTTTTGGAAAAGTTCTTCCACTGAA", b"DDDCDHIIIII1<CHIIIIIIII?EHH1DGHHHHHHH?GCHE?HIHHFHHHIIIIIEHIIIHICEHEHGC<<D1FHEHHCHHFHHHEFEHHCCHHHIHHHE@GHIIHHHHIIIIIFE1<DEHIGFFCHHHHHF:D0D:FHIHFHHCEHC./GEGEHEHHHF.7FGHHHH.8FHHHIHHII?FHIHHI?GHIH?-8BF@E?HHFEG?--86@EEHEHHICHEGHIHHHHEH,+--6-68@-@@--6@@---"),
+        ("D00360:95:H2YWMBCXX:2:2109:4520:55830", 83u16, 245usize, 70u8, &[(3, Kind::SoftClip), (244, Kind::Match)], 102usize, -387i32, b"AGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAAGCTAGTAGTGGTAGAAAGATTGAAATGGCGGAAAGGAGTTACAATATCGGCTATTCTTTCTGGGCAAAGTGATTTGGAATTGTCCTCCAACAAGCATTTGTTTTTTGAAAAGTTCTTCCACTGAAGGTTGACAT", b"D5CIHDDHGFC8.6EE@HHG98?GCHFA.FHD.?HHHHFCD7.EE:/HGCG/GDIHEHGFC/?HEFCHHHF0GEHHGEEHHHHF@IIIHHC?@CF?ECGEGCF?1?EF1E@GGGC<G?HHHGCEEHHHHHHG<EEHHECEE@C@C<CHFC?EGHGGC/C?DGH@@G1HHHEEIHF1C<HFGH@FHHF1@?HEFD1@GCCGFIIHFEHGHHFIFHIHHHHHHHGHHG@F?EHGHHHGHEGCCC@D@DD"),
+        ("D00360:94:H2YT5BCXX:2:1103:15826:85378", 147u16, 104usize, 70u8, &[(3, Kind::SoftClip), (136, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (107, Kind::Match)], 1usize, -436i32, b"GCATAGGGGACAAAACAAGACACCATCTCAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTT", b"-@--646--@@@-8@?HE?@6-HH@-5-,GIHHIHD<HFHGHIHH?@HHFHHHF.HHG@D.IIIIIIIIHHIIHHFD/HGHHG@F/?FIIIGIIHIIIHIHHIIGIIIIIIIHG?HGIIHEHHHHIGIIHHHHIIIIIIIIIIIIIHHHHIHHIIIIHIIIIHIIIIIIIIHIHIHIIIIIIHIGGIIIIIIGIIHIIIIIIIIIIIIIIIIIIHIIIHIIIIIIIHIIIIIHIIIHIIIIHIIIDDDDD"),
+        ("HISEQ1:93:H2YHMBCXX:1:1101:17262:70779", 147u16, 112usize, 70u8, &[(8, Kind::SoftClip), (128, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (110, Kind::Match)], 1usize, -405i32, b"AAGGCAAAAAAAAAAGACACAATCTCAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAA", b"-6--++6+>+8--@8-8--6----5,HH;HCHHC?FF6.9..?HHCHGHHCGF:HIHHHHG7F.HHHH@HFF?GHGG?FIHHHDEDIHECHIHEEHHHIHF<EIHHHCHEF?HCIHHGIIIHIIIIIHIIHIHIIIHHIIIIIHHHH@<EIIIHHIIIHHIIIHIHEIIHIHIIIGIIHIHHIHFIIIIIIIIHIHIFIHIHGIIIIHFIIIIIIIIIIIIIIIIIIIIIIIHIIHIIIIIIIIHDDDBD"),
+        ("D00360:94:H2YT5BCXX:2:2212:3068:15949", 163u16, 117usize, 70u8, &[(123, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (122, Kind::Match)], 373usize, 506i32, b"AAGACTCCATCTCAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAAGCTAGTAGTGGT", b"DDDDDIIIIIHIIIIIHIIIIIIHIIHIIHIIGHIIFHIIIIIIFHHGHIHIIIIIHEHIIHHCFHCGEFIIHHHEHHHHHIIHGHHHHHFHHFCHGHHHHCFEHHIHIHHE@EHHHIHHHIIIIIGEHIIGHIG:/:DEEEF8/BGFHHG?GH?HFHHHG?G?HE?FHFHHI-E.AFBF6@A86@BHGE@-86-8B-B@--8-GH?GF@HBEHFHH-FFH-@-6@GHF-@FEC--@G-@GE--6-6@@"),
+        ("D00360:94:H2YT5BCXX:1:1116:19891:41106", 83u16, 128usize, 70u8, &[(3, Kind::SoftClip), (112, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (131, Kind::Match)], 1usize, -397i32, b"AATTCAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAAGCTAGTAGTGGTAGAAAGATT", b"8--5,<CGIIIHHGB.AEG@6?@B.HHEF?@.GC.?IIHGAEHE:.IIIHHCCF.HFD7DCGD.CIIHHIIIIHH@?HCEGCHHHGHCHEFH@CIIIHHEGCGIG?IIHIIHHIHDIIIIIIIIIHIHHFHIIHIIHHGIIIIIIHHGDIIIHEIHHIIIIIHHFGIIIIIIIIIIIIIIIIIGIIIIIIHIHIIIIIIIIIIIIIIIHIHHEIIHIIIIIIIIHIIIIIIIIIHIIIIIIIIHHDADAD"),
+        ("D00360:96:H2YLYBCXX:1:1201:8602:24726", 99u16, 130usize, 70u8, &[(4, Kind::SoftClip), (110, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (132, Kind::Match)], 222usize, 339i32, b"CTCAAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTTAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGGGATGTGTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTATTGCATAAGATTCTTTTAAGCTAGTAGGGGTAGAAAGATTG", b"DDDDDIIIIIIIIIIIIFHCHHFECHEHEHIIHIHIIGGIHFHHHIIIIIIGI1CGHEHIIIHIGIC1CE@<FHHIIHHHGEFH<CGHHIIG1D@DCD@FCECH=GHCHHHHHIHHH?EHIIIIIIDECF?0<0<<F?@DGE0DE<FHHGFFFFDFHEHHIIII-?DAE/B:.BG@;BEG?B.;@...:A@..-8B?EH?@?-8BA?GCHC@@-@GCG-GHC@GHEE@?F8-@8-8--7---6@@E-?@-"),
+        ("D00360:94:H2YT5BCXX:1:2116:10053:86135", 163u16, 130usize, 70u8, &[(1, Kind::SoftClip), (110, Kind::Match), (3, Kind::Insertion), (1, Kind::Match), (4, Kind::Deletion), (133, Kind::Match), (1, Kind::SoftClip)], 317usize, 437i32, b"AAAAAAAAAAAAAAGTTGAAGATTGGCTTATGCATGTATGAAAACTTTACACCAGACAAAGGGTTTGAGTTGAAGAACAGGTCAATTTATGGAGAAGGGAGAGGTACATTCTAGCGGGGGGGGTCTGAGAGTGACAGGATGCTCAAAGATGCCATAAGGGGTGATGGTTGTTCTGGACATGGTGAATGAGTAGCTGAATCTGCCTCGTGCATAAGATTCTTTTAAGCTAGTAGAGGTAGAAAGATTGAT", b"DDDDCIIIIIIIHHHIEEHHEHHHHIIEHIIIGIIEGEHCHHIICHHI@FHHHHHH?GHHHHHHHGH?C@FCECEGECGHIFCHEHFHIIIGHIFHIH01<<<EFFHFHHHHIEFCHIHHIGC:<@/:<DDD/8@@EGFEHF//;A@/8.;.8A..:BAF-.7---..7588--6AE-8--8-8@FE---6@-@G-6@FFEF@----8-85-88--6--6@6@6@G-66-6----5--6@-6--66-@-"),
+    ];
+    pub(super) const SW62_20398_REF: &[u8] = b"ATCCATCATTAAACATTGTTTATGCTTAAGTGAATAATTTACTAGATTAAACTCATCTACCTAAGTTGAAATACTATGAACAAAAGATACATATTAAATATTAACTTTTAAACAATTTTTGATTCAAATCTATTTGGCTTTGAAATTGCTGAAATACTCTGCCTATTGTTGGAACACTATGTAATCTTCATCCAATGAATGTTTTATTTCTTAAGATTTTAATGAAAATCTCCACATATATATATATATATATAAACCTAAAATTTTAAAAGTCAGTTTTCTGAATAAACTAGAATGATTTTGTAATTGAGCTTATTCTGCAACTGGCAGTTCAATCCAGAATCTGTGCAGGAATTAAGGTCAATGTGAATCTTTCAATTTCTTTAGTTACTTTGTGTATTAAACCAGATACACAAAACGTAAAATACTATTGGCCATAAAGAGGGATGTTAAATAACGTATATTTCTTAAAAAAGAAAAACAACACTGGCACTGGTGTCTTGATAATTCTCCCTCTTTTTCTGACTCTTTCTAAAAATACAAGACATGTTAAGCATATTCTGAATTCCTCAACACAGTGTATGAGACCACAACCCTCAAATGGTAGGATCAAGCCTGATAAAGCATTCTCTGCACTAAGTACTAAACAATTTGTTTAAGATGTAGCTCATTTCTCACAGCTCATTAGCTCACTGAATGATTTTGTCCAAATTATGAAGGCAAAGTGGGTTTATATTCCTAGGGTGCATCTATTCTTCTTCTAGTCATGTAATTTCCACCTTTATCACTTGGTCTCAGAGCAAAGAGCCTTTTCACTAATGAAAGTATTTTGAAGCATTGCTAAAGAAAGACATAATGAGGATATATACTGAGTCAGTTAAAGAAATAGAGGAGACTTAAGAACCTGCATACTGAGAAAAAGACTTACACAAACACTTAACCCAAGAGCTCTCTCTGGGCTTCACGGTTTTGCTACTTTATTTAGAAAAGATAATGTGAATTCCAATCAAAAATATTAATACATTTATATTTCTTGTGATTACTAAAACATACCTACATACATATATATGCATAGATATAATCCATTCCACATATATATGTGTGTGTGTAAAGGAATTCTCCTCCTTTCTAAGGAGGAGAATGGCAATATATGATTAATGAAGACCATTAGCACAAAAGAAGATCAGAAAGAAGAAATAAAAAAGAGAATAAAGAAAAAGCAAGAAAAATAGATCATAGGAAGAGAATTTATATATACACACACACACACACACACACACACACACACACACATACACTCTCTTTGGATATACACACACACATATATATGTATATGTGCAGTAATCTTCTGAATTTATATATATGTAGGTATGTTTTAGTAATCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATCCAAAGGTGATATATATATATATATATATATCTCCATTCTCTTACTATGAACTCTGTATTTTTCTTGCATTTTCTTTATTCCCTTTTTTATTTCTTCTTTCTGATCTCCTTTTGTGTTAATAGTCTTTATTAATCATATATTGCCATTCTCCTCCTTGGAAAGAGACACC";
+    pub(super) const SW62_20398_READS: &[RawReadTuple] = &[
+        ("D00360:95:H2YWMBCXX:1:1205:13623:19054", 163u16, 1265usize, 70u8, &[(4, Kind::SoftClip), (177, Kind::Match), (2, Kind::Deletion), (69, Kind::Match)], 1513usize, 494i32, b"ATATACACACACACACACACACACACACACACATACACTCTCTTTGGATGTACACACACACATATATATGTATATGTGCAGTAATCTTCTGAATTTATATATATGTAGGTATGTTTTAGTAACCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATCCAAAGGTGATATATATATATATATATATCTCCATTCTCTTACTATGCACTCTGTATTTTTCTTTTATTTTCTTTTTT", b"DDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIGIHHHIIGHIGIII?GF1<<CHHHIIIIGHHIIIIIIIHHIHIIFC<CEHHI@G?<FECCCEH?DGHHHHDCG1CFCCGGH?GHEEC11DGFCHHFH11<CCDEFHHHGIHHHEIECFHF1FG@DHEHIHH?GE@HHHHGE?@@ED0<<<DHHIIEDECE@GGHHI?H?C/D/://:/C/////:/8-//:C7A8DAADGHG-A---788-9-8-8-7>"),
+        ("HISEQ1:93:H2YHMBCXX:1:2106:7174:34106", 163u16, 1265usize, 70u8, &[(2, Kind::SoftClip), (177, Kind::Match), (2, Kind::Deletion), (71, Kind::Match)], 1448usize, 433i32, b"ATACACACACACACACACACACACACACACATACACTCTCTTTGGATGTACACACACACATATATATGTATATGTGCAGTAATCTTCTGTATTTATATATATGTAGGTATGTTTTAGTAACCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATCCAAAGGTGATATATATATATATATATATCTACATTCTCTTACTAAAAACTCTGTTTTTTTCTTTCATTTTCTTTATTCC", b"DDDDCHIIHHIIIIIHIHIGHIIHIGGGHHHHIIIHHHIEHHIH?EGHHIIIEHHFHHCHGHHHHHI1DGHHIH<CG?@HH?F<<DFHC1<DGHHHGHHIGHE?G?@HEHHHIEE@?HHI@1DGEEEEHH1<FHFH@HHHHI?1<CHHHECHHHIIHG@G<GHIII?EFHC@GHG0<C0@FCHGHHIIIIIIIGIHIC@FH/://:9CC9:9:F/////:F/9/9/88D;7--7--8CFCE-B-8-B-6-"),
+        ("D00360:94:H2YT5BCXX:2:1105:14062:80993", 99u16, 1265usize, 70u8, &[(3, Kind::SoftClip), (177, Kind::Match), (2, Kind::Deletion), (66, Kind::Match), (4, Kind::SoftClip)], 1359usize, 345i32, b"TATACACACACACACACACACACACACACACATACACTCTCTTTGGATGTACACACACACATATATATGTATATGTGCAGTAATCTTCTGAATTTATATATATGTAGGTATGTTTTAGTAACCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATCCAAAGGTGATATATATATATATATATATCTCCATTCTCTTACTATGAACTCTGTCTTTTTTTTGCTTTTTCTTTTTTT", b"DDDDDIHIIIIIIIIIIIIHIIIIIIIIIIHI?HHIIIIICHFHHHHI@<CGHIIIIIIC0DGHHIHI?GHIGHHF1FH?GEHG?@GHHHEHH?FHHHHGHHIEEE?1DEH1FHHH@?CFE@1FC?F1<FH@HHIEH@HHEHH<CHIIF@1DHHHEE@HGH@FHH@G@FG?1<D1C<F<<DGHHGIHHHHIIIIHIFHGH/E///<DCF?/DFEC<<//C/C/</</7<@GH,C,,..69FG.8F9.66,"),
+        ("HISEQ1:93:H2YHMBCXX:2:1114:3965:43008", 163u16, 1265usize, 70u8, &[(24, Kind::SoftClip), (177, Kind::Match), (2, Kind::Deletion), (44, Kind::Match), (5, Kind::SoftClip)], 1406usize, 393i32, b"GAATTTATATATATATATATATATACACACACACACACACACACACACACACATACACTCTCTTTGGATGTACACACACACATATATATGTATATGTGCAGTAATCTTCTGAATTTATATATATGTAGGTATGTTTTAGTAACCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATACAAAGGTGATATATATATATATATATATCTATTTTCTCTTTCTATGATCTCTTTTTT", b"DDDDBIHIHIIIIIGIIIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIGFHGHIEHHGIHHFI??EHEHHIIGIGHHI@HHIHHIHH?GHHHIDC<<11<<@@FGC?D<1<D1<GHHIGHHH1DF1<D1D1<FHH11CF11CFFDE<<FC1CDG1@1<CEF@1DH1<1<@1D1DCFFH1G?FGHHH0GFH0<</00<<//<EH?H/</C@FDE:CEH@G/D////:///7///::D-...:8F:@-7;"),
+        ("D00360:96:H2YLYBCXX:1:1115:1979:55502", 89u16, 1265usize, 70u8, &[(4, Kind::SoftClip), (177, Kind::Match), (4, Kind::Insertion), (61, Kind::Match), (3, Kind::SoftClip)], 1265usize, 0i32, b"ATATACACACACACACACACACACACACACACATACACTCGCTTTGGATGTACACACACACATATATATGTATATGTGCAGTAATCTTCTGAATTTATATATATGTAGGTATGTTTTAGTAATCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATCCAAAGGTGATATATATATATATATATATATATATCTCCATTCTCTTACTATGAACTCTGTATTTTTCTTGCATATT", b"C.HCD.IIIIIHIHIHHHIHHIHGFE<IHHEHHEHHCC0C0HGIHHFIIGC1HHFIHHIHE?IIHE@IIIIHIHHCIIHIHHHHF1HHHHF@HHHIIIIIIIHIHIHEHIIHHHGIHHHHGGHIIIHCHHFGIHIIIIHIIIIHEHHFIIIIHIIIIIIHHHHIHIIIIIIIHCHHIIIIIHHGHIIIIHIIHIIIHIIIIIIIGIIGIHHHHIIHFIIIIIIIHIHIIIIIIIIIIIIIGIIIDDDDD"),
+        ("D00360:94:H2YT5BCXX:1:1102:8008:72145", 83u16, 1265usize, 70u8, &[(15, Kind::SoftClip), (177, Kind::Match), (4, Kind::Insertion), (53, Kind::Match)], 1003usize, -492i32, b"TATATATATATATATACACACACACACACACACACACACACACATACACTCTCTTTGGATGTACACACACACATATATATGTATATGTGCAGTAATCTTCTGAATTTATATATATGTAGGTATGTTTTAGTAATCATAAGATTACTACACATATACATATATAGTGTGTGTATGTATATATATCCAAAGGTGATATATATATATATATATATATATATCTCCATTCTATTACTATGAACTCTGTATTTT", b"?CFECE@GCEHEHGC:/IIIIHGEGHHHGIHEHHIHH@HIIHFHGGD<EFG@CCCC111D1@GEEGCD1<F?IHHIIHHH1IIHGG@H?E?HHHCEEHH??C@1ECF?GHEHH@ECFC1HHCHEHEHEEH@G?F?HFHG@C?CC?FC<GECCHFFCEHHHIHHFHE?HGHHHHFIIGIIIHHHHHG@@CIIIIIIIIIIHIIIIIGIIIIIIIIIGIIIIIIHHIGHHFHHHHHHGC<GFGHHHDDDDD"),
+    ];
+    const SW62_20398_RECIP_3S: &[RawReadTuple] = &[
+        ("HISEQ1:93:H2YHMBCXX:1:1113:5910:81019_rc", 83u16, 20usize, 70u8, &[(216, Kind::Match), (34, Kind::SoftClip)], 20usize, -367i32, b"TTATGCTTAAGTGAATAATTTACTAGATTAAACTCATCTACCTAAGTTGAAATACTATGAACAAAAGATACATATTAAATATTAACTTTTAAACAATTTTTGATTCAAATCTATTTGGCTTTGAAATTGCTGAAATACTCTGCCTATTGTTGGAACACTATGTAATCTTCATCCAATGAATGTTTTATTTCTTAAGATTTTAATGAAAATCTCCACGTGTGTGTATATATAAATTCTCTTCCTATGATCT", b"FEF/</FHD:C//FHHHHE?FEFG?FHFED<C?CGIIHHEHEED1GC1CHCG@G1HCECEHEHEEFDH?HEIGHFCC?IIHHHHCHF@HHHEHEHHEGHEHEF@C1FGIHHHEFFHEHEH@FCHFF@CHHGCHHIIIIHHG?1FC1C<1HG?EHFIIHHHH1GFF?HHCHHE@G1D1CEIHEHEGEHFEIHHCE@CIIHHHC<1@GHHHHIHGIHIIHHEHHIIIIIIIIIIIHIIHIHHHIIIIDDDDA"),
+        ("HISEQ1:93:H2YHMBCXX:2:2109:20966:6052_rc", 163u16, 32usize, 70u8, &[(204, Kind::Match), (46, Kind::SoftClip)], 184usize, 398i32, b"GAATAATTTACTAGATTAAACTCATCTACCTAAGTTGAAATACTATGAACAAAAGATACATATTAAATATTAACTTTTAAACAATTTTTGATTCAAATCTATTTGGCTTTGAAATTGCTGAAATACTCTGCCTATTGTTGGAACACTATGTAATCTTCATCCAATGAATGTTTTATTTCTTAAGATTTTAATGAAAATCTCCACGTGTGTGTATATATAAATTCTCTTCCTATGATCTATTTTTCTTGCT", b"DDDDDHHIHIIIHGHGIIIIHIIIGIIIIIIIIIIIHIIIIIIIIHHGIEHIIIIIHIGIIIGHHHIHHIIIIIHHHHIIIHHIHIIFHIIGHIIIGGEHHFHECHIIIHFHIIIIIIIIIIIIIIHHHH?GHHIIHEH?EFFHFH?HH1FHHF1FEDF?CGGHIIEHEHHIGE?GHEH0CC@F?C@GHC<<D0<<DC<C0@FC<9FCCHH/DE?FE/////////:9/::.7.9/:-7-/--8----//"),
+    ];
+    const SW62_22445_REF: &[u8] = b"ATAACTATTCTTGGTATTATTATTATTAATAGTGATATTCCCATTACTTTTATCTTTCTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGGTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAATTAAATAGGAGCTAACGGACAGAAAAAGATTCTAATTATTTAATGTGCATTAAAAATATCAGGTTAACAAAGCTTTTGCGTAATCTTATGCAATACAAATGTTAGTTTTAATCTTTTTGCATGGCTGTATCTTGTATCTGCAGCATCTCTATTTCACAATCATTTCCAGCTGTATGACAGAGGCTGGAATTAAATCTTCTACAAGTGATTTTCAGGAGTAAGGATCCATGAGTATAGCTACTTTCTGAAATTCGTGCGTGTATGCGAGAGAGAGAGGGCCACAAATTAGTTATAATATCACTCTGGTCAATTATACCCAGCAATTGTAGAAGAAAAGATATTAGATTTTTAATTTAAAAGCTATAGACAAAATAACTCTCCACTTCTTATTAGAATCACGGACCCGATGATGTTCTTCTCAATATTATGTTTCTCTCTCTCTCTCTCTTTTTTTGTATATTAAGCTGTTTATTCATGTGCTTAGAACAATAGGAAGACAAATTAGTTGTAATGGGTAAATTATTTTTCAGATCATACATGTTACCAACTTCCATTTGCCTCCATTGAAGTTTAGATTTTAAGCAGCAATTAAATTTCCAAGTTGATTTTTGCATATAAGCAGCAATTAAATTTCCAGGTTGATTTTGGCAATCTAAGTTAAAATGATCCTTGGCAATATGTAAGCGAGAAAGTATTCTTTGCTTCTTACAGAATCCGTATCAGGTGATGGTTACACAAGCCTCCACATTTTCATGCCCAGGCTGGAGTGCAGTAGCGCGATCTCGGCTCACTGCCAGCTCCGCCCCCCGGGTTCACGCCATTCTCCTGCCTCAGCCTCCGGAGTAGGGGGGACTACAGGCGCCCGCCACCACGCCCGGCTAATTTTTAGTATTTTTAGTAGAGACGGGGGTTTCACAGTGTTAGCCAGGATGGTCTTGATCTCCTGACCTTGTGATCCACCCGCCTCGGCCTCGCAAAGTGCTGGGATTACAGGCGTGAGCCACCGCGCCCGGCCACTAGATTACTATTATATAAACTGGTAACCTAGTAAGAATATATACTTCTGTTACTGGTTTTTACAATAGTAACCTAATAAGAATATATTTTACTATTGTAAAAACTGTTTTTTACCATAGTAACCTAGTACAAATACATTTTTACAGATACATACACTTAAAAATTGCGATGCCATGAATTGAAATAAAATTAAAATAAGGTATATTTCTGTTAATGCAAATGCTACTAAATGTAATTGTATTTAACTCTAATGGTAGTGTGGTACTATGGAATCATGCTTTTTTAAGTATAAACCAAGACGTTTTAAACAGTTAACTTATTTTTTATTTTTCTGTAA";
+    const SW62_22445_READS: &[RawReadTuple] = &[
+        ("D00360:94:H2YT5BCXX:1:2211:15798:44629", 83u16, 19usize, 70u8, &[(135, Kind::Match), (4, Kind::Insertion), (95, Kind::Match), (15, Kind::SoftClip)], 19usize, -393i32, b"ATTATTATTAATAGTGATATTCCCATTACTTTTATCTTACTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGTTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAAATAGGAGCGGCCGGG", b"HIHHGEHIIHHCFHHHIIHHFHIIIHHHE?IIIIHHHIHFHG=IIIIHGCCIHIIHIHIIHGHHIIIIIIHIIHEFGHIIHIHEHEIHIIIIHIHIIIIHIIIHIIIIHIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIHHGIIIHIIIHIIIIDDDDD"),
+        ("D00360:96:H2YLYBCXX:2:1211:3287:64377", 83u16, 19usize, 70u8, &[(135, Kind::Match), (4, Kind::Insertion), (95, Kind::Match), (16, Kind::SoftClip)], 19usize, -373i32, b"ATTATTATTAATAGTGATATTCCCATTACTTTTATCTTTCTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGTTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAAATAGGAGCGGCCGGGC", b".GHHHFHGHGHHHFAGIHHGB6EHFHF6EHEFIHHIIHFHHECIIIIHIIIHHHIIIIIIHIHIIIHIIFGIIHIGIIIHHHIHHIIIIHIIIIIIIIIIIIIIIIIIIIIHIIHIIGIIHIIIIHGHIIIIIHIIIIIIIIIIIIHHHIIIIIIIIIIIIIIGHHIIIHGIHIIIIIIHIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIHIIIIIIIIIIIIIIHIIIHHIIIIIIIIIIIIIDDDDD"),
+        ("D00360:95:H2YWMBCXX:1:2113:5947:33725", 137u16, 24usize, 70u8, &[(130, Kind::Match), (4, Kind::Insertion), (95, Kind::Match), (21, Kind::SoftClip)], 24usize, 0i32, b"TATTAATAGTGATATTCCCATTACTTTTATCTTTCTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGTTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAAATAGGAGCGGCCGGGCGCGGG", b"DDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIHIIIIHIIIIIIHIIIIIIIIIIHIIIIIIIIIIIIHHIIIIIIIIIIIIIIIIIIIFHIIIIHIIIGIIIIIIIIIIIIIIIIIHIIIIGIIHIIIIIIIIIIIIIGIIIIIIIIIIHHIIIIIHHICGHIGIHHF0DGHIHHHEEGHIIFHGHHHGFHEFHEGEHIIHIGHHHGEE@HEHIHEHHI-FHHHDHHHIHHHHHHH+"),
+        ("D00360:95:H2YWMBCXX:2:1205:7383:57318", 137u16, 42usize, 70u8, &[(112, Kind::Match), (4, Kind::Insertion), (95, Kind::Match), (39, Kind::SoftClip)], 42usize, 0i32, b"CATTACTTTTATCTTTCTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGTTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAAATAGGAGCGGCCGGGCGCGGTGGCTCACGCCTGTAATCC", b"DDCDDIIIIICHIIIIIHIIIIIHIHIIIIHIIIIIIIIIIIIIIIIIIIIHHIIIIIHIGE@HHHIIIIIIIIIHIIIIIIIIHIIII@GCEHIIIIIIIFHHIGIIGHHIIIHGIIIIIHHHIIIIIFFHIHHHIIGHHIIIIIIIHGHHHHHEHIEHHHHEG1FHIFHC?EHH@FFEHIIHHHHFHFHIIFFHHHIEEHIIIHHCHIIHHH/GCCHH,>:HHDIGHIII+@C?FEHHHH?EHGGHHA"),
+        ("HISEQ1:93:H2YHMBCXX:2:2213:12679:90344", 73u16, 43usize, 70u8, &[(111, Kind::Match), (4, Kind::Insertion), (95, Kind::Match), (40, Kind::SoftClip)], 43usize, 0i32, b"ATTACTTTTATCTTTCTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGTTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAAATAGGAGCGGCCGGGCGCGGTGGCTCACGCCTGTAATCCC", b"DDDBDHHIIIIIIIIGHHHHIIIHFHHIIHHHIHIFHGHHIIIGIIIIIIIIIIIIIGGIIICGHHIHHHIIIIIGIIIIIHHIHIIIIHHHGHIHHIHIIGHIIIIIIIHHHIIIHHHIIIIIIIIIHIHGIIHIHIIIIHHHIIIGHHHHHEHIIEHGIIFEHIIIIHEHHHHHHIIEHHHIHHHIIIIHGH@C?FCEHHIHGIHEHEHH?C/FEEC,ECHGCDHDH<6C=C.AHIII-AGHE.F.FE"),
+        ("D00360:94:H2YT5BCXX:2:2205:8805:42596", 97u16, 54usize, 70u8, &[(100, Kind::Match), (4, Kind::Insertion), (95, Kind::Match), (51, Kind::SoftClip)], 54usize, 0i32, b"CTTTCTCTCAAAATCGAGATAAAATGTGATATAATGGACATGCAATCACAAGTTTTATTTTATTTTTAATTATAATTCCCCCAGCATATACATTTCACAAAACTAACTAAAATTAATTTTGCCTCAATATCTTTATTTTTTAAATAAAATGTTGATGTAGCCTTACAGATCAATGAGACTCTGTAGTCTGTTAAAATAAATAGGAGCGGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGG", b"DDDDDIIIHHIIIHIIIIIIIIIIIIHIHHIIIIHIIIIIIIIIIIIIIIIHGHHIGIHHIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIHIHIIIIIGHIHIIIIIIIGIIIIHIIIIFHIHIIIIIHIIIHIIIIIHIIHIIIIIEHHHHIIIHFCFFHIGEHFIIIHIIGHHHHIGHIIICFHIIHHIHGIHIHHII0/FHGHEHHHIGHIIIGHIHIHHEFHIIIHAHHIIHHHHIIIHHIGIG"),
+    ];
+    const SW62_22445_POLYA: &[RawReadTuple] = &[
+        ("HISEQ1:93:H2YHMBCXX:2:1209:5878:2759", 163u16, 243usize, 70u8, &[(23, Kind::SoftClip), (227, Kind::Match)], 356usize, 363i32, b"AAAAAAAAAAAAAAAAAATAAATAAATAAATAAATAGGAGCTAACTGACAGAAAAAGATTCTAATTATTTAATGTGCATTAAAAATATCAGGTTAACAAAGCTTTTGCGTAATCTTATGCAATACAAATGTTAGTTTTAATCTTTTTGCATGGCTGTATCTTGTATCTGCAGCATCTCTATTTCACAATCATTTCCAGCTGTATGACAGAGGCTGGAATTAAATCTTCTACAATTGATTTTCAGGAGTAA", b"DDDDDIIIIIIIII/EHHEEHH@HHH1FHEHIIHF1CF?FE1CHHH@G?HCHIIIH0<CC?DHGCEEHF@?G11<<1<<<CHIIHCF@?FGCG1FE1FHF@CCFHIGF?EHHE@FHHF?FDC0D0CFHFCF??<<DF@G@G?GHHHECF/F/D/GECCH@GC.FEHEH?@@GHCHEHEH.FHH...B.B..BGH.BA6@F?66BB.88B?@EHFEEH.AEE?@G.AGHHH.F@-6---@HE@@HEGC@6-"),
+        ("HISEQ1:93:H2YHMBCXX:1:1110:20513:31279", 153u16, 243usize, 70u8, &[(64, Kind::SoftClip), (186, Kind::Match)], 243usize, 0i32, b"AAAACACACAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAATAAATAAATAAATAAATAGGAGCTAACTGACAGAAAAAGATTCTAATTATTTAATGTGCATTAAAAATATCAGGTTAACAAAGCTTTTGCGTAATCTTATGCAATACAAATGTTAGTTTTAATCTTTTTGCATGGCTGTATCTTGTATCTGCAGCATCTCTATTTCACAATCATTTCCAGCTGTATGACAG", b"-6-----5+6,+,7,7,-----,>,56DCIIHIIIIIIIIIIIIIIIIIHIIIHHHIIHIIIIIIIIIIHIGIHIIIIHHEHHIHHGFHEGIIIHEHHEFHHIIIIHHIHGIHHHFHHIHHIIIIIIIIGIHHIIIIIIHHIIIIIIHGHIIIIIIIIIIIIIIIIIIHIHIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIHIIDDDDD"),
+        ("D00360:94:H2YT5BCXX:2:1112:19853:51946", 89u16, 243usize, 70u8, &[(44, Kind::SoftClip), (206, Kind::Match)], 243usize, 0i32, b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAATAAATAAATAAATAAATAGGAGCTAACTGACAGAAAAAGATTCTAATTATTTAATGTGCATTAAAAATATCAGGTTAACAAAGCTTTTGCGTAATCTTATGCAATACAAATGTTAGTTTTAATCTTTTTGCATGGCTGTATCTTGTATCTGCAGCATCTCTATTTCACAATCATTTCCAGCTGTATGACAGAGGCTGGAATTAAATCTTCT", b"7,6,,HIIIIIIIIIIIIIHIHIHHHIIIIHIIIGIIIIIHHHEHGHHHIHHIHHHCCGHHGIIHIHIIHGIHHIGHHEIHIIIIIIIIIIIIIIIIHHHHHHHHIGIIIHHEHHIIIIIIIHHHIIHHHIIIIIIIIHIIIIIIIHHEIIIIIIIIIIIIIIHHHG?IIHIIGIIIIIIIIIIIIIIIIIHIHIIHIIIHIIIIIIIIHIHIHHIHIIIIIHIIIIIIIIIIIIIIIIIIIIIIDDDDD"),
+        ("HISEQ1:93:H2YHMBCXX:2:2114:18264:43536", 89u16, 243usize, 70u8, &[(64, Kind::SoftClip), (186, Kind::Match)], 243usize, 0i32, b"GAAGTAAAAAATGTGAATTTCAAAAATAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAATAAATAAATAAATAAATAGGAGCTAACTGACAGAAAAAGATTCTAATTATTTAATGTGCATTAAAAATATCAGGTTAACAAAGCTTTTGCGTAATCTTATGCAATACAAATGTTAGTTTTAATCTTTTTGCATGGCTGTATCTTGTATCTGCAGCATCTCTATTTCACAATCATTTCCAGCTGTATGACAG", b"-----,----8-8---8---,--6---HIIIIIIIIIIIIHIIGIIIIIHIIIIIIIHHEHIHIIIIHIIHHHHHIHGIHG1C@CIIGIIIIIIIIIIIIIIIIIIIHHHIIIIIIIIIHHIIIIIIIIIIHIHIIIIIIIIIIIIIIHHIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHDDDDD"),
+    ];
+    const SW62_HG008_REF: &[u8] = b"TCCAATTCTGTGAAGAAAGTCATTGGTAGCTTGATGGGGATGGCATTGAATCTGTAAATTACCTTGGGCAGTATGGCCATTTTCACGATATTGATTCTTCCTACCCATGAGCATGGAATGTTCTTCCATTTGTTTGTGTCCTCTTTTATTTCCTTGAGCAGTGGTTTGTAGTTCTCCTTGAAGAGGTCCTTCACATCCCTTGTAAGTTGGATTCCTAGGTATTTGATTCTCTTTGAAGCAATTGTGAATGGGAGTTCACTCATGATTTGGCTCTCTGTTTGTCTGTTGTTGGTGTATAAGAATGCTTGTGATTTTTGTACATTGATTTTGTATCCTGAGACTTTGCTGAAGTTGCTTATCAGCTTAAGGAGATTTTGGGCTGAGACGATGGGGTTTTCTAGATAAACAATCATGTCGTCTGCAAACAGGGACAATTTGACTTCCTCTTTTCCTAATTGAATACCCTTTATTTCCTTCTCCTGCCTGATTGCCCTGGCCAGAACTTCCAACACTATGTTGAATAAGAGCGGTGAGAGAGGGCATCCCTGTCTTGTGCCAGTCTTCAAAGGGAATGCTTCCAGTTTTTGCCCATTCAGTATGATTTGAAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAATTTCCCTCTACACACTGCTTTGAATGCGTCCCAGAGATTCTGGTATGTGGTGTCTTTGTTCTCGTTGGTTTCAAAGAACATCTTTATTTCTGCCTTCATTTCGTTATGTACCCAGTAGTCATT";
+    const SW62_HG008_T_CLIP: &[RawReadTuple] = &[
+        ("A00529:715:HM2CNDSX7:2:1120:16884:16297", 65u16, 669usize, 0u8, &[(111, Kind::Match), (40, Kind::SoftClip)], 669usize, 0i32, b"GCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGA", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00900:594:HJVHNDSX7:1:2347:5321:25426", 113u16, 669usize, 0u8, &[(111, Kind::Match), (40, Kind::SoftClip)], 669usize, 0i32, b"GCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGA", b"FFF:FFFFFFFFFFFFFF,FFF:F:,FFFFFFF:FF::FF,F:FF:F:F:FFF:FFF:FFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFF:FFFFFFF:F:FFFFFFFFFFF:FFFFFFFFFFFFFFFFFF"),
+        ("A00433:815:HM22JDSX7:2:1570:17508:33912", 113u16, 669usize, 0u8, &[(111, Kind::Match), (40, Kind::SoftClip)], 669usize, 0i32, b"GCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGA", b"FFFF,FFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFF,FFFFF:::FFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFF:FFFFFFFFFFFF:FFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00433:815:HM22JDSX7:2:1219:28022:23688", 177u16, 670usize, 0u8, &[(110, Kind::Match), (41, Kind::SoftClip)], 670usize, 0i32, b"CTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAA", b"FFFFFFF,FF,FFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00433:815:HM22JDSX7:2:1266:8838:20462", 65u16, 672usize, 0u8, &[(108, Kind::Match), (43, Kind::SoftClip)], 672usize, 0i32, b"AGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGA", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF:,FFF:FFFFFFFFFFFF:FFFFFF:FFFFFFFF"),
+        ("A00433:815:HM22JDSX7:2:1612:23909:9706", 129u16, 672usize, 0u8, &[(108, Kind::Match), (43, Kind::SoftClip)], 672usize, 0i32, b"AGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGA", b"FFF:FFF:FFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFF:FFFFFFFF:FFFFFFFFFFFFFFFFFFFFF:,FFFFFF,FF,FFFFFFFF"),
+    ];
+    const SW62_HG008_N_CLIP: &[RawReadTuple] = &[
+        ("A00733:738:HV5TMDSX7:1:2662:19488:9815", 177u16, 671usize, 0u8, &[(109, Kind::Match), (42, Kind::SoftClip)], 671usize, 0i32, b"TAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAG", b",FFFFFFFFF:FFFFF::FFFF:FFFFF:FFFFF,FFF:F:FF,FFFFF:FFFFFFFFFFFFFF:FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00733:738:HV5TMDSX7:1:2516:2338:20165", 177u16, 672usize, 0u8, &[(108, Kind::Match), (43, Kind::SoftClip)], 672usize, 0i32, b"AGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGA", b"FFFFFFFFFF:FFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFF"),
+        ("A00733:738:HV5TMDSX7:1:2331:21603:25003", 177u16, 673usize, 0u8, &[(107, Kind::Match), (44, Kind::SoftClip)], 673usize, 0i32, b"GCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGAA", b":FFFFFFFFFFFFFFFFFFFFFFFFFFF:,F:FFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00733:738:HV5TMDSX7:1:2313:5430:26616", 129u16, 674usize, 0u8, &[(106, Kind::Match), (45, Kind::SoftClip)], 674usize, 0i32, b"CTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGAAC", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFF"),
+        ("A00733:738:HV5TMDSX7:1:2531:26341:1767", 65u16, 674usize, 0u8, &[(106, Kind::Match), (45, Kind::SoftClip)], 674usize, 0i32, b"CTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGAAC", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F:FFFF"),
+        ("A00733:738:HV5TMDSX7:1:1177:20591:20181", 113u16, 677usize, 0u8, &[(103, Kind::Match), (48, Kind::SoftClip)], 677usize, 0i32, b"TTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCTCTTGTAGGCATTTAGTGCTACAAACCACTGCTCAAGGAAATAAAAGAGGACACAAACAAATGGAAGAACATT", b"FFFFFFFFF::FFFFF,FFFFFFFFFF:F:F:FFFFFFFFFFFFFFFFFF,FF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+    ];
+    const SW62_HG008_T_REF: &[RawReadTuple] = &[
+        ("A00433:815:HM22JDSX7:2:1430:19199:36088", 83u16, 604usize, 0u8, &[(151, Kind::Match)], 604usize, -526i32, b"TGAAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTC", b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F,FFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00593:751:HVWWFDSX7:2:2638:26259:9768", 147u16, 605usize, 3u8, &[(151, Kind::Match)], 605usize, -452i32, b"GAAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTCT", b"FFFFFFFFFF,:F:FFFFFFFF,FFF,:FFFF:FFFFFFFFFFFFFFFFFFF,FF,:FFFFFFFFFFFFFF,FFFFFFFFFFFFFFFF,:FFF:FFFFFF,FFFFFFFFF,FF:FFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF"),
+        ("A00900:594:HJVHNDSX7:1:2113:29821:12712", 163u16, 606usize, 0u8, &[(151, Kind::Match)], 606usize, 552i32, b"AAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCATTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGAGTCAATTTTGGATCTTTCCTGCTTTCTC", b"FFFF:FFFFFFF:F:FFF:FFF:FFF:FFFFFFFFFFFF:FFF:FF,:FFFFFF:F:FFFFFFFF::FF,FF:,FFF:F::F,F:FFF:FFFFFFFFFF,FF,,FFFF,,,F:FF:FFF,FF,,FFFFFFFFFFF::F,F,:F::F,,FFF"),
+    ];
+    const SW62_HG008_N_REF: &[RawReadTuple] = &[
+        ("A00733:738:HV5TMDSX7:1:1408:7826:2331", 99u16, 603usize, 0u8, &[(151, Kind::Match)], 841usize, 389i32, b"TTGAAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTT", b"FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFF::FFFFFFFFFFF:FFFFFFFFFFFFF,F"),
+        ("A00733:738:HV5TMDSX7:1:2323:15619:16485", 99u16, 603usize, 0u8, &[(151, Kind::Match)], 866usize, 414i32, b"TTGAAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTT", b"FFF::FFFF,FFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+        ("A00733:738:HV5TMDSX7:1:2412:6470:23907", 99u16, 604usize, 0u8, &[(151, Kind::Match)], 853usize, 400i32, b"TGAAGGGTTTTTTGTGTCTCTATTTCCTTCAGTTCTGCTCTGATTTTAGTTATTTCTTGCCTTCTGCTAGCTTTTGAATGTGTTTGCTCTTGCTTTTCTAGTTCTTTTAATTGTGATGTTAGGGTGTCAATTTTGGATCTTTCCTGCTTTC", b"FF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFFFFFFFFFFFFFF:FFFFFFF"),
+    ];
+
+    #[test]
+    fn issue231_switch62_long_unpaired_split_inv_matrix() {
+        let dir = TempDir::new().expect("tempdir");
+        let only62 = CompatProfile::only_switch(61).expect("only Switch 62");
+        let has_inv = |vcf: &str| {
+            extract_variants(vcf)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("SVTYPE=INV"))
+        };
+
+        // 1. HG002 chr21:20398634 (END=20449362, SPANPAIR=0, VD=6 >= 5) & chr21:22445027 (SPANPAIR=0, VD=6)
+        //    both filtered under only_switch(61) and COMPAT_OFF, retained under COMPAT_V1_3.
+        let fa_20398 =
+            write_multi_contig_fasta(dir.path(), "sw62_20398", &[("chr21", SW62_20398_REF)]);
+        let bam_20398 = dir.path().join("sw62_20398.bam");
+        write_raw_tuple_bam(
+            &bam_20398,
+            "chr21",
+            SW62_20398_REF.len(),
+            SW62_20398_READS,
+            false,
+        );
+        let fa_22445 =
+            write_multi_contig_fasta(dir.path(), "sw62_22445", &[("chr21", SW62_22445_REF)]);
+        let bam_22445 = dir.path().join("sw62_22445.bam");
+        write_raw_tuple_bam(
+            &bam_22445,
+            "chr21",
+            SW62_22445_REF.len(),
+            SW62_22445_READS,
+            false,
+        );
+        for (lbl, fa, bam) in [
+            ("HG002_20398634", &fa_20398, &bam_20398),
+            ("HG002_22445027", &fa_22445, &bam_22445),
+        ] {
+            let mk = |compat: CompatProfile| Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam: bam.to_string_lossy().into_owned(),
+                sample: "S".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1602".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            };
+            assert!(
+                has_inv(&run_core_vcf(&mk(COMPAT_V1_3)).expect("v13")),
+                "{lbl} v1.3 must keep INV"
+            );
+            assert!(
+                !has_inv(&run_core_vcf(&mk(only62)).expect("only62")),
+                "{lbl} only_62 must drop INV"
+            );
+            assert!(
+                !has_inv(&run_core_vcf(&mk(COMPAT_OFF)).expect("off")),
+                "{lbl} off must drop INV"
+            );
+        }
+
+        // 2. Colo829.chr20.INVSV.bam (SPANPAIR=2) preserved under only_switch(61) and COMPAT_OFF.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let hg19 = root.join("VarDictJava/testdata/fastas/hg19.fa");
+        let colo_bam = root.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.INVSV.bam");
+        assert!(
+            hg19.exists() && colo_bam.exists(),
+            "expected Colo829 INVSV fixtures"
+        );
+        for (lbl, compat) in [("only_62", only62), ("COMPAT_OFF", COMPAT_OFF)] {
+            let cfg = Config {
+                reference: hg19.to_string_lossy().into_owned(),
+                bam: colo_bam.to_string_lossy().into_owned(),
+                sample: "Colo829".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:46841555-46845755".to_string()),
+                freq: 0.001,
+                af_threshold: 0.001,
+                sv_min_len: 1000,
+                compat,
+                ..Config::default()
+            };
+            let vcf = run_core_vcf(&cfg).expect("Colo829 INVSV");
+            assert!(
+                has_inv(&vcf),
+                "Colo829 SPANPAIR=2 INV must persist under {lbl}, got:\n{vcf}"
+            );
+        }
+
+        // 3. Reciprocal opposite-breakpoint 3S soft-clip preservation (untiled & tiled=800).
+        let mut with_recip = Vec::with_capacity(SW62_20398_READS.len() + SW62_20398_RECIP_3S.len());
+        with_recip.extend_from_slice(SW62_20398_READS);
+        with_recip.extend_from_slice(SW62_20398_RECIP_3S);
+        let bam_recip = dir.path().join("sw62_20398_recip.bam");
+        write_raw_tuple_bam(
+            &bam_recip,
+            "chr21",
+            SW62_20398_REF.len(),
+            &with_recip,
+            false,
+        );
+        for (lbl, compat, tile) in [
+            ("only62_untiled", only62, None),
+            ("off_untiled", COMPAT_OFF, None),
+            ("only62_tiled800", only62, Some(800)),
+            ("off_tiled800", COMPAT_OFF, Some(800)),
+        ] {
+            let cfg = Config {
+                reference: fa_20398.to_string_lossy().into_owned(),
+                bam: bam_recip.to_string_lossy().into_owned(),
+                sample: "S".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1602".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                tile_size: tile,
+                compat,
+                ..Config::default()
+            };
+            let vcf = run_core_vcf(&cfg).expect("reciprocal 3S INV");
+            assert!(
+                has_inv(&vcf),
+                "reciprocal 3S clip must preserve INV ({lbl}), got:\n{vcf}"
+            );
+        }
+
+        // 4. Unpaired/single-end (FLAG=0, RNEXT=*, has_paired_reads=false; avoids reverse-strand
+        //    svrfus["*"] soft5 poisoning under default parity) and amplicon positive controls.
+        let bam_se = dir.path().join("sw62_20398_se.bam");
+        write_raw_tuple_bam(
+            &bam_se,
+            "chr21",
+            SW62_20398_REF.len(),
+            SW62_20398_READS,
+            true,
+        );
+        for (lbl, compat) in [
+            ("COMPAT_V1_3", COMPAT_V1_3),
+            ("only_62", only62),
+            ("COMPAT_OFF", COMPAT_OFF),
+        ] {
+            let cfg_se = Config {
+                reference: fa_20398.to_string_lossy().into_owned(),
+                bam: bam_se.to_string_lossy().into_owned(),
+                sample: "S".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1602".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            };
+            let vcf_se = run_core_vcf(&cfg_se).expect("SE");
+            assert!(
+                has_inv(&vcf_se),
+                "single-end must keep INV ({lbl}), got:\n{vcf_se}"
+            );
+            // True 8-column amplicon BED (`region: None`) because `has_region` clears `config.amplicon`.
+            // Use `400:0.10` (and `insert [1264, 1514]`) so 250 bp reads at `1265..1513` pass amplicon
+            // overlap/distance gates, proving Switch #62 itself exempts amplicon mode.
+            let amp_bed = dir.path().join("sw62_amp.bed");
+            std::fs::write(&amp_bed, "chr21\t0\t1602\tAMP1\t0\t+\t0\t1602\n")
+                .expect("write amp bed");
+            let cfg_amp = Config {
+                reference: fa_20398.to_string_lossy().into_owned(),
+                bam: bam_20398.to_string_lossy().into_owned(),
+                sample: "S".to_string(),
+                sample_explicit: true,
+                region: None,
+                bed: Some(amp_bed.to_string_lossy().into_owned()),
+                col_chr: 0,
+                col_start: 1,
+                col_end: 2,
+                col_seg_start: 6,
+                col_seg_end: 7,
+                col_gene: Some(3),
+                zero_based: true,
+                zero_based_defined: true,
+                amplicon: Some("400:0.10".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat,
+                ..Config::default()
+            };
+            let vcf_amp = run_core_vcf(&cfg_amp).expect("amplicon");
+            assert!(
+                extract_variants(&vcf_amp)
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t") && r.contains("TYPE=INV")),
+                "amplicon must keep INV ({lbl}), got:\n{vcf_amp}"
+            );
+        }
+
+        // 5. Paired-somatic only_switch(61) on verbatim HG008 chr16:35610163 (SPANPAIR=0, VD=6 >= 5):
+        //    matched T+N (STATUS=Germline) preserved; solo T (SampleSpecific) and solo N (Deletion) suppressed.
+        let fa_hg8 =
+            write_multi_contig_fasta(dir.path(), "sw62_hg008", &[("chr21", SW62_HG008_REF)]);
+        let b_tc = dir.path().join("hg8_tc.bam");
+        let b_nc = dir.path().join("hg8_nc.bam");
+        let b_tr = dir.path().join("hg8_tr.bam");
+        let b_nr = dir.path().join("hg8_nr.bam");
+        write_raw_tuple_bam(
+            &b_tc,
+            "chr21",
+            SW62_HG008_REF.len(),
+            SW62_HG008_T_CLIP,
+            false,
+        );
+        write_raw_tuple_bam(
+            &b_nc,
+            "chr21",
+            SW62_HG008_REF.len(),
+            SW62_HG008_N_CLIP,
+            false,
+        );
+        write_raw_tuple_bam(
+            &b_tr,
+            "chr21",
+            SW62_HG008_REF.len(),
+            SW62_HG008_T_REF,
+            false,
+        );
+        write_raw_tuple_bam(
+            &b_nr,
+            "chr21",
+            SW62_HG008_REF.len(),
+            SW62_HG008_N_REF,
+            false,
+        );
+        let mk_som = |tb: &Path, nb: &Path, compat: CompatProfile| Config {
+            reference: fa_hg8.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", tb.display(), nb.display()),
+            sample: "T|N".to_string(),
+            sample_explicit: true,
+            region: Some("chr21:1-902".to_string()),
+            sv_min_len: 250,
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat,
+            ..Config::default()
+        };
+        let vcf_germ = run_core_vcf(&mk_som(&b_tc, &b_nc, only62)).expect("hg8 germline");
+        assert!(
+            extract_variants(&vcf_germ)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Germline;")),
+            "paired Germline SPANPAIR=0 INV must persist under only_switch(61), got:\n{vcf_germ}"
+        );
+        assert!(
+            !has_inv(&run_core_vcf(&mk_som(&b_tc, &b_nr, only62)).expect("hg8 solo T")),
+            "solo Tumor long unpaired INV (VD=6) must be suppressed under only_switch(61)"
+        );
+        assert!(
+            !has_inv(&run_core_vcf(&mk_som(&b_tr, &b_nc, only62)).expect("hg8 solo N")),
+            "solo Normal long unpaired INV (VD=6) must be suppressed under only_switch(61)"
+        );
+        assert!(
+            has_inv(&run_core_vcf(&mk_som(&b_tr, &b_nc, COMPAT_V1_3)).expect("hg8 solo N v1.3")),
+            "frozen COMPAT_V1_3 must retain solo Normal long unpaired INV"
+        );
+
+        // 6. Cross-seam Tiled==Untiled parity: verbatim HG002 chr21:22445022 poly-A opposite clip
+        //    must NOT falsely rescue in EITHER Untiled or Tiled=800 (matching Case 3 valid clip above).
+        let mut with_polya = Vec::with_capacity(SW62_22445_READS.len() + SW62_22445_POLYA.len());
+        with_polya.extend_from_slice(SW62_22445_READS);
+        with_polya.extend_from_slice(SW62_22445_POLYA);
+        let bam_polya = dir.path().join("sw62_22445_polya.bam");
+        write_raw_tuple_bam(
+            &bam_polya,
+            "chr21",
+            SW62_22445_REF.len(),
+            &with_polya,
+            false,
+        );
+        for (lbl, tile) in [("untiled", None), ("tiled800", Some(800))] {
+            let cfg = Config {
+                reference: fa_22445.to_string_lossy().into_owned(),
+                bam: bam_polya.to_string_lossy().into_owned(),
+                sample: "S".to_string(),
+                sample_explicit: true,
+                region: Some("chr21:1-1602".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                tile_size: tile,
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let vcf = run_core_vcf(&cfg).expect("polya INV");
+            assert!(
+                !has_inv(&vcf),
+                "poly-A opposite clip must NOT rescue long INV ({lbl}), got:\n{vcf}"
+            );
+        }
+    }
+}
+
+/// Real-data provenance:
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA21144.chrom11.INV5Disc.bam`
+///   against `VarDictJava/testdata/fastas/hs38DH.fa` (`11:57970876-57971275`, real discordant `<INV>`).
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/L861Q.bam`
+///   against `VarDictJava/testdata/fastas/hg19.fa` (`chr7:55259400-55259600`, EGFR L861Q locus).
+#[test]
+fn sv_mode_real_bam_header_off_equivalence_and_guards() {
+    use vardictrust_core::config::{
+        OrientationBiasConfig, SvMode, COMPAT_OFF, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
+    };
+
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let ref_hs38dh = droot
+        .join("VarDictJava/testdata/fastas/hs38DH.fa")
+        .to_string_lossy()
+        .into_owned();
+    let inv5_bam = bam_dir
+        .join("NA21144.chrom11.INV5Disc.bam")
+        .to_string_lossy()
+        .into_owned();
+
+    let base_inv5 = Config {
+        reference: ref_hs38dh,
+        bam: inv5_bam,
+        sample: "NA21144".to_string(),
+        sample_explicit: true,
+        region: Some("11:57970876-57971275".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        compat: COMPAT_OFF,
+        threads: 1,
+        ..Config::default()
+    };
+
+    // 1. Legacy under COMPAT_OFF calls the real discordant <INV> and emits zero ##VarDictRustSv.
+    let vcf_legacy = run_core_vcf(&base_inv5).expect("legacy INV5Disc run");
+    assert!(
+        !vcf_legacy.contains("##VarDictRustSv"),
+        "Legacy mode must omit ##VarDictRustSv header"
+    );
+    assert!(
+        extract_variants(&vcf_legacy)
+            .iter()
+            .any(|r| r.contains("\t<INV>\t")),
+        "NA21144.chrom11.INV5Disc.bam under COMPAT_OFF must call <INV>"
+    );
+
+    // 2. SvMode::Off matches no_sv=true byte-for-byte, suppresses <INV>, and omits ##VarDictRustSv.
+    let vcf_sv_off = run_core_vcf(&Config {
+        sv_mode: SvMode::Off,
+        ..base_inv5.clone()
+    })
+    .expect("SvMode::Off INV5Disc run");
+    let vcf_no_sv = run_core_vcf(&Config {
+        no_sv: true,
+        ..base_inv5.clone()
+    })
+    .expect("no_sv INV5Disc run");
+    assert_eq!(
+        vcf_sv_off, vcf_no_sv,
+        "SvMode::Off must match no_sv=true byte-for-byte on NA21144.chrom11.INV5Disc.bam"
+    );
+    assert!(!vcf_sv_off.contains("##VarDictRustSv"));
+    assert!(
+        extract_variants(&vcf_sv_off)
+            .iter()
+            .all(|r| !r.contains("\t<INV>\t")),
+        "SvMode::Off must suppress <INV> calling"
+    );
+
+    // 3. Graph and Full are now live in PR 3 for Simple and Somatic VCF modes, emitting
+    //    ##VarDictRustSv=mode=graph|full and BND INFO headers while preserving EGFR L861Q,
+    //    and failing fast cleanly on 8-column amplicon BEDs!
+    let ref_hg19 = droot
+        .join("VarDictJava/testdata/fastas/hg19.fa")
+        .to_string_lossy()
+        .into_owned();
+    let l861q_bam = bam_dir.join("L861Q.bam").to_string_lossy().into_owned();
+    let amp_bed_8col = bam_dir
+        .join("beds/correct_8columns_amplicon.bed")
+        .to_string_lossy()
+        .into_owned();
+    for (mode, label) in [(SvMode::Graph, "graph"), (SvMode::Full, "full")] {
+        let cfg = Config {
+            reference: ref_hg19.clone(),
+            bam: l861q_bam.clone(),
+            sample: "L861Q".to_string(),
+            sample_explicit: true,
+            region: Some("chr7:55259400-55259600".to_string()),
+            freq: 0.005,
+            af_threshold: 0.005,
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::learned()),
+            sv_mode: mode,
+            threads: 1,
+            ..Config::default()
+        };
+        let vcf_live = run_core_vcf(&cfg).expect("live L861Q --sv=graph|full run");
+        assert!(
+            vcf_live.contains(&format!("##VarDictRustSv=mode={label}\n")),
+            "expected ##VarDictRustSv=mode={label} header:\n{vcf_live}"
+        );
+        assert!(vcf_live.contains("##INFO=<ID=MATEID,"));
+        assert!(vcf_live.contains("##INFO=<ID=OFFTARGET_MATE,"));
+        assert!(
+            extract_variants(&vcf_live)
+                .iter()
+                .any(|r| r.starts_with("chr7\t55259524\t.\tT\tA\t")),
+            "live --sv={label} must call EGFR L861Q:\n{vcf_live}"
+        );
+
+        // Auto-detected 8-column amplicon BED without preset must still fail fast loudly:
+        let amp_bed_cfg = Config {
+            reference: ref_hg19.clone(),
+            bam: l861q_bam.clone(),
+            sample: "L861Q".to_string(),
+            sample_explicit: true,
+            bed: Some(amp_bed_8col.clone()),
+            compat: COMPAT_OFF,
+            sv_mode: mode,
+            threads: 1,
+            ..Config::default()
+        };
+        let mut sink = Vec::new();
+        let err = vardictrust_core::run_with_writer(&amp_bed_cfg, &mut sink)
+            .expect_err("8-col amplicon BED --sv=graph|full must fail fast");
+        match err {
+            VardictError::Unsupported(msg) => {
+                assert!(
+                    msg.contains(&format!("--sv={label}"))
+                        && msg.contains("not supported in amplicon mode"),
+                    "expected amplicon Unsupported error for --sv={label}, got: {msg}"
+                );
+            }
+            other => panic!("expected VardictError::Unsupported for --sv={label}, got {other:?}"),
+        }
+        assert!(sink.is_empty());
+    }
+
+    // 4. Specific programmatic Config guards run inside vardictrust_core::run (resolve_effective_config)
+    //    before the not-yet-wired check.
+    for (bad_cfg, expected_substr) in [
+        (
+            Config {
+                compat: COMPAT_VARDICTJAVA_1_8_3,
+                sv_mode: SvMode::Full,
+                ..base_inv5.clone()
+            },
+            "requires --compat=off",
+        ),
+        (
+            Config {
+                compat: COMPAT_V1_3,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "requires --compat=off",
+        ),
+        (
+            Config {
+                no_sv: true,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "--nosv",
+        ),
+        (
+            Config {
+                pileup: true,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "--pileup",
+        ),
+        (
+            Config {
+                splice: true,
+                sv_mode: SvMode::Local,
+                ..base_inv5.clone()
+            },
+            "--splice",
+        ),
+        (
+            Config {
+                amplicon: Some("10:0.95".to_string()),
+                sv_mode: SvMode::Graph,
+                ..base_inv5.clone()
+            },
+            "not supported in amplicon mode",
+        ),
+        (
+            Config {
+                emit_intermediate: true,
+                sv_mode: SvMode::Full,
+                ..base_inv5.clone()
+            },
+            "--emit-intermediate",
+        ),
+    ] {
+        let mut sink = Vec::new();
+        let err = vardictrust_core::run_with_writer(&bad_cfg, &mut sink)
+            .expect_err("invalid sv_mode Config must fail in resolve_effective_config");
+        match err {
+            VardictError::Unsupported(msg) => {
+                assert!(
+                    msg.contains(expected_substr),
+                    "expected '{expected_substr}' in Unsupported error, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("not yet wired"),
+                    "specific guard '{expected_substr}' must precede not-yet-wired check, got: {msg}"
+                );
+            }
+            other => panic!("expected VardictError::Unsupported, got {other:?}"),
+        }
+        assert!(sink.is_empty());
+    }
+}
+
+/// Verbatim `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`289 bp`, *CALR* exon 9) reference
+/// slice and `C06-D4_MPN_CALRpos_SRR30868984.cram` (`m0_itd_calr.json`) read tuples.
+const CALR_EX9_REF_SEQ: &[u8] = b"TGATGTCGGGGGCGGGCAGGGCTGGCAGGGGGCAAGGCCCTGAGGTGTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGCCAAGGACGAGCTGTAGAGAGGCCTGCCTCCAGGGCTGGACT";
+const CALR_EX9_MUT_READS: [(&[u8], &[u8]); 6] = [
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"AFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=FF=FFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGG",
+        b"AFFFFFFFFFFFFFFFFFFFFFFFFFF=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+];
+const CALR_EX9_WT_READS: [(&[u8], &[u8]); 4] = [
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"FAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"AAFFFFFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFF6FFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFAFFFFFFFFFFFFFA",
+    ),
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"=FF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=",
+    ),
+];
+
+fn write_indexed_calr_ex9_bam(
+    path: &std::path::Path,
+    mut recs: Vec<noodles::sam::alignment::record_buf::RecordBuf>,
+) {
+    use noodles::bam::bai;
+    use noodles::core::Position;
+    use noodles::csi::binning_index::index::reference_sequence::{bin::Chunk, index::LinearIndex};
+    use noodles::csi::binning_index::Indexer;
+    use noodles::sam::{
+        alignment::io::Write as _,
+        header::record::value::{map::ReferenceSequence as RefSeqMap, Map as HeaderMap},
+        Header,
+    };
+
+    recs.sort_by_key(|r| r.alignment_start().expect("pos").get());
+    let rs = HeaderMap::<RefSeqMap>::builder()
+        .set_length(CALR_EX9_REF_SEQ.len().try_into().expect("len"))
+        .build()
+        .expect("rs");
+    let hd = Header::builder()
+        .add_reference_sequence("chr19", rs)
+        .build();
+    let bgzf = noodles::bgzf::io::Writer::new(fs::File::create(path).expect("create bam"));
+    let mut w = noodles::bam::io::Writer::from(bgzf);
+    w.write_alignment_header(&hd).expect("write hdr");
+    let mut indexer = Indexer::<LinearIndex>::new(14, 5).expect("indexer");
+    for rec in &recs {
+        let vs = w.get_ref().virtual_position();
+        w.write_alignment_record(&hd, rec).expect("write rec");
+        let ve = w.get_ref().virtual_position();
+        let s = rec.alignment_start().expect("start");
+        let span = rec.cigar().alignment_span().saturating_sub(1);
+        let e = Position::new(s.get() + span).unwrap_or(s);
+        indexer
+            .add_record(
+                Some((0, s, e, !rec.flags().is_unmapped())),
+                Chunk::new(vs, ve),
+            )
+            .expect("index rec");
+    }
+    w.try_finish().expect("finish bam");
+    let mut bai_path = std::path::PathBuf::from(path);
+    bai_path.set_extension("bam.bai");
+    bai::io::Writer::new(fs::File::create(bai_path).expect("create bai"))
+        .write_index(&indexer.build(1))
+        .expect("write bai");
+}
+
+/// Builds a temporary indexed *CALR* exon 9 FASTA (`GRCh38.d1.vd1.fa` `chr19:12943650-12943938`,
+/// `289 bp`) + Tumor (`52D` split/soft-clipped + placed-OEA + wild-type) and Normal (wild-type)
+/// BAMs from verbatim `C06-D4_MPN_CALRpos_SRR30868984.cram` reads (`m0_itd_calr.json`).
+fn build_real_calr_52d_sv_local_fixture(
+    dir: &std::path::Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    use noodles::core::Position;
+    use noodles::sam::alignment::{
+        record::{
+            cigar::{op::Kind, Op},
+            data::field::Tag,
+            Flags, MappingQuality,
+        },
+        record_buf::{
+            data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
+        },
+    };
+
+    let fa_path = dir.join("calr_ex9.fa");
+    let fai_path = dir.join("calr_ex9.fa.fai");
+    let mut fa_bytes = b">chr19\n".to_vec();
+    fa_bytes.extend_from_slice(CALR_EX9_REF_SEQ);
+    fa_bytes.push(b'\n');
+    fs::write(&fa_path, &fa_bytes).expect("write calr fasta");
+    fs::write(
+        &fai_path,
+        format!(
+            "chr19\t{}\t7\t{}\t{}\n",
+            CALR_EX9_REF_SEQ.len(),
+            CALR_EX9_REF_SEQ.len(),
+            CALR_EX9_REF_SEQ.len() + 1
+        ),
+    )
+    .expect("write calr fai");
+
+    let to_q = |ascii: &[u8]| -> QualityScores {
+        ascii
+            .iter()
+            .map(|b| b.saturating_sub(33))
+            .collect::<Vec<u8>>()
+            .into()
+    };
+    let rc_dna = |seq: &[u8]| -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => other,
+            })
+            .collect()
+    };
+    let mq_nm_data = |mq_val: i32, nm_val: Option<i32>| -> Data {
+        let mut fields = vec![(Tag::MATE_MAPPING_QUALITY, DataValue::from(mq_val))];
+        if let Some(nm) = nm_val {
+            fields.push((Tag::EDIT_DISTANCE, DataValue::from(nm)));
+        }
+        fields.into_iter().collect()
+    };
+
+    let mut wt_only_recs = Vec::new();
+    for (idx, &(seq, qual)) in CALR_EX9_WT_READS.iter().enumerate() {
+        let flags = if idx % 2 == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        wt_only_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.wt.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(56).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+
+    // Mapped-only tumor BAM (`4` soft-clipped split reads + `4` WT reads, zero inline `52D`):
+    // - 2 reads on 5' flank (`pos = 47`, `62M88S`, fwd & rev),
+    // - 2 reads on 3' flank (`pos = 161`, `62S88M`, fwd & rev).
+    let mut mapped_tumor_recs = wt_only_recs.clone();
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..2].iter().enumerate() {
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        mapped_tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.mut5.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 62),
+                    Op::new(Kind::SoftClip, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        mapped_tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+
+    // Tumor BAM with placed OEA (`+` strand OEA at `pos = 47`, `-` RC OEA at `pos = 161`):
+    let mut tumor_with_oea_recs = mapped_tumor_recs.clone();
+    tumor_with_oea_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.oea.fwd")
+            .set_flags(Flags::from(0x0045u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .set_data(mq_nm_data(60, None))
+            .build(),
+    );
+    let rc_oea_qual: Vec<u8> = CALR_EX9_MUT_READS[5].1.iter().rev().copied().collect();
+    tumor_with_oea_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.oea.rev")
+            .set_flags(Flags::from(0x0095u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(161).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(rc_dna(CALR_EX9_MUT_READS[5].0)))
+            .set_quality_scores(to_q(&rc_oea_qual))
+            .set_data(mq_nm_data(60, None))
+            .build(),
+    );
+
+    let tumor_oea_bam = dir.join("calr_tumor_oea.bam");
+    let tumor_mapped_bam = dir.join("calr_tumor_mapped.bam");
+    let normal_wt_bam = dir.join("calr_normal_wt.bam");
+    write_indexed_calr_ex9_bam(&tumor_oea_bam, tumor_with_oea_recs);
+    write_indexed_calr_ex9_bam(&tumor_mapped_bam, mapped_tumor_recs);
+    write_indexed_calr_ex9_bam(&normal_wt_bam, wt_only_recs);
+
+    (fa_path, tumor_oea_bam, tumor_mapped_bam, normal_wt_bam)
+}
+
+/// Real-data provenance:
+/// - `L861Q.bam` + `beds/correct_8columns_amplicon.bed` on `hg19.fa` (`chr7:55259400-55259600`);
+/// - `HCC2218_BL_realigins.bam|HCC2218_C_realigins.bam` on `hg19.fa` (`chrX:7811670-7811868`);
+/// - `C06-D4_MPN_CALRpos_SRR30868984.cram` verbatim *CALR* Type-1 `52 bp` deletion reads on
+///   `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`m0_itd_calr.json`).
+#[test]
+fn sv_local_e2e_single_somatic_amplicon_intermediate_and_placed_oea() {
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let ref_hg19 = droot
+        .join("VarDictJava/testdata/fastas/hg19.fa")
+        .to_string_lossy()
+        .into_owned();
+    let l861q_bam = bam_dir.join("L861Q.bam").to_string_lossy().into_owned();
+    let amp_bed = bam_dir
+        .join("beds/correct_8columns_amplicon.bed")
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. Single-sample VCF on L861Q.bam stamps ##VarDictRustSv=mode=local and calls EGFR L861Q.
+    let single_l861q = Config {
+        reference: ref_hg19.clone(),
+        bam: l861q_bam.clone(),
+        sample: "L861Q".to_string(),
+        sample_explicit: true,
+        region: Some("chr7:55259400-55259600".to_string()),
+        freq: 0.005,
+        af_threshold: 0.005,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    };
+    let vcf_single = run_core_vcf(&single_l861q).expect("L861Q --sv=local single VCF");
+    assert!(
+        vcf_single.contains("##VarDictRustCompat=off\n##VarDictRustSv=mode=local\n"),
+        "single-sample --sv=local must stamp ##VarDictRustSv=mode=local:\n{vcf_single}"
+    );
+    assert!(
+        extract_variants(&vcf_single)
+            .iter()
+            .any(|r| r.starts_with("chr7\t55259524\t.\tT\tA\t")),
+        "EGFR L861Q SNV must remain intact under --sv=local:\n{vcf_single}"
+    );
+
+    // 2. --emit-intermediate (.var) is allowed with --sv=local (36 columns in Simple mode).
+    let var_single = run_core_var(&single_l861q).expect("L861Q --sv=local --emit-intermediate");
+    assert!(!var_single.contains("##VarDictRustSv"));
+    assert!(
+        var_single
+            .lines()
+            .any(|ln| ln.contains("\t55259524\t55259524\tT\tA\t") && ln.split('\t').count() == 36),
+        "expected 36-col Simple .var L861Q row under --sv=local, got:\n{var_single}"
+    );
+
+    // 3. Auto-detected 8-column amplicon BED succeeds with --sv=local and stamps header.
+    let vcf_amp = run_core_vcf(&Config {
+        reference: ref_hg19.clone(),
+        bam: l861q_bam,
+        sample: "L861Q".to_string(),
+        sample_explicit: true,
+        bed: Some(amp_bed),
+        freq: 0.005,
+        af_threshold: 0.005,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("8-column amplicon BED --sv=local VCF");
+    assert!(vcf_amp.contains("##VarDictRustSv=mode=local\n"));
+    assert!(
+        extract_variants(&vcf_amp)
+            .iter()
+            .any(|r| r.starts_with("chr7\t55259524\t.\tT\tA\t")),
+        "amplicon --sv=local must call EGFR L861Q:\n{vcf_amp}"
+    );
+
+    // 4. Paired Somatic VCF on real HCC2218 tumor/normal BAMs stamps ##VarDictRustSv=mode=local,
+    //    preserves real paired variants, and suppresses the legacy MQ=0 VNTR +45bp artifact.
+    let hcc_paired = format!(
+        "{}|{}",
+        bam_dir.join("HCC2218_BL_realigins.bam").display(),
+        bam_dir.join("HCC2218_C_realigins.bam").display()
+    );
+    let vcf_hcc = run_core_vcf(&Config {
+        reference: ref_hg19,
+        bam: hcc_paired,
+        sample: "HCC2218_BL|HCC2218_C".to_string(),
+        sample_explicit: true,
+        region: Some("chrX:7811670-7811868".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("HCC2218 paired somatic --sv=local VCF");
+    assert!(vcf_hcc.contains("##VarDictRustSv=mode=local\n"));
+    let hcc_vars = extract_variants(&vcf_hcc);
+    assert!(
+        hcc_vars
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811747\t.\tT\tC\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "HCC2218 chrX:7811747 T>C Germline SNV must remain intact under --sv=local:\n{vcf_hcc}"
+    );
+    assert!(
+        hcc_vars
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811810\t.\tGTCA\tCTGTGT\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "HCC2218 chrX:7811810 GTCA>CTGTGT Complex call must remain intact under --sv=local:\n{vcf_hcc}"
+    );
+    assert!(
+        hcc_vars.iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 8
+                && cols[0] == "chrX"
+                && cols[1] == "7811837"
+                && cols[3].len() == 181
+                && cols[4] == "T"
+                && cols[6] == "PASS"
+                && cols[7].contains("TYPE=Deletion;")
+        }),
+        "HCC2218 inline chrX:7811837 180bp deletion must remain intact under --sv=local:\n{vcf_hcc}"
+    );
+    assert!(
+        !hcc_vars.iter().any(|r| {
+            r.starts_with("chrX\t7811764\t.\tC\tCTGGAGGAACCAGAGGTGGAAGAACCACTGAGTCAGGAGAGCCAGG\t")
+        }),
+        "HCC2218 legacy MQ=0 VNTR artifact chrX:7811764 +45bp must be suppressed under --sv=local:\n{vcf_hcc}"
+    );
+
+    // 5. C06-D4 SRR30868984 CALR Type-1 52D (soft-clipped + placed-OEA reads, zero inline 52D CIGAR):
+    //    rescued in both single-sample and paired somatic modes, with placed OEA adding alt VD
+    //    without perturbing --sv=off mapped pileup.
+    let dir = TempDir::new().expect("tempdir");
+    let (calr_fa, calr_tumor_oea, calr_tumor_mapped, calr_normal_wt) =
+        build_real_calr_52d_sv_local_fixture(dir.path());
+
+    // Under --sv=off, placed OEA records are completely ignored (byte-identical to mapped-only BAM).
+    let calr_off_oea = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_TUMOR".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Off,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("CALR --sv=off with OEA");
+    let calr_off_mapped = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_mapped.to_string_lossy().into_owned(),
+        sample: "CALR_TUMOR".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Off,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("CALR --sv=off mapped-only");
+    assert_eq!(
+        calr_off_oea, calr_off_mapped,
+        "placed OEA reads must leave --sv=off output byte-identical"
+    );
+
+    let calr_local_single_mapped = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_mapped.to_string_lossy().into_owned(),
+        sample: "CALR_TUMOR".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("CALR --sv=local mapped-only single");
+    let calr_local_single = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_TUMOR".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("CALR --sv=local single");
+    assert!(calr_local_single.contains("##VarDictRustSv=mode=local\n"));
+    let parse_calr_52d_vd = |vcf: &str| -> u32 {
+        let row = extract_variants(vcf)
+            .into_iter()
+            .find(|r| {
+                let cols: Vec<&str> = r.split('\t').collect();
+                cols.len() >= 8 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+            })
+            .unwrap_or_else(|| panic!("expected CALR 52D VCF row, got:\n{vcf}"));
+        let info = row.split('\t').nth(7).expect("INFO column");
+        info.split(';')
+            .find_map(|kv| kv.strip_prefix("VD="))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("missing INFO/VD in row: {row}"))
+    };
+    let vd_mapped = parse_calr_52d_vd(&calr_local_single_mapped);
+    let vd_oea = parse_calr_52d_vd(&calr_local_single);
+    assert_eq!(vd_mapped, 4, "mapped-only CALR 52D must have VD=4");
+    assert_eq!(vd_oea, 6, "OEA-rescued CALR 52D must have VD=6");
+    assert!(
+        vd_oea > vd_mapped,
+        "placed OEA reads must increase alt VD ({vd_oea} > {vd_mapped})"
+    );
+
+    let calr_local_somatic = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!("{}|{}", calr_tumor_oea.display(), calr_normal_wt.display()),
+        sample: "CALR_TUMOR|CALR_NORMAL".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("CALR --sv=local paired somatic");
+    assert!(calr_local_somatic.contains("##VarDictRustSv=mode=local\n"));
+    assert!(
+        extract_variants(&calr_local_somatic).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 8
+                && cols[0] == "chr19"
+                && cols[3].len() == 53
+                && cols[4].len() == 1
+                && cols[7].contains("STATUS=StrongSomatic;")
+        }),
+        "paired somatic --sv=local must call StrongSomatic CALR 52D:\n{calr_local_somatic}"
+    );
+}
+
+/// Real-data provenance:
+/// - `C06-D4_MPN_CALRpos_SRR30868984.cram` verbatim *CALR* Type-1 `52 bp` deletion reads on
+///   `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`289 bp`, tiled across seam `115 | 116` which
+///   bisects the `52 bp` deletion between 5'-flank reads at `pos = 47` and 3'-flank reads at `pos = 161`);
+/// - NIST GIAB `HG002` `NA24385_Insertion_chr20_60465664_60468868.bam` on `GRCh37.fa`
+///   (`chr20:60465664-60468868`, tiled at `2,600 bp` across seam `60468263 | 60468264`).
+#[test]
+fn sv_local_tiled_equals_untiled_seam_straddling_conservation() {
+    use vardictrust_core::config::{SvMode, COMPAT_OFF, SV_LOCAL_TILE_HALO_BP};
+
+    ensure_fastas_converted();
+    let dir = TempDir::new().expect("tempdir");
+    let (calr_fa, calr_tumor_oea, _, calr_normal_wt) =
+        build_real_calr_52d_sv_local_fixture(dir.path());
+
+    // 1. Single-sample VCF & .var Tiled (`tile_size = 115`, 3 tiles, seam `115 | 116` bisecting CALR 52D)
+    //    == Untiled (`tile_size = 10_000_000`) byte-for-byte.
+    let stats_tiled = dir.path().join("calr_tiled_stats.json");
+    let single_base = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_TUMOR".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    assert_eq!(single_base.tile_halo_bp(), SV_LOCAL_TILE_HALO_BP);
+
+    let vcf_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            stats_json_path: Some(stats_tiled.to_string_lossy().into_owned()),
+            ..single_base.clone()
+        },
+        "calr_single_tiled",
+        false,
+    );
+    let stats_txt = fs::read_to_string(&stats_tiled).expect("read stats json");
+    assert!(
+        stats_txt.contains("\"tiles_count\": 3"),
+        "expected 3 split tiles at tile_size=115 on 289 bp region, got:\n{stats_txt}"
+    );
+    let vcf_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..single_base.clone()
+        },
+        "calr_single_untiled",
+        false,
+    );
+    assert_eq!(
+        vcf_tiled, vcf_untiled,
+        "single-sample --sv=local VCF must satisfy Tiled == Untiled across seam-straddling CALR 52D"
+    );
+
+    let var_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..single_base.clone()
+        },
+        "calr_single_tiled",
+        true,
+    );
+    let var_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..single_base
+        },
+        "calr_single_untiled",
+        true,
+    );
+    assert_eq!(
+        var_tiled, var_untiled,
+        "single-sample --sv=local .var must satisfy Tiled == Untiled across seam-straddling CALR 52D"
+    );
+
+    // 2. Paired Somatic VCF Tiled (`tile_size = 115`) == Untiled (`tile_size = 10_000_000`) byte-for-byte.
+    let som_base = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!("{}|{}", calr_tumor_oea.display(), calr_normal_wt.display()),
+        sample: "CALR_TUMOR|CALR_NORMAL".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let som_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..som_base.clone()
+        },
+        "calr_somatic_tiled",
+        false,
+    );
+    let som_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..som_base
+        },
+        "calr_somatic_untiled",
+        false,
+    );
+    assert_eq!(
+        som_tiled, som_untiled,
+        "paired somatic --sv=local VCF must satisfy Tiled == Untiled across seam-straddling CALR 52D"
+    );
+
+    // 3. Real HG002 NA24385_Insertion_chr20_60465664_60468868.bam tiled across seam 60468263|60468264.
+    let droot = data_root();
+    let ref_grch37 = droot
+        .join("VarDictJava/testdata/fastas/GRCh37.fa")
+        .to_string_lossy()
+        .into_owned();
+    let hg002_ins_bam = droot
+        .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_Insertion_chr20_60465664_60468868.bam")
+        .to_string_lossy()
+        .into_owned();
+    let hg002_base = Config {
+        reference: ref_grch37,
+        bam: hg002_ins_bam,
+        sample: "HG002".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:60465664-60468868".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let hg002_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(2_600),
+            ..hg002_base.clone()
+        },
+        "hg002_chr20_tiled",
+        false,
+    );
+    let hg002_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..hg002_base
+        },
+        "hg002_chr20_untiled",
+        false,
+    );
+    assert_eq!(
+        hg002_tiled, hg002_untiled,
+        "HG002 chr20 insertion BAM under --sv=local must satisfy Tiled == Untiled"
+    );
+}
+
+/// Real-data provenance:
+/// - `C06-D4_MPN_CALRpos_SRR30868984.cram` verbatim *CALR* Type-1 `52 bp` deletion and wild-type
+///   reads on `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`289 bp`, `m0_itd_calr.json`);
+/// - NIST GIAB `HG002` `NA24385_Insertion_chr20_60465664_60468868.bam` on `GRCh37.fa`.
+#[test]
+fn sv_local_wiring_combine_bypass_sink_q10_somatic_amplicon_dedup_tiling_and_tile_limit() {
+    use noodles::core::Position;
+    use noodles::sam::alignment::{
+        record::{
+            cigar::{op::Kind, Op},
+            data::field::Tag,
+            Flags, MappingQuality,
+        },
+        record_buf::{
+            data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
+        },
+    };
+    use vardictrust_core::config::{SvMode, WorkflowPreset, COMPAT_OFF};
+    use vardictrust_core::sv_collect::{DEFAULT_WINDOW_SIZE_BP, MAX_LOGICAL_WINDOWS};
+    use vardictrust_core::types::VardictError;
+
+    ensure_fastas_converted();
+    let dir = TempDir::new().expect("tempdir");
+    let (calr_fa, calr_tumor_oea, _, _) = build_real_calr_52d_sv_local_fixture(dir.path());
+
+    let to_q = |ascii: &[u8]| -> QualityScores {
+        ascii
+            .iter()
+            .map(|b| b.saturating_sub(33))
+            .collect::<Vec<u8>>()
+            .into()
+    };
+    let mq_nm_tlen_recs = |count: usize, mapq_u8: u8, same_dup_key: bool| -> Vec<RecordBuf> {
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let (seq, qual) = CALR_EX9_WT_READS[k % CALR_EX9_WT_READS.len()];
+            let is_fwd = k % 2 == 0;
+            let flags = if same_dup_key || is_fwd {
+                Flags::SEGMENTED
+                    | Flags::PROPERLY_SEGMENTED
+                    | Flags::MATE_REVERSE_COMPLEMENTED
+                    | Flags::FIRST_SEGMENT
+            } else {
+                Flags::SEGMENTED
+                    | Flags::PROPERLY_SEGMENTED
+                    | Flags::REVERSE_COMPLEMENTED
+                    | Flags::LAST_SEGMENT
+            };
+            let mate_pos = if same_dup_key { 56usize } else { 56 + (k % 90) };
+            let data: Data = [
+                (
+                    Tag::MATE_MAPPING_QUALITY,
+                    DataValue::from(i32::from(mapq_u8)),
+                ),
+                (Tag::EDIT_DISTANCE, DataValue::from(0)),
+            ]
+            .into_iter()
+            .collect();
+            let mut b = RecordBuf::builder()
+                .set_name(format!("SRR30868984.wtpool.{k}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(mate_pos).unwrap())
+                .set_template_length(if same_dup_key || is_fwd { 193 } else { -193 })
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(data);
+            if let Some(mq) = MappingQuality::new(mapq_u8) {
+                b = b.set_mapping_quality(mq);
+            }
+            out.push(b.build());
+        }
+        out
+    };
+    let mq_nm_data = |mq_val: i32, nm_val: Option<i32>| -> Data {
+        let mut fields = vec![(Tag::MATE_MAPPING_QUALITY, DataValue::from(mq_val))];
+        if let Some(nm) = nm_val {
+            fields.push((Tag::EDIT_DISTANCE, DataValue::from(nm)));
+        }
+        fields.into_iter().collect()
+    };
+
+    // (a) Low-VD (`VD = 3 < min_reads + 3 = 5`) somatic SV (`AF_tumor = 3/253 = 1.19% >= 1%`,
+    //     `AF_combined = 3/503 = 0.60% < 1%`) MUST bypass `combine_analysis` and emit StrongSomatic.
+    let mut low_vd_tumor_recs = mq_nm_tlen_recs(250, 60, false);
+    low_vd_tumor_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.lowvd.mut5")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    let mm_mut3 = usize::from(CALR_EX9_MUT_READS[2].0[149] != CALR_EX9_REF_SEQ[247]);
+    low_vd_tumor_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.lowvd.mut3")
+            .set_flags(Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(161).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::SoftClip, 62),
+                Op::new(Kind::Match, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[2].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[2].1))
+            .set_data(mq_nm_data(60, Some(mm_mut3 as i32)))
+            .build(),
+    );
+    low_vd_tumor_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.lowvd.oea")
+            .set_flags(Flags::from(0x0045u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .set_data(mq_nm_data(60, None))
+            .build(),
+    );
+    let low_vd_tumor_bam = dir.path().join("calr_low_vd3_tumor.bam");
+    let deep_wt_normal_bam = dir.path().join("calr_deep_wt_normal.bam");
+    write_indexed_calr_ex9_bam(&low_vd_tumor_bam, low_vd_tumor_recs);
+    write_indexed_calr_ex9_bam(&deep_wt_normal_bam, mq_nm_tlen_recs(250, 60, false));
+
+    let low_vd_somatic_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}|{}",
+            low_vd_tumor_bam.display(),
+            deep_wt_normal_bam.display()
+        ),
+        sample: "TUMOR|NORMAL".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("low-VD=3 somatic --sv=local VCF");
+    assert!(
+        extract_variants(&low_vd_somatic_vcf).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 10
+                && cols[0] == "chr19"
+                && cols[3].len() == 53
+                && cols[4].len() == 1
+                && cols[6] == "PASS"
+                && cols[7].contains("STATUS=StrongSomatic;")
+                && cols[9].split(':').nth(2) == Some("3")
+        }),
+        "VD=3 somatic CALR 52D must bypass combine_analysis and emit PASS StrongSomatic:\n{low_vd_somatic_vcf}"
+    );
+
+    // (b) `-Q 10` (`map_qual: Some(10)`) and `-t` (`dedup: true`) collapsed-repeat sink
+    //     (`25,000` `MAPQ = 0` duplicate WT reads + `6` `MAPQ = 60` mutant reads) MUST still feed
+    //     raw mapped reads into `sink_tracker`, tripping Tier 2 and skipping SV assembly.
+    let clean_q10_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_CLEAN".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        map_qual: Some(10),
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("clean -Q 10 --sv=local VCF");
+    assert!(
+        extract_variants(&clean_q10_vcf).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 5 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+        }),
+        "baseline without MQ=0 sink must call CALR 52D under -Q 10:\n{clean_q10_vcf}"
+    );
+
+    let mut sink_recs = mq_nm_tlen_recs(25_000, 0, true);
+    // Append the 6 MAPQ=60 CALR 52D mutant reads (`4` mapped clipped + `2` placed OEA).
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..2].iter().enumerate() {
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        sink_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.sink.mut5.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 62),
+                    Op::new(Kind::SoftClip, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        sink_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.sink.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+    let sink_bam = dir.path().join("calr_q10_collapsed_sink.bam");
+    write_indexed_calr_ex9_bam(&sink_bam, sink_recs);
+
+    for (label, map_qual, dedup) in [
+        ("-Q 10", Some(10), false),
+        ("-t dedup", None, true),
+        ("-Q 10 -t", Some(10), true),
+    ] {
+        let sunk_vcf = run_core_vcf(&Config {
+            reference: calr_fa.to_string_lossy().into_owned(),
+            bam: sink_bam.to_string_lossy().into_owned(),
+            sample: "CALR_SINK".to_string(),
+            sample_explicit: true,
+            region: Some("chr19:1-289".to_string()),
+            freq: 0.01,
+            af_threshold: 0.01,
+            map_qual,
+            dedup,
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Local,
+            threads: 1,
+            ..Config::default()
+        })
+        .expect("collapsed-repeat sink --sv=local VCF");
+        assert!(
+            !extract_variants(&sunk_vcf).iter().any(|r| {
+                let cols: Vec<&str> = r.split('\t').collect();
+                cols.len() >= 5 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+            }),
+            "collapsed-repeat sink MUST trip Tier 2 under {label} and skip CALR 52D assembly:\n{sunk_vcf}"
+        );
+    }
+
+    // (c) Paired somatic 8-column amplicon `--sv=local`:
+    //     - Normal carries `VD = 1` (`< min_reads = 2`) CALR 52D read -> MUST emit `LikelySomatic`
+    //       (NOT `StrongSomatic`) via shared per-amplicon `LocalSvContext` + `run_local_sv_somatic`.
+    //     - Downstream non-matching amplicon (`185..=289`) overlaps `mut3` (`161..248`, `72.4% <= 95%`)
+    //       and MUST filter off-target reads out of `observe_record_for_local_sv`.
+    let amp8_bed = dir.path().join("calr_somatic_amp8.bed");
+    fs::write(
+        &amp8_bed,
+        "chr19\t46\t248\tCALR_EX9_A1\t0\t+\t55\t240\nchr19\t184\t289\tCALR_EX9_OFF\t0\t+\t190\t280\n",
+    )
+    .expect("write amp8 bed");
+
+    let mk_amp_wt = |count: usize, prefix: &str| -> Vec<RecordBuf> {
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let (seq, qual) = CALR_EX9_WT_READS[k % CALR_EX9_WT_READS.len()];
+            let is_fwd = k % 2 == 0;
+            let (flags, mate_pos, tlen) = if is_fwd {
+                (
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::MATE_REVERSE_COMPLEMENTED
+                        | Flags::FIRST_SEGMENT,
+                    98usize,
+                    193i32,
+                )
+            } else {
+                (
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::REVERSE_COMPLEMENTED
+                        | Flags::LAST_SEGMENT,
+                    56usize,
+                    -193i32,
+                )
+            };
+            out.push(
+                RecordBuf::builder()
+                    .set_name(format!("{prefix}.{k}"))
+                    .set_flags(flags)
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::new(56).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_mate_reference_sequence_id(0)
+                    .set_mate_alignment_start(Position::new(mate_pos).unwrap())
+                    .set_template_length(tlen)
+                    .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                    .set_sequence(Sequence::from(seq.to_vec()))
+                    .set_quality_scores(to_q(qual))
+                    .set_data(mq_nm_data(60, Some(0)))
+                    .build(),
+            );
+        }
+        out
+    };
+
+    let mut amp_tumor_recs = mk_amp_wt(14, "SRR30868984.amp.t.wt");
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..2].iter().enumerate() {
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        amp_tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.amp.t.mut5.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 62),
+                    Op::new(Kind::SoftClip, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        amp_tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.amp.t.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+
+    let mut amp_normal_vd1_recs = mk_amp_wt(19, "SRR30868984.amp.n.wt");
+    amp_normal_vd1_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.amp.n.mut5.0")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+
+    let amp_tumor_bam = dir.path().join("calr_amp_tumor.bam");
+    let amp_normal_bam = dir.path().join("calr_amp_normal_vd1.bam");
+    write_indexed_calr_ex9_bam(&amp_tumor_bam, amp_tumor_recs.clone());
+    write_indexed_calr_ex9_bam(&amp_normal_bam, amp_normal_vd1_recs);
+
+    let som_amp_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!("{}|{}", amp_tumor_bam.display(), amp_normal_bam.display()),
+        sample: "AMP_TUMOR|AMP_NORMAL".to_string(),
+        sample_explicit: true,
+        bed: Some(amp8_bed.to_string_lossy().into_owned()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("paired somatic amplicon --sv=local VCF");
+    assert!(som_amp_vcf.contains("##VarDictRustSv=mode=local\n"));
+    assert!(
+        extract_variants(&som_amp_vcf).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 11
+                && cols[0] == "chr19"
+                && cols[3].len() == 53
+                && cols[4].len() == 1
+                && cols[7].contains("STATUS=LikelySomatic;")
+                && cols[10].split(':').nth(2) == Some("1")
+        }),
+        "paired somatic amplicon --sv=local with Normal VD=1 must emit STATUS=LikelySomatic (not StrongSomatic):\n{som_amp_vcf}"
+    );
+
+    // Off-target amplicon BED (`185..=289`) overlaps `mut3` (`161..248`, `72.4% <= 95%`):
+    // `record_passes_amplicon_sv_gate` MUST reject off-target `mut3` reads from `sv_local`.
+    let offtarget_only_bed = dir.path().join("calr_offtarget_only_amp8.bed");
+    fs::write(
+        &offtarget_only_bed,
+        "chr19\t184\t289\tCALR_EX9_OFF\t0\t+\t190\t280\n",
+    )
+    .expect("write offtarget amp8 bed");
+    let offtarget_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: amp_tumor_bam.to_string_lossy().into_owned(),
+        sample: "AMP_TUMOR".to_string(),
+        sample_explicit: true,
+        bed: Some(offtarget_only_bed.to_string_lossy().into_owned()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("off-target amplicon --sv=local VCF");
+    assert!(
+        extract_variants(&offtarget_vcf).is_empty(),
+        "off-target amplicon BED must filter non-matching soft-clipped reads out of sv_local:\n{offtarget_vcf}"
+    );
+
+    // (d) `Tiled == Untiled` under `-t` (`dedup: true`):
+    //     Include a seam-crossing WT read (`pos = 47, 151M -> end = 197 >= 116`) BEFORE a
+    //     non-crossing soft-clipped mutant duplicate sharing the exact same paired-end `DupKey`
+    //     (`fwd, pos = 47, mate_pos = 161`) so `left_feed` on Tile 1 (`main_q_start_1 = 116`)
+    //     must deduplicate identically to Untiled.
+    let mut dedup_seam_recs = Vec::new();
+    // Crossing WT read at pos=47 (end=197 >= 116) sharing DupKey (fwd R1, pos=47, mate=161) with mut5.0!
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.00_crossing_wt_first")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+            .set_sequence(Sequence::from(CALR_EX9_REF_SEQ[46..197].to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_WT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    // Second read at pos=47 (`62M88S`, end=108 < 116) with SAME DupKey (fwd R1, pos=47, mate=161):
+    // must be dropped as `-t` duplicate in BOTH Untiled and Tiled (`left_feed`)!
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.01_noncrossing_mut_dup")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    // Distinct non-duplicate mutant & WT reads so CALR 52D still assembles cleanly with exact VD=4:
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.mut5.rev")
+            .set_flags(Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(162).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[1].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[1].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        dedup_seam_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.seam.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(48 + idx).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.oea")
+            .set_flags(Flags::from(0x0045u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .set_data(mq_nm_data(60, None))
+            .build(),
+    );
+    dedup_seam_recs.extend(mq_nm_tlen_recs(8, 60, false));
+    let dedup_seam_bam = dir.path().join("calr_dedup_seam.bam");
+    write_indexed_calr_ex9_bam(&dedup_seam_bam, dedup_seam_recs);
+
+    let dedup_single_base = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: dedup_seam_bam.to_string_lossy().into_owned(),
+        sample: "CALR_DEDUP".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        dedup: true,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let dedup_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..dedup_single_base.clone()
+        },
+        "calr_dedup_tiled",
+        false,
+    );
+    let dedup_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..dedup_single_base
+        },
+        "calr_dedup_untiled",
+        false,
+    );
+    assert_eq!(
+        dedup_tiled, dedup_untiled,
+        "single-sample --sv=local with -t dedup must satisfy Tiled == Untiled across seam duplicates"
+    );
+
+    let dedup_som_base = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}|{}",
+            dedup_seam_bam.display(),
+            deep_wt_normal_bam.display()
+        ),
+        sample: "CALR_DEDUP_T|CALR_DEDUP_N".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        dedup: true,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let dedup_som_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..dedup_som_base.clone()
+        },
+        "calr_dedup_som_tiled",
+        false,
+    );
+    let dedup_som_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..dedup_som_base
+        },
+        "calr_dedup_som_untiled",
+        false,
+    );
+    assert_eq!(
+        dedup_som_tiled, dedup_som_untiled,
+        "paired somatic --sv=local with -t dedup must satisfy Tiled == Untiled across seam duplicates"
+    );
+
+    let droot = data_root();
+    let hg002_dedup_base = Config {
+        reference: droot
+            .join("VarDictJava/testdata/fastas/GRCh37.fa")
+            .to_string_lossy()
+            .into_owned(),
+        bam: droot
+            .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_Insertion_chr20_60465664_60468868.bam")
+            .to_string_lossy()
+            .into_owned(),
+        sample: "HG002".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:60465664-60468868".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        dedup: true,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let hg002_dedup_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(2_600),
+            ..hg002_dedup_base.clone()
+        },
+        "hg002_dedup_tiled",
+        false,
+    );
+    let hg002_dedup_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..hg002_dedup_base
+        },
+        "hg002_dedup_untiled",
+        false,
+    );
+    assert_eq!(
+        hg002_dedup_tiled, hg002_dedup_untiled,
+        "HG002 chr20 insertion BAM with -t dedup under --sv=local must satisfy Tiled == Untiled"
+    );
+
+    // (e) `--tile-size` exceeding `MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP - 2 * tile_halo_bp - DEFAULT_WINDOW_SIZE_BP`
+    //     is rejected upfront in `resolve_effective_config` when `sv_mode.is_new_engine()`.
+    let sr_cfg = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_TS".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    };
+    let sr_max_ts = MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP
+        - 2 * sr_cfg.tile_halo_bp()
+        - DEFAULT_WINDOW_SIZE_BP;
+    assert!(
+        run_core_vcf(&Config {
+            tile_size: Some(sr_max_ts),
+            ..sr_cfg.clone()
+        })
+        .is_ok(),
+        "exact max --tile-size ({sr_max_ts}) must succeed under --sv=local"
+    );
+    let err_sr = run_core_vcf(&Config {
+        tile_size: Some(sr_max_ts + 1),
+        ..sr_cfg.clone()
+    })
+    .expect_err("oversized --tile-size must fail upfront under --sv=local");
+    assert!(
+        matches!(err_sr, VardictError::Parse(ref m) if m.contains("--tile-size")),
+        "expected VardictError::Parse on oversized --tile-size, got {err_sr:?}"
+    );
+
+    let mut hifi_cfg = sr_cfg;
+    hifi_cfg.preset = Some(WorkflowPreset::Hifi);
+    let hifi_max_ts = MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP
+        - 2 * hifi_cfg.tile_halo_bp()
+        - DEFAULT_WINDOW_SIZE_BP;
+    assert!(hifi_max_ts < sr_max_ts);
+    let err_hifi = run_core_vcf(&Config {
+        tile_size: Some(hifi_max_ts + 1),
+        ..hifi_cfg
+    })
+    .expect_err("oversized --preset hifi --tile-size must fail upfront under --sv=local");
+    assert!(
+        matches!(err_hifi, VardictError::Parse(ref m) if m.contains("--tile-size")),
+        "expected VardictError::Parse on oversized --preset hifi --tile-size, got {err_hifi:?}"
+    );
+}
+
+/// Real-data provenance:
+/// - `C06-D4_MPN_CALRpos_SRR30868984.cram` verbatim *CALR* exon 9 Type-1 `52 bp` deletion
+///   (`55M52D95M`) and wild-type (`151M`) reads on `GRCh38.d1.vd1.fa` `chr19:12943650-12943938`
+///   (`289 bp`, `m0_itd_calr.json`).
+///
+/// Regression for PR #238 Copilot review comment `5062009871`:
+/// When `local_sv_active == false` (`--sv=off` or `--sv` omitted) under `-F 0 -t --compat=off`,
+/// placed unmapped (`0x0004`) records MUST NOT short-circuit past `dedup_hydrator` and
+/// `preprocess_record`, so duplicate accounting, `VD`, `DUPRATE`, and `Tiled == Untiled` match
+/// `RecordPreprocessor` directly. Conversely, when `local_sv_active == true` (`--sv=local`),
+/// placed-OEA `0x0004` records short-circuit cleanly into `sv_local` without altering mapped
+/// duplicate accounting or `DUPRATE`.
+#[test]
+fn unmapped_flag_filter_zero_preserves_preprocess_and_duprate_when_sv_off() {
+    use noodles::core::Position;
+    use noodles::sam::alignment::{
+        record::{
+            cigar::{op::Kind, Op},
+            data::field::Tag,
+            Flags, MappingQuality,
+        },
+        record_buf::{
+            data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
+        },
+    };
+    use vardictrust_core::bam::{
+        query_region_iter_with_prefilter, BamPreFilter, RecordPreprocessor, SamRecord,
+    };
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+    use vardictrust_core::types::Pos0;
+
+    let dir = TempDir::new().expect("tempdir");
+    let (calr_fa, _, _, _) = build_real_calr_52d_sv_local_fixture(dir.path());
+    let to_q = |ascii: &[u8]| -> QualityScores {
+        ascii
+            .iter()
+            .map(|b| b.saturating_sub(33))
+            .collect::<Vec<u8>>()
+            .into()
+    };
+    let mq_nm_data = |mq_val: i32, nm_val: Option<i32>| -> Data {
+        let mut fields = vec![(Tag::MATE_MAPPING_QUALITY, DataValue::from(mq_val))];
+        if let Some(nm) = nm_val {
+            fields.push((Tag::EDIT_DISTANCE, DataValue::from(nm)));
+        }
+        fields.into_iter().collect()
+    };
+
+    let mut recs: Vec<RecordBuf> = Vec::new();
+
+    // 1. At `pos = 47` (`< seam 116`), place an unmapped (`0x0004`, `PNEXT = 0`) record FIRST,
+    //    immediately followed by a mapped seam-crossing `55M52D95M` record (`end = 248 >= 116`)
+    //    with the exact same `DupKey::MatePos(47, Unmapped, 0, None)`. Under `--sv=off -F 0 -t`,
+    //    both untiled (main loop) and tiled (`dedup_hydrator` -> `handle_record`) MUST feed the
+    //    unmapped record into `preprocess_record` first, deduplicating the mapped record.
+    recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.f0.00_unmapped_dup_key")
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .build(),
+    );
+    recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.f0.01_mapped_same_dup_key")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 55),
+                Op::new(Kind::Deletion, 52),
+                Op::new(Kind::Match, 95),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(52)))
+            .build(),
+    );
+
+    // 2. Add 3 placed-OEA (`0x0045`, `pos = 47`, `mate_pos = 47`) records: under `-F 0 -t` with
+    //    `--sv=off` these increment `total_reads` (+3) without adding duplicates (`DupKey = None`),
+    //    whereas under `--sv=local` they short-circuit into `sv_local` before `preprocess_record`.
+    for idx in 0..3usize {
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.oea_{idx}"))
+                .set_flags(Flags::from(0x0045u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::default())
+                .set_sequence(Sequence::from(CALR_EX9_MUT_READS[5].0.to_vec()))
+                .set_quality_scores(to_q(CALR_EX9_MUT_READS[5].1))
+                .set_data(mq_nm_data(60, None))
+                .build(),
+        );
+    }
+
+    // 3. Add 4 paired inline `55M52D95M` CALR 52D reads (`mate_pos = 161 >= 10`, unkeyed) so the
+    //    52D variant is called under `--sv=off` (`VD = 4` when #1 deduplicates, `VD = 5` if not).
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..4].iter().enumerate() {
+        let flags = if idx % 2 == 0 {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::MATE_REVERSE_COMPLEMENTED
+                | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::REVERSE_COMPLEMENTED
+                | Flags::LAST_SEGMENT
+        };
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.inline52d_{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 55),
+                    Op::new(Kind::Deletion, 52),
+                    Op::new(Kind::Match, 95),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(52)))
+                .build(),
+        );
+    }
+
+    // 4. Add 4 paired WT reads (`pos = 56`, unkeyed) + 2 SE WT reads (`pos = 56`, 1 duplicate)
+    //    so mapped-only `DUPRATE = 1/11 = 0.09` is distinct from `-F 0` `DUPRATE = 2/15 = 0.13`.
+    for (idx, &(seq, qual)) in CALR_EX9_WT_READS.iter().enumerate() {
+        let flags = if idx % 2 == 0 {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::MATE_REVERSE_COMPLEMENTED
+                | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED
+                | Flags::PROPERLY_SEGMENTED
+                | Flags::REVERSE_COMPLEMENTED
+                | Flags::LAST_SEGMENT
+        };
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.wt_pe_{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(56).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_WT_READS.iter().take(2).enumerate() {
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.f0.wt_se_{idx}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+
+    let bam_path = dir.path().join("calr_f0_unmapped_dedup.bam");
+    write_indexed_calr_ex9_bam(&bam_path, recs);
+
+    let parse_calr_vd_and_duprate = |vcf: &str| -> (u32, String) {
+        let row = extract_variants(vcf)
+            .into_iter()
+            .find(|r| {
+                let cols: Vec<&str> = r.split('\t').collect();
+                cols.len() >= 8 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+            })
+            .unwrap_or_else(|| panic!("expected CALR 52D VCF row, got:\n{vcf}"));
+        let info = row.split('\t').nth(7).expect("INFO");
+        let vd = info
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("VD="))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("missing INFO/VD in {row}"));
+        let duprate = info
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("DUPRATE="))
+            .unwrap_or_else(|| panic!("missing INFO/DUPRATE in {row}"))
+            .to_string();
+        (vd, duprate)
+    };
+
+    let base_off_f0 = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: bam_path.to_string_lossy().into_owned(),
+        sample: "CALR_F0".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        flag_filter: 0, // -F 0
+        dedup: true,    // -t
+        fisher: true,
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Off,
+        threads: 2,
+        ..Config::default()
+    };
+
+    // Direct `RecordPreprocessor` oracle for `-F 0 -t` (`15` total reads, `2` duplicates -> `0.13`):
+    let mut oracle_prep = RecordPreprocessor::new();
+    let mut feed = query_region_iter_with_prefilter(
+        &bam_path,
+        "chr19",
+        Pos0(0),
+        Pos0(289),
+        &base_off_f0,
+        BamPreFilter::from_config(&base_off_f0),
+    )
+    .expect("query bam");
+    let mut rec = SamRecord::new();
+    while feed.next_into(&mut rec).expect("next_into") {
+        let _ = oracle_prep.preprocess_record(&rec, &base_off_f0);
+    }
+    assert_eq!(
+        (oracle_prep.total_reads, oracle_prep.duplicate_reads),
+        (15, 2)
+    );
+
+    // 1. `--sv=off -F 0 -t --compat=off`: untiled AND tiled (`tile_size = 115`, exercising
+    //    `dedup_hydrator` -> `handle_record` at pos 47) MUST match `RecordPreprocessor` (`VD = 4`,
+    //    `DUPRATE = 0.13`) and be byte-identical to each other.
+    let vcf_off_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..base_off_f0.clone()
+        },
+        "calr_f0_off_untiled",
+        false,
+    );
+    let vcf_off_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..base_off_f0.clone()
+        },
+        "calr_f0_off_tiled",
+        false,
+    );
+    assert_eq!(
+        parse_calr_vd_and_duprate(&vcf_off_untiled),
+        (4, "0.13".to_string()),
+        "untiled --sv=off -F 0 -t must run preprocess_record on 0x0004 records:\n{vcf_off_untiled}"
+    );
+    assert_eq!(
+        vcf_off_tiled, vcf_off_untiled,
+        "tiled --sv=off -F 0 -t must match untiled byte-for-byte across seam-hydrated 0x0004 records"
+    );
+
+    // 2. Contrast with default `-F 0x504` under `--sv=off -t --compat=off`:
+    //    `0x0004` records are filtered by `flag_filter` -> `VD = 5`, `DUPRATE = 0.09` (`1/11`).
+    let vcf_default_ff = run_via_core_run(
+        dir.path(),
+        &Config {
+            flag_filter: 0x504,
+            tile_size: Some(10_000_000),
+            ..base_off_f0.clone()
+        },
+        "calr_f504_off",
+        false,
+    );
+    assert_eq!(
+        parse_calr_vd_and_duprate(&vcf_default_ff),
+        (5, "0.09".to_string()),
+        "--sv=off -F 0x504 -t must filter 0x0004 records:\n{vcf_default_ff}"
+    );
+
+    // 3. Contrast with `--sv=local -F 0 -t --compat=off` (`local_sv_active == true`):
+    //    `0x0004` short-circuits into `sv_local` BEFORE `preprocess_record`, leaving mapped
+    //    duplicate accounting untouched (`DUPRATE = 0.09`, `1/11`) while still rescuing placed OEA.
+    let vcf_local_f0 = run_via_core_run(
+        dir.path(),
+        &Config {
+            sv_mode: SvMode::Local,
+            tile_size: Some(10_000_000),
+            ..base_off_f0
+        },
+        "calr_f0_local",
+        false,
+    );
+    let (local_vd, local_duprate) = parse_calr_vd_and_duprate(&vcf_local_f0);
+    assert_eq!(
+        local_duprate, "0.09",
+        "--sv=local -F 0 -t must keep mapped DUPRATE untouched by placed 0x0004 OEA:\n{vcf_local_f0}"
+    );
+    assert!(
+        local_vd >= 5,
+        "--sv=local -F 0 -t must preserve non-deduplicated mapped 52D + rescued OEA VD >= 5, got {local_vd}:\n{vcf_local_f0}"
+    );
+}
+
+// ============================================================================
+// PR 3 Wave C: End-to-End Two-Pass Breakpoint Graph (`--sv=graph|full`) Suite
+// ============================================================================
+// Verbatim GIABv3 `GRCh38` reference slices & read tuples from `scratch/m0/m0_bnd_ont.json` (`HG008-T/N`)
+// and `scratch/m0/m0_itd_calr.json` (`C08-D3 SRR15006376` *FLT3* exon 14).
+mod sv_graph_e2e_fixtures {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use noodles::core::Position;
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::{op::Kind as CigarKind, Op as CigarOp};
+    use noodles::sam::alignment::record::data::field::Tag;
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::data::field::Value as AuxValue;
+    use noodles::sam::alignment::record_buf::{Cigar, Data, QualityScores, RecordBuf, Sequence};
+    use noodles::sam::header::record::value::{
+        map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+    };
+
+    pub const HG008_SV1_CHR1_201: &[u8] = b"TGTTGGCCATTTGTACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGCTTCTTAATATATTCTGGTTATTAATTCCTTGCTATTTTGGACATCTGATCTCCAGAACTATAGGATAATAAATTTGTGTTAAGTCACTGAGTTTGTGAT";
+    pub const HG008_SV1_CHR5_201: &[u8] = b"GCGTTAATATTTCAATACATTTTCACTATACCAATTTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAATGACCTTTAAAAGATACCACAAACATGAGAACATTCCTAAGTCCATGCCAGGATTTCTGAATCCAATTCTGATACGAGAAGTTTAAGAAATTTCTTGACCA";
+    pub const HG008_SV8_CHR2_BP1_201: &[u8] = b"TCCATGATTAATGAGGATACCCTAATCCAGTAGTTTCCTGTTACTCAGTTGGCTTGAGAAGACTTAGCTCAAGAGCAGCTAAAATGAAGATATTTGACTCCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTATTTCTGATATTCTCCCATGTTTGAATT";
+    pub const HG008_SV8_CHR2_BP2_201: &[u8] = b"GGCCTTCCAACTCTTCTGCAATCTCCTTGGCCTCTATTAGACCTTTCCACTTCACAGAGTCAATACCTGTTTTCAGGGGCAGAAAATCCATGTTTGAGGCTTGTAAGAGACAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTCACCAAAACGTATGCGGTATGATTTTCCCTCA";
+    pub const HG008_SV26_CHR3_201: &[u8] = b"TGTTATTCTGTCCTCTTTACAGGTTAATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTAACCTCCAATTAGAGAATGCCGCCACTAGGTGGCGGGGTGGTGACTTGGTTCCAAGAGGCTACAGTTGGTGGGACCAAGAAAGGGAGGGTTATGGGTCCC";
+    pub const HG008_SV26_CHR11_201: &[u8] = b"AGTAGAGACAGAGTTTCTCCATGTTGGTCAGGCTAGTCTCAAACTCCTGACCTCAGGTGATCCACCTGCCTTGGCCTCCCAAAATGCTGGGATTACAGGCATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTAATATTTAATTTAATTTTATTTATTTA";
+    pub const HG008_SV54_CHR6_201: &[u8] = b"CTCCCAAAGTGCTGGGATTACAGGCGTGAGCCACTGCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTTTTCTAGTTTATGAATGTATTTAGATGAAAACTCTTATTAAGGTATAAAAACTTAATCATAATTAGTTGTACATTTAATGAATCTGCTTTAAGGAAAGTG";
+    pub const HG008_SV54_CHR11_201: &[u8] = b"CCATCTCAGCTCACTGCCACCTCTGCCTCCTGGGTGCAAGTGATTCTTGTGCCTCAGCCTCCCCAGTAGCTGGGATTATAGGCGTGTGCCATCATGTCTGGCTAATTTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAGTTATCTGCCCGCCTTGGCCTCCTAAA";
+    pub const HG008_SV136_CHR18_201: &[u8] = b"GGTTTGGCTAGCTGTGGTTGGTCAAGAGTAAAAGTGAGATTTGACTACTAATCTGAAAATAAACATCCTCATATAGGCCAGGTGCAGTGGCTCACGCCTATAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATA";
+    pub const HG008_SV136_CHR20_201: &[u8] = b"TGGCTCTGCTTTCCACTTGTGGCTACAAACGCCCTGCTCAGGCCGGCGGCAGGCACCATGGCAGGGCGGCTGAAGCAGGTGCCAGGACGTGCCTGGCCCAGAGTCTCCTGTGAAGTAGGGGCTGACTTTCCACACTGCCCACTTCCCAGCAGCTCCTGAGGAGCAATGGCATCTTGGGAGAGGCTGGGGAGCCGCCTGGAA";
+    pub const FLT3_CHR13_REF_468: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAA";
+
+    #[derive(Clone)]
+    pub struct E2eReadSpec {
+        pub qname: &'static str,
+        pub flags: u16,
+        pub rname: Option<&'static str>,
+        pub pos1: Option<u32>,
+        pub mapq: Option<u8>,
+        pub cigar: &'static str,
+        pub rnext: Option<&'static str>,
+        pub pnext1: Option<u32>,
+        pub tlen: i32,
+        pub seq: Vec<u8>,
+        pub qual: Vec<u8>,
+        pub sa: Option<String>,
+        pub mc: Option<&'static str>,
+        pub mq: Option<u8>,
+    }
+
+    fn parse_cigar_ops(cigar_str: &str) -> (Vec<CigarOp>, u32) {
+        if cigar_str.is_empty() || cigar_str == "*" {
+            return (Vec::new(), 0);
+        }
+        let mut ops = Vec::new();
+        let mut r_aln = 0u32;
+        let bytes = cigar_str.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let len: u32 = cigar_str[start..idx].parse().unwrap();
+            let kind = match bytes[idx] {
+                b'M' => {
+                    r_aln += len;
+                    CigarKind::Match
+                }
+                b'=' => {
+                    r_aln += len;
+                    CigarKind::SequenceMatch
+                }
+                b'X' => {
+                    r_aln += len;
+                    CigarKind::SequenceMismatch
+                }
+                b'I' => CigarKind::Insertion,
+                b'D' => {
+                    r_aln += len;
+                    CigarKind::Deletion
+                }
+                b'N' => {
+                    r_aln += len;
+                    CigarKind::Skip
+                }
+                b'S' => CigarKind::SoftClip,
+                b'H' => CigarKind::HardClip,
+                b'P' => CigarKind::Pad,
+                other => panic!("unexpected CIGAR op {other}"),
+            };
+            idx += 1;
+            ops.push(CigarOp::new(kind, len as usize));
+        }
+        (ops, r_aln)
+    }
+
+    impl E2eReadSpec {
+        fn to_record_buf(&self, ref_id_map: &BTreeMap<&str, usize>, cram_mode: bool) -> RecordBuf {
+            let (cigar_ops, _) = parse_cigar_ops(self.cigar);
+            let raw_q: Vec<u8> = if self.qual.is_empty() {
+                if cram_mode && !self.seq.is_empty() {
+                    vec![0xff; self.seq.len()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                self.qual.iter().map(|&b| b.saturating_sub(33)).collect()
+            };
+            let mut data_fields: Vec<(Tag, AuxValue)> = Vec::new();
+            if let Some(ref sa_s) = self.sa {
+                data_fields.push((
+                    Tag::OTHER_ALIGNMENTS,
+                    AuxValue::String(sa_s.as_str().into()),
+                ));
+            }
+            if let Some(mc_s) = self.mc {
+                data_fields.push((Tag::MATE_CIGAR, AuxValue::String(mc_s.into())));
+            }
+            if let Some(mq_v) = self.mq {
+                data_fields.push((Tag::MATE_MAPPING_QUALITY, AuxValue::UInt8(mq_v)));
+            }
+            let mut builder = RecordBuf::builder()
+                .set_name(self.qname)
+                .set_flags(Flags::from(self.flags))
+                .set_cigar(Cigar::from(cigar_ops))
+                .set_template_length(self.tlen)
+                .set_data(Data::from_iter(data_fields));
+            if let Some(rn) = self.rname {
+                builder = builder.set_reference_sequence_id(ref_id_map[rn]);
+            }
+            if let Some(p) = self.pos1 {
+                builder = builder.set_alignment_start(Position::new(p as usize).unwrap());
+            }
+            if let Some(mq) = self.mapq {
+                if let Some(m) = MappingQuality::new(mq) {
+                    builder = builder.set_mapping_quality(m);
+                }
+            }
+            if let Some(mrn) = self.rnext {
+                let mrid = if mrn == "=" {
+                    ref_id_map[self.rname.unwrap()]
+                } else {
+                    ref_id_map[mrn]
+                };
+                builder = builder.set_mate_reference_sequence_id(mrid);
+            }
+            if let Some(mp) = self.pnext1 {
+                builder = builder.set_mate_alignment_start(Position::new(mp as usize).unwrap());
+            }
+            if !self.seq.is_empty() {
+                builder = builder.set_sequence(Sequence::from(self.seq.clone()));
+            }
+            if !raw_q.is_empty() {
+                builder = builder.set_quality_scores(QualityScores::from(raw_q));
+            }
+            builder.build()
+        }
+    }
+
+    pub fn write_fasta_with_fai(fasta_path: &Path, contigs: &[(&str, &[u8])]) {
+        let mut fa_bytes: Vec<u8> = Vec::new();
+        let mut fai_text = String::new();
+        for &(name, seq) in contigs {
+            fa_bytes.push(b'>');
+            fa_bytes.extend_from_slice(name.as_bytes());
+            fa_bytes.push(b'\n');
+            let offset = fa_bytes.len();
+            fa_bytes.extend_from_slice(seq);
+            fa_bytes.push(b'\n');
+            let _ = writeln!(
+                fai_text,
+                "{name}\t{len}\t{offset}\t{len}\t{lw}",
+                len = seq.len(),
+                lw = seq.len() + 1
+            );
+        }
+        std::fs::write(fasta_path, &fa_bytes).unwrap();
+        let mut fai_os = fasta_path.as_os_str().to_os_string();
+        fai_os.push(".fai");
+        std::fs::write(Path::new(&fai_os), fai_text).unwrap();
+    }
+
+    fn build_header(contigs: &[(&str, &[u8])]) -> noodles::sam::Header {
+        let coord_hd = HeaderMap::<noodles::sam::header::record::value::map::Header>::builder()
+            .insert(
+                noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate",
+            )
+            .build()
+            .unwrap();
+        let mut hb = noodles::sam::Header::builder().set_header(coord_hd);
+        for &(name, seq) in contigs {
+            hb = hb.add_reference_sequence(
+                name,
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(std::num::NonZeroUsize::new(seq.len()).unwrap())
+                    .build()
+                    .unwrap(),
+            );
+        }
+        hb.build()
+    }
+
+    pub fn write_multi_contig_bam(
+        bam_path: &Path,
+        contigs: &[(&'static str, &[u8])],
+        mut specs: Vec<E2eReadSpec>,
+    ) {
+        let header = build_header(contigs);
+        let ref_id_map: BTreeMap<&'static str, usize> = contigs
+            .iter()
+            .enumerate()
+            .map(|(i, &(n, _))| (n, i))
+            .collect();
+        specs.sort_by_key(|s| {
+            (
+                s.rname.map_or(usize::MAX, |rn| ref_id_map[rn]),
+                s.pos1.unwrap_or(u32::MAX),
+            )
+        });
+        let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(bam_path).unwrap());
+        writer.write_alignment_header(&header).unwrap();
+        for spec in &specs {
+            let rec = spec.to_record_buf(&ref_id_map, false);
+            writer.write_alignment_record(&header, &rec).unwrap();
+        }
+        writer.try_finish().unwrap();
+        let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(bam_path).unwrap() else {
+            panic!("expected BAI");
+        };
+        let mut bai_os = bam_path.as_os_str().to_os_string();
+        bai_os.push(".bai");
+        noodles::bam::bai::fs::write(Path::new(&bai_os), &bai).unwrap();
+    }
+
+    pub fn write_multi_contig_cram(
+        cram_path: &Path,
+        fasta_path: &Path,
+        contigs: &[(&'static str, &[u8])],
+        mut specs: Vec<E2eReadSpec>,
+    ) {
+        let header = build_header(contigs);
+        let ref_id_map: BTreeMap<&'static str, usize> = contigs
+            .iter()
+            .enumerate()
+            .map(|(i, &(n, _))| (n, i))
+            .collect();
+        specs.sort_by_key(|s| {
+            (
+                s.rname.map_or(usize::MAX, |rn| ref_id_map[rn]),
+                s.pos1.unwrap_or(u32::MAX),
+            )
+        });
+        let mut fai_os = fasta_path.as_os_str().to_os_string();
+        fai_os.push(".fai");
+        let fasta_reader = noodles::fasta::io::IndexedReader::new(
+            std::io::BufReader::new(std::fs::File::open(fasta_path).unwrap()),
+            noodles::fasta::fai::fs::read(Path::new(&fai_os)).unwrap(),
+        );
+        let repo = noodles::fasta::Repository::new(
+            noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+        );
+        let mut cw = noodles::cram::io::writer::Builder::default()
+            .set_reference_sequence_repository(repo)
+            .build_from_path(cram_path)
+            .unwrap();
+        cw.write_alignment_header(&header).unwrap();
+        for spec in &specs {
+            let rec = spec.to_record_buf(&ref_id_map, true);
+            cw.write_alignment_record(&header, &rec).unwrap();
+        }
+        cw.try_finish(&header).unwrap();
+
+        let mut crai: noodles::cram::crai::Index = Vec::new();
+        if !specs.is_empty() {
+            let mut rdr = noodles::cram::io::Reader::new(std::fs::File::open(cram_path).unwrap());
+            let _ = rdr.read_header().unwrap();
+            let c0_pos = rdr.position().unwrap();
+            let mut cont = noodles::cram::io::reader::Container::default();
+            let c0_len = rdr.read_container(&mut cont).unwrap();
+            let c0_lm = cont.header().landmarks()[0] as u64;
+            let c0_slen = (c0_len as u64) - c0_lm;
+
+            let mut ranges: BTreeMap<Option<usize>, Option<(u32, u32)>> = BTreeMap::new();
+            for spec in &specs {
+                let rid = spec.rname.map(|rn| ref_id_map[rn]);
+                let entry = ranges.entry(rid).or_insert(None);
+                if rid.is_some() {
+                    let s = spec.pos1.unwrap_or(1);
+                    let (_, r_aln) = parse_cigar_ops(spec.cigar);
+                    let e = s.saturating_add(r_aln.max(1) - 1);
+                    *entry = Some(match *entry {
+                        Some((cur_s, cur_e)) => (cur_s.min(s), cur_e.max(e)),
+                        None => (s, e),
+                    });
+                }
+            }
+            for (rid, span_opt) in ranges {
+                let (aln_start, aln_span) = match (rid, span_opt) {
+                    (Some(_), Some((s, e))) => (
+                        Position::new(s as usize),
+                        (e.saturating_sub(s) + 1) as usize,
+                    ),
+                    _ => (None, 0),
+                };
+                crai.push(noodles::cram::crai::Record::new(
+                    rid, aln_start, aln_span, c0_pos, c0_lm, c0_slen,
+                ));
+            }
+        }
+        let mut crai_os = cram_path.as_os_str().to_os_string();
+        crai_os.push(".crai");
+        noodles::cram::crai::fs::write(Path::new(&crai_os), &crai).unwrap();
+    }
+
+    pub fn hg008_tumor_part1_specs() -> Vec<E2eReadSpec> {
+        vec![
+            // SV_1 (`PlusPlus` `t]p]`: chr1:101 G <-> chr5:101 T)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                flags: 147,
+                rname: Some("chr1"),
+                pos1: Some(17),
+                mapq: Some(60),
+                cigar: "85M66S",
+                rnext: Some("chr1"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA".to_vec(),
+                qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+                flags: 2179,
+                rname: Some("chr5"),
+                pos1: Some(36),
+                mapq: Some(60),
+                cigar: "66M85H",
+                rnext: Some("chr1"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"TTCCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F".to_vec(),
+                sa: Some("chr1,17,-,85M66S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                flags: 129,
+                rname: Some("chr1"),
+                pos1: Some(15),
+                mapq: Some(60),
+                cigar: "87M64S",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG".to_vec(),
+                qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F".to_vec(),
+                sa: Some("chr5,38,-,64M87S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+                flags: 2193,
+                rname: Some("chr5"),
+                pos1: Some(38),
+                mapq: Some(60),
+                cigar: "64M87H",
+                rnext: Some("chr5"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"CCAACTACCATTAAGAAAGTAACCTCAATAAATTATACTTTACTTCTTTTAATAAGATTGTAAT".to_vec(),
+                qual: b"F:FFF:FF:F:FFF,F:FFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF,".to_vec(),
+                sa: Some("chr1,15,+,87M64S,60,0;".to_string()),
+                mc: Some("151M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:13260",
+                flags: 99,
+                rname: Some("chr1"),
+                pos1: Some(1),
+                mapq: Some(60),
+                cigar: "137M",
+                rnext: Some("="),
+                pnext1: Some(1),
+                tlen: 137,
+                seq: HG008_SV1_CHR1_201[0..137].to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFF"[0..137].to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2644:13657:35039",
+                flags: 99,
+                rname: Some("chr5"),
+                pos1: Some(1),
+                mapq: Some(60),
+                cigar: "137M",
+                rnext: Some("="),
+                pnext1: Some(1),
+                tlen: 137,
+                seq: HG008_SV1_CHR5_201[0..137].to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:F:FFFFFFF"[0..137].to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // SV_8 (`MinusMinus` `[p[t`: intra-chr2:101 C <-> chr2:302 T, 6-bp `ATGAGG` / `CCTCAT` ins)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 113,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "77S74M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 280,
+                seq: b"TGACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTGTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTA".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFF,FFF,FFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr2,302,+,80S71M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1568:13792:25755",
+                flags: 2145,
+                rname: Some("chr2"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "80H71M",
+                rnext: Some("chr2"),
+                pnext1: Some(310),
+                tlen: 200,
+                seq: b"TTGTAAGAGACAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTCA".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFF,FFF,FFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr2,101,-,77S74M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 163,
+                rname: Some("chr2"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "76S75M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: 120,
+                seq: b"GACTAGAGGTAATGTGTGCTATGGAGAGTGTGTGGCAAAACACTGTTTTTTTTTTTTCTTTCTCTTACAAATGAGGCATTTTGGGAGATTCTGACTTCATGTACCTCTGGTGGCACCTTAAAATCTCTGTCATAACAAGCTTCCTACTTAT".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,F,F,:,FFF,FFFF,F:F:FFFFF::FFFFFF,F,FFFFFF:,FFF:F:F,FF,F:FFFFFFFFFF,::F,F,FFFF,FF,:F,:,FFFF,FF".to_vec(),
+                sa: Some("chr2,302,-,81S70M,60,1;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2424:18801:36777",
+                flags: 2227,
+                rname: Some("chr2"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "81H70M",
+                rnext: Some("chr2"),
+                pnext1: Some(150),
+                tlen: -120,
+                seq: b"TTGTAAGAGAAAGAAAAAAAAAAAACAGTGTTTTGCCACACACTCTCCATAGCACACATTACCTCTAGTC".to_vec(),
+                qual: b"FF,FFF,:,F,F,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr2,101,+,76S75M,60,0;".to_string()),
+                mc: Some("90M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:23260",
+                flags: 99,
+                rname: Some("chr2"),
+                pos1: Some(50),
+                mapq: Some(60),
+                cigar: "120M",
+                rnext: Some("="),
+                pnext1: Some(50),
+                tlen: 120,
+                seq: HG008_SV8_CHR2_BP1_201[49..169].to_vec(),
+                qual: vec![b'F'; 120],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:23261",
+                flags: 99,
+                rname: Some("chr2"),
+                pos1: Some(250),
+                mapq: Some(60),
+                cigar: "120M",
+                rnext: Some("="),
+                pnext1: Some(250),
+                tlen: 120,
+                seq: HG008_SV8_CHR2_BP2_201[(250 - 201 - 1)..(250 - 201 - 1 + 120)].to_vec(),
+                qual: vec![b'F'; 120],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ]
+    }
+
+    pub fn hg008_tumor_part2_specs() -> Vec<E2eReadSpec> {
+        vec![
+            // SV_26 <-> SV_93 (`PlusMinus` `t[p[` <-> `MinusPlus` `]p]t`: chr3:101 T <-> chr11:101 A, 1-bp `T` ins)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2303:10447:36276",
+                flags: 97,
+                rname: Some("chr3"),
+                pos1: Some(27),
+                mapq: Some(60),
+                cigar: "75M76S",
+                rnext: Some("chr11"),
+                pnext1: Some(115),
+                tlen: 0,
+                seq: b"ATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTA".to_vec(),
+                qual: b"F:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFF,FFFF".to_vec(),
+                sa: Some("chr11,101,+,76S75M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1137:9046:3787",
+                flags: 145,
+                rname: Some("chr11"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "76S75M",
+                rnext: Some("chr3"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"ATGGGGATTACAGATTGAAACTACTCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATTTTA".to_vec(),
+                qual: b",FF:FFFFFFFFFFFFFFF:F:FF,F,,FFFFFFFFFFFFFF:FFFF:FFFF:,FFFFFF,FF:FFFFF:FFFFF:FFFF,FFFFFFFF,FFFFFFFFFFFF:FFFFFFFFF:F:FFFF,FFFFFFFFFFF,FFFFFFFFFFFFF:FF:FF".to_vec(),
+                sa: Some("chr3,27,-,75M76S,60,1;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00529:715:HM2CNDSX7:2:1156:15040:37027",
+                flags: 83,
+                rname: Some("chr3"),
+                pos1: Some(24),
+                mapq: Some(60),
+                cigar: "78M73S",
+                rnext: Some("chr3"),
+                pnext1: Some(1),
+                tlen: -101,
+                seq: b"TTAATGGGGATTACAGATTGAAACTACGCACGTGTTTTTGTGTTTCCATTTTCAGGTTGCTTTCCTGAGGTGGTACTTTATGAGCCGCCGCACCTGGCCTCAAAAGTTTAATTGTAACGTGTCTTGGTGTGACTCCTTCTCTCTCTTAATT".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".to_vec(),
+                sa: Some("chr11,101,-,79S72M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33260",
+                flags: 99,
+                rname: Some("chr3"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV26_CHR3_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33261",
+                flags: 99,
+                rname: Some("chr11"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV26_CHR11_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // SV_54 <-> SV_177 (`PlusMinus` `t[p[` <-> `MinusPlus` `]p]t`: chr6:101 T <-> chr11:302 G, blunt)
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2656:12744:11569",
+                flags: 163,
+                rname: Some("chr11"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "67S84M",
+                rnext: Some("chr11"),
+                pnext1: Some(310),
+                tlen: 80,
+                seq: b"TGCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTGCTAATCTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAGTTATCTGCC".to_vec(),
+                qual: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFF:FF:FFFFFFFFFFFFFFFF:FFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFF,:FFFFFFFFFFFFFFFFFF::FFFF,FFF:FFFFFFF:FF,FFFFFFFF".to_vec(),
+                sa: Some("chr6,35,+,67M84S,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2520:2501:11898",
+                flags: 145,
+                rname: Some("chr11"),
+                pos1: Some(302),
+                mapq: Some(60),
+                cigar: "66S85M",
+                rnext: Some("chr6"),
+                pnext1: Some(1),
+                tlen: 0,
+                seq: b"GCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTGCTAATTTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAGTTATCTGCCC".to_vec(),
+                qual: b"FFFFF:FFFFFFFF,FFFFFFF,::FF:F,::F,F,,,,FFF:FF:F:FFFF:FFF:F,F:F:FFFF:F,FFFFFFF:FFFFFFFFF,:FFFF:FFF:FFFFFFFFFFFFFF:FFFFFFFFFFF:FFFFFFFFFFFFF:FFFFFFFFFFFF".to_vec(),
+                sa: Some("chr6,36,-,66M85S,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:1668:21287:34569",
+                flags: 97,
+                rname: Some("chr6"),
+                pos1: Some(26),
+                mapq: Some(60),
+                cigar: "76M75S",
+                rnext: Some("chr11"),
+                pnext1: Some(310),
+                tlen: 0,
+                seq: b"GTGAGCCACTGCTCCTAGCCAGAGATCATACTTTTCTGAACCTCCAAAAGGAACATGTGGTCTGACAAAAGGATGTGCTAATTTTTGTATTTTTAGTAGAGACAGGGTTTCATCGTGTTGTCCAGGCTGGTCTCAAACTCTTGGCCTCAAG".to_vec(),
+                qual: b"FF:FFFFFFFFFFFFFFFF:FFFFFFFFFF:FFFFFF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFF::FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFF::FFFFFFFFFFFFFFFFF:FFFFFF".to_vec(),
+                sa: Some("chr11,302,+,76S75M,47,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33262",
+                flags: 99,
+                rname: Some("chr6"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV54_CHR6_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33263",
+                flags: 99,
+                rname: Some("chr11"),
+                pos1: Some(240),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(240),
+                tlen: 140,
+                seq: HG008_SV54_CHR11_201[(240 - 201 - 1)..(240 - 201 - 1 + 140)].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // SV_136 (`MinusMinus` `[p[t`: chr18:101 T <-> chr20:101 G)
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2456:8449:1814",
+                flags: 177,
+                rname: Some("chr18"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "47S95M",
+                rnext: Some("chr20"),
+                pnext1: Some(115),
+                tlen: 0,
+                seq: b"GGGAAGTGGGCAGTGTGGAAAGTCAGCCCCTACTTCACAGGAGACTCTAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATACAA"[0..142].to_vec(),
+                qual: b"FFFFF:FFF:FFFFFFF:F:FFFFFFFFFFF,FFF:F:FFFFFFF:FFFFFFFFF:FFFFFFFFFFFFFFFFFFF,FF:FFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF"[0..142].to_vec(),
+                sa: Some("chr20,100,+,94S48M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00593:751:HVWWFDSX7:2:2456:8449:1814",
+                flags: 2209,
+                rname: Some("chr20"),
+                pos1: Some(100),
+                mapq: Some(60),
+                cigar: "94H48M",
+                rnext: Some("chr20"),
+                pnext1: Some(115),
+                tlen: 80,
+                seq: b"AGAGTCTCCTGTGAAGTAGGGGCTGACTTTCCACACTGCCCACTTCCC".to_vec(),
+                qual: b"FF:FFFFFFF:F:FFF,FFFFFFFFFFF:F:FFFFFFF:FFF:FFFFF".to_vec(),
+                sa: Some("chr18,101,-,47S95M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00433:815:HM22JDSX7:2:2578:16170:18787",
+                flags: 99,
+                rname: Some("chr18"),
+                pos1: Some(101),
+                mapq: Some(60),
+                cigar: "43S95M",
+                rnext: Some("chr18"),
+                pnext1: Some(110),
+                tlen: 100,
+                seq: b"AGTGGGCAGTGTGGAAAGTCAGCCCCTACTTCACAGGAGACTCTAATCCCAGCACTTTGGGAGACTGAGGCGGGCAGTCGCTTGAGGTCAGGAGTTCAAGACCAGCCTGGCCAATATGGCGAAACCCCATCTCTACTAAAAATACAAAAAT"[0..138].to_vec(),
+                qual: b"FF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FF:F:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF,FFFFFFFFF,FFF:"[0..138].to_vec(),
+                sa: Some("chr20,100,-,94S44M,60,0;".to_string()),
+                mc: Some("80M"),
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33264",
+                flags: 99,
+                rname: Some("chr18"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV136_CHR18_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "A00733:738:HV5TMDSX7:1:2627:26286:33265",
+                flags: 99,
+                rname: Some("chr20"),
+                pos1: Some(20),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(20),
+                tlen: 140,
+                seq: HG008_SV136_CHR20_201[19..159].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ]
+    }
+
+    pub fn hg008_normal_wt_specs(chr2_seq: &[u8], chr11_seq: &[u8]) -> Vec<E2eReadSpec> {
+        let mut out = Vec::new();
+        let all: &[(&'static str, &[u8])] = &[
+            ("chr1", HG008_SV1_CHR1_201),
+            ("chr2", chr2_seq),
+            ("chr3", HG008_SV26_CHR3_201),
+            ("chr5", HG008_SV1_CHR5_201),
+            ("chr6", HG008_SV54_CHR6_201),
+            ("chr11", chr11_seq),
+            ("chr18", HG008_SV136_CHR18_201),
+            ("chr20", HG008_SV136_CHR20_201),
+        ];
+        for &(cname, cseq) in all {
+            for (idx, start1) in [1u32, 30u32, 50u32].into_iter().enumerate() {
+                let s0 = (start1 - 1) as usize;
+                out.push(E2eReadSpec {
+                    qname: Box::leak(format!("HG008N_WT_{cname}_a_{idx}").into_boxed_str()),
+                    flags: if idx % 2 == 0 { 99 } else { 147 },
+                    rname: Some(cname),
+                    pos1: Some(start1),
+                    mapq: Some(60),
+                    cigar: "140M",
+                    rnext: Some("="),
+                    pnext1: Some(start1),
+                    tlen: 140,
+                    seq: cseq[s0..s0 + 140].to_vec(),
+                    qual: vec![b'F'; 140],
+                    sa: None,
+                    mc: None,
+                    mq: None,
+                });
+            }
+            if cseq.len() > 380 {
+                for (idx, start1) in [220u32, 240u32, 260u32].into_iter().enumerate() {
+                    let s0 = (start1 - 1) as usize;
+                    out.push(E2eReadSpec {
+                        qname: Box::leak(format!("HG008N_WT_{cname}_b_{idx}").into_boxed_str()),
+                        flags: if idx % 2 == 0 { 99 } else { 147 },
+                        rname: Some(cname),
+                        pos1: Some(start1),
+                        mapq: Some(60),
+                        cigar: "140M",
+                        rnext: Some("="),
+                        pnext1: Some(start1),
+                        tlen: 140,
+                        seq: cseq[s0..s0 + 140].to_vec(),
+                        qual: vec![b'F'; 140],
+                        sa: None,
+                        mc: None,
+                        mq: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn srr15006376_flt3_75bp_unplaced_oea_specs() -> Vec<E2eReadSpec> {
+        let map_p = |gpos: u32| -> u32 { gpos - 28_033_853 + 1 };
+        vec![
+            E2eReadSpec {
+                qname: "SRR15006376.1172037",
+                flags: 73,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_033_973)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"CCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCA".to_vec(),
+                qual: b"AAAAAEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEAEEEEE/EEEEEEE6EEEAE/EEEEEEEAEEEEEEEEEEEEEEEEE<EEEEEEEEEEEAAE<EAEE/EEEAEE6E6AEEEEEE<E</".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1300912",
+                flags: 73,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_033_994)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"GCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAACCTCCCATTTGAGATCATATTCATATTCTATGAAATCA".to_vec(),
+                qual: b"AAAAAEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE/EEEEEE/<EEEEEEEEEEEAEEEEEEE<EAEEEEEEEEEEAEEEAEEEEAEEEEAEEE/AE/EAEAEEEEAAE/AAEEAE/AAA<6//E/EEEE</".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1338164",
+                flags: 89,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_158)),
+                mapq: Some(60),
+                cigar: "14S101M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"GGAGCCGGTCACCGGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTAC".to_vec(),
+                qual: b"AE<AEAAAEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.321002",
+                flags: 89,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_157)),
+                mapq: Some(60),
+                cigar: "47S102M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"CCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTA".to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA/EEEA//EEE/E6/AEAEE/E//EE///AEE<A/EEAEE/E///AEEEEEE///66A///EE/AE//AAAEE/EA///<AAA<///E<EEA/E////6A6//EA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.992695",
+                flags: 163,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_020)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: Some("="),
+                pnext1: Some(map_p(28_034_020)),
+                tlen: 150,
+                seq: FLT3_CHR13_REF_468[(map_p(28_034_020) as usize - 1)..(map_p(28_034_020) as usize - 1 + 150)].to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEEEAEAEEEEEEEEEEEEEAEE<EEEEEEEEEEEAEEEE<EEEEEEAEEEEAEEEEEE6EEAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.992696",
+                flags: 83,
+                rname: Some("chr13"),
+                pos1: Some(map_p(28_034_040)),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: Some("="),
+                pnext1: Some(map_p(28_034_040)),
+                tlen: -150,
+                seq: FLT3_CHR13_REF_468[(map_p(28_034_040) as usize - 1)..(map_p(28_034_040) as usize - 1 + 150)].to_vec(),
+                qual: vec![b'E'; 150],
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            // EOF `*` unplaced unmapped (`rname: None`, `flag = 141`) ITD-junction mates:
+            E2eReadSpec {
+                qname: "SRR15006376.1172037",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"CTCAAATGGGAGTTTCCAAGAGAAAATTTAGAGTTTGATGACTTCTACGTTGAGTTCAGAGAATATGAATATGATATCAAATTGGCTTTTACAAGAGAAATTTTAGAGTTTGGTATGAAGTGAATGTGCAAAATGGTTCTGGAGGATTTG".to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE/E6E//A/<//AEEE///E/E//E///E//E//EE////E/AE////E///AA/EAE/E//E//////AEE<//EE///////A<<///////A//E//E//A//6////EE/".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1300912",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"TTTCCAAGAGAAAATTTAGAGTTTGATGACTTCTACGTTGATTTCAGATAATATGAATATGATATCAAATGGGAGTTTCCAAGAGAAAATTTAGAGTTTGGTAAGAATTGAATGTGACAAATGTTTCAGCAGCATTTCTTTTCCATTGGA".to_vec(),
+                qual: b"AAAAAEEEEEEEEEEEEEEEEEEEE6E6EAEEAEEE/EE6A/EAAEEE/E6EEE/EEAEEEE//E//EEAEEE/AE/E/EEEEE/EEA//AAE/E/EE</AE/////<//A/<AEE///E<EEAE//EA///E/EEEEEEA<<AAE<EAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.1338164",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"AAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG".to_vec(),
+                qual: b"A/E//EEEEE/EE//A/EAE<AE/////E///E/EEA<EA</AE<<E/E/EEEEEEEE<EAEEEE/AEEEEEEEAEEEEEEE//E//EEEEEEE/EEE/EEAAAEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+            E2eReadSpec {
+                qname: "SRR15006376.321002",
+                flags: 141,
+                rname: None,
+                pos1: None,
+                mapq: None,
+                cigar: "*",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: b"TAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG".to_vec(),
+                qual: b"//EEA//A//E/<E//E//E//AE///A/</<EAA<E/6//E/E/<E//AEEEAEE<EE/A/AAAE/<AEE//E/AEEEE//EAE//AEEE/E<E/AEAEE6/AE/EEEEEE6EEEEEEEEEEEEEEEEEEEE<EEEEEEEEEEEAAAAA".to_vec(),
+                sa: None,
+                mc: None,
+                mq: None,
+            },
+        ]
+    }
+}
+
+/// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, `HG008-T/N` on `GRCh38`):
+/// End-to-end single-sample and paired somatic `--sv=graph` VCF verification across:
+/// - Inter-chromosomal (`SV_1` `t]p]`, `SV_26`/`SV_93` `t[p[`/`]p]t`, `SV_54`/`SV_177`, `SV_136` `[p[t`)
+///   and intra-chromosomal (`SV_8` `[p[t` on `chr2:101 <-> chr2:302`) `BND`s across `b1:b2` BAM+CRAM;
+/// - Off-BED `OFFTARGET_MATE` exemption from `strict_region_bounds` (both inter-chromosomal off-BED
+///   `chr5` and intra-chromosomal off-BED `chr2:302` emit complete reciprocal `MATEID` pairs with
+///   `;OFFTARGET_MATE` on the in-BED breakend and `##contig=<ID=...,length=...>` in the VCF header).
+#[test]
+fn sv_graph_e2e_hg008_single_and_somatic_inter_intra_and_offtarget_mate_bnds() {
+    use std::collections::BTreeMap;
+    use sv_graph_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+
+    let dir = TempDir::new().unwrap();
+    let chr2_seq = [HG008_SV8_CHR2_BP1_201, HG008_SV8_CHR2_BP2_201].concat();
+    let chr11_seq = [HG008_SV26_CHR11_201, HG008_SV54_CHR11_201].concat();
+    let contigs_raw: &[(&'static str, &[u8])] = &[
+        ("chr1", HG008_SV1_CHR1_201),
+        ("chr2", &chr2_seq),
+        ("chr3", HG008_SV26_CHR3_201),
+        ("chr5", HG008_SV1_CHR5_201),
+        ("chr6", HG008_SV54_CHR6_201),
+        ("chr11", &chr11_seq),
+        ("chr18", HG008_SV136_CHR18_201),
+        ("chr20", HG008_SV136_CHR20_201),
+    ];
+
+    let fasta_path = dir.path().join("hg008_e2e.fa");
+    write_fasta_with_fai(&fasta_path, contigs_raw);
+
+    let t_bam1 = dir.path().join("t_part1.bam");
+    let t_cram2 = dir.path().join("t_part2.cram");
+    let n_bam = dir.path().join("normal_wt.bam");
+    let n_germ_bam = dir.path().join("normal_germline.bam");
+    let t1_specs = hg008_tumor_part1_specs();
+    let t2_specs = hg008_tumor_part2_specs();
+    let n_wt_specs = hg008_normal_wt_specs(&chr2_seq, &chr11_seq);
+    let mut n_germ_specs = n_wt_specs.clone();
+    n_germ_specs.extend(t1_specs.clone());
+
+    write_multi_contig_bam(&t_bam1, contigs_raw, t1_specs);
+    write_multi_contig_cram(&t_cram2, &fasta_path, contigs_raw, t2_specs);
+    write_multi_contig_bam(&n_bam, contigs_raw, n_wt_specs);
+    write_multi_contig_bam(&n_germ_bam, contigs_raw, n_germ_specs);
+
+    let all_bed = dir.path().join("all_contigs.bed");
+    let mut all_bed_txt = String::new();
+    for &(cname, cseq) in contigs_raw {
+        all_bed_txt.push_str(&format!("{cname}\t0\t{}\t{cname}\n", cseq.len()));
+    }
+    fs::write(&all_bed, &all_bed_txt).unwrap();
+
+    let tumor_spec = format!("{}:{}", t_bam1.display(), t_cram2.display());
+    let paired_spec = format!("{tumor_spec}|{}", n_bam.display());
+
+    let parse_bnd_rows = |vcf: &str| -> Vec<Vec<String>> {
+        extract_variants(vcf)
+            .into_iter()
+            .filter(|ln| ln.contains("SVTYPE=BND"))
+            .map(|ln| ln.split('\t').map(str::to_string).collect())
+            .collect()
+    };
+
+    // 1. Single-sample & Paired Somatic full-target BED: all 5 BND pairs (10 breakend records)
+    //    across all 4 orientations with bijective ID <-> MATEID and zero END / SVLEN.
+    for (is_somatic, bam_arg, sample_arg) in [
+        (false, tumor_spec.clone(), "HG008_T"),
+        (true, paired_spec.clone(), "HG008_T|HG008_N"),
+    ] {
+        let cfg = Config {
+            reference: fasta_path.to_string_lossy().into_owned(),
+            bam: bam_arg,
+            sample: sample_arg.to_string(),
+            sample_explicit: true,
+            bed: Some(all_bed.to_string_lossy().into_owned()),
+            zero_based: true,
+            zero_based_defined: true,
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            col_gene: Some(3),
+            column_for_chromosome: Some(0),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Graph,
+            threads: 2,
+            ..Config::default()
+        };
+        let vcf = run_core_vcf(&cfg).expect("full-BED --sv=graph VCF");
+        assert!(vcf.contains("##VarDictRustSv=mode=graph\n"));
+        let bnds = parse_bnd_rows(&vcf);
+        assert_eq!(
+            bnds.len(),
+            10,
+            "expected 10 BND rows (5 reciprocal pairs), somatic={is_somatic}:\n{vcf}"
+        );
+
+        let mut by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for cols in &bnds {
+            let info_kv: BTreeMap<&str, &str> = cols[7]
+                .split(';')
+                .filter_map(|t| t.split_once('='))
+                .collect();
+            assert_eq!(info_kv.get("SVTYPE"), Some(&"BND"));
+            assert_eq!(info_kv.get("TYPE"), Some(&"BND"));
+            assert!(!info_kv.contains_key("END"));
+            assert!(!info_kv.contains_key("SVLEN"));
+            assert!(!cols[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+            if is_somatic {
+                let st = info_kv.get("STATUS").copied().unwrap_or("");
+                assert!(
+                    st == "StrongSomatic" || st == "LikelySomatic",
+                    "expected somatic STATUS on wildtype normal, got {st:?} in {:?}",
+                    cols
+                );
+            }
+            assert!(
+                by_id.insert(cols[2].clone(), cols.clone()).is_none(),
+                "duplicate BND ID {}",
+                cols[2]
+            );
+        }
+        for (id, cols) in &by_id {
+            let mate_id = cols[7]
+                .split(';')
+                .find_map(|t| t.strip_prefix("MATEID="))
+                .expect("MATEID present");
+            let mate_cols = by_id.get(mate_id).expect("reciprocal MATEID row emitted");
+            let recip_mate = mate_cols[7]
+                .split(';')
+                .find_map(|t| t.strip_prefix("MATEID="))
+                .unwrap();
+            assert_eq!(recip_mate, id);
+            assert_eq!(cols[6], mate_cols[6], "atomic pair FILTER mismatch");
+        }
+        // Verify all 4 bracket forms appear in emitted ALTs:
+        assert!(bnds.iter().any(|c| c[4] == "G]chr5:101]"));
+        assert!(bnds.iter().any(|c| c[4] == "[chr2:302[ATGAGGC"));
+        assert!(bnds.iter().any(|c| c[4] == "TT[chr11:101["));
+        assert!(bnds.iter().any(|c| c[4] == "]chr3:101]TA"));
+        assert!(bnds.iter().any(|c| c[4] == "[chr20:101[T"));
+    }
+
+    // Somatic Normal germline veto: when Normal carries SV_1 & SV_8 split reads, those pairs
+    // flip to STATUS=Germline while SV_26, SV_54, SV_136 stay somatic!
+    let germ_vcf = run_core_vcf(&Config {
+        reference: fasta_path.to_string_lossy().into_owned(),
+        bam: format!("{tumor_spec}|{}", n_germ_bam.display()),
+        sample: "HG008_T|HG008_N".to_string(),
+        sample_explicit: true,
+        bed: Some(all_bed.to_string_lossy().into_owned()),
+        zero_based: true,
+        zero_based_defined: true,
+        col_chr: 0,
+        col_start: 1,
+        col_end: 2,
+        col_seg_start: 1,
+        col_seg_end: 2,
+        col_gene: Some(3),
+        column_for_chromosome: Some(0),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Graph,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic germline veto VCF");
+    let germ_bnds = parse_bnd_rows(&germ_vcf);
+    assert!(germ_bnds
+        .iter()
+        .any(|c| c[0] == "chr1" && c[7].contains("STATUS=Germline;")));
+    assert!(germ_bnds
+        .iter()
+        .any(|c| c[0] == "chr3" && c[7].contains("Somatic;")));
+
+    // 2. Partial target BED (`chr1:0-201` and `chr2:0-180` ONLY):
+    //    - `chr5` is completely off-BED inter-chromosomally -> `chr1:101` carries `OFFTARGET_MATE`,
+    //      off-BED partner `chr5:101` is STILL emitted (exempt from `strict_region_bounds`!), and
+    //      `##contig=<ID=chr5,length=201>` is present in the VCF header!
+    //    - `chr2:302` is off-BED intra-chromosomally (`> 180`) -> `chr2:101` carries `OFFTARGET_MATE`,
+    //      and `chr2:302` is STILL emitted (exempt from `strict_region_bounds`!).
+    //    - Completely off-BED pairs (`chr3`/`chr6`/`chr11`/`chr18`/`chr20`) are NOT emitted.
+    let sub_bed = dir.path().join("partial_targets.bed");
+    fs::write(&sub_bed, "chr1\t0\t201\tCHR1_SUB\nchr2\t0\t180\tCHR2_SUB\n").unwrap();
+
+    for (is_somatic, bam_arg, sample_arg) in [
+        (false, tumor_spec.clone(), "HG008_T"),
+        (true, paired_spec.clone(), "HG008_T|HG008_N"),
+    ] {
+        let sub_vcf = run_core_vcf(&Config {
+            reference: fasta_path.to_string_lossy().into_owned(),
+            bam: bam_arg,
+            sample: sample_arg.to_string(),
+            sample_explicit: true,
+            bed: Some(sub_bed.to_string_lossy().into_owned()),
+            zero_based: true,
+            zero_based_defined: true,
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            col_gene: Some(3),
+            column_for_chromosome: Some(0),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Graph,
+            threads: 1,
+            ..Config::default()
+        })
+        .expect("partial-BED OFFTARGET_MATE VCF");
+
+        assert!(
+            sub_vcf.contains("##contig=<ID=chr5,length=201>\n"),
+            "off-BED partner contig chr5 must appear in VCF ##contig header:\n{sub_vcf}"
+        );
+        let sub_bnds = parse_bnd_rows(&sub_vcf);
+        assert_eq!(
+            sub_bnds.len(),
+            4,
+            "expected exactly 4 BND rows (SV_1 + SV_8 reciprocal pairs, somatic={is_somatic}):\n{sub_vcf}"
+        );
+        let chr1_row = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr1" && c[1] == "101")
+            .expect("in-BED chr1:101 BND");
+        let chr5_row = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr5" && c[1] == "101")
+            .expect("off-BED partner chr5:101 BND exempt from strict_region_bounds");
+        assert!(chr1_row[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+        assert!(!chr5_row[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+
+        let chr2_in = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr2" && c[1] == "101")
+            .expect("in-BED chr2:101 BND");
+        let chr2_off = sub_bnds
+            .iter()
+            .find(|c| c[0] == "chr2" && c[1] == "302")
+            .expect("off-BED intra-chr2:302 BND exempt from strict_region_bounds");
+        assert!(chr2_in[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+        assert!(!chr2_off[7].split(';').any(|t| t == "OFFTARGET_MATE"));
+    }
+}
+
+/// Real-data provenance (`scratch/m0/m0_itd_calr.json` & `scratch/m0/m0_bnd_ont.json`):
+/// End-to-end `SvMode::Graph` vs `SvMode::Full` bounded EOF `*` unplaced-OEA rescue on verbatim
+/// `C08-D3 SRR15006376` *FLT3* exon 14 (`GRCh38` `chr13:28033853-28034320`):
+/// - `--sv=graph` skips the EOF `*` unplaced scan (`0` rescued `+75 bp` or `<INS>` calls);
+/// - `--sv=full` rescues the exact `+75 bp` explicit *FLT3*-ITD insertion in both single-sample
+///   and paired somatic modes (`STATUS=StrongSomatic` on wildtype Normal, `STATUS=Germline` when
+///   Normal carries the unplaced OEA mates), AND rescues `IMPRECISE` symbolic `<INS>` when
+///   bilateral OEA anchors pair with `>= 4` unbridged novel EOF `*` mates (`SRR15006376.65`/`545`).
+#[test]
+fn sv_full_vs_graph_e2e_srr15006376_unplaced_oea_rescue() {
+    use sv_graph_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, COMPAT_OFF};
+
+    let dir = TempDir::new().unwrap();
+    let contigs_raw: &[(&'static str, &[u8])] = &[("chr13", FLT3_CHR13_REF_468)];
+    let fa_path = dir.path().join("flt3_chr13.fa");
+    write_fasta_with_fai(&fa_path, contigs_raw);
+
+    let tumor_cram = dir.path().join("srr15006376_tumor.cram");
+    let flt3_specs = srr15006376_flt3_75bp_unplaced_oea_specs();
+    write_multi_contig_cram(&tumor_cram, &fa_path, contigs_raw, flt3_specs.clone());
+
+    let normal_wt_specs: Vec<E2eReadSpec> = [20u32, 80, 140, 155, 170, 185, 200, 215, 225, 260]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s1)| {
+            let s0 = (s1 - 1) as usize;
+            E2eReadSpec {
+                qname: Box::leak(format!("FLT3_N_WT_{i}").into_boxed_str()),
+                flags: if i % 2 == 0 { 99 } else { 147 },
+                rname: Some("chr13"),
+                pos1: Some(s1),
+                mapq: Some(60),
+                cigar: "150M",
+                rnext: Some("="),
+                pnext1: Some(s1),
+                tlen: 150,
+                seq: FLT3_CHR13_REF_468[s0..s0 + 150].to_vec(),
+                qual: vec![b'F'; 150],
+                sa: None,
+                mc: None,
+                mq: None,
+            }
+        })
+        .collect();
+    let normal_wt_bam = dir.path().join("flt3_normal_wt.bam");
+    write_multi_contig_bam(&normal_wt_bam, contigs_raw, normal_wt_specs);
+
+    // 1. Single-sample `--sv=graph` vs `--sv=full` on CRAM with EOF `*` unplaced mates:
+    let base_single = Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: tumor_cram.to_string_lossy().into_owned(),
+        sample: "SRR15006376".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Graph,
+        threads: 1,
+        ..Config::default()
+    };
+    let vcf_graph = run_core_vcf(&base_single).expect("FLT3 --sv=graph");
+    assert!(
+        extract_variants(&vcf_graph).iter().all(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[4].len().saturating_sub(cols[3].len()) < 30 && cols[4] != "<INS>"
+        }),
+        "--sv=graph must NOT scan EOF * unplaced OEA mates:\n{vcf_graph}"
+    );
+
+    let vcf_full = run_core_vcf(&Config {
+        sv_mode: SvMode::Full,
+        ..base_single
+    })
+    .expect("FLT3 --sv=full");
+    assert!(vcf_full.contains("##VarDictRustSv=mode=full\n"));
+    let rescued_75 = extract_variants(&vcf_full)
+        .into_iter()
+        .find(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[0] == "chr13"
+                && cols[3].len() == 1
+                && cols[4].len() == 76
+                && cols[6] == "PASS"
+                && cols[7].contains("TYPE=Insertion;")
+        })
+        .unwrap_or_else(|| panic!("--sv=full must rescue +75 bp FLT3-ITD:\n{vcf_full}"));
+    assert!(!rescued_75.contains(";END="));
+
+    // 2. Paired Somatic `--sv=graph` vs `--sv=full`:
+    let paired_bam = format!("{}|{}", tumor_cram.display(), normal_wt_bam.display());
+    let som_graph = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: paired_bam.clone(),
+        sample: "T|N".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Graph,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic FLT3 --sv=graph");
+    assert!(extract_variants(&som_graph).iter().all(|ln| {
+        let cols: Vec<&str> = ln.split('\t').collect();
+        cols[4].len().saturating_sub(cols[3].len()) < 30
+    }));
+
+    let som_full = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: paired_bam,
+        sample: "T|N".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Full,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic FLT3 --sv=full");
+    assert!(
+        extract_variants(&som_full).iter().any(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[0] == "chr13"
+                && cols[3].len() == 1
+                && cols[4].len() == 76
+                && cols[6] == "PASS"
+                && cols[7].starts_with("STATUS=StrongSomatic;")
+        }),
+        "somatic --sv=full must emit PASS StrongSomatic +75 bp FLT3-ITD:\n{som_full}"
+    );
+
+    // 3. Unbridged large novel insertion (`> MAX_CONTIG_LEN`) -> symbolic `<INS>` with `;IMPRECISE`:
+    let map_p = |gpos: u32| -> u32 { gpos - 28_033_853 + 1 };
+    let novel_specs = vec![
+        E2eReadSpec {
+            qname: "SRR15006376.65",
+            flags: 73,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_033_973)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"CCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006376.545",
+            flags: 73,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_033_994)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"GCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAACCTCCCATTTGAGATCATATTCATATTCTATGAAATCA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.2391",
+            flags: 89,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_034_150)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: FLT3_CHR13_REF_468[(map_p(28_034_150) as usize - 1)..(map_p(28_034_150) as usize - 1 + 150)].to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.5274",
+            flags: 89,
+            rname: Some("chr13"),
+            pos1: Some(map_p(28_034_160)),
+            mapq: Some(60),
+            cigar: "150M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: FLT3_CHR13_REF_468[(map_p(28_034_160) as usize - 1)..(map_p(28_034_160) as usize - 1 + 150)].to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006376.65",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"GCCAAATATTTATTTGTAAATTTACAGTTCATGGGTATTAGAATCATATTAATATATAAATCTACCAAAAAATTATGTAGTATTTTAAAATTAACAATGTGTGGTATCATCTTATATAAAGTCTTTGGCAATCTATGCTTTTATCAAATA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006376.545",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"CAAAGAAGAGGAGGCTCTGTTTTGCAGATAAAATGTTGCAAGAATGGAATTCCACCTAGGACCCTAGGAGCAGAATTAGCTCTGGCACGTAACGCACCAGCTCAAAAGTCTCAGAGGAGCATTGTGGGGATCTGTCGACAAAGCCTCCAG".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.2391",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"CATATATAGCCAACAACAAAGAAAAAGAAAAAGCACACATGCGTACGCCCATACAGCACATCTTACCTACAGAGAAAAAGGTACAAATAACACAAGTCTCGTCATGACAACTACCACCAGCACCACCCAACTCTAACTCTCGTAAACCCA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+        E2eReadSpec {
+            qname: "SRR15006414.5274",
+            flags: 141,
+            rname: None,
+            pos1: None,
+            mapq: None,
+            cigar: "*",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: b"GCCTCAGCAGATGGCTTCACCGCGCTCATGATCGCATGCTGAAGAGGGTTCGTCATGGAGACGGGCATCAGCGAGGAAGAGAGGCTCGCGACCGCAGTCATACAGTCTCAAGAAAACTTCTAAGCAAAGCTCAACAGATCTCTAGATTTA".to_vec(),
+            qual: vec![b'F'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        },
+    ];
+    let novel_bam = dir.path().join("novel_large_ins.bam");
+    write_multi_contig_bam(&novel_bam, contigs_raw, novel_specs);
+    let novel_vcf = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: format!("{}|{}", novel_bam.display(), normal_wt_bam.display()),
+        sample: "T|N".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr13:1-{}", FLT3_CHR13_REF_468.len())),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Full,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("somatic symbolic <INS> --sv=full");
+    assert!(
+        extract_variants(&novel_vcf).iter().any(|ln| {
+            let cols: Vec<&str> = ln.split('\t').collect();
+            cols[4] == "<INS>"
+                && cols[3].len() == 1
+                && cols[7].contains(&format!(";END={};", cols[1]))
+                && cols[7].contains(";SVTYPE=INS;SVLEN=4097;IMPRECISE;SPLITREAD=0;SPANPAIR=4")
+        }),
+        "expected symbolic IMPRECISE <INS> under somatic --sv=full:\n{novel_vcf}"
+    );
+}
+
+/// Real-data provenance (`HG008-T/N` + `C08-D3 SRR15006376` on `GRCh38`):
+/// Verifies `Tiled == Untiled` (`tile_size = None` vs `tile_size = Some(150)` splitting intra-chr2
+/// `SV_8` and *FLT3* `chr13` across multiple tiles under multi-threaded execution),
+/// `Spilled == Unspilled` (`with_test_vcf_max_mem_records(1)` in both single-allele and
+/// `--vcf-all-alleles` modes with a co-located SNV + BND at `chr1:101`), and default `--sv`
+/// omitted / `--sv=off` byte-identical parity.
+#[test]
+fn sv_graph_and_full_e2e_tiled_eq_untiled_spilled_eq_unspilled_and_default_parity() {
+    use sv_graph_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+    let dir = TempDir::new().unwrap();
+    let chr2_seq = [HG008_SV8_CHR2_BP1_201, HG008_SV8_CHR2_BP2_201].concat();
+    let contigs_raw: &[(&'static str, &[u8])] = &[
+        ("chr1", HG008_SV1_CHR1_201),
+        ("chr2", &chr2_seq),
+        ("chr5", HG008_SV1_CHR5_201),
+        ("chr13", FLT3_CHR13_REF_468),
+    ];
+    let fa_path = dir.path().join("combined_hg008_flt3.fa");
+    write_fasta_with_fai(&fa_path, contigs_raw);
+
+    let mut tumor_specs = hg008_tumor_part1_specs();
+    tumor_specs.extend(srr15006376_flt3_75bp_unplaced_oea_specs());
+    // Add a real co-located SNV (`G>A` at `chr1:101`, exact breakend coordinate of `SV_1`!)
+    // across 4 reads (2 fwd + 2 rev) to exercise co-located SNV + BND bucket & disk-spill isolation!
+    for i in 0..4u32 {
+        let mut s = HG008_SV1_CHR1_201[30..170].to_vec();
+        s[101 - 31] = b'A';
+        tumor_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("HG008_COLOC_SNV_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 99 } else { 147 },
+            rname: Some("chr1"),
+            pos1: Some(31),
+            mapq: Some(60),
+            cigar: "140M",
+            rnext: Some("="),
+            pnext1: Some(31),
+            tlen: 140,
+            seq: s,
+            qual: vec![b'F'; 140],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+
+    let mut normal_specs: Vec<E2eReadSpec> = Vec::new();
+    for &(cname, cseq) in contigs_raw {
+        for (i, s1) in [1u32, 30, 55].into_iter().enumerate() {
+            let s0 = (s1 - 1) as usize;
+            normal_specs.push(E2eReadSpec {
+                qname: Box::leak(format!("COMB_N_{cname}_{i}").into_boxed_str()),
+                flags: if i % 2 == 0 { 99 } else { 147 },
+                rname: Some(cname),
+                pos1: Some(s1),
+                mapq: Some(60),
+                cigar: "140M",
+                rnext: Some("="),
+                pnext1: Some(s1),
+                tlen: 140,
+                seq: cseq[s0..s0 + 140].to_vec(),
+                qual: vec![b'F'; 140],
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+        if cseq.len() > 380 {
+            for (i, s1) in [210u32, 240, 260].into_iter().enumerate() {
+                let s0 = (s1 - 1) as usize;
+                normal_specs.push(E2eReadSpec {
+                    qname: Box::leak(format!("COMB_N2_{cname}_{i}").into_boxed_str()),
+                    flags: if i % 2 == 0 { 99 } else { 147 },
+                    rname: Some(cname),
+                    pos1: Some(s1),
+                    mapq: Some(60),
+                    cigar: "140M",
+                    rnext: Some("="),
+                    pnext1: Some(s1),
+                    tlen: 140,
+                    seq: cseq[s0..s0 + 140].to_vec(),
+                    qual: vec![b'F'; 140],
+                    sa: None,
+                    mc: None,
+                    mq: None,
+                });
+            }
+        }
+    }
+
+    let t_bam = dir.path().join("combined_tumor.bam");
+    let n_bam = dir.path().join("combined_normal.bam");
+    write_multi_contig_bam(&t_bam, contigs_raw, tumor_specs);
+    write_multi_contig_bam(&n_bam, contigs_raw, normal_specs);
+
+    let bed_path = dir.path().join("combined.bed");
+    fs::write(
+        &bed_path,
+        format!(
+            "chr1\t0\t201\tCHR1\nchr2\t0\t402\tCHR2\nchr5\t0\t201\tCHR5\nchr13\t0\t{}\tCHR13\n",
+            FLT3_CHR13_REF_468.len()
+        ),
+    )
+    .unwrap();
+
+    for (bam_arg, sample_arg) in [
+        (t_bam.to_string_lossy().into_owned(), "HG008_T"),
+        (
+            format!("{}|{}", t_bam.display(), n_bam.display()),
+            "HG008_T|HG008_N",
+        ),
+    ] {
+        for all_alleles in [false, true] {
+            let untiled_cfg = Config {
+                reference: fa_path.to_string_lossy().into_owned(),
+                bam: bam_arg.clone(),
+                sample: sample_arg.to_string(),
+                sample_explicit: true,
+                bed: Some(bed_path.to_string_lossy().into_owned()),
+                zero_based: true,
+                zero_based_defined: true,
+                col_chr: 0,
+                col_start: 1,
+                col_end: 2,
+                col_seg_start: 1,
+                col_seg_end: 2,
+                col_gene: Some(3),
+                column_for_chromosome: Some(0),
+                freq: 0.01,
+                af_threshold: 0.01,
+                vcf_all_alleles: all_alleles,
+                compat: COMPAT_OFF,
+                sv_mode: SvMode::Full,
+                tile_size: None,
+                threads: 1,
+                ..Config::default()
+            };
+            let vcf_untiled = run_core_vcf(&untiled_cfg).expect("untiled --sv=full");
+
+            // Verify co-located SNV (G>A) AND BND (G]chr5:101]) at chr1:101 + intra-chr2 BND + chr13 +75bp OEA all emit!
+            let rows = extract_variants(&vcf_untiled);
+            assert!(
+                rows.iter()
+                    .any(|r| r.starts_with("chr1\t101\t.\tG\tA\t") && r.contains("TYPE=SNV;")),
+                "co-located SNV at chr1:101 missing (all_alleles={all_alleles}):\n{vcf_untiled}"
+            );
+            assert!(
+                rows.iter().any(|r| r.starts_with("chr1\t101\tVRBND_")
+                    && r.contains("\tG]chr5:101]\t")
+                    && r.contains("SVTYPE=BND;")),
+                "co-located BND at chr1:101 missing (all_alleles={all_alleles}):\n{vcf_untiled}"
+            );
+            assert!(rows.iter().any(|r| r.starts_with("chr2\t101\tVRBND_")));
+            assert!(rows.iter().any(|r| r.starts_with("chr2\t302\tVRBND_")));
+            assert!(rows.iter().any(|r| {
+                let c: Vec<&str> = r.split('\t').collect();
+                c[0] == "chr13" && c[3].len() == 1 && c[4].len() == 76
+            }));
+
+            // (a) `Tiled == Untiled` across multi-tile `tile_size = Some(150)` and `threads = 4`:
+            let vcf_tiled = run_core_vcf(&Config {
+                tile_size: Some(150),
+                threads: 4,
+                ..untiled_cfg.clone()
+            })
+            .expect("tiled --sv=full");
+            assert_eq!(
+                vcf_tiled, vcf_untiled,
+                "Tiled == Untiled mismatch (sample={sample_arg}, all_alleles={all_alleles})"
+            );
+
+            // (b) `Spilled == Unspilled` (`max_mem_records = 1` forcing disk spill on every insert):
+            let vcf_spilled = vardictrust_core::with_test_vcf_max_mem_records(1, || {
+                run_core_vcf(&Config {
+                    threads: 1,
+                    ..untiled_cfg.clone()
+                })
+                .expect("spilled --sv=full")
+            });
+            assert_eq!(
+                vcf_spilled, vcf_untiled,
+                "Spilled == Unspilled mismatch (sample={sample_arg}, all_alleles={all_alleles})"
+            );
+        }
+
+        // (c) Default parity (`--sv` omitted / `--sv=off`): zero ##VarDictRustSv, zero BNDs,
+        //     and `--sv=off` == `no_sv: true` byte-for-byte!
+        let default_cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            bam: bam_arg.clone(),
+            sample: sample_arg.to_string(),
+            sample_explicit: true,
+            bed: Some(bed_path.to_string_lossy().into_owned()),
+            zero_based: true,
+            zero_based_defined: true,
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            col_gene: Some(3),
+            column_for_chromosome: Some(0),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            threads: 1,
+            ..Config::default()
+        };
+        let vcf_default = run_core_vcf(&default_cfg).expect("default omitted --sv");
+        assert!(!vcf_default.contains("##VarDictRustSv"));
+        assert!(!vcf_default.contains("SVTYPE=BND"));
+        assert!(!vcf_default.contains("ID=MATEID"));
+
+        let vcf_sv_off = run_core_vcf(&Config {
+            sv_mode: SvMode::Off,
+            ..default_cfg.clone()
+        })
+        .expect("--sv=off");
+        let vcf_nosv = run_core_vcf(&Config {
+            no_sv: true,
+            ..default_cfg
+        })
+        .expect("--nosv");
+        assert_eq!(vcf_sv_off, vcf_nosv);
+    }
+}
+
+// ============================================================================
+// Wave B (`#185`): Long-Read POA Wiring (`LongReadSvCollector` -> `sv_local`)
+// ============================================================================
+
+mod sv_long_read_poa_e2e_fixtures {
+    use super::sv_graph_e2e_fixtures::E2eReadSpec;
+
+    #[derive(Clone, Copy)]
+    pub struct PoaWinRead {
+        pub qname: &'static str,
+        pub flags: u16,
+        pub mapq: u8,
+        pub cigar: &'static str,
+        pub seq: &'static [u8],
+        pub qual: &'static [u8],
+    }
+
+    pub fn to_e2e_specs(
+        rname: &'static str,
+        pos1: u32,
+        reads: &[PoaWinRead],
+        prefix: &str,
+    ) -> Vec<E2eReadSpec> {
+        reads
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let qn: &'static str = if prefix.is_empty() {
+                    r.qname
+                } else {
+                    Box::leak(format!("{prefix}_{i}_{}", r.qname).into_boxed_str())
+                };
+                E2eReadSpec {
+                    qname: qn,
+                    flags: r.flags,
+                    rname: Some(rname),
+                    pos1: Some(pos1),
+                    mapq: Some(r.mapq),
+                    cigar: r.cigar,
+                    rnext: None,
+                    pnext1: None,
+                    tlen: 0,
+                    seq: r.seq.to_vec(),
+                    qual: r.qual.to_vec(),
+                    sa: None,
+                    mc: None,
+                    mq: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr21:15030853-15031353` (`501 bp`, `ONT_INS200` locus).
+    pub const ONT_INS200_REF_501: &[u8] = b"ACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACC";
+
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr21:13934534-13935223` (`690 bp`, `ONT_DEL189` locus).
+    pub const ONT_DEL189_REF_690: &[u8] = b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCTCTTCCCAGACAGGGTGGTGGGGCAGAGGCACTCCTCACATCCCAGACGATGGGTGGCTGGGCAGAGGCGCTCCTCACTTCCCAGACGGGGTGGCCGGGCAGAGGTGCTCCCCACTTCCCAGATGATGGGCGGCCAGGCAGAGGCACTCCCCACATCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGTGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGGGCAGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA";
+
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr21:17729997-17730497` (`501 bp`, `ONT_INS3979` locus).
+    pub const ONT_INS3979_REF_501: &[u8] = b"TGGCAGTGTTCTTTAATTCAAATATGTTCTATTGCATGTATCAAAATCAGTTCGATTTAGTAAATGTTCACGTTTATTTCTGAGCAAGGGCCTTGGGTAATTTTATCTCTGCATGACTCAGTTTCCTTATTTGAAAAGTTGGTATAATAGATGTTGTTTATTTATTTATTTACTGTTAAAACCAATTCGGCCAGGCGCGGTGGCTCACGCCTGTAATCCCACCACTTTGGGAGGCCGAGGCAGGTGGATCCCGAGGTCAGGAGATGGAGACCATCCTGGCTAACACGGAGAAACCCCGTCTCTACTAAAAAATACAAAAAATGAGCCTAGCGTGGTGGCGGGCGCCTGTAGTCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGGCTGGAGCTTGCAGTGAGCCGAGATCGCGCCACTGTACTCCAGCCTGGGCAACAGAGTGAGACTCCGTCTCAAACAAAAAAAAAAAAAAAAGAGAGAGAGA";
+
+    /// Verbatim `GRCh38_GIABv3.fasta` `chr11:42923723-42924223` (`501 bp`, `HIFI_SV88` locus).
+    pub const HIFI_SV88_REF_501: &[u8] = b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT";
+
+    /// Verbatim `GRCh38_GIABv3.fasta` `chr1:224013522-224014022` (`501 bp`, `HIFI_SV242 + HIFI_SV219` VNTR locus).
+    pub const HIFI_SV242_REF_501: &[u8] = b"AGTTGAATTGAATGGACCCGAAAGCAATGGAAGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTCGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACTCGAATGAAATGGAATGGACTCGAATGAAATGGAATGGACTAGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA";
+
+    /// Verbatim `GRCh38_GIABv3.fasta` `chr3:101703098-101720597` (`17,500 bp`, SHA256 prefix `b67a6ab346050169`;
+    /// bytes `0..3691` = `chr3:101703098-101706788` `HIFI_SV19` `3,190 bp` deletion locus).
+    pub const HIFI_CHR3_REF_17500: &[u8] = b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATTTACTTGTGAGTCAGTGGACTGAGAGGGAAGGACTCACCCTGAAGGTGGACAGGCACCATGCAATCAGCTGGCCCAACTAGGACAAAGCAGGCAGAAGAAGGGGGATACTCAGCTCATACTGCTTTATTTCTCTTGCTCCCTTCTCGAGTGGGATGCCATCTTTCTTCTGCCCTTGCACATCATACTCCAGGTTCTTTGGGTTTTGGACTCTGGAACTTGCACCAGCAGCCTCTCGGGGATTCTCAGGCCTTCAGCCACAGGTTGGGGACTACGCTTTTGTCTTTCCTAGTTCTAAGGCTTTTGGACTGGAATGAAGCCACCAGCTTTTCTGGTTCTCCAGTTTGTGGACACCCTGTTAGTGAGACTTCTTCACCTTTGTGATTGTGTAAGCCAATTCCGCCTAATAAAATCTCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTCCTATTGGTTCTGTCCTGAAGGGGTGGGTTGCCCCTCCACACCTGTGGGTGTTTCTCGTTAGGTGGAATGAGAGACTTGGAAAAGAAAAAGACACAGAGACAAAGTATAGAGAAAGAAATAAGGGAACCCAGGGAACCAGCGTTCAGCATATGGAGGATCCCGCCAGCTTCTGAGTTCCCTTAGTATTTATTGATCATTCGTGGGTGTTTCTCCGAGAGGGGGATGTGTCAGGGTCACAAGACAATAGTGGGGAGAGGGTCAGCAGACAAACACGTGAACAAAGGTCTTTGCATCACAGACAAGGTAAAGAATCAAGTGCTGTGCTTTTTGATACGCATACACATAAACATCTCAATGCTTTACAAAGCAGTATTGCTGCCCGCGTGTCCCACCTCCAGCCCTAAGGCGGTTTTTCCCTATCTCAGTAGATGGAACGTACAATCGGGTTTTATACCGAGACATTCCATTGCCCAGGGACGGGCAGGAGACAGATGCCTTCCTCTTGTCTCAACTGCAAGAGGCATGCCTTCCTCTTACACTAATCCTCCTCAGCACAGACCCTTTACGGGTGTCGGGCTGGGGGACGGTCAGGTCTTTCCCTTCCCATGAGGCCATATTTCAGACTATCACATGGGGAGAAACCTTGGACAATACCTGGCTTTCCTAGGCAGAGGTCCCTGCGGCCTTCCGCAGTTTTTGTGTCCCTGGGTACTTGAGATTAGGGAGTGGTGATGACTCTTAAGGAGCATGCTGCCTTCAAGCATTTGTTTAACAAAGCACATCTTGCACAACCCTTAATCCATTTAACCCTGAGTTTGACACAGCACCTGTCTCAGAGAGCACGGGGTTGGGGGTAAGGTCATAGATTAACAGAATCTCAAGGCAGAAGAATTTTTCTTAGTACAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCTCTCTTGCTTTTCCCCACACTGTCCCTCTGGAGAACCCTGACTAATACTGTGTGTAAGTCATTTATGAAAAATGATTCATGGGTAGGGTAGCTTATTCCTGTAATCCCAGTGCTTTGGGAGGCTGAGGTGGGAGAACTGCTTGAAGCCAGGGGTTCAAGACCAGCCTGGGCAACATGGTGAGACCCATCTCTACAAAAAATTTTAAAAATTCGTTGGGCATGGTGGTACACTCATGTAGTCCTAGGCATTTGGGAGGCTGAGGTGGGAGGATTGCTTGAGCCCAAGAACTGCAGGCTGCACAGGAGCTATGATCATACACTCTAGCCTAGACAACAGAATGAGACCTTGTCTCTAAAAATAAATAAATAAAGGGCTAGGCATGGTGGCTCACGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGCGGGCGGATCACTTGAGGTCAGGAGTTTGAGACCAGCCTGGCCAACAGGGTGAAACCTCGTCTCTACTAAAAATACAAAAATTAGCTGGGCATGGTGGCACATGCCTGTAATCCCAGCTACTTGGGAGGCTAAGGCAGGAGAATTGCTTGAACCAGTGGGCAGAGGTTGCAGTGAGCTGAGATCGCACCATTGCACTCTAGCCTGGGCAACAAGAGTGAAACTCTGTCTCAAAAAAAAAAAGGAAAGAAAAGAAAAGAAAGATGGTGGCCAGAAGTGGGTAATGGTTGAAGCTGGATATTAGGTACCAGGGTTCATCAAAATAGTCTCTATATTATTATATACTTTTAAATTACTTTTCCATGATGAAAAGTTTCAAACAATTATTATGTATCTTGGGATTAATTTATGTCCCACAATTCAGTCCTGAAAAATAAAGTAAGCACCAATTGTATTACTTTGTAATTAAAAAAATACTTTGCGGGAAAAAAATCCCCATACTTTATACAGGAATGCTTATAGCAGCTGTATTCATAATAGACAAATACAGGGAACAGCTTAGGTGCCCATCAGTAGGTGAATATATAGGCAAACTATAATACATATCAATGTACTACTACTTAACAATAAAGTAGAATGAACTGTTGATTTACACAACATGGATGAGTCTCAGACATTATATTAATTGAAAGACTTACATTGAAAGTACATACCATATGATTCCATATATATCAAGTTCTACATCATGCAAGATAACCTATGGTGGGGGGAAAAAGTCAGAACACTGGTTGCCTCTATATGGGAGGGGAAGGACTAACCGGAAAAGGGTAGGAGGGAACTTTCCATGTGAATAATAATTTTCTATATCCTTTTTTTTTTTTGAGAAGGAGTTTCGCTCTTGTTGCCCAAGCTGGAGTGCAGTGGTGCAGTCTTGACCCACTGCAAACTCTGCCTCCCAGTTTCAAGCAATTCTCCCGCCTCAGCCTCCCAAGTTGCTGGGATAACAGGCGCCCGCCACCATGCCCAGTTAATTTTTGTATTTTTAGTAGAGATTGAGTTTCACCATGTTGGCCAGGCTGGTCTCAAACTCCTAGCCTCACGTGATCCAACAGCCTTGGCCTCTCGAAGTGCTGGGATTACAGGTATGAGCCACTGGGCCCAGCCAGTTTTCTATATCTTGATGAGTTTTGGTTTAATAATACAGTTTGTCAAACTCAGGGGATGCTAATTTAAGATTTGAAAATTTCAGTGTATATAAATTTTACTTCAGCAGAAAGGAAACTAAATAAATATTGAACACTAGTTAATGAAATACATGCTGAAGTATTTAGGGAGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGGAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTTGCAGTGAGCCAAGATTGCAAGATCGTGCCACTGCACTCCAGCCTGGGTGACAGAGCCAGACCCTGTGTCAAAAAAAAAGCAAACAAACAAACAAAAAAAAACCCCATAATAGACTGATGGATGGATAGAGGGATACAAAAATTAGCTGAGTGTGGGCCGGGCGCGGTGGCTCATGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCAGGCGGATCACGAGGTCAGGAGATCGAGACCATCCTGGCTAACACAGTGACACCCCCATCTCTACTAAAAATATAAAAAATTAGCCAGGCGTGGTGGCGGGTGCCTGTAGTCCCGGCTACTCTGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGATGGAGCTTGCGGAGCCGAGATTGCGCCACTGCACTCCAGCCTGGGCAACAGAGCGAGACTCCGTCTCAAAAAAAAAAAAAAAAAAAAAATTAGCTGGGTGTGATGGTGTGCTCCCTGTAGTCCTAGCTACTTAGGAGCCTGATTTGGGAGGATCACTTGAGCCCAGGAGGCAGAAGTTGCAGTGAGCCTTAATCACGCCACTGCACTCCAGCCTAGGTGATAGAGCCAGACCCTGTCTCCCCGATCGCCCCACAAAATAGAATCAAAGTGTAGGTAAATGAATGTTCATTGCACAATTATTTGAATTTTTATGTACGTTTGAAATTTTTCCTATTATTTAGGGAAAATAAAGGGAGACATCTTCTGGAAGAAATTGGTATTACTGATTGGCTCAGAAAGGCAAGCGCAAGAAAACTTTTTTTTTTTTTTTTGGTTTTTGTTGTTTTGAGACAGCGTCTCCCTCTGTTGCCCAGGCTGGAGTGCGGTGGAGAGATCACAGGACACTGCAGCCTCAAATTCTTGGGCTCAAGTGATCCTCCCACCTCAGCCTCTCAAGTAGCTGGGACTACAGGCATGTGCCTGGCTAATTATTTTTATTTTTTGTAGAGGTGAGGGTTTAGCTTTGTTGCTCAGGCTGGTTTCGAACTCCTGGCTTCAAGCGATCCTCCCACCTCAGCCTCCCAGTGTTGGGATTACAGATGTGAGCTACTGTGCCTGGCCAAAATATGGTTTAAAAATATGATTTGGTATGGAATGATTGCTTATTTTTTACATACCCCATTGGTTCTTTCTCCTGTGCCCAAGCTGAAAATCTTCCTTCTCTTCCACTAACTTCTTACTTAGATTTTACTTTCTGAATAAGAATCAGTAAACTTTTTCTGTAAATGGCCAGAGGGTAAATATTTTAGGTTCTATGGGCTAAGGGGCAAAATTGAAGATTTTATGTAGATACTTGTAGAAAAACAGGGAAAACTAATTTCCACAACATTTTCACTGATGAAATTCAAAATATAATAATATCGAGTACAAATTTTTGTAAATCAGGTATGCTAATCAGAAGAATGAAATTCTTTTTGTGGGGAGATGGAGAATAACATTTTTCTTAATTAGGTTTCAAAGTTCTTATTCCCTATCAAAATCTATTGCAAATGTTCATCTGTCAATCATGATCTGTAATGAAATTTTACAGATTTTATCTTTGAAAAATATATTTTCACACATGTAGGCACTGCCCAATATGATGTCAATCCAAGGGCATATGATTTAAATTAAGTATATTATGCTCTTGGAAAACAATTACAGAAACATATTATTCTCTTCATATCTGCCTTTTAGCATGTCAGATGAATCATTTCTAACTGATGGTTAGGTGGAAGCTCTTCAGTTGCACAGTTAAATGGATTTTGAAATATGGAAATTTCCTTTGTGTTTGCAGAGATCCGTAAAACACCACTAAAACTGTAGTTTGAGCTTGAAAAATATAACCACTGCAAACTTGTGTGAGGATAGAGAGCTTGCTTTTTGTTTTAACTTGTGACTCAAATAATGTTAGTTGTCAAAATGACTTCATCACAGTAAGTTTTGCATGTCAGTACTGTTTTGCTTTGTAATTTATGTTGACTTTATTAGGATGCATCATCAAATGATCAAAATTAGCAAACTAGCAAAAATGAATTTCAAAGTCATTCAGTCAGTGATGTAAAATAAATAAAATCCTGAGCCCTCTGCCAACTGCATGAACGTACCCTCATGGCCAAGGTGACCCCAGAAAAACCTTTAAAACAGAGTTCCTGATCATAACAGGACAGGAGGGCAGACATGCCTCATTAAACTCCCTCCCTTTTGAAGTTTAGACACAACAACCGACCAGCATTGATGTTAAAGAAGAGATATCAAGACTGACAGAAAGGACTTTTTGTGGCAAAAAGGTATCAAAAGATAAACAAGACCCAAGGCCATGCCAGGTAAGGGTTAAGTCATATACCCCTACACTTAAAGAATAAACTGTGTTCTAACTGCCCCAGGGTTTTCCTTTTTCTCTAACAGCTAAACCATCACTGGCCTACAGATAAGCAATATTAAAACAACTGTAGCTCACCATCAGACACTGAATAACTGATCCCCGTTCCACCAGCTTTGATTGGATAAGAGACTGATTTCAGTAACTTTCTCCTGATAAGAAGACCGCCAACCATGGACTGATTCTGGCAGGCTTTCAGAGGCTGCACACTTGCATGACTTCGTGTCTTGAAAAGAGCTTTTGACATATAGGACCTAATTATAATACATTTAAGTATTAAATATCCACTCCAAAGTGAACATCGGTAATATGTTACATGCATGTTTGTTCAATACCTATGTGTCAGGATCACCTTTATGAATATTCAGAGTTTCTCCAGTAACCTGTTGAATGTGTACGTTTAACCAAACTGTTCAGCATAAAGCTCCTACCCCAACCACTCCTCCTTTGAAGTGCCCGTCTCTAGTCTTTCTGGAGGCTATCCTTCTCAGCCTATGGGATGGACACCTTGCAGGCTGTAAACCTTTTTTTTTTTTGAGACGGAGTTTTGTTCTTGTCGCCCGGGCTGCAGTGCAATGGCACAATCTCAGCTCACTGCAACCTCCTCTTCCCAGTTTCAAGCGATTCTCCTGCCTCAGCCTCCTGAGTAGCTGGGATTACAGGCACCCGCCACCATGCCTGGCTAATTTTTTTTTTTTTTTTTGTATTTTTAGTAGAGAAGGGATTTCACCATGTTGGCCAGGCTGGTCTCAAACTCCTGACCTCAGGTGATCCGCCCGCTTTGGCCTCCCAAAGTGCTGTGATTACAGGCATAAGCCATCACACCTGGCTGGCTGTAAGCCTTTATAAAACATAAAATCTTCTTTCTAAATTTATAGGTCTCATGATTTGTAAAGGTAACAGTGGTTAAGAGAAATTCTTTTCATTTAGAAAAATTTCAATCTTGGCTCTCAAAAAACATCACAATAAAATGTTATCACTGCTAAGTCATCAAATGCTATGTGGCAGGGCAAGGTAGGATATTCTGCCATTTTGACCAAAAATTCATGGACTAACAACAGTTAAGTCCATGAGGATGAATGAATTGTATCATTGATACTGCAGATTCAATAATATCTGTACATGGTAAGTTCAAATGTTTTCCACAAACTGTTTTTTAATAATCAAATGATGTCATAACCATAGGATTTAAACACCTTATATTTTCATAAGCATTGTAAATCTGTCAAACTAAGCCTTTCTCTTTTTATATCATCAGTTGCAATATAGCAAAGCGATTCTACTTCAGGTGTACTTAATTAGTGTTTTTTCACCTTCGTTAAAAATATTCTCAGCTGTTTCATGCAGCTGTTTTGGAGCTAATTCTTCAGTCCATTCAATCATTGACTCCTTGAATATATAGGAACAAATGAGCAACATCAATAACACCTGTCAATTCAGTACAAGCTAAGGAAAACCATTCAAAATCACTTGCCTTGCTTTTTTTTTCTAATCAAAAAAAAATTTTTTTTTTCTAATCAAAAAAAATTTTTTTTTTAGAAATGGGATCTCCTGTGTTGCCTAGGCTGGATTTGAACTCCTGGGCTGACTCAGTTCCCTGAGTAGCTAGGACTACAGGCATAGGCCACCTCATGTGGCTAACTTGCCTTGTTTTACTATTGATGTTTGTGTCCTGTGTCCTTAACACTTTAAGCAGCTGTTCTCACCTAAAGGCTAATAGTTTTAAGTAAGTTTCTTTTTCTTTTTTTAATTTAAAAATTAAAAAATTTTTAATTAACTTTTTTTAAATTAAAAAAAATTATTAATTATTTTTAATAGACAGGATCTTGCTATGCTGTCCAGGCTGGTCTTGAACTCCTGGTCTCAAGTGATCCTCCTGCCTTGGCCTCCCAAAGCGCTGGTATTACAGGTGTGAGTCACTGCACCTGGCCAAGTTTATTTTTTCTGTATACATTTCTTCAGCCACTTCAATCAAACATTTAATTAACATGCTATAATGAATGACTTTTCTTACTAGGCTAACAAATGAGGCACTTGGAAACTTACTTTAGTTACAGCCTCACTTTCTTTTTTTGTGAGGAAATTCTGTGTTGACATACTCTTTAATTTCTTTTTACCTTTTCTGACTGATTTTCTGTAATTTGGGAATATTGTGATGACTGCTTATTCTAATAATATTAACATATAGCATTCTTTTAGCACATAAATAGTTTCATTTGCATAGTAAGCGCCAGGCTTTGCCATCGAATTTGATAAAATAATCCATGCTTCATGGTACCTTAGAGATGGGATATTTTAAGTCCAATTCTCTCTCTCTCTCTCTCATTTTTTTCTTTTTAGAGACAAGGCCTGGAGTTACCCATGCTGGAGTGCAGTGGTGTGACTGTAGCTCCCTGCAGCCTCGAACTCCTTGGCCTCAATTGATCCTGCCACCTTACCTTCTGAGTAACTGGGACTACAGTGTGTGTCACCACACCTTTTTTTTTTTTGACATGAGGGATATATGCTGGTAATAAAAATAAAATTTTGGGGTATGGCAATAGGCATGCTACTCAAAATGCTGCCAAGTTACAAAGTGTAACTATGATTTGTAATGGATAGCAGCAGTGACAAGTGATGAGAATGGTCTCTTGTCATGACTACTCTGTTATAGTGTAAAAGCAGCCATAGACAGTAGATAAATGAATAAGTATGGCTGTATTCCAATAAAGTTTTACTCATGGACACTGAAATATGAATTTCATATAATTTTGTGTCACAAAATATTAAATTTTTTTTCTAGCCATTAAAAATGTACAAAGCATAATTAGCTGTGGACTGTACAAAAGCAGGAAGCAGGTTGGACATGGCTTTTGGGCCATAGTTGGCCAACCCCTGCTAGAGAACATCTATACATAGCAGCCTTTTGAGTAGTTTTGTTCATCTGAGGTCATGAAAAGGAATTAGTATTGGCAGGGTGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCAAAGGCGGGCAGATCACCTGAGGTCAGGAGTTTGAGACCAGCCTGACCAACATGGTGAAACCCCGTCTCTACAAAAAATTAGCCGGGTGTGGTGGCGCATGTCTGTAATCCCAGCTACTGGGGAGGCTGAGGCAGGAGAATAGCTTGAACCCAGGAGGTGGAGGTTGCAGTGAGCCGAGATTGTGCATTGCACTCCAGCCTGAGCAACAGGAGCGAAACTCTGTCTCAAAAAAACAAAAAACAAAAAAACAAAAAAACAAGGTGGCACAGCTGGCTTGAGCAACTGAACTGGAAACAAGATGCAGGACCCCAACGCAGACACTGAGTGGAATGACATCTTAACGCAAAAAGGGTATCTTACCCCCCAAGGAAAGTCTGAAAGAATTGGAAGAGGAGGCAGAAGAGGAGCAGCGCATCCTCCAGCAGTCAGTGGTGAAAACATATGAAGATATGACTTTGGAAGAGCTGGAGGATCATGAAGACGAGTTTAATGAGGAGGATGAATGTGCTATTGAAATGTGCAGACAGCAGAGACTGGCTGAGTGGAAAGCAACTAAACTGAAGAATAAATTTTGAGAAGTTTTGGAGATCTCAGGGAAGGATTATGTTCAAGAAGTTACCAAAGCTGGTGAGGGCTTGTGGGTCATCTTGCACCTTTACAAACAAGGAATTCCCCTCTGTGCCCTGATAAATCAGAACCTCAGTGGACTTGCCAGGAAGTTTCCTGATGTCAAATTTATCAAAGCCATTTCAACAACCTGCATACCCAATTATCCTGATAGGAATCTGCCCCGATATTTGTTTACCTGGAAGGAGATATCAAGGCTCAGTTTATTGGTCCTCTGGTGTTTGGTGGCATGAACCTGACAAGAGATGAGTTGGAATGGAAACTGTCTGAATCTGGAGCAATTATGATGGACCTGGAGGAAAACCCTAAGAAGCCGATTGAAGATGTATTGCTGTCATCAGTGTGGCACTCTGTCCTCATGAGGAGGGACAGCGATTCTGAGGGTGACTGAGGCTACAGCTGCTATCACATGCCGAACTTTCTTGTGACAAATGTCTGGATTTTTTAAAAAAGGAAAAAGCAAGAATGAATCCTTCTGGTTTTTAGTTTTGTATAAATTATGTTTCAAATCTTTACATTTTGGAAATAATCATTGCTGGAAATTCTGTTAAATATTTTGGAACTTTTTTTTAAATTATAGTATTTCCTCTAAAAAAATTAAAACCAGCCATTAGTAAAAAAAAAAAAGAAAAGGAATTAGTATTTTAAAAGAGATTATTCATATTCCTTCTGTGCTGTAGGTTTTGTATTGTAGTTAAATACAAAACTCAGTGATTTCAAAGTTTTAAAAGTCCAATTTCTAAAGATAAAAACACATTTGCATTTCTCAGCATACTCAGCATACCAATATACATTACATATTTCTGTGTTTGATATTATCTTCTCTTCACTGGAAAGGTAAAATTTTTTTTGTTTTGTTTTGATACGGAGTCTTGCTCTGTTGCCCAGGCTAGAGTGCAGTTGCGCGATCTCGACTCACTGCAACCTCCGCCTCCCAGGTTCAAGTGATTCTCCTGCCTCAGCCTCCTGAGTAGTGGGATTACAGGCATGTGCCACCACATCCGGCTGATTTTTATATTTTTTAGTAGAGACAGGGTTTCAGCACGTTGGCCAGGCTTGTCTTGAACTCCTGACCTCAGGTGATCCACCCACCTTGGCCTCCCAAAGTGCTGGGATTACAGGCATGAGCCACTGCGCCCAGCCAGAATTGGCTAACATTATTATGGAGGTTGGCAAATTCAAAAACTTCAGGGCGGACCAGCAGGCTAGATAGAGACCCAGACAAGAGCCAATGCTGTGATTCAAATCTGAAAGCCTGTCTGTTGCAGAATTCCTTTTGGCTCAAGAGAGGTCAGTCTTCTACTCAGTTCAACTGATTGGTTGAGGCACACCCACATTATCGCAAGACCACCTTCACAGAGACATTCAGAATAACATTTGACCTCATATATGGGCACCGTGGCCCTGCCACGTTCACCCATAAATTTACAATCATACCTCCTCATTAAAAAAACAAAGGGCTGGGCTAGTGGTGGCTCACACCTGTAATCCCAGTACTTTGGGAGGCCAAGGTGGGTGGATCACCTAAGATTGGGAGTTCGAAACCAGCCTGACCAACATGGAGAAACCACATCTCTACTAAAAGTACAAAATTAGCCAGGCGTGGTGGTGCATGCCTGTAATCCCAGCTACTCGGGAGGCTGGGGCAGGATAATCGCTTGAACCCAGGAGGCAGAGGTTGCGGTGAGCGAGATCACACCGTTACACTCCAGCCTGGCAACAGGGCAACAAGAGCAAAACTCCGTCTCAAAAAAAAAAAAAAAGAAAAAGAAAAAAAATCGCCCAAGCGTGATAGCTCACACCTATAATCCCAGCACTTTAGGAAACTGAGGCAGGAGGATTGCTTGAGGCCAGGAGTTCAAGACCAGCCTGGGCAACATAGTGAGACCCTGTTTCTATAAAAATAATAAAAAATGAAAACAATTTTAATTAAAAAAAGGAGTCAAGTCAAAGGTGGGAGGAAAGAGCAAAACTACCACTCTTAAAATGTTCCGAAGCTTCTAAGCGCTAGAAATCTTCCAGGTAGAAATTAAAGTTAGAATTTAAAAAATATATTGTTCTGTAAAAAATAAAGAACTTATTCACTTAATTTTCTTTTTTGGTTTTCTTTTCTGTTTTTTTGAGACGGAGATTCGTTCTGTCGCCCAGGCTGGAGTGCAATGGCGAAATCTCGGCTCACTCCCCTCCCACACCCTGTGCCGGGTTCAAGCGATTCTCCTGTCTCAGCCTCCCAAATAGCTGTGATTTTATTTTATTTTATTGAGGGAGGGTCTTGCTCTGTTGCCCAGGCTGGAGTGCAGTGGCCCGATCTCAGCTCACTGCAGCCTCAACTTCTGGGCTTAAGCAATCCTCCCACCTGCCTCATGAGTGGCTGGGGCTACAGGCACACACCACCATGCCCAGCTAGTTTTTGTATTTTTACTACAGATGGAGTTTTGCCATGTTGCCCGGGCTTGCATTCTTATTTTTAAGTAAGTCTTTGAAATCCAGTGTGTATTTTACACTTATAGCACATCTCATTTAGGACTAGCCACATTTCCAATGCTCAGTAGCCAAAAGTGGATATTAGCTACCATATTAGACAATGCATCTCTAAGGGGTGAGATTATCGAAACTTTCACTTTGTATTTTACATATTATTTTGTTTTCCTGAATGTTAAAAAAACCATATATTGCTCATACAGTCAGAAACCATAATAAAATAAAAAGTCAATTGCTCTGAAGTCAGAAAGAATTATGCTTTTGAGTAGGTGTTATACAATAGTAAAAACCAAACAGTAGAAAAGGTTATATACTGACAGTTTTATGTGTGTTCTCTGTGCACTTGTCTAGAAGATGGGCCACAATTTTTGTAGATTATGGTCTTTCAGAAGTGGTCAGTAAACCAAAAAGAAATTTAAAACCAAAGTCAAAGAATTTCAACAACAAAATTCCACAGAATTTAGACAGAGGGTTAATTACTTTGCCATGTTATAATGAGGTTCTATCCAGGCTTCTTGTCAGGAATTAGTGCTAGACAAATAGGAAGCTCTTTGAGGGAGAGAAAAACAACACAGGTTGGGGGACCAGTGAATAATTGCTTCCACTACCCCTCTAGAGGTAAACTACCAACCTATCATCCCTGAAACCAATGAGATTTCAGGAGGATGGACAACATTTTTTAAATTTTGAGACAGGATCTCACTCCGTCACCAAGGCTGAACTGCAATGGCATGATCACAGCTCATTGCAGCCTCAAACTCTGGCCTGAGCAATCCTCCCACCACAGCCTCCCCAGTAGCTGGGCCCACAGGCTTGTGCCACCATACTCGGCTAATTCATTTTAATTTTTGCAGAGACAGGATCTCTCTATATTGCCCAGGCTGGTCTTGAATTCCTGGGCTTAAGCGATCCCCTGCCTCGGCCTCCCAAAGTGCTAGAATTATAGGCATGGGCCACCGCATCCTGCCTAGTCAGAACATGCTTAAAGCAGGAATCTTAAATAGAATGCAATGTCAGCTGGGCACGGTGGCTCACGCCTGTAATGCTAGCACCTTGGGAGGCCGAGGCGAGCAGATCACTTGAGGCTAGGAATTGGAGACCAGCCTGGCCAACATGGTGAAGCCCCATTTCTACTGAAAATACAAAAAAAAAAAAAAATGGCTGGGAGTGGTGGCTCACACCTGTAGTCCCAGCTACTTTGGAGGCTGAAAGGAGGATCGCTTGAGCCTGGGAAGCGGAGGTTGCAGTGAGCCGAGATTGCGCCACTGCACTCCAGCCTGGGCGACAGAGGGAGACTGTCTCAAAAAAAAAAAAAAGAAAAAAGAATGCAATGTCAGGGCTAGAAAAAATGAAGAATTAACCAACTCAAGATGAGATTCTAAAATATTCATTTTATTTTCCCCCCTGTGTATCAGCTAAATATGAGGAAAAAAAGAGGTGGAAGTATAAATTAATTTCAAGAATATTTTTCAGGTTATTTAGGTAAACTAAATAAATAATAAAGTAAATAAACCAGAAGAAGTTGTGTTTTGTTTAAAAGAGTAGTAAAGAAATCCTTGACGTTTCTATTTCATCTCTTTTGAAGTTTTTCTGAAAGGCAGTAGAACTTTTATAAAAATGATTCATTATATTCTCAATTGAAAATTTAGGGGCTGGGGGCAGTGACTCATGCCTGTTATCCCAGCACTTTGGGAGGCTAAGGCGGGCGGATAACTTGAGGTCAGGAGTTAGAGACCAGCCTGGCCAACATGTTGAAACCCCATCTCTACTAAAAATACAAAAATTAGCTGGGTGTGGTGGCGCACAGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAAGAGAATGGCTTGAACCTGGGGGGTGGGGACAGAGGCTGCAGTGAGCCGAGATTGCGCCATTGTACTCTAGCCTGGACAACAAGAGTGAAACTCCATCACAAAAAAAAAAAAAAAAAAAAATTAAAAGAATGCAAAATATCTCATTATTTTTTATGTTGTTTATATGTTGAAATGCTAATATGAATAAATAAAATATATTTTGTCTTTTTAAAATATGGCTATTAGCTAACTTAAAATTTCATATGAGGTACACCTATTTCTCTTGGACAGTGCCACCTTAGCAACAATTTAAAAATCAGTAAGTACCTTTTGCCGGGCGCGGTGGCTCATGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGAGGATCACCTGAGGTTGGGAGTTCAAGACCAGCCTGACCAACGTGGTGAAAGCCCATCTCTACTGAAAATACAAAATTAGTCGGGCGTATTGTCGTATGCCTGTAATCCCAGCTACTCGCGAGGCGGAGGCAGGAGAATCGTTTGAACCTGGGAGGCAGAGGTTGTGGTGAGCCAAGATCACGCCATTGCACCCCAGCCTGGGCAACAAGACCAAAACTCTGTCTCAACGACAACAACAACAAAAAATCAGTACCTTTTATTGAGTATTTACCACATGTTAGGCACTATTTGGATTTCTAACATGATTTAATTGATTAGATTATCACAATAGTGATATGGATTGGGAATTATTAATATTACCATTTTTCACAGGGCAGACCACAGAGTTTAAATTACAAGTCAAGATAATGCTGCTGGCAAATAACAATAATGGGATTCTTCCATGGTCTAGCTTTGGAGCCTGGTGCTCCTTCAGTATGCTAAACAGGCTCTGTTGTCTGGGGTCTCCATGGTTCAGACTTTGTTAAATTTTTTCACACTTTACTGATACATAATTTTTTTAAAAAACTGGAATCATAGTATACTTATGTATTGCAATTTGCTGGAAAATTAAAAAAGACAAAAAACCTTACACCTTGGTTATCTTCCCATTAACCAGGTGTGCTAGTTGGTACCCAGCAAAACAACATCACCATTCCCATTCTGACTCAAACATAACTGTTCACAAGCATTTCTTATATTGTGGTTTCTTTCCATTGTCATGGATTTTGGGCTCTAGTTTCTCTGGGGCCTTTTGTTAGCCATAGACACTGCAGTGATAATTTTTTGTCTGCTGCCATTATGAAAAACTGATTTTAAAAAATTATTATTATTGTTAGAGATAAAAATAATAATACCTCTACTTCTAGTACCATCCAGTTTTTCCTAATCATTTGCAGGACAAGAATGAAGATGAGATTTAATCTATAATTGGAGAAGCAGAAGTTGTAGCTTCATGATATGTGATTCAGGCCACATAGCCATATTCCTCTCAAGGCTGAAAATATTTTAAATTTCCAACAGCTTTAAGTTTAAATTATTTAATTTCACACTATGTTGCACAGGTCATAGTGCAAGGGCTATTCACAGGCATCATCATAGGGCTCTACAGCCTAAAACTCCTGGGCTAAGGTGTTCTTCTTGCTTCAGCCTCCAGAGGAGCTGGGACTATGGTTGCATGCCACTGCACCCGGCTTGCAAAACTGATTTTTATTTTATTTTCTTTTAAAATGTAGTATTTTGAGTAGGCAAAACATTCATATGATTTAAAAATATGTAAATATATTCAGTGAAAAATTTCTCCCCAGCTCTGTTCCTCAGTCCCTCTGTCCTGTTTCCATTTCACCCTTCCCTTAGGCAACTACAGTTAATAGTTTCTTGTGGCTCCTTCCAGAATTCTTTCTAAACACAAATATGAATATATACATGTCTATGAACATATTCATTAAGGCTGTAATTACGAAAATACAATGTGCATTTGGCCAGGTGTGGTGGCTCACACCTGTAATCCTAGCACTTTGAGAGGCTGAGGCAGGAGGATTGCTTGAGCCCAGGAGTTTGAGACCGGCCTGGGCAACATAGTGAGACCCCATGTCTGTTAAAAAGTTAAGAAATTTTTAAAAATGCAGCTAATAATATTTTTAAATCAGTCACTTGGAAAGTTTATTTCTTTTGTTTTTTGTTTGTTTTTGAGACGGAGTCTCGCTCTGTTACCCAGGCTGGAGTGCAGTGACGGGATCTCAGCTTACTGCAACCTGCCTCTCGGGTTCAAGTGATTCTCCTGCTTCAGCCTCCCGAGTAGCTGGGATTACAGGCGCCTACCACCATGCCGCTGATTTTTGTATTTTTCGTAGAGACAGGATTTCACCATGTTGGCCAGGCTAGTCTCAAACTTCTGACCTCAGGTGATCCATCCACCTCGGCCTTCCAAAGTGTTGGGATTACAGGCATGAGCCACTGCGCCTCGCCGAAAAGTTTAATATGTAGTTGAACATGGATTCAAAATTATGGCTGGGCGTGGGGTGGCTCATGCCTGTAATCCCAGCTACTCAAGAGGCTGAGGCTGGAGAATTGCTTGAACCCAGGAGCCAGAGGTTGCGGTGAGCTGAGATCACGCCACTGCACTGCAGTCTGGGTGACAGGGTGAGACCCTGTCTCAACAAAACAAAACAAAACAAAACAGAAACAAATGTTACCCAGGCATGGTGGTGGGCACCTGTAGGCAGAGGTTGCAGTAAGCTGAGATTGCGCCACTGCACTCCAGCCTGGGCTATGGAGCAAGACTCCATCTCAAAAAGCAAACAAACAAAACCAAAATTCTGTCTGTCCTTCTTTTTAGGTTGCTGGAAATTAACAAGATAAATATAAATGCAAATAAAAATATGAGACACCAGTTGAATTTGAATTTTGGATAAACAACACTTTTTTATATATAGCTATGTCCTAAATATTGCATGTAAGTATTGCATAAGATGTATATTGCAACATGAATACTTGGGACATACTTATACTAAAACATTATTCATTGTTATCTGAAATTCAAGTTTAACTGGGTGTCCTATATTGTTTCCAACAACTGTAACATAACCTCTTGGCATCTACTTGTAGGGATTTTGTGAAATTTAGAACCAATATATGTAAACTAGTTATCACAAAGCCTACCACATAGCAGGAGATAAATAATAATAATAATAACTGAGGAAAGTTAATCTCATTTGGGCCATCTGGATAACCTGTGAATATTGGCAATCTCTCTTTCCATGCCATAGGTTATAGATAAGGAAGCAGGACCGGAAGAGTCTACACATGAATATTAATCAAGAAAGGAGATATTTATAATTTTATGCACCTAAACCTTTGCATGAAGATTTTTTATTGTTAAACCAGGCATGGTGGCCGTCTATAATCCCAGCACTTTGGGAGGCCAAGGCAGGAGGATTGCGACATGGTGAGACCTCTGTCTACAAAAAAAACCAAAATTAGCCAGGTGTGGTGGTGTGCACCTGTAGTCTCAGCTACTCAGAAGGCTGAAGTGGGAGGATTGTTTAAGCCCAGGAGGTCGAGGCTGCA";
+
+    /// Verbatim NIST GIAB HG002 ONT R10.4.1 SUP ONT_INS200 (+200 bp INS) reads.
+    pub const ONT_INS200_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "064ffe14-995d-4989-a25b-64ed7abd0d5a", flags: 16, mapq: 60, cigar: "174M2I77M200I250M", seq: b"ACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACC", qual: b"SSQLLSMSSI+*:;?DMLSSJMGJHJJMSOOKMOJSRMJP7(&&&&(1?DEFFSSKLPSNSRLJNOSSSSSQSLSESSNQRSSJOSSSSSSPSMMSRLOLSSISSJMSRSONGINNSQSOSJOLSOJLSSSSQSNNOHSSSJILJSQPSMNLKSNLPMPSMSSMPNSMSOLSSSSKSMSOSKNSSKOSIIEGJESLNINNJMSSKKSROPLLSOSNSSSMSMSSSQSSSLMSNSSLSILSKPKISSQJKNNLNSPNSMSSQSLSISSOSQSRMNJMSSSSPSSKNSSQSSSRSSSSSPSNLOSJNIPPSSSMSPOLSQSRJLSSSPJMSSSSNSSSSSSSQNSMSSSJMRSSSMLSSOLNHSSLOSKMSSSSMIJMMIKSSLKHJGGBLJKMSSSSNSSSORQLSSPOSSNSRSKNSPSOQKDBDIFGINLLSNNLMIHGJHOOOSSSSOKMOQSSMPPPSOSKKMLQJJJEFEEJCEDSOSMLSSMKIIHKNRLOSRSSSOOLMNQSRSRSRSKNKLGKKIDEEKSJSQOJH)))))QMNSMPSSIOSOSFSNSSSMSSSSPOISOOKNKLHFGLIRKMSLMHJJKKQMMSPNSSSKNNSJSSMPORSSNLMMELSOSPKLSGLQJNSRSOSNOLNPKNRKMOMRNLMNQORSSLPNOPNSOONKSSSPLNMPSONIMFGNQSDSNLOKSDC:CDSFFEEFS" },
+        PoaWinRead { qname: "bc410f3c-4c42-4b2c-b863-26bf8b78fe54", flags: 0, mapq: 60, cigar: "174M2I77M200I250M", seq: b"ACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACC", qual: b"DCB???=<;;;DKO@ALNHFIH@GLICSSOMSID:D=;5-----/0BCEGAEC@@ADHHKDCHHHIGJILNMCIFGMJPSMSG;?DKSJIGCBCDCCDDCABB>>>@@?@?@CCDDBCDEJFA=::<IIKLRNNMIJJHHGFF>AGIISJIIG?:>AABEHLLMKNGNJIJHA@::;IKGG==CHHII-----@@APMSSMHEA@DDFFGGIFJMOJJKILOHSMMNPNSNPHDFJHFFBA<==>?FGHHFFD==>DEGGEGKIKJFEEELGCIIKCHSSPPIBELMOPDD<=<==BBBBBB@@@@ABDEBBGIQSHILHKHCIPNJIMKPEEJHGEG9999;GHHMLHEBB@:::BACECCEFGGDEDDGEFCBAAIE@DGGIFHHAB?@AFEEDEFELMGGEEEFED@@?<;B>62/>JOINHGGJNHKPJQMSQSPHEEFEECEGDD:76544444678:;<<<=>>>>><;<=EGGHG<A@DDE?77778AEKJLHHFD>>@HD=?2/4B=JJGGJNSFHMJHII5EJLKSRSSLKSPJHFFGHFA;87777777;;;>>>>=?@ABBDB?@AHOKGHGA?>?:9888===@CJHJ?<;;:::7:@?@DFFGEDBA@@A>=>?FFLMSK@DHIJGFEB@=46:>?B>99999999;::>?@@>>??BBBBCFGKJKMOJ?BDKKF?C>==>?GEA@DCE" },
+        PoaWinRead { qname: "9d8a90a1-dcf0-4195-864c-cd22e5a6c3e6", flags: 0, mapq: 60, cigar: "174M2I77M200I250M", seq: b"ACTTCCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACC", qual: b">>3,((--BBG7GS88EDDEFMMLIICFHJJEJJKKOLSMLA?@@AMMMIFFFDEEEFFFIKNJIQIMJIILOMKNLKJJKHEKHILNKIKBBFFFGLKLDMHHFEDCAE??KSKLECDDISGEEDBCD=FDFHJKLK>>D;CEFJNNPQEEECBB>AAADEKMMKEDDEGH>=<<<GGGJIILINMS???<>AA@BBDCCDCBBBBBAB@?6<JMFHJGKKHNGEFHFLHIAGEGLIIJGC?>>?BHHJCBC@@@@@@BCCKL>PGNMKLLGJIJNLHMNLIKHJLH55555FFCCAA@AA>>>>>ECHMOLJIIEGIHSKJSSFCIMLJSHHIHMP?>>==FHFGHGNEGHA@ACECFCCMIGHEDEEFGA@===AAIKKMKIOSBAABBECCDEHHOFKIHDCCDEHFFJIHH@BAAFE@><<=?ACGGCGADSI<:966666<ACACD=<<;<AAC@@GJSNFFCEEGEB?ACFHJLIIIHIKJ@;8888:BDCCC?@AABCBAA@DFNQSQFFGFNSIMGFFFGNLLSFLNLKJKHGEEBBCEEJEEFDDA;????>FGKJIGHGDCB=::;CDGIHJHDBC::999=>>>BABBABAAA=9<==<;DFHGCIHILHG@><?DDJKHAEFNQL43333@@>?=?@>>==;8778:?BEHGGDCB@@??<;;<>?DCC@CBGLIHDE55555IJHF>BC" },
+        PoaWinRead { qname: "1980d48c-91ba-43cd-ae19-6df4aea0dd31", flags: 16, mapq: 60, cigar: "174M2I77M200I250M", seq: b"ACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACC", qual: b"SPSLLRMSSSNLMJLQSSSSLRHISOIOMSSSJSPLSCHSHISIC@SKKSHNSISMKIMSMSIQ?SSPSSSRSLSQNSSLLISSSSGHQJKLSRSKMSSMSKSJSSSKNSRLGQHNSSFHSHGHHSSSSIJIQPIHSBSMJNJKKONILNNJSSPSSQSSPMKPLKSSFFMBPIP?SSMLISSSKJSHSSSMOSSPSMRSIHQSSMLNSLJLHMDPJPSNSQSNFC@@@ADGHMMHSSSSSHD:GCA@=<<<CHSSOSMRJNSLSIKLSNSQSGL?HLJKLPMSJLIEJLLSSSSOQMSSSKKIISMPMSMSQSLRSSSOJQHHKOSSJNSMOSSOMSJMQMIFRMSJISSMLJSNSPMQLJONLOJNSPKSSSSKLNJLNSQ)))))SMMSSOOPSSSSSMJNPSSSOSMSSSPNJJSLSSSMLSIHSSNSSSQJSSJMJHSSJMJPLPSPNSSSLSMSSMMRMPSSSOMJOMPSSSSSPSLLSSSPSSLPJJSPOKKIILMKLSSSSSSJJKRLSSSPSSSLMMSSSSKSSSSSNP33334<FF<OSSQSNSSLSSSSSKPNKPSSSSJPSMLLISKOJSSSPKLKQSNPSSSSSSSSSSSSSOSPSSJSNSLNSNSSSQSILSSKSRSSSSSLSNSRSSMSKLJMJSJJSJNKSSSSJLSSQSSLSNSSSSSSSSOOLKSSFKNIKSSGSISLSNSPSOP" },
+        PoaWinRead { qname: "dbea930f-69f3-49c0-8e17-0ee820a33f69", flags: 0, mapq: 60, cigar: "174M2I77M200I250M", seq: b"ACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACC", qual: b"SIF??A@AAAJ?LN??FJGGJKIQLFGGGKSLCGHSISJJJGFBHIFJEFFCC??=>>>@ABBFGKHNISSSPJGGFHLSQJCIHJNKEF;>????HIHFILIISIJJDGLOPKLGJGGKKSGGGFGPSPISDJKKOSSPSISJIOSSSIED>BBACDC?DDOSSSHSHJLS@?@?@SIJSNELJPQSIMSGEFFESMSSJJKIQNBLJFGGQSOSHKKRMKSSIGGISKNSRMSMRHJNHSHJMJKNHIIJSGSJKJKMIMSPIJNMNKNLNSPIKMHHKJOMIRMSSJRLSLJSSSSSSMIGHGKOMOSPKKMSKMKSSSSSMSSSLSSPSSLMMO98888PJSSLILIISMSKLSNQKLSIKOLIKLSSLSMIKQSSSSSPSSSSKIHFFEGGFSSSSOHSSKKHSQSKSSKSLHISLKSSOQOSSNSLISMJSSJE>88888IISSJLNHJIGRSJSJKSLSJSNSJKLKJLKLSONSSQNMQMI;8888:DHFEGEFPOIJKSJJOKSNMOMSOSSSMKMKIQSQSPGQOSSSOQMMHIGGHMKSRLKLLOOKPQFFONLNMMLLMSIHFFGOKSSMLKJPKECACCIIJJJKLHEKRMMJKKKGGGSSLSJMMOJJIMJJKSLONNELSOSJHDCCEFA?CKGKQLJLNIGJGIHGSSLKJKIIMSNPJMLMSMLNRIJKSSISKSSNKKHGSIEFF" },
+        PoaWinRead { qname: "6fbe36f2-d59f-4472-9627-c74f1b7819eb", flags: 0, mapq: 60, cigar: "174M2I77M200I168M2D80M", seq: b"ACTACCTTCCCCTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGCTCGGAGGGTCACTACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCACTCAGAGGATCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGGTTGGAGGTTCACTACATTCCCTTTCTATGTGTATACACTCTGGAAGGCGCACGGAGGATCACCACATTCCCTTTCTATGTGTGTACACTCTGGAAGGCGTTCAGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGTGGTTGGAGGTTCACCACATTCCCTTTCTATGTGTACACTCTGGAGGGCATTAGGAGGTTCACCACATTCCCTTTCTATGTGTATACACTCTGGAAGGCACTCGGAGGATCACC", qual: b">=;65557::I?IH>>=ABANIGKGFSPKKIIHBGIGN<B@?@BHHKJHKIIKEECSJE=7587-+-6<@FKFGFEBFLJQSKSOSSPK?;:?AEFSNSJGED::;DFFC<=AA?CHIIGIG><998:>@@8A;17AF?>@??BDDGGHQDAB;:<AA@?:9=>6@@AABCEA=;<<IISSPSSLKSSEFECDCDEFECB>><888:::;9::;;FEEKSSSGSDCSSSRIFGDED@A@=<;99757HGHGIF==ABBDF88HG8HFDDFLGIGA@CGMGSGD:?:??89999EEFH997545445578<>?DEGICEDEHSPJFFJMOSHSSGCSLF<=<=>AB@@@<<==>;;;===>99>?@IEFFIHH><:;<FGNLSGIGCG>::;;>>>=>>>?@BCAAABB@;@>A@EGIFKGIQB;::<>?><7333322100/('((3334333111122789<=@DEFIINGF?>=@BGIIFD46:<<;:33334BHEA87<><<=>>>?????@A?BDGNICFFKGFE@DFDE88>>;:::;@@====?@?><;:::9766229A====??<4113357:<=?12584111354=AGE<776666665532668>??BDEB@3331001+)(())+(('')),177899=?AA@=<;=;AADE@===C@98227;AEFEDB6542,,,,-346?@@@?>=" },
+    ];
+
+    /// Verbatim NIST GIAB HG002 ONT R10.4.1 SUP ONT_DEL189 (-189 bp DEL) reads.
+    pub const ONT_DEL189_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "024aca01-df97-49eb-9a25-21e63e8d68b4", flags: 16, mapq: 60, cigar: "251M189D250M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGAGCGGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"SSSKNSSMMKL@IILSSSSSSSSSSMPPSSSSSSSSSSSSSSSSSSSSSSJFCEHSNSSSHHSNJNOSSSSSSPSSSSSSSSSOSSSSSSSROSSSSSSSSNSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSQSSQSSSSSSSSSSSSSSSSHLJIJJKISNSSPMJNSSNOSSSSSSSRSSSSQSSSSRSSSNSSSSSSSLOSSMS00EFSPPSSSMSQJOMNSSSSSSSSPSSIMKPSMPMSSSMNPSSMQSSSSQOSPHJSSSSSSPSNISSSQSSSSONSNRSSNRSSSSSSSSSSSSSSNSSSOKSOSSSNKNSSSPSSSSJKRPKOQNSOSSOSSSNNMPSMOSKJOSSSSPSSSSQSMMMQSROSIJSLIJMOLJNSGJIJSKONNSSSOSSKSLOOSSSSRSJSHPLSPSSMSOSSSMPSOMIIMSSSSPSSSSSKKKPSSMRSSSSSKKPSJHISLRRSSSSSSSSOMOMOSSSSPSSSLSLOJNSSNS" },
+        PoaWinRead { qname: "a427251f-383f-44f7-bd5e-fb031e7cb904", flags: 0, mapq: 60, cigar: "251M189D250M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCAGGTAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGAGCGGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"?<334555666JSHFMSSSSSQSSSSSSSSSSQSSSSRSSSSOOSSSSSSMSSSSSSSSSSSQSSSSSSSSSSSSPLSSSSSSSSSSSSSSSSSSSSSMSOSSSSSQSPSSPSSOSSOSSSSRSSSSSSSGGSMJOSSSSSMPIM*32555KPO9@CBSJHJSNSSSLSPSSSSNLJSSSSSSSSSSSRMJOSMRSSSLIFJDDFFEFBCB?44CBFGKSSEC>88878RPIILSMSGEEFESIH65)**)*EDDKSSGIKJSSLMQKMMSNJHF<>?@>8RQFPMJIRPKSSSSQJGHIFKKSSSSSPSSSSMSKFLIKKQPSNSNSIKIHIIJJSOSNJSLSKIRJPSNSJLLSOSDCAAA@ASLSLNLMKSJSQPKKHPOSSLNRSSSSJJJFABB??LSKSSSSOISIOSOKKLPSSSSNKSSSRNMHNKPMSONNKMJSJOQKLLNSRMOLLOSSSSSSNJSJLLILHNKHSSSRMMMSSNNSSMMSPQSMMNJJJ" },
+        PoaWinRead { qname: "d8fcf983-8ed7-4c79-807e-8be02c680885", flags: 0, mapq: 60, cigar: "251M189D250M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGAGCGGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"SQSSSSSSSSSSSSSSSSSSSSSSSSSSSRSSSSRSSRSSSSJMSSSSSSSSSSSSSSSSSSKNSSSMPSSSSSSSSSSSSSSSSSSSQSSSSSSSNSPSSSQSSSSSSSSSSSLSSSSQSSSSSNHJIIGOKMOSSSSSJQSSSLSSSSPROGBSSSSSSSSJMSSSSSMISSSSSSSSSSSSSSSSSSSQSSSSSSSLISSSSSSSSSSSSSSSSSSSSSSSSPSMQSSPSKSSSSQOSMJLPMMPJSHJHKHSSSSKNSKSMMRHSSSSSSSLSSSSOSSMSSSSSKSSSSSMMLMSOSSSSSSSSMSSSSSMPSSNQJHOSSSSGF87778B??@NMKLSSSSMLRSKSSSSPMMSSSSSNRSSSSSSSNQRLSSNSLLMPSSSSRPSSMLLGSOSSPSNSSSSKINPSSSSLISOJSSSSNSSSSPPKLSPSSSPSSSSJSSJOSSILPMQSSPSSSOSSNKLKNNISMLSSSSSSMLSLSLSSPQJMNRMQSMJK" },
+        PoaWinRead { qname: "9be4a498-ac7d-45f4-a719-080dd4406bba", flags: 16, mapq: 60, cigar: "251M189D250M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGAGCGGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"JMMFFSSSSKGSSSSSSSSSSSP<<</)))))),*++>DEFKKJSSLSSSSSSSSSGJSSSSSMSSNSSSSSSSSSSSSSSSSOSSJGORSKDEBCABGJSSSNSSSSSSSSSSSSSSSSSSQSSSSSSSSSSSOSSMHSMSSSSSSSSSSSNSSPSSSMSSLSIRKSSSSKSSRSSSSSLSSSSSSOSMFEFDBSLOPRKSSRSNKSSSPMSSIMNNSSSSSSRSQSSKNSNJSQSSSRMLMSSSPILLLSJKJSSMQSSQJOSROSSSNPSSPQPQLSSKFQSSCESPSRSPSSSSSSSJNSSSSKMPSMLI7SNLSGKSSLKSSSNSSSMMMJNSRNJNSSNOSSMSSSLONSSHSPSLMSSSGKOMOSONOMSSSMSSLRSQIDSKOMMJNPPNNQRSNNQLOSSOKMOKISRSQMSSOSNSSQMMSQMMSLOLSSSSKHIKSISKMSMSSSSSQL4446=MLSSSDDDFDSPMIHKSRIQOHJSSJSSSSOSSQSS" },
+        PoaWinRead { qname: "f85d0e55-35e2-4c2c-b4d0-8838615f4c3d", flags: 0, mapq: 60, cigar: "87M4D160M189D250M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGAGCGGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"SSSOOSSSILHSSRSSJMSSSOSSSSSSSSSSSSQSSPSSSSSSOLKGMSSDSSSHGFGSNSLLSSSIPMSSSSJIIMMIII>=>=86*)*+*+5;=ABCLLHHHHGHLISSSSSJMFOJFJFKSSBS><ESNKJLKKSLLSKSQSJJO:7SSKIEEFGGIHDIJHGMKSKISLKSKSSSSSSSQSSKKSKSSSMLINOLJIKSIEA53111ISJSSKNSSNSQSOLLKIKMSIMSSSSNSKKSSNAAAAASKKKSPSKMSRNSOKIKNSSSSSSSPSSSSSSSSSSSSSLJLSJJSQIHPGIGPJMSMLHSSSSLLOLSLIJKSJSSSJNSSSKSISQSPRSMSMSSMNROOQKLSOMKPSSSSKSSSSNNQROGMSKSSKFDDECCHSMEDKMHGQSSLMKKJNGMSSLMOSPQSSSNISJMSSJKNJPMPKSPSSSSSSSMSIQNPLLOKOSSSSSNLLHKLHJPMSOSSQJSSSNSOSSSSLOLKQSSNSJLS" },
+        PoaWinRead { qname: "aad0a9f6-51f4-495c-b127-2163b91a90b8", flags: 0, mapq: 60, cigar: "209M1D41M189D46M2D172M1D29M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGAGCGGCCGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"SNSJLIISMJJSSJJJSSPSSG;;;KDDILHHSSIFG;KSSSRLKP;;MSILSSKLSSSSSSOSKIJSSSMJPLISSSSMLHGSSSRMHGEE?<<;;;:ACSMPSSSSNMSNSSSSSSSSSSNSNJGIKI<FSJ>-SJSGSSSPMKKSSPLQJSDLKFFDGGHMPSSSFIHEDGCCCA@AAABJKIFEE52550***+AEHH<::99B<:966;>IHIJKSSSSSSKSJSLLSSSSSIPJSSQSGHQSSSMIKISSLSSMMSQSSRSQOKSSSRSQLSSSSSSMSSSQSOKSSMJ?<=33FHGSSSSSSOSSLSSPSSSSOSOJJPSSSSSIISSKPSNSSSMSJSMSPRNKJJJDHKOLKSSMNLSSSJSSSJSJINSJNHPQKNMSSSLLLNGGHIQSOMSISSSIPSSOLKSSNISLKKKLPRNIB@?=6=>BMRSLSRKSSNRSSSQRSMLMSSSPNHB<<<<<?<=)@@@AGSLSMSRSSKSOSGSKLS9BF" },
+    ];
+
+    /// Verbatim NIST GIAB HG002 ONT R10.4.1 SUP chr21:13934534-13935223 WT haplotype reads.
+    pub const ONT_DEL189_WT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "ffecb4da-cba3-4458-b8cf-bd94df82de8c", flags: 16, mapq: 60, cigar: "690M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCTCTTCCCAGACAGGGTGGTGGGGCAGAGGCACTCCTCACATCCCAGACGATGGGTGGCTGGGCAGAGGCGCTCCTCACTTCCCAGACGGGGTGGCCGGGCAGAGGTGCTCCCCACTTCCCAGATGATGGGCGGCCAGGCAGAGGCACTCCCCACATCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGGGCAGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"NSSSLSSSF==@BDDMPIMSSSSK@AJMOMPSSSSSSSSSJJSSSSSSSSSSSSJSHSSSSSSSSSMSSSNSSSSSSSSSSNSSSSSSSSSOKM1111BDLSMMKOSOKKKPSNSSSSSSSSOSSSSSSSSSSSSSSSNSNSSSSSSSM>MJJSOSSSHIGGHLKKJKJRSSILOSSSSSSSLSSSSSSSSONNMSMOSSSSSPSSSSSSSNSMSSSQSSRSSSRSKNQSSSSOSSSSSSQSSSQSSRQLJJOLQSSSKPMSISKENRSPNPPSSSSSONSRSSLPPOSSSSSSSSSSMLSSSSSSSMLOKMRSSNOMLSNNSSSSMJMSSSRSSSMK>SSSIJPMSSPSNSSSSMSSSMSNQSSNRSPSSSSSSJISSKILJJSOLPSSDSJSSISNNKOSSSONQSSSSSSSSSJNILSNPKMSQSSSMOMPSJSQPSKLOJSMSJSSLLSSQSSSSQONSLSMSSQSSSSSSSSNPIMLAMQSSSMSSSSJMSOSQKNPSSSSLNQNPSSSSSSSSSSQSLNNOSJHSOSMJSSSSSSSOKOPSSLSSSSSQSPSSSSSMSNSRSKSSKJSSSLSRMRNSSSOSSLNMMSSMNSSNSKRSKPRPNSSSSSSSSPSSNQLSMPOKSINJSPSSSILSPSSSMSSSLSSRQSLNNSNMFFFDFSLSSJKISIMSQSSQQPSLSJLSMKS" },
+        PoaWinRead { qname: "e393f432-2b40-42d1-9733-e0da27c06436", flags: 0, mapq: 60, cigar: "660M1D29M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCTCTTCCCAGACAGGGTGGTGGGGCAGAGGCACTCCTCACATCCCAGACGATGGGTGGCTGGGCAGAGGCGCTCCTCACTTCCCAGACGGGGTGGCCGGGCAGAGGTGCTCCCCACTTCCCAGATGATGGGCGGCCAGGCAGAGGCACTCCCCACATCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGGGCAGCCGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"CAAADCD5133SSMIIGRQFFFFILSQSSSSSSSSSSNSSPMSQSMJSSSSSSSSSPSSSIIR200000CC.GLSSSSSSMISSSSSSOSSSSSSSRSSSQSSSSSSSLOSSSSSSSSSKLSSSPIISIIHMH?AGHHHIKDGSS;GKFHGRPC3MSLJGSLIKNSSJFFGIGHHGGFGFMSSSSSSSPNKSSSSSSSSJPJFFLSSSMMMNDISSSSJKOIMSSLJLSLIPKSSSSISSSOSOQNSOMMFIHLGSHSSOSMSS:::::KJKOSSSSSSSOOHHJKQNSLSSSSQSSQPMRIJPSSSSOSNKRQNPSSSLPLSIIKLSNSMSJKMSMQHPMJSSSJLSSMLSLSSSSSKSLNSSSPOPSSIMFISNSSONLSPNQSSSJIHMMNKSSMPMKMSISSSRNPMSSLSSSSOPSMISSSGKRJHLKLLSKHJ@SISONLJMIISSSSRNSLMSLNPLSSSSSSSSJSLISSSSSSSSSAFINKISLSPMKONPLSSSSRLDSKRSJNMSOQLISHKSSJKSQLJKMPKSKKSSSNSSSKNJSNSSMSDSSSSPOJRSKOSSQMNRSSSRISMJFHJOPMNSDGSLIJSSDEHFEHJJLSRNPSIRSIMJHIJJLNSCHEISKKKPOSQHMLSOPSPHSKSSSSSMLNOSA@;=66:.00126DNNSISSSRPSMLNMPSRJN" },
+        PoaWinRead { qname: "afb50ba4-bcc1-4cd7-984a-65684c33a23b", flags: 16, mapq: 60, cigar: "163M1I527M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCTCTTCCCAGACAGGGTGGTGGGGCAGAGGCACTCCTCACATCCCAGACGATGGGTGGCTGGGCAGAGGCGCTCCTCACTTCCCAGACGGGGTGGCCGGGCAGAGGTGCTCCCCACTTCCCAGATGATGGGCGGCCAGGCAGAGGCACTCCCCACATCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGGGCAGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"DEEGGKHIG9=?CBDMSSSSSSSQSSSSSSSSSSSSSSSSSSSSSSSSSSD????@IQSNSSFFSR7<IIIHSSSSSSSSPMSSSSOQSSSSSNSSSMSSKMSSSQSSSSNSSPSSSSPJSMLSSSGJNRCQNJ@EFNNSSSSSSSSSSSSSSSSDD5223335?CABCD>>DIKMSSSSSNSNSSSSMSSSSSMNSSKPSMSKSIIIM>A9CIHNKKOSSKSMIILKOSSSSSSJOSSSOLSPKJIGGGHJKKJNPMSSSLILEFLSSSMKNMHKMPSSPSSSJILSSSSPSSSSSPPJISSSLJKPSKKSLNSDSSMKIIKJMOSJKKSSJJMSSJMMSSSSSSSML8ILKKLLLJOSSSIOSSGIKHHSDEDDEGLPMSSRLHLLOKSNSSSSJPSKMPSSQMLOJLGGJSSSSSSSLLQLHKSKSSLSOSSMMSSQPPNIHILIMNLSMMSGSSSSMSLSLSMSMSSSMSSQSSMRSSSSPSSSSQISSSSSPMPSNQOSSSSSSIILLSRNOSGNNOSLLSSJOMSSSSSSOSMJNMOQSSSQQNSSSSIJJMSSKOSSSSSJNSSSSSSKSGOOJSLILNJSONSSSGKLQMPMOSSMSNSSSRSJSSLSSMNSSNNSHKIILNMSOMKRNSSOJSLSSSSLSSSIGRMLSSKM4722269JSSNOSSSNSSSLMSSPA@AB@AS" },
+        PoaWinRead { qname: "f31c7533-457a-49f1-9d20-e91c18e9b487", flags: 16, mapq: 60, cigar: "690M", seq: b"CGTGGTTGGGGGTAAGGTTATAGATTAACAGCATCCCAAGGCAGAAGAATTTTTCTAAGTGCAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCGCTCTTTCTTTTCCCCACATTTCCCCCTTTTCTTTTGAACAAATCCGCCATCGTCATCATGGCCCGTTCTCGATGGTTGCTGTCTCTTTGGAGCTGTTGGGTACACCTCCCAGATGGGGCGGCCGGGTAGAGGCGCTCCTCTCTTCCCAGACAGGGTGGTGGGGCAGAGGCACTCCTCACATCCCAGACGATGGGTGGCTGGGCAGAGGCGCTCCTCACTTCCCAGACGGGGTGGCCGGGCAGAGGTGCTCCCCACTTCCCAGATGATGGGCGGCCAGGCAGAGGCACTCCCCACATCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGACAGGGCGGCGGGGCAGAGGCGCTTCTCACATCCCAGACGATGGGTGGCCGGGCAGAAACGCTCCTCACTTCCCAGACGGGGCGGCCAGGCAGAGACGCTCCTCACTTCCCAGATGGGGCGGCTGGGCAGAGGCACTCCCCACTTCCCAGATGGGGTGGCCGGGCAGAGGCGCTCCTCACTTCCCAGATGGGGCAGCCGGGGAGAGGCACTCCCCACTTCCCAGACTA", qual: b"PSSLOSSSSSSOSSSSSSSSPSSSSOSSSSSSSSS88GFIHKKMSSOORSSMKNFFIOSSSSSPSSQSSSSSSSSSSSSSSSSSSNHSSSSOHSIJIMINSSSSSSSSSSSSSSSSSSSPSSPSSSSSSMJLOSSSSMLSRSSSMQH;PSSSSSPSSSSLSLISSSSSSSSSSSSSSSSSQSMSSSSSSSSSSSSSSSSSRSSQSSSSSSSSSSSSSRSSSSNMPSSLLIMSSOSOSKJLSKMLMSSSSSSSSJMMOSKSSSMIORIKSNSJRSSSSSSSSSDJENSSSSSSSSSSSSOLSSSRSSSNKKSOLN7HKGJILPKSSOOSPQSSSKMLMMOSSSSSNOSJKILSSMONSSMSSPPSSSIJIHSKOIISSJNJNSSSILSSSSPSSJOLOSSJNSSSSSSMJKNSSSSSSSSOSSNMMSSSSSMPSMMSSSSSSSQMNSSJSSLPSLSLSSSNSOSSMSSSSKJSSPPJOSRSSSSSSSSSSSJLOQSSQJNSMSSSSSSSSSSOILSSSSJMSPSSSSSONNPHSMSEGEHGLSSMOIJOQSSSSSMSRILSSSRMLSSJORNLSJPINSIOPSSSSNMQMLSMSMSMSSONJIISKNSRNKKQSQSSSSSPSOKSOKHSSHOQLKJSSSIISSOMSMMSOSPSOSNLPSSOSSKOSMPSSSMPSSKSSINOKMKMSRORQS" },
+    ];
+
+    /// Verbatim NIST GIAB HG002 ONT R10.4.1 SUP ONT_INS3979 (~3,979 bp INS, seq > 4,096 bp) reads.
+    pub const ONT_INS3979_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "4eafea4a-ac5f-4e30-8637-437894011f41", flags: 0, mapq: 60, cigar: "251M3963I239M5I11M", seq: b"TGGCAGTGTTCTTTAATTCAAATATGTTCTATTGCATGTATCAAAATCAGTTCGATTTAGTAAATGTTCACGTTTATTTCTGAGCAAGGGCCTTGGGTAATTTTATCTCTGCATGACTCAGTTTCCTTATTTGAAAAGTTGGTATAATAGATGTTGTTTATTTATTTATTTACTGTTAAAACCAATTCGGCCAGGCGCGGTGGCTCACGCCTGTAATCCCACCACTTTGGGAGGCCGAGGCAGGTGGATCCCGAGGTCAGGAGATCGAGACCATCCTGGCTAACACGGAGAAACCCCGTCTCTACTAAAAATACAAAAAAATTAGCCGGGGGTAGTGGCGGGCACCTGTAGTCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAAGCGGAGCTGGCAGTGAGCCGAGACGGCGCCACTGCACTCCAGCCTGGAATTCCAACAAACTTAAATGTGGCAGTGAGAACCGCTTAGGAGATACATGTGGCCTTCTGAAATATGCTGAGTGGGGAACACTGAGCTGTATCACCGCTGTGCTATAGTTGATTCACTTATTTGGTCCTGTGGGTGCAATCTGCTGTTCTGAACACTAGCCCTTGTACCGTTGTCAATATCTTTGCTGGCCCAGTTCCCCGTTATGTATCGTGCTGGCTGAAATTTTATCTACCCTTTAAAGTTGATTCCAAATACTACCTGCTCCATAAAACCTTTCTTCCATCCCAGCCCCCTGCCAGCCTTGCATGTTGTTTTGAAGTTGGATAACATATTGCAGCAGGCAAAGTAGAAATAGCAATGGGCTGGGGACCACACCAAGCTCCAGTTCTGTGCAAACCAATAGCATCGGAGCATGTATACTCATAATGAGTTTGTTGAATGGCTGCATGACTGACTAAATGGATGAATCGGTTGCCTTGGACGAGAAACTTTTGGAGCCTTAATATCTTTATCTGTGGAATAAGGTCATTATAAAGAACTTCCTTTCCCTAAAAGTGGTCCTTGAAATACCTGGTTCTTGTTTAATGGTGAGTCTCATCCTTCTATCGGAACCAGAATCACTGGGGGCCTAAGAATCTGTGTTTAACATATACCGTTGGTGATCATTATACTCAATAAAATTGGAAAAGCATTGAACTGGTGGTTATCTGTTCAATCAAAGCAATGTGATGGCAGATGCAAATATGACCTTGTATGGTAGGAAATTCCTTTTTTTTTTTTTTTTTTTTGAGATGTTGTCTCACTGTTTTGCCCAGGCTGGAATGCAGTGGTGCAATCTCAGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGTGATTCTCCTGCCTTACCCTCCCGAGTAGCTGGGATTATAGGTGTGTGCCACCATGCCCAGCTAATTTTTGTATTTTTAGTAGAGACGAGGTTTCATCATGTTGGCCAGGCTGGTCTCGAACTCCTGACCGCAAGTGATCCGCTCACCTTGGCCTCCCAAAGAGCTGGGATTCCAGGCGTGAGCCACCACACCCAACCAGAGAAATTCTTTTTGTTAAAGGAACGTGGAAGAAATCTCCTGGTTGAAAAAACATGTAAGTAGTGGAAGAAGTTTGAAATACTCCAGGAATATTAGGATTGTCTCCAGGTAGAGTTAAGTTGGGGCAGAGTGAGAATGACACATATGAATATCATTAATTATTCACATATCCTTCCCCTTTACAGTCAATGATTATGCATTAATTACCTGGTCATCTGGCTAAGCCAAGCACTGAGGATAAAGGAATGATTTTTGCCATAACCTTTTTATGTAGATGTGGCCTTTATTATTATTCATCCTTGATGATGTCAGCCCCAGAACCAGGAACAGAAGCCCTCGGATGTAATTGAGTCCTATTTCCAAAATACTCCACTGTCCCACTGTCTTCTTACAGAGTCTGGAACTATGAATTGGAACTTCTTGCCTGCCTGCCTGCCTGCCTGCCTGCTTTCTTTCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTCCCTTTCTTTCTTTCTTTTTTTCTGATGGGGTCTTGCTCTGTTGCCTAGGCTGGAGTGCAGTGGTGTGATCATAGCTCATTGTAGCCTTGACCTTCTGGGCTCAAGAGATCCTCCCAGCCCACCCTCCCAAGTAGCTAGAGCTATAGGTGCATGCCACCATACCAGCTAGCTACGTATTGTTTAATTGGGATCTATGGATTCTGTTTTCCATAGGAACAACTCTCTGAATTTTATAAATGAGATCGGTGGGGAAGAATGAGATTTTCTTTATAGGGTTTTTTTTTTTTAAGCTATCTTTGCTGTAATGTACCAAATCTAAGGGAGGATTACAAGTTATGTTACAGGTTTTTGGACTGAAAATCTTCTAAAGATAATAAGTCACCAGCCATGAAGACTTTATTCCTTCCCAAATCAGTATTCAACTTCAGACGAATTTTCTAGTCATCAAAGAAAGAGTGGACTTGCTGTGTTTCTGATTAATTTTCAGTGGCTTTCTTGTTAGAGAAAAGACATTCTATTTCTGACTGTATCACTGAGCCACCGTGTGACCTTAAGTATGTTAAAACGCTTTGGGATATCTTGGTTTCACATTCTGTAAAGTGGAGATAAAACATATTGCATACATCTTTCAGAAACAACATGAGGATTAATGAGATAATGTTATTAGGCATATTAAAGTCACTCAACTTTTTTCATACTTAGATTTCTAAATCATTTCCTAATACTAAAATAGGGTCAGGTATTAAAATAGAAAGCAAACGACTATGGAGGATTAAGATTATAGTGAGCTGTCATAGTTATTTCCCAAAAAGAATGAACAGATGACAAATAGGATTATGAAGCTTCTATATATAAATCCTATATATAAATCTTTCATTTTACTTTAATTCTATGTTTCACTAATACTTTGGAAGAGAGAATCTTTTAGAGTTCAAGGAATCTTGATCCATATGCCAGGCTGTCTGCTTAATTTAAAAATTACCGAAAGGAACTAAAACCTTACATTGTCAATAATAATTTGCTTTACTGGGTAATGAGGGTGTTATCCCTAAGCAAGCATTCAGCCCAGAGCCAGCCGCTGGTAGAGTGTTATCTCTGGGACAACTCAGTCCTTGCTGGAGGAAACCCATGAACCAAAATTCAGAGGGGCTATCCATCACTGCTGGCCCATCCATCATGCTGTTGCTCCACCTTGAACAGGGAATTTGCCTGCCATGAATTTCATCATTGGCTGTATTTCCTAAGTCGAGGCTGGTAATCAGACAACATACCTGCAATCCCTTCTGGTGAGTGAGGCATCACGCGGCTGCATTTCTCTTCTGGATTGATGGCATTTCCCAGCATCTGGAGGTTTTAAAGGTATGAAAAGCAGCTTAGAAAAGGCCAAGGGAGCAGCTCTGCTAGCACATACGTGGACACAAACAATAGGAATTGGAGATTGGGTGGGAGGAGAGGGGCTGGAGGGTGGAAAAAGAGGGAAGAGGAAAAGCAGAAAATAAAAAGAAAAAATATAAGTCAGGTGGGAGGAAGGAGATCACAGAATTCTACATAAAAGTAGGGATAAAGGCCAGGCACGGTGGCTTGTGCCTGTAATCTCAGCACTCTGGGGCCAAGGGGGGGATCACGAGGTCAGGAGATCGAGATTATTCTGGCCAACGTGGTGAAACCCTGTCTCTACTAAAAATACAAAAATTAGCCTGGTGGCAGTGGCACGTGCCTGTAATCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAAGCAGAGGTTGCAGTGAGCCGAGATCACGCCACTGCACTCCAGCCTGGGCAACAGAGCAAGACTCTGTCTCAAAAAAAAAAAAAAAAAAAAAAAGTGGGGATAAAAGGAAAACAGCACAGATGGTGTGATAAACCAGAAAGTTACAGAAAGTTACTTACGTTTATATTTACTGAGATGATAGGTTTGGGAGGTGGCAAGTCGACCTGTACCTATTTTCTCAAGAGTGTTTCATTTTCAAGCTGTTTACTTATATGCACCCCATTGGAGCCTTTCCATAAGATAGGCCAATATTATCCCTTTTTCATATGTTAAAATAAAAGAGGCCGGGCGCGATGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGATACGGGCGGATCACGAGGTCAGGAGATGGAGACCATCCTGGCTAACACGGTGAAACCCCGTCTCTACTAAAAAATACAAAAAATGAGCCTAGCGTGGTGGCGGGCGCCTGTAGTCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGGCTGGAGCTTGCAGTGAGCCGAGATCGCGCCACTGTACTCCAGCCTGGGCAACAGAGTGAGACTCCGTCTCAAACAAAAAAAAAAAAAAAGAGAGAGAGAGAGAGA", qual: b"SSSSJLQINLMPKMASSSSSSSSSSRSSSSPSSSSPSSSSSSSSSMJOORSSSSSSSSLSSSSSSSSSMOSSSSSSSSSPSNSSSILSSSSSSSSSSSNSSSSSKSDDFEESSSOSSSSSSSSSSSSSMSSSSSSSSSSSSSSSSOSSOSSSOSSSMMSSSSSNMSSSSSSLSSOSSOSSSSSMSSSSSSSSRSSSPSMSSSSSSSSSSSSSPJSSSLSSRSSQSSSSSSSSSSSSNLSSSLPSSKSSSOSLNLSSSSSSSSSSSSRSSSMJNSSRKOSSSSSSSSOSSJNSSSSSSSSOSSSSSSOSSSSSPSSSSSSSSSSSSSSSSSSSSSNOSSSPSSSDCDEDSSSSMLSSSNPNLLIKOSSSSQMQSSPSSSILSSSSSSSSSNSSSSSPSSSSSSNSSSSSPSSSMJQSSSSSSSSSLMSSOLSSSQSOSSSSMNKKJSSSSROSSRSSSSSSSSPSSSSSLMSPSSSSSSSSSPS;GOIISLOOSSMSSSONSSSSLSSSSSSSSSSSSSSSSSSSSSSSSSPSSSSSSRSSSSSLSSSSSSSSSMPKJ88888MSSSSSSSSSSSSSNSSSSSOSRSSSSSSSSSQSSJMSSSSSSSSRSSSSSSSSJNSKLKMKISSNSSSMQSSRKJJSSSSPSSSSSSSSSSSSPSSSSSNM@@LMGA:????SJJKONSISSMQSSSSSNNSSSNLJFIGEKEGJJSGAA@ASSSSMMSSSG;9)(((()***0048AACEELSSSSSSSKSSSSNSSSSSSSJMSSSSSSPLFILFG:575344-,,**((**/08..GHHGFMSSSSLMSSSPMKSIJCDDD75<<**AKNSSSOSOSSNKOMLSIJKIMSLKSSJIA<OINGFGFD000//3-++*AB@ASSSSLKSSOSSSSSSSSSJNSSSSSSOSSSKOSSSSSSIJJMKSSNSSSSSSOLH=OOSSSDF88889CAAGGSRSSSSSSSSSSSSSSSSRSSJIRLKMHLS@CEDE<BC,GGFSSSMQSSSSSSSSSSRSSSSSSSSSSSSSSSSSSSSSSSSMSLSSQSSSNSMSJHGGGSSSSSSSSSMJSSSGKB@>+)'%'''***+44444>FFFC?>=;<DILSSSSSSSRLLMA@?@@SPSSSSSNSSSSSSSOSSSSSSSSSSSMMSSSSSSSSOSSSSSSSSSKKINMFGG:(''''***..-/))(**-499.))(&&&&''''()''(()3/48;?GNSSSSSSSSHB>:310*(*..5::9;9:::989KSFLSSSPSSSSNSMSSSSSSSSMJSSMNSSSSSSSSSJMSSSPSSSOLLSSRSSSSSSSSSSSSSSSKLSSSSSSSSSSSOSSQSSSQSSSSSSSSSQSSSSSNSNSSNKMSSRSOMHHLSSSOSSKLSSSSSSSSSSSSSLOSSSSSSSMIIILQSSSSSNKSSSSSSSSSIJJSSSSSSSSSSSSSSRSSKNSSSSSSSOMEHEEEKILOSKSNSSSSSSSSSSQSMMNKSSNJHIEG*))))IMSSSSISSSSQNPMJSSSSMJSSSSSSHPKBCCSSSPSSSKIJSSSSGS<<;<<OKIHHPOKNSSSSSQJSMMSKH@0/)*.--**+-,,,,.IKHJRJRSSMIQLGAAASSSSSSSMSSSSSSSSSSSSSSSSSSSSSSQNSSJMSSSSSSSSSSSSSOSSSSSOSSSSSNKSSSPSSSSOSQLJLKJGDQKKCSSSSSSSSSSMLSSSSLSSRSMJSSSSSSSSSSPSSSNKSSSSSSSSSSSSPSSSSSOSSSSSSSSSSSSSSSSSSSSRMJKCEDFDSLSDDDCMSSSFAACSBCMSNSNKKOMJEECDDFGILSLJJMOLRSSSSSSSSSSSSSSKNSSSSSSSSSSSSSSRSSSNSSSSSSOSSSSSKSSNKISKED++ISSKRSSSSSSSSSOSSNSSHSSSSSSSSSOLLSLSSSSSSSSNNSSLILMKIHKQNIFISJFPGOLCAGGFKJQHKIIKIIFHKFHFFHBCALRNLKHEDCDGIHHHHIDGFGHJGOSKQHKLSSJHFFFGKKMK??BBFHFCGFA@CB@AA@?@?=@HLLJJKJKJJKMIOMMLMNOLFC@LQSSJDDDDSOSSSSSSMSSOSSSSNSSSSSSSQOSSSSSSPSSQSSNSSSSQSSSSSSSSSSSSILSSSSNSSSPLOSOSSLISMJPLMOSHSKSJSGMOLMSSNNNSSSSSSSSSSSSSSSKHIJJMOKSSSSSLISQNKLLIJJHSSJMSSSSMSSLINHIJJSSSMSSSSQSMSSSNJSIHGI@>SLMIJSSSSSSSSSSPSSSSSSSSNSNSSSSSNSSSSLSJJA@HLKIKEDA)))))12;:212-0LPSSSC>81LSSSSSSLSSJSSSSSSSPSSSSSSSRSRPNQSSSOSSSSSSSSG>=?>>>SSSSSSSSSSSLOSSSSSSSSSSSSSSSSSSNJSSILSSSSSSSSSSSSSSSSSNKSSIJMLOSSSSRSSQSLJQMG::MIAA@A@SSSSSSSSSSSSISSSSSSSSSN<<<SSOSPQLSSSSSSSSSSSSSSSSSSSSSSPSSSLILSSSSSNQSSSSSSSSSSSNKG8450..:668++++++4,,,,.0;=SQSSSILSSSSSSSSSSQSRSSSSPKPNSSSSSSSSSSSSSNSSSSPSSSSSSSSSSSSSSSSSSSSSSSSQSSSSNSSSSSSSSSSSSSSSSSSSSSPSFINN<SSSSSSOSSQSSROSSSSSSSSSSSSSSSSSSNSSLOSSSSQSSSSSSSLLSSSSSMQHSSSSSSSSSSSSSSOOSOOLOSSRPJSSMPSSSSSKFEFSSSSSSSSNSSSSSSSQSSSSSSSSSSSSSSSPSPLMSOSSSSSSPOQSSSSLSSSSSSSSSSSLOSSSMJRNKHCLFAASSSSSSSSSSSLSSSQMJRSSSSSSSSSSSSSSSSSSRMRSNSSSOSPLSSSSSLOSSCCCSPONMDGFFSSKKPSSSSSSSSSSSSSSMRSSSSSSSSSSSMMCGF-NRSROILSSSSLISSSIPRNSSSSSSSSSSQSPSSSSSSSSSSSQSSSSSSSSSSSSPSSSSSSPSSRSSSSSSSSSPSSSSSSSRSOSSSSSSSSSSSSSSSSOSSSSLMSLSSSSSSSSSSSSSNSSSSSSSPSSSSSSSNOSCDEEDFHDGH95--9=FFSSMISSSSSOSSNNQLSSFEEFSSSSSSSSSNSSSSSSSSSSSSSSRSSNSSSORSSSSSSSLSSSSSSSSSSSPSOSQSSSSSSSLINSSSSSSSSSSSSSQSSSSSPSPSSSSOSSSSSSSSOKRSQSSSPSSSSPSSSSSOSSSSSSSSSSSSOSSSOSSSSSSSNSSSSSIMSLHG--+++.&%%%%&&(*,1BLSSSSSQSSSSNSSSSSSSSPSSSSSSSSSSSSSSSSNSNLNHGGMJNKSSSSOLSSSSSMS<SSNSSSMSSSOLSSSSSSSSSMSLNJQSSSSSSNJQSSSSSSSSSMQSSSSSSSSSSSSOJSLKSJSSSSSSSSSSSSSMSSSMSSSSSSSSSOSSSPPSLSSSSSJMSSKLISSSSSSKGDBNIH75542*-9//////333==CSSSSMNSSSSSPSSSSSSSNOSROHGIIIISLISSSLPHGLIIKSSKNSSSSRSSLOSOSSSSSSSSSSSPSSSSSSSSSSSSSSSSSSSSSSSSSSSSRSSSONSSSSSOSPMNQSMSDGGD?JSBHMHSHSHLLJHSSSSMQSPMNSSLISNKSNLLSPHFSSSSSILSNSRSSSSSSSSSSNSMSSSPRNSSSSSSPSNSQSSSSQRSSSNSSSSSNSSMSSPSSSSSSSQJLNKSSSPQSSSSSILNSSSSSSSSSSSLOMSOSSSSSSSSOSSSSSNSSSSSSOSSSSSSPSLSSSSSSSNSSOLNRSQSSNMPSSOSSSSQSSSSPSMJSNJSSSSSSLIOSSOSPSKSIC955.3<@FOSSSSSSSSSSSSSSSJPOQPMLSSSSSSSSSSONKKSMPLSLOSSSLSSSSSSSSSSSSSSSSSSSSSSSSSNPMOISSHIISSSSSSSSSSSSSSSSSSSSPSSSSSSSSSSMMSSOLJLNKOHFFKNRSEJHF90KCC???CE@>>-'(-.FSOSSSSSSSSSOSMISSSSSSNNNSSSSSLOSSSSSQSMSSSSSSSSRSSPMNMSSMSSSKLLHSKLSHLSPSSSSSSSSSISSSSSSSMJNSSSSSORSSSSSOSSSSOSJILSSSMSPSSSSSSSSSSSSSLLMSSNSLSSSOSNSSSSSSSSSPSSSSSSSSSSSSSSOSSSSOSMIOLISSKNSSQMSSSSSNSSSNSPSSPSSSSSSPSKNSSSSSSSSSSSSSSSSNSSSSSSSSSOSSSSSSMJPSSSSSSSNKSRSSSSSSSPSSMIQOSSSSSSLSSRSNSSSSSSSSSSSSSOSSSSSSSSSSSSSSSSSSSSSOSSSSSSSSSSSSSNSOSSSSKSOLMQNOSSSSSSSSOKSSRSOKPSMMSNE@<4<@PSSSSSKJ?:7<8G@HESKISPNS" },
+        PoaWinRead { qname: "2d07a2df-7524-479e-a91a-4641e4b5e2dc", flags: 16, mapq: 60, cigar: "251M3983I250M", seq: b"TGGCAGTGTTCTTTAATTCAAATATGTTCTATTGCATGTATCAAAATCAGTTCGATTTAGTAAATGTTCACGTTTATTTCTGAGCAAGGGCCTTGGGTAATTTTATCTCTGCATGACTCAGTTTCCTTATTTGAAAAGTTGGTATAATAGATGTTGTTTATTTATTTATTTACTGTTAAAACCAATTCGGCCAGGCGCGGTGGCTCACGCCTGTAATCCCACCACTTTGGGAGGCCGAGGCAGGTGGATCCCGAGGTCAGGAGATCGAGACCATCCTGGCTAACACGGAGAAACCCCGTCTCTACTAAAAATACAAAAAAATTAGCCGGGGGTAGTGGCGGGCACCTGTAGTCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAAGCGGAGCTGGCAGTGAGCCGAGACGGCGCCACTGCACTCCAGCCTGGAATTCCAACAAACTTAAATGTGGCAGTGAGAACCGCTTAGGAGATACATGTGGCCTTCTGAAATATGCTGAGTGGGGAACACTGAGCTGTATCACCGCTGTGCTATAGTTGATTCACTTATTTGGTCCTGTGGGTGCAATCTGCTGTTCTGAACACTAGCCCTTGTACCGTTGTCAATATCTTTGCTGGCCCAGTTCCCCGTTATGTATCGTGCTGGCTGAAATTTTATCTACCCTTTAAAGTTGATTCCAAATACTACCTGCTCCATAAAACCTTTCTTAAGTCCACCCCCTGCCAGCCTTGCATGTTGTTTTGAAGTTGGATAACATATTGCAGCAGGCAAAGTAGAAATAGCAATGGGCTGGGGACCACACCAAGCTCCAGTTCTGTGCAAACCAATAGCATCGGAGCATGTATACTCATAATCAGTTTTTGTTGAATGGCTGCATGACTGACTAAATGGATGAATCGGTTGCCTTGGACGAGAAACTTTTGGAGCCTTAATATCTTTATCTGTGGAATAAGGTCATTATAAAGAACTTCCTTTCCCTAAAAGTGGTCCTTGAAATACCTGGTTCTTGTTTAATGGTGAGTCTCATCCTTCTATCGGAACCAGAATCACTGGGGGCCTGAGAATCTGTGTTTAACATATACCGTTGGTGATCATTATACTCAATAAAATTGGAAAAGCATTGAACTGGTGGTTATCTGTTCAATCAAAGCAATGTGATGGCAGTTGCAAATGTATGACCTTGTTTATAAAGATGAGAAATTCCTTTTTTTTTTTTTTTTTTTTGAGATGTTGTCTCACTGTTTTGCCCAGGCTGGAATGCAGTGGTGCAATCTCAGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGTGATTCTCCTGCCTTACCCTCCCGAGTAGCTGGGATTATAGGTGTGTGCCACCATGCCCAGCTAATTTTTGTATTTTTAGTAGAGACGAGGTTTCATCATGTTGGCCAGGCTGGTCTCGAACTCCTGACCGCAAGTGATCCGCTCACCTTGGCCTCCCAAAGAGCTGGGATTCCAGGCGTGAGCCACCACACCCAACCAGAGAAATTCTTTTTGTTAAAGGAACGTGGAAGAAATCTCCTGGTTGAAAAAACATGTAAGTAGTGGGAAAAACCTGAAATACTCCAGGAATATTAGGATTGTCTCCAGGTAGAGTTAAGTTGGGGCAGAGTGAGAATGACACATATGAATATCATTAATTATTCACATATCCTTCCCCTTTACAGTCAATGATTATGCATTAATTACCTGGTCATCTGGCTAAGCCAAGCACTGAGGATAAAGGAATGATTTTTGCCATAACCTTTTTATGTAGATGTGGCCTTTATTATTATTCATCCTTGATGATGTCAGCCCCAGAACCAGGAACAGAAGCCCTCGGATGTAATTGAGTCCTATTTCCAAAATACTCCACTGTCCCACTGTCTTCTTACAGAGTCTGGAACTATGAATTGGAACTTCTTGCCTGCCTGCCTGCCTGCCTGCCTGCTTTCTCTTCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTCCCTTTCTTTCTTTCTTTCTTTCTTTTTTTCTGATGGGGTCTTGCTCTGTTGCCTAGGCTGGAGTGCAGTGGTGTGATCATAGCTCATTGTAGCCTTGACCTTCTGGGCTCAAGAGATCCTCCCAGCCCACCCTCCCAAGTAGCTAGAGCTATAGGTGCATGCCACCATACCAGCTAGCTACGTATTGTTTAATTGGGATCTATGGATTCTGTTTTCCATAGGAACAACTCTCTGAATTTTATAAATGAGATCGGTGGGGAAGAATGAGATTTTCTTTATAGGGTTTTTTTTTTTTAAGCTATCTTTGCTGTAATGTACCAAATCTAAGGGAGGATTACAAGTTATGTTACAGGTTTTTGGACTGAAAATCTTCTAAAGATAATAAGTCACCAGCCATGAAGACTTTATTCCTTCCCAAATCAGTATTCAACTTCAGACGAATTTTCTAGTCATCAAAGAAAGAGTGGACTTGCTGTGTTTCTGATTAATTTTCAGTGGCTTTCTTGTTAGAAAAACTAGCTTCTATTTCTGACTGTATCACTGAGCCACCGTGTGACCTTAAGTATGTTAAAACGCTTTGGGATATCTTGGTTTCACATTCTGTAAAGTGGAGATAAAACATATTGCATACATCTTTCAGAAACAACATGAGGATTAATGAGATAATGTTATTAGGCATATTAAAGTCACTCAACTTTTTTCATACTTAGATTTCTAAATCATTTCCTAATACTAAAATAGGGTCAGGTATTAAAATAGAAAGCAAACGACTATGGAGGATTAAGATTATAGTGAGCTGTCATAGTTATTTCCCAAAAAGAATGAACAGATGACAAATAGGATTATGAAGCTTCTATATATAAATCCTATATATAAATCTTTCATTTTACTTTAATTCTATGTTTCACTAATACTTTGGAAGAGAGAATCTTTTAGAGTTCAAGGAATCTTGATCCATATGCCAGGCTGTCTGCTTAATTTAAAAATTACCGAAAGGAACTAAAACCTTACATTGTCAATAATAATTTGCTTTACTGGGTAATGAGGGTGTTATCCCTAAGCAAGCATTCAGCCCAGAGCCCAGCCGCTGGTAGAGTGTTATCTCTGGGACAACTCAGTCCTTGCTGGAGGAAACCCATGAACCAAAATTCAGAGGGGCTATCCATCACTGCTGGCCCATCCATCATGCTGTTGCTCCACCTTGAACAGGGAATTTGCCTGCCATGAATTTCATCATTGGCTGTATTTCCTAAGTCGAGGCTGGTAATCAGACAGGGTCACCCTGCAATCCCTTCTGGTGAGTGAGGCATCACGCGGCTGCATTTCTCTTCTGGATTGATGGCATTTCCCAGCATCTGGAGGTTTTAAAGGTATGAAAAGCAGCTTAGAAAAGGCCAAGGGAGCAGCTCTGCTAGCACATACGTGGACACAAACAATAGGAATTGGAGATTGGGTGGGAGGAGAGGGGCTGGAGGGTGGAAAAAAGAGGGAAGAGGAAAAGCAGAAAATAAAAAGAAAAATATAAGTCAGGTGGGAGGAAAGGAAGATCCTAATTCTACATAAAAGTAGGGATAAAGGCCAGGCACGGTGGCTTGTGCCTGTAATCTCAGCACTCTGGGGCCAAGGGGGGATCACGAGGTCAGGAGATCGAGATTATTCTGGCCAACGTGGTGAAACCCTGTCTCTACTAAAAATACAAAAATTAGCCTGGTGGCAGTGGCACGTGCCTGTAATCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAAGCAGAGGTTGCAGTGAGCCGAGATCACGCCACTGCACTCCAGCCTGGGCAACAGAGCAAGACTCTGTCTCAAAAAAAAAAAAAAAAAGTGGGGATAAAAGGAAAACAGCACAGATGGTGTGATAAACCAGAAAGTTACAGAAAGTTACTTACGTTTATATTTACTGAGATGATAGGTTTGGGAGGTGGCAAGTCGACCTGTACCTATTTTCTCAAGAGTGTTTCATTTTCAAGCTGTTTACTTATATGCACCCCATTGGAGCCTTTCCATAAGATAGGCCAATATTATCCCTTTTTCATATGTTAAAATAAAAGAGGCCGGGCGCGATGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGATACGGGCGGATCACGAGGTCAGGAGATGGAGACCATCCTGGCTAACACGGTGAAACCCCGTCTCTACTAAAAAATACAAAAAATGAGCCTAGCGTGGTGGCGGGCGCCTGTAGTCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGGCTGGAGCTTGCAGTGAGCCGAGATCGCGCCACTGTACTCCAGCCTGGGCAACAGAGTGAGACTCCGTCTCAAACAAAAAAAAAAAAAAAAGAGAGAGAGA", qual: b"NINSSSPSSSSSRLRSSMHSSSSSRSSSSMSSKSOSMKKSSQSPKNSODFEEFNSSSMSSPSSSSSSSNSOSSSSSSSSSSPSSSSSSSSSSSOSSSLSSSSSSSSILKSSSSSSSSSQSSSSSSSSMSSSSOSSSSFGHGGSSSKNPSPSLIJJILSSSNNJSSSSLHFHFIMSSSSMJHIOIEED?GEIJGSSMKJSSPSSSSSSMSSSOSQSRSFGJGHMPMSSSSQMILSSLIDEFCBFHHGCCBBBNNIISSSSNLGFFEGSSSKOSSSPPSMRSOSSMEFMGENSSSCBBCPPSSMSMPSSSSSQSSSSSSMLSILQSSJGGGEHAESLLIILSSSGMPSHSQMPSSSSKNSHHGFGSQJSMSSSLSIJKSSSSSSIISSSSSSJMSSSSSSHKKISKSSNSMNLSSSSSSSOSSSFGSMSKLSLPMSKKNSSLIRSSLGIQNOSGIRKJSKSSSNSSSNSSKNSSSSSSLSSLIFFCGLMKJKHHSSSSSSNQSSSSF::::;HGKKNSSSSJSSLSMMSSSNKSKJKGJHKKSSSAA?GFHHJSSSRSSRSSSNSSSSSSSNILSSSOSNSSSMSKSSSSRSSNSSSSSOSSOSSLSSSSSSMSJSSOSLNRKKJJMSSSSSPSOKPRSSRNPSSSSSMSSSSMSLSSLSPSSLSSSSSSSSSSSLSSSLSSSSSSNSSSSSSNSSSSOSSSNSSQSSSMSJKSOSMSSSSSSSMKNFFJLSLNPRSSSNNLSPOSSSSSKSJSLSSMSSSSSNSSSSMSSSMSSRSNSSPSSSSSSSSOSSSSQSSSSSNHLMSSSSSSSMIMNMSKHFIGHGHKSSSSNSSSLSSININLLLQMSPSSSKSSNFISPHDDAA?=@DCD98NSSQSSSSSLMHLSSSSLSSSQSOSSSSSSQSSSSSSRSSHIMSSSJSSOKSSSSNSSSSSSQSSSSSSSSSQSSSSSRSSRSRMIMRSSSMSSSNSSOSSSSSSSSNSOSSSLJKSSSSSSSSSSSNSSIJMQRSLGB6+***.0/4?FKKSSSSNSSSLIPSSSSQSSSSSSSSSSSSSPIMOSNSSSPSSMPSSSSFQJGHGSSSKSLSMJSOSRSSSRSSSSNSLSMJSSOSSSMSSSSSQSJSSSSSSSSSSSFGSNIFFJSNSSPOSKSPSSMSSSOSSSPSSSSSSSSSSSSPSSOSSSSLLNOSSSRSMSLKMPLSSOSSSSSSSSSSOSSSSSSSSOSSSSSMNSSSSSSSSSSSSSSI8:;;@FSSSSSSSJMSSSSSSSSSJJKNSQSSSSOSSRSSSSSLPQNOHNQSSSOPHIPSSSSRSSSSSSSSMILSSSSQSSSSSOSSSSLSSMQSSSNIJSSKKNSMLNLLJSSSJNSQSSSSSSSSSSSQSSJNILJFGGFGORSQJNSPSSSSSLLLMSSNPMNSSNJKSSSIJSSSSSSSSSPSSILSSSSSSSSLNKKJJINKSSSSPMPOSMIKLKMSSSSSSKSSSLSSSKLLPSSSSSNSSSMJMSOSSSSSSSISSSJSOMHLOSSSNSPSSSSSSSPSRSMSOISSSMSMEPPNCSSSSNSMF::::=GGBBOKKMMSSSSSSSSSSSSSSSNSSSSSOSF@SSMOLLLSSSSOSSSLSSSS33JMSSOSSMSSRSSMSSSSSSSSSNSPSSSSSSSSSSSSSOSLSSJHSSSSSPSSSSSNSSQSSNSSNSSLSSSSSSSNSSSMGKSSSSSSSSSSSSNSSSMSSSSSSSSMSQSSLSSSPSSSOHKSMSSSPSSSPSSSSQSSSSSSSRSSSSSSSSSNSSSSSSSSSSSSRSOSSSSSSSSGGMSNSNSOSOSSSSSSPSSQSSSSSSSSSSSSSRSSNSOSSESSSSSPSQSMSNSSKOJJSSSSSSSSSMSPSSSRIKSSOSSSSSNJMSSSMSLLJMSSSSPSSMMLSSNSSOSSSSSSPMSNSPSSSSPSLSSSMSSJSSSKHJKNSSSSSMPSLQSSMQSPRJEFEA@DFC>;89836)(/()--79F@FJ9>AB@AA>CCA7/112565345556283-.0;8>-4?CD9;:96=>@@@BB@??=;;>ABA=@?@ABCBABEBB=<@>AB<9;;;;=;9,+-6<<:=9=AFKLLGECMSOC16:;<?LIQSSSSSSSSJNSSQNPPSSSRSSSQMLOSSPSQLOQNQPSNKJJJJKIMMSNSSMSRSSSSJLOSSSSSSSSNMSSOS=BIKSSSKKKIFG5GJCKPSSSSNIMLPQSOSKSSMQSPSQPSSPSPSQKQSSSLSNKORSSSOLOJLJLSSSSOSSSSSSSPSONSSPMSOLNKNSSQNSSSSSRSOSSROMNSSSQNROOOSMMPQSSNSSSSOSQSSRSSJHJJKSNLSSSSSSSSSSSIHKLSSJKMNSSSSSSSS<:.,++,0=HGGGGIIIFDAAEGFMSSOSKDA@@<;@AAC=76568987<EFPOSSJSSSSSSSSMMSNSSSNSSSSSSSSE?KKMMIRSSMSLNSSSSSSSSSSSMSSSSSSSNSSSSSSSSSSSSSSSSSPSSSSIMSSSSSQSSOSSSSSSSSKQSOSSRSSSRSSSSSSNSSSSSSSSQSSSSSSSSSSSOSSSSSSNSSPSSSSSSSSOSSSSSSSNPSSSSSSSSSOSSSSSSLSSLSOSSNSLKJLNILSSNSSSSOSSSSSSSSOSPSSRSSSSSSSSSOSSSSPSSSSQSSSSSSSSSSSORSNSSOSSSOKPSSSSSSSSSSSQSSSQSSSSSSSSSSMSSMQSSSSSNSSSSSRSSSPSSSMSSMSSSSSSSSSQSSSSPSSSSSSSSSOSSSSSSSMLPHMSPSOSSSSSSSPSSSSNSSSSSNIGJJSSNSSSSMSSSSSMSSSNSSSSSSSSSSSSSSKFFGFGSSRSSSLSKISGGIIHNJKFGHGFHGGFKFJISMSSSOSKSIFSSSSSSSRPOSMSSRSRSSPSQSSSJSMISSNFGGFEHIKSSSSSSSSOLMMSSSSSRSNSOSPMSSSSSSSSSQPSSSSLSSSSSNSSSSSSSSSMSSOSSSSSSSSSSSRSOSSSSSSSOSNSSSSIFFGJSSSSSSOSSSSSSSSSSSSSSSSSSSSSSSQSSSSSSSSSSSSSS<<HSOOPNQSSSSSSSSSOSSSSSSSSSSRSSSSSSSOSSSSSSSNSSSRSSSNSRROKGMISSSSLSKNSOSSSSSSSSSSSSPSNSSSSMSSSNSSOSSOSSSSQSSQSSSSNJSNSSJSSSSJSSSSSSMSPLSSSSSSSSSSSSSOSSSSSSSSSSOSSSSSSSSQSSSSSSNSSMSSPSSSSKGHSLSSOSMIKJSSJJHGFFGGHJSSSSSSSMLHIKSSHKSNSSNSSOSSSSSSSSRSSNSSLHSSSSSSSSLHKLSSNSSSSMSSOSSSNINSOLOSSSKSSIIGIIMQSSSSSSSPSPLLM?PMRSSSSSSSSSRSSSQSRSSSSPFOSSSOSOSSSMSNSMPSSSSSSRSSMSNROSPSMSSSSIPOSSSOSSOSSSSSNSSSSPSRSSSSSSSKSSSHJILMSSSSFFGFGJSSSPSNSKSNSNSSSSSSSPSSPSSPSSLLSSSSSSNSSSMSSNSPMGISSSSGDAD;9:8**10/--.7>?BF>>FG??I>CFJFDNLLNKINDCD,,.HFMBLKKIISSSSKSJD;=;0-*)+0.))**)(())-22233DSRPPDFILJNRSSOSSSSSSSSSSSSSSSSLKNQSSSSOILSNSSSSJGGIGGEG98838<==DGGEGHKINPQHJIJIJJSSOSSRSPMKLJSSSMJSSSSOSSSNNQPSNSSOLSSSSSSMSSSSPOJMSSSSSSMSSSSSMSSOSSSSSSSQILSSSOLPMSNSSJMQOPPIJNSNKLOSQSSSOSSOPRLPSSMPSSSPKSPSRSQS@MSNSSSSLSSSIKLOSSSSSOLSPMPSOSSSMLSOSSSSSSSSMKLSOSSSSPJMSSSSSSSSSSSSSMJSLMMKLI@?>95PSSSSSSHIHB?+%'+6?LLSSMMS9IHEEQSIJKSSPSSSSSSSQSSQSSSSPSSSSQSSSSSSSRSSSSSSSSSSSSSPSSSSSQSSSSSSSSSSSSSSRSQSSSSSQSSOSSSOSSSSMSSSQSSOPSSISSLSSSSSSSKLOPSSRSSSSSSSSSSRSSSSSSSSNSSSSSPSSSSSSSSSSSOMMSSSSSSSSPSOLPSSQSSSSPSSSSSQSSSSSSSSSSOSNSSSSMSQEF>CBEOMSSSSQMSSQSSNSMJMSSOSQSSSKSSSSSSSOMSQSSSSSSSOSSSSMJSLSSSSSSSRSSSSSMSNSSOSSPSNSSSSSPSSSSSSSSQSSNSSPSPJMSPSSSSSRPSSSSSKQJLSOSMLRQMSSSSPOSSMSSSSLSSSSNQMLHH8DHIJLOSJHNILSS=>?>CIIIHFIJKKNSSSPJJLNSPLKMSMJSSSSSSSSSSSSMIBB??@ADDDJOSHHILSLSJJJMSOHKMSPSSSSSOSPSE;@JLKQSPSSSMSSOSSSSSSSSJMSNKKNSSISMJISSSSDEC=730*+166EIMKLMJOMS" },
+        PoaWinRead { qname: "369f7bdc-fd8f-4171-a9c0-c8baf4aa77fd", flags: 0, mapq: 60, cigar: "251M3977I239M2D9M", seq: b"TGGCAGTGTTCTTTAATTCAAATATGTTCTATTGCATGTATCAAAATCAGTTCGATTTAGTAAATGTTCACGTTTATTTCTGAGCAAGGGCCTTGGGTAATTTTATCTCTGCATGACTCAGTTTCCTTATTTGAAAAGTTGGTATAATAGATGTTGTTTATTTATTTATTTACTGTTAAAACCAATTCGGCCAGGCGCGGTGGCTCACGCCTGTAATCCCACCACTTTGGGAGGCCGAGGCAGGTGGATCCCGAGGTCAGGAGATCGAGACCATCCTGGCTAACACGGAGAAACCCCGTCTCTACTAAAAATACAAAAAAATTAGCCGGGGGTAGTGGCGGGCACCTGTAGTCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAAGCGGAGCTGGCAGTGAGCCGAGACGGCGCCACTGCACTCCAGCCTGGAATTCCAACAAACTTAAATGTGGCAGTGAGAACCGCTTAGGAGATACATGTGGCCTTCTGAAATATGCTGAGTGGGGAACACTGAGCTGTATCACCGCTGTGCTATAGTTGATTCACTTATTTGGTCCTGTGGGTGCAATCTGCTGTTCTGAACACTAGCCCTTGTACCGTTGTCAATATCTTTGCTGGCCCAGTTCCCCGTTATGTATCGTGCTGGCTGAAATTTTATCTACCCTTTAAAGTTGATTCCAAATACTACCTGCTCCATAAAACCTTTCTTAAGTCCACCCCCTGCCAGCCTTGCATGTTGTTTTGAAGTTGGATAACATATTGCAGCAGGCAAAGTAGAAATAGCAATGGGCTGGGGACCACACCAAGCTCCAGTTCTGTGCAAACCAATAGCATCGGAGCATGTATACTCATAATCAGTTTTTGTTGAATGGCTGCATGACTGACTAAATGGATGAATCGGTTGCCTTGGACGAGAAACTTTTGGAGCCTTAATATCTTTATCTGTGGAATAAGGTCATTATAAAGAACTTCCTTTCCCTAAAAGTGGTCCTTGAAATACCTGGTTCTTGTTTAATGGTGAGTCTCATCCTTCTATCGGAACCAGAATCACTGGGGGCCTGAGAATCTGTGTTTAACATATACCGTTGGTGATCATTATACTCAATAAAATTGGAAAAGCATTGAACTGGTGGTTATCTGTTCAATCAAAGCAATGTGATGGCAGTTGCAAATGTATGACCTTGTTTATAAAGATGAGAAATTCCTTTTTTTTTTTTTTTTTTTTGAGATGTTGTCTCACTGTTTTGCCCAGGCTGGAATGCAGTGGTGCAATCTCAGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGTGATTCTCCTGCCTTACCCTCCCGAGTAGCTGGGATTATAGGTGTGTGCCACCATGCCCAGCTAATTTTTGTATTTTTAGTAGAGACGAGGTTTCATCATGTTGGCCAGGCTGGTCTCGAACTCCTGACCGCAAGTGATCCGCTCACCTTGGCCTCCCAAAGAGCTGGGATTCCAGGCGTGAGCCACCACACCCAACCAGAGAAATTCTTTTTGTTAAAGGAACGTGGAAGAAATCTCCTGGTTGAAAAAACATGTAAGTAGTGGGAAAAACCTGAAATACTCCAGGAATATTAGGATTGTCTCCAGGTAGAGTTAAGTTGGGGCAGAGTGAGAATGACACATATGAATATCATTAATTATTCACATATCCTTCCCCTTTACAGTCAATGATTATGCATTAATTACCTGGTCATCTGGCTAAGCCAAGCACTGAGGATAAAGGAATGATTTTTGCCATAACCTTTTTATGTAGATGTGGCCTTTATTATTATTCATCCTTGATGATGTCAGCCCCAGAACCAGGAACAGAAGCCCTCGGATGTAATTGAGTCCTATTTCCAAAATACTCCACTGTCCCACTGTCTTCTTACAGAGTCTGGAACTATGAATTGGAACTTCTTGCCTGCCTGCCTGCCTGCCTGCCTGCTTTCTTTCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTCCCTTTCTTTCTTTCTTTTTTTCTGATGGGGTCTTGCTCTGTTGCCTAGGCTGGAGTGCAGTGGTGTGATCATAGCTCATTGTAGCCTTGACCTTCTGGGCTCAAGAGATCCTCCCAGCCCACCCTCCCAAGTAGCTAGAGCTATAGGTGCATGCCACCATACCAGCTAGCTACGTATTGTTTAATTGGGATCTATGGATTCTGTTTTCCATAGGAACAACTCTCTGAATTTTATAAATGAGATCGGTGGGGAAGAATGAGATTTTCTTTATAGGGTTTTTTTTTTTTAAGCTATCTTTGCTGTAATGTACCAAATCTAAGGGAGGATTACAAGTTATGTTACAGGTTTTTGGACTGAAAATCTTCTAAAGATAATAAGTCACCAGCCATGAAGACTTTATTCCTTCCCAAATCAGTATTCAACTTCAGACGAATTTTCTAGTCATCAAAGAAAGAGTGGACTTGCTGTGTTTCTGATTAATTTTCAGTGGCTTTCTTGTTAGAAAAACTAGCTTCTATTTCTGACTGTATCACTGAGCCACCGTGTGACCTTAAGTATGTTAAAACGCTTTGGGATATCTTGGTTTCACATTCTGTAAAGTGGAGATAAAACATATTGCATACATCTTTCAGAAACAACATGAGGATTAATGAGATAATGTTATTAGGCATATTAAAGTCACTCAACTTTTTTCATACTTAGATTTCTAAATCATTTCCTAATACTAAAATAGGGTCAGGTATTAAAATAGAAAGCAAACGACTATGGAGGATTAAGATTATAGTGAGCTGTCATAGTTATTTCCCAAAAAGAATGAACAGATGACAAATAGGATTATGAAGCTTCTATATATAAATCCTATATATAAATCTTTCATTTTACTTTTAATTCTATGTTTCACTAATACTTTGGAAGAGAGAATCTTTTAGAGTTCAAGGAATCTTGATCCATATGCCAGGCTGTCTGCTTAATTTAAAAATTACCGAAAGGAACTAAAACCTTACATTGTCAATAATAATTTGCTTTACTGGGTAATGAGGGTGTTATCCCTAAGCAAGCATTCAGCCCAGAGCCCAGCCGCTGGTAGAGTGTTATCTCTGGGACAACTCAGTCCTTGCTGGAGGAAACCCATGAACCAAAATTCAGAGGGGCTATCCATCACTGCTGGCCCATCCATCATGCTGTTGCTCCACCTTGAACAGGGAATTTGCCTGCCATGAATTTCATCATTGGCTGTATTTCCTAAGTCGAGGCTGGTAATCAGACAGGGTCACCCTGCAATCCCTTCTGGTGAGTGAGGCATCACGCGGCTGCATTTCTCTTCTGGATTGATGGCATTTCCCAGCATCTGGAGGTTTTAAAGGTATGAAAAGCAGCTTAGAAAAGGCCAAGGGAGCAGCTCTGCTAGCACATACGTGGACACAAACAATAGGAATTGGAGATTGGGTGGGAGGAGAGGGGCTGGAGGGTGGAAAAAAGAGGGAAGAGGAAAAGCAGAAAATAAAAAGAAAAAATATAAGTCAGGTGGGAGGAAGGAGATCACAGAATTCTACATAAAAGTAGGGATAAAGGCCAGGCACGGTGGCTTGTGCCTGTAATCTCAGCACTCTGGGGCCAAGGGGGGGATCACGAGGTCAGGAGATCGAGATTATTCTGGCCAACGTGGTGAAACCCTGTCTCTACTAAAAATACAAAAATTAGCCTGGTGGCAGTGGCACGTGCCTGTAATCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAAGCAGAGGTTGCAGTGAGCCGAGATCACGCCACTGCACTCCAGCCTGGGCAACAGAGCAAGACTCTGTCTCAAAAAAAAAAAAAAAAAAAAAAAAAGTGGGGATAAAAGGAAAACAGCACAGATGGTGTGATAAACCAGAAAGTTACAGAAAGTTACTTACGTTTATATTTACTGAGATGATAGGTTTGGGAGGTGGCAAGTCGACCTGTACCTATTTTCTCAAGAGTGTTTCATTTTCAAGCTGTTTACTTATATGCACCCCATTGGAGCCTTTCCATAAGATAGGCCAATATTATCCCTTTTTCATATGTTAAAATAAAAGAGGCCGGGCGCGATGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGATACGGGCGGATCACGAGGTCAGGAGATGGAGACCATCCTGGCTAACACGGTGAAACCCCGTCTCTACTAAAAAATACAAAAAATGAGCCTAGCGTGGTGGCGGGCGCCTGTAGTCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGGCTGGAGCTTGCAGTGAGCCGAGATCGCGCCACTGTACTCCAGCCTGGGCAACAGAGTGAGACTCCGTCTCAAACAAAAAAAAAAAAAAAAGAGAGAGA", qual: b"SLLSOSSKPS?>=<:;?EIJSLSSSRSSPJS@@@@@SIHPKLSSSSSJPSSSQSSSSSSSSQSSSSSSSSSLSSSNEGB897679:AASSSSSSRSSSSSSSSSSSNSSSNSLSSSNPSSSSSSISSSPSSSNSSSSSMIEDBDCDEFJGGGMIIKHMJHIJKLSMOMSSSKHGKLLLKGHFD4KLJLJMJSSSSSSSMSSSSSPSOSLSSSKJSQSQSSNSSNSSSSOSSSSSSSMQSSSSSSSOSSSQSSMSSSSIPSPKKKKJQSSSOLPSRSSOSMJSMJSSMSSSSSSSSSSKSMKSSSMJSSSSSSNSQOSLSSSSSNSSSRSSSSSSQNSSNSSSSRSSSMSSNKSSSSSRSPSSSQSSSSSQNPSSOKPOSSSSSSSSSOSPSSSSSQSSSSSSMSSSSSOSSSSSNSSNKLSSSGLLIKJLSRKOSSSSSSKKLSSSSSSSSSSNSSSSSSSSSSSSSSSNSKNSPSSSSSSOSJFHKKSSLIOSSSSSRSSSSSSSNSSSSSSRSSGFFFFSSSSSSROLLRSSSNSPSPSSSPSSRSKSSQSOSSSSSSSOSSOSKNLQKMIPSSSSQSSSSSNSSNSSSSSSNNSSSSSLSSLSSSSSSSSSSSNSSSSOSSSSJOLFFIHJQSQSSPSHSMSKJSSSSSPSQSOSSQSSSSSSQSSSSSSSSSSSOSSOLSSSQSSSSPSSSQSOSSSSSSRSSSSSSLJNJSSSSSSPKKGHIIMKJJHFCHGSPSSLMMSSSSSSSSSNOKOSSSSSSSSSSPSSSOSSQSQSSSSQSSSSSSSSLROMGHFSSOSSSSSSSSSSSSSSSSSSSMPSIKSSSNSSQSSQSRSSSSSSSSOSSSSSQSNOSSSSNSSSSSNMJORSSSSSSSSSSSSPLNJSSSSSSSNSSSSSSSSSSSSSSSRSSSSSSSSSSSSSSSSSOSSSOSSSSSSSSSSSSSSSSSSRSSSSQSSSSSSSSSSSSSSSSSSSSSNKSSSSSSSSSSSRSSSSJNSFSSSSSSPSSSSSSSSSSSSSSSSSSSRSSSSSSPSSLFEDB@>><788ILSSSSRSPSSSSSSQSSSSSSSSSSSSSSNKSSMPSSPSMSSSSSSSSSSSSSSSSSSSSSSSSSSSSRSSSSSSSSSSSSSSSSSSSSSSOSSSSSSSSSSSSSSSSSSSSSNSSSSSSSSSSSSSSSSSSSSQSSSPSQSSSSSQSSSSSSSSSSSOSSSSSSSSSSSSSSSMO753/.9=CFLISSSSSSSSSSJPJJSSSMSSSKNSSSSSSSSQSSSSSSSRSSSSSSMSSOSSPSPSSSSMSSSSSSSSQNSSSSSSSPSSSPSSOSSSSSSSSSNSSSOOKNSSSSSSQSSSSRSSSSSSNSSSRSSSSSSSKSSSLSPSSSSRSSSSRSSSSSSSSSSIMSSSSMSRSSSSSSQQSJMSLNSSSSSILSPSSSMJJNSSKSSSSSMJSSNOSSSSQSSSSSQPSSSSSRSSSSOSSSSSKNSPSSSSPSSSSSSSSSSIPLSIIHDILSSSSSSSSSNNSPSSSSSNSKJSSSSSSSSSPSSSSSSLISSSSSSSSNSSSSSSSSSSOSOSSOSOJNOKSASSSQSMOOSSSQIHPMSSSSSSSSSPSSSSRSIOJKKSSSSNMJSSSSSSPSNSSSSSSSSSSSSSRSSSSQSSSSSSSSSSSSSSSSSSSSOSSSSSSSOSPLIP:NPMSNLSSSSSSSSSSSSKPGNKKJSSSSSSSSSSSSQSNSPSSSSSSSSSSSSSRSSSSSSSSSSSSSNSSSSSSSSSSSSNSSSSSSSSSSSSSSSSSPSSSSSSSSSSSSSSRSSSSSSSSSSSSSSSSNKQSSQSSSSSSOSSSSSSSRSSSOQSSSSSSSSSSSSSONSSSSSSSSSSSSSSSSSSMSSSNSSRSSSSSOSSSSKKIGJGFSSSLSSSSSSSSQOSSSSSSSSSSSSOSSSSSSSPSSSSSSSSPPSSSSSSMJNMJPKPMNSHIILNPMLSGDK=>EF>=>=:?00KH==>>=IPOIKFB66KKFINIMNKLSSJJGHGHMHIMHJ;=;<FDFLIEIF<=BDBABB@EGDBGIIIKJFGKGDIKIBAA?@SKJMMIOSSD?C9FEFFFNSSSSSSSSLSSNPMNSSOLMSSSOSSSSNLJKKOSQSSSSSOSSSSPSSSSSSSSSSOSQSSSSSSSSSSSOSSSLKMSLSIOSSSOIIIPSFSKHIJSSSSSSSSSSSSSLSSSSSSSJHNSLISSSSNSSMSSSSQPMMPMJPSSSMSLSSSSSSSSOSSSMSSSSRSOSSSSSSOSNSMIKQSSSSSSSSSSSSSPSQSSSSSSSSLSSSSSSSSSSSSSSSMQRSSSSSSSSSSSMSSRMLN:SSSSSG@<F?RSSSSSSSSSSSSSSSSSSSSSSSSSSSQSSSSSSSSSSSSSSSSSNKRSSSSSSSSSSSSSMSSSSSSSSSSSSOSSSSSSSSRSSSSMQSSSSSSSSNSSSLSSSOSSSQNSSLOSSSSSSSSONJJNSSJJSSJSSSSSSSSLRSSSSSSSSSSSSSSSQSSSSSRSSNJDGSSQSSSSSOSSSSSSSSOSOSSSSSSSSSSSSSSSSSSSRSSSSSIBKDRSSNSHJQHKHSLSSSSSSSSSOSSSRSSSSSSSSSSSOSSSSSSSMJSSSSFGSN>333SSSSSSSMSSSSSSSSSNSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSPSSSMSISPD<@AKOSSSSSQSSSSSSSSSSSSSSSSRSSSSSOSSSSSSPSSSSPSSSSSSSSSSSSSMQSSSSSSJMSSPSSSSSSSSSSSSSSSSSSSSSSRSSSSSSSSSSSSSSSSSSOSNSSSSSSSSSSSQSSSOSSSSSSSSSSSSSMSSSSSSSSSSSSSSSRSMQSSSSSOSSSGII<SSSSSSSSQSSSOSSSSSSSSSSSSSSNKMSMQSSSSSKJLSSSSSSSSSSSKSSPSSSSSSSLSQMQ=:?>?CFDDA<2=FDKIFSHEGFFSSSSSSPSSSSSNNSNSNSSNLMPKHSSNSSSSSSSSSSSSSOSSOSSLSSSSSSSSSNKOSS@SSE;::::PSSRSSSSSSMSSQSSSSSSSSSSSSSSSSSNSSLSSSSSSSSSSSSSSSSSSSSQSSSSSSSQSSSSSSSPPLNJSSSSSSSSPSSSRSSSSSSSSNSSSSSSSSSSSSSSSSSSSSSSSSOJSSSSSSSSSSSSSSSSSSSSSSSSSSK=BJQSSSSSSSSSSSMSSSSSSSSNJSSSSSSSSSPSSSSSSSSSSSSSRSSSQSSSSSSSSSSPSSQSSMLJSLSLISSSSSSSQSSSNKSSSMSSSSSSSSSSSSSSSSSSSSSRQSRNLNSOMINLSSSSSSSSSSSSSSSOSSSSSSSSSSSSRSSRSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSKJNJFSSSSQSSSSSSSSSSSSSSSSNSSSSSOSSSSSSSSPSSSSSSSSSSSMSSSSSSMSSSSSSSSSSSSRNLMSMPSSSSSSSSSSSSSSSSSQSSSOSSSLLSSORLSML?>ISMKJGGIGISSSSSSSSNA:A@7:-,,EKGFCEGGSSSSPJ;@GHEIISNSSSSSSSSSSSRSNOSSSSSQSSSSSSSSSSSSSSNSSSNLOSSSSSSSSSNKSSSSSSSSSSSSSSPSPSSSSSSSSSNSSSSSSSSSOLINLGGEDDHFGSJGGGIGHIJSSMOQPKLJDHA><.,,--?BDB?=;>CJSSHIIQSNSSNIKSSSSSSIRSSSSSSLPSRSSSQSOSSLSPSSSSSSSSSSSSMSSSONKSSSSSSSSMMSSSSSNSSSSPSSSONSSSSSSNSSSSSSSSSMSSPSSLSPMQPMSSSSSSSSSOSSSSOSSSPNSSQSSSSSSSSSSQSSSSSSNSSSSSSRSOSSOSSSSSSSSSRSSSSSSSSSSPPISSSSSSSNSNKGHJKSSSSSSSSSSSSQSQSSD8530:?DGIISSSSSSSSSSSSSLLSSSSSSSJPSSSSSSSSSRSSOSSSSSSSSSSSSSSSSMMQSSSSSSSSSMSSSSSSSNSSSOSOSSSOSSSSSSSSSSSSSSSSRSSSSSPSSSSSSSSSSSSSSSSSSSSSSSMJKNQSSPSSSSSSSSSSI?????SSSSSSSSLSSSNQSSSSNSSSPNSSSSSSSSSSSSSJINSSSQSSSSSOLLKISSJJJSSNSNLSSSSSSSNSSSSOSSSSSSSSSSSSSSQSSSPSOSSSSSSQSSSMLSISSSSNSSNSSKMSSSSSSSSSRJQLISSMSSSMSLIQSSNSSSSSSSOLKMPSSSSSSSSSSSSMSOLSSSSSSSSOSSSSSSSRSSSSSSPMMGHLSSSRSIJSSSSSRSSSNJLSSSSSSSSSSPSSISSSSGQNSSNSSOSSSNNSQSSSRNSSJQSSLMNKMMSSSSQSSOSSSSSSSPSSSSSSSMSSSSSSMSOSSPSSSSLSSSSSSSSSSLSSSSOSSPSSSSSSQSSSSOLSSSSSNSSSSSSSNSQSOSSSSC=:94>EMSSSSSSOGA>?@;LJM" },
+        PoaWinRead { qname: "fde8e06c-5da4-48e2-842f-0fefddb9e337", flags: 0, mapq: 60, cigar: "251M3979I224M2I26M", seq: b"TGGCAGTGTTCTTTAATTCAAATATGTTCTATTGCATGTATCAAAATCAGTTCGATTTAGTAAATGTTCACGTTTATTTCTGAGCAAGGGCCTTGGGTAATTTTATCTCTGCATGACTCAGTTTCCTTATTTGAAAAGTTGGTATAATAGATGTTGTTTATTTATTTATTTACTGTTAAAACCAATTCGGCCAGGCGCGGTGGCTCACGCCTGTAATCCCACCACTTTGGGAGGCCGAGGCAGGTGGATCCCGAGGTCAGGAGATCGAGACCATCCTGGCTAACACGGAGAAACCCCGTCTCTACTAAAAATACAAAAAAATTAGCCGGGGGTAGTGGCGGGCACCTGTAGTCCCAGCTACTTGGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAAGCGGAGCTGGCAGTGAGCCGAGACGGCGCCACTGCACTCCAGCCTGGAATTCCAACAAACTTAAATGTGGCAGTGAGAACCGCTTAGGAGATACATGTGGCCTTCTGAAATATGCTGAGTGGGGAACACTGAGCTGTCTGGCAGGTGCTATAGTTGATTCACTTATTTGGTCCTGTGGGTGCAATCTGCTGTTCTGAACACTAGCCCTTGTACCGTTGTCAATATCTTTGCTGGCCCAGTTCCCCGTTATGTATCGTGCTGGCTGAAATTTTATCTACCCTTTAAAGTTGATTCCAAATACTACCTGCTCCATAAAACCTTTCTTAAGTCCACCCCCTGCCAGCCTTGCATGTTGTTTTGAAGTTGGATAACATATTGCAGCAGGCAAAGTAGAAATAGCAATGGGCTGGGGACCACACCAAGCTCCAGTTCTGTGCAAACCAATAGCATCGGAGCATGTATACTCATAATCAGTTTTTGTTGAATGGCTGCATGACTGACTAAATGGATGAATCGGTTGCCTTGGACGAGAAACTTTTGGAGCCTTAATATCTTTATCTGTGGAATAAGGTCATTATAAAGAACTTCCTTCCCCTAAAAGTGGTCCTTGAAATACCTGGTTCTTGTTTAATGGTGAGTCTCATCCTTCTATCGGAACCAGAATCACTGGGGGCCTGAGAATCTGTGTTTAACATATACCGTTGGTGATCATTATACTCAATAAAATTGGAAAAGCATTGAACTGGTGGTTATCTGTTCAATCAAAGCAATGTGATGGCAGTTGCAAATGTATGACCTTGTTTATAAAGATGAGAAATTCCTTTTTTTTTTTTTTTTTTTGAGATGTTGTCTCACTGTTTTGCCCAGGCTGGAATGCAGTGGTGCAATCTCAGCTCACTGCAACCTCTGCCTCCCAGGTTCAAGTGATTCTCCTGCCTTACCCTCCCGAGTAGCTGGGATTATAGGTGTGTGCCACCATGCCCAGCTAATTTTTGTATTTTTAGTAGAGACGAGGTTTCATCATGTTGGCCAGGCTGGTCTCGAACTCCTGACCGCAAGTGATCCGCTCACCTTGGCCTCCCAAAGAGCTGGGATTCCAGGCGTGAGCCACCACACCCAACCAGAGAAATTCTTTTTGTTAAAGGAACGTGGAAGAAATCTCCTGGTTGAAAAAACATGTAAGTAGTGGGAAAAACCTGAAATACTCCAGGAATATTAGGATTGTCTCCAGGTAGAGTTAAGTTGGGGCAGAGTGAGAATGACACATATGAATATCATTAATTATTCACATATCCTTCCCCCTTTTACAGTCAATGATTATGCATTAATTACCTGGTCATCTGGCTAAGCCAAGCACTGAGGATAAAGGAATGATTTTTGCCATAACCTTTTTATGTAGATGTGGCCTTTATTATTATTCATCCTTGATGATGTCAGCCCCAGAACCAGGAACAGAAGCCCTCGGATGTAATTCAGTCCTATTTCCAAAATACTCCACTGTCCCACTGTCTTCTTACAGAGTCTGGAACTATGAATTGGAACTTCTTGCCTGCCTGCCTGCCTGCCTGCCTGCTTTCTTTCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTCCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCTCCCTTTCTTTCTTTCTTTTTTTTTTTTGATGGGGTCTTGCTCTGTTGCCTAGGCTGGAGTGCAGTGGTGTGATCATAGCTCATTGTAGCCTTGACCTTCTGGGCTCAAGAGATCCTCCCAGCCCACCCTCCCAAGTAGCTAGAGCTATAGGTGCATGCCACCATACCAGCTAGCTACGTATTGTTTAATTGGGATCTATGGATTCTGTTTTCCATAGGAACAACTCTCTGAATTTTATAAATGAGATCGGTGGGGAAGAATGAGATTTTCTTTATAGGGTTTTTTTTTTTAAGCTATCTTTGCTGTAATGTACCAAATCTAAGGGAGGATTACAAGTTATGTTACAGGTTTTTGGACTGAAAATCTTCTAAAGATAATAAGTCACCAGCCATGAAGACTTTATTCCTTCCCAAATCAGTATTCAACTTCAGACGAATTTTCTAGTCATCAAAGAAAGAGTGGACTTGCTGTGTTTCTGATTAACTTTCAGTGGCTTTCTTGTTTAGAAAAACTAGCTTCTATTTCTGACTGTATCACTGAGCCACCGTGTGACCTTAAGTATGTTAAAACGCTTTGGGATATCTTGGTTTCACATTCTGTAAAGTGGAGATAAAACATATTGCATACATCTTTCAGAAACAACATGAGGATTAATGAGATAATGTTATTAGGCATATTAAAGTCACTCAATTTTTTTCATACTTAGATTTCTAAATCATTTCCTAATACTAAAATAGGGTCAGGTATTAAAATAGAAAGCAAACGACTATGGAGGATTAAGATTATAGTGAGCTGTCATAGTTATTTCCCAAAAAGAATGAACAGATGACAAATAGGATTATGAAGCTTCTATATATAAATCCTATATATAAATCTTTCATTTTACTTTAATTCTATGTTTCACTAATACTTTGGAAGAGAGAATCTTTTAGAGTTCAAGGAATCTTGATCCATATGCCAGGCTGTCTGCTTAATTTAAAAATTACCGAAAGGAACTAAAACCTTACATTGTCAATAATAATTTGCTTTACTGGGTAATGAGGGTGTTATCCCTAAGCAAGCATTCAGCCCAGAGCCCAGCCGCTGGTAGAGTGTTATCTCTGGGACAACTCAGTGCCTGCTGGAGGAAACCCATGAACCAAAATTCAGAGGGGCTATCCATCACTGCTGGCCCATCCATCATGCTGTTGCTCCACCTTGAACAGGGAATTTGCCTGCCATGAATTTCATCATTGGCTGTATTTCCTAAGTCGAGGCTGGTAATCAGACAGGGTCACCCTGCAATCCCTTCTGGTGAGTGAGGCATCACGCGGCTGCATTTCTCTTCTGGATTGATGGCATTTCCCAGCATCTGGAGGTTTTAAAGGTATGAAAAGCAGCTTAGAAAAGGCCAAGGGAGCAGCTCTGCTAGCACATACGTGGACACAAACAATAGGAATTGGAGATTGGGTGGGAGGAAGGGGCTGGAGGGTGGAAAAAAGAGGGAAGAGGAAAAGCAGAAAATAAAAAGAAAAAATATAAGTCAGGTGGGAGGAAGGAGATCACAGAATTCTACATAAAAGTAGGGATAAAGGCCAGGCACGGTGGCTTGTGCCTGTAATCTCAGCACTCTGGGGCCAAGGGGGGGATCACGAGGTCAGGAGATCGAGATTATTCTGGCCAACGTGGTGAAACCCTGTCTCTACTAAAAATACAAAAATTAGCCTGGTGGCAGTGGCACGTGCCTGTAATCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAAGCAGAGGTTGCAGTGAGCCGAGATCACGCCACTGCACTCCAGCCTGGGCAACAGAGCAAGACTCTGTCTCAAAAAAAAAAAAAAAAAAAAAAAAAAGTGGGGATAAAAGGAAAACAGCACAGATGGTGTGATAAACCAGAAAGTTACAGAAAGTTACTTACGTTTATATTTACTGAGATGATAGGTTTGGGAGGTGGCAAGTCGACCTGTACCTATTTTCTCAAGAGTGTTTCATTTTCAAGCTGTTTACTTATATGCACCCCATTGGAGCCTTTCCCATAAGATAGGCCAATATTATCCCTTTTTCATATGTTAAAATAAAAGAGGCCGGGCGCGATGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGATACGGGCGGATCACGAGGTCAGGAGATGGAGACCATCCTGGCTAACACGGTGAAACCCCGTCTCTACTAAAAAATACAAAAAATGAGCCTAGCGTGGTGGCGGGCGCCTGTAGTCCCAGCTACTCAGGAGGCTGAGGCAGGAGAATGGCGTGAACCCGGGAGGCTGGAGCTTGCAGTGAGCCGAGATCGCGCCACTGTACTCCAGCCTGGGCAACAGAGTGAGACTCCGTCTCAAACAAAAAAAAAAAAAAAAAAGAGAGAGAGA", qual: b"SSRSSSSQSSPLNSIMSSSSSSSQSRSSNSSOLOSKIKHFD?==AAACCDFGGELJHEDDSPSSSSQMSOSIMHICNSSCE:::KNSSSSSSSSSSSSKLS<::::SSSSSSPSSSOLSSSSSSKM><..BB@BLLSSSSLSSOSPSSSSSSSSSSSSSPSSSQSSSORMKSPSPLLSSSSSSSSSSSSSSSLJSSNSSSSSSOLSSSSSSSOJNSSSSSSSSSSSSSNSSSSSMNSSSSSOSSSOSPMNSSRSSSSQSSSSSSSOMSKNSSSSSSSRSSSSSSNSNSSKSSSSSSSSSKOSSJMSKQSSSSLKIMSSSSSSSNSSSOSSSSSSSSSSSSSSSOSSSSSQSSSSSOSNSJMLSGGSSSSMJPSSMJMNSSSSNKSSSNSKSSSSSRSSSSSSOSSSSSSSSSPINSSSSSSSSSSSSSSSSSSSSOMISSKSSSSSSSSPSSSQSSPSSSSSORSSSSRPSSSSSSSSSSSSRLPSLSSSSSQSSSPSOPNPSSHGPGLKIMSPMJCBAADSSSSSSJOJ4----,,'&&&''&&&&'08;<BEDBDGFDFGGSSSSSSSSSSSSSSSSSSSJMSSSSSSSSSOSPKLSSSS======SSSORMKLNLIHGOSISQMJGJ>;;<=QSLBIFFJMF?LNRSSSSSPSSSSSSSSSSSSSPSSSPSSSPSKDDHH=BDDNS22222HNQLSQKIPKSSPSSSSSRSMRIMKMSGKHECFGSNSOKQSSSSSSSPSSSSSSSSSSLLMCLGJCI;;;;IGFJEDECHB>>=@CMSSSSSPSSSSSSSSSSQSSSSSSSSSSSSSSSLLSSCAE;;DJISSSSSSSSSSSSPSSSSRSSSSSSSNSSSSSNSRLKSNKLHISPSSSSSSSSSSQSSQSSSPKSSINKIPSSSSSSSSSSSSSSSSSSSSSSSSSSSSSKSSSNPKGGHGMSQ87777KPKE:::JMKKJH@@KSSSSSSNKMPNMIJHSK@?>??EGSSNSONFB**7?*<<<@SSHHHEEFGLSSSSQSSSSSSSSSSSSSSSSSSSSSSSSMMJSSOSSSSSSSDCDEFSSSSSSSSSMISSSSSSSSQPMQSSNLMSPSMMOSSSSNSSSSMSSQSSSSSHHGFIIHMJOSSSNSRNFSPSSSSSSSRSSSSSSSOMIMOSONJ>=;<<43333AAABJJNSJSJSSNSSQSLIRSOSSSSSNSRSSSSSNSSSSSSSSSSSMOOPSQRSJC@C51-./29FHGSSSSSSJKIGPPSMJSSKJJNSSLMJLHISSSMSSROSSSSSKJSMJSSSSSSNKSSPKMMSQOJIQSSSSSSSSPSSOMMSQSSSSKOSSSRSSSLJSSSSSSOLNQSSSPSSLMSSILSSPSSSSSSSSSSSNSPSSKKRSSSSPSSSSSROSSSSSSSSSNSPSSSQMIMLSSSSILSSSSSKNSMSSPMJSSSSSMPOSPIREBECCGEDFFFSSPMSSSSSSSSSSSSSSJMSSSSMSSROMSSSSSSSSSSSSSSLISSSSSSSSPSSSSSSSSSPSSSNSSSJPLSSSSSSSSSSSSSSSPSSSSSPO@@@?BCSRQKCCCCCCSSSSQSSMQSSSOSMSSSSSSSSSSSQQSSSSSSQSSSSPRSDC**PSKKIOLILSSSSRSSSSSSRRORPSSSSNMSSSOSSSSQSSSSSSSSSSSSSSSLSSSQSSPOSSSMJLSSSIIJSMJSSSSHIFGFC@@>?CEB*GJMSSSSSSSSSOSQSSMJSSSSSSSSSSSMSSJHGF>?@@?@KIMLISSSSMPSLHMSSSSSSSMSSSSSSSSSSSSSSSOSLSSSSSSIPSSSSSSSSSOMSSSJNSPSSLRSSOQSPSSSSSSSONPMEFA;HEGGSKMGGFFHKSSKGHJJHGEECDDCAA>+**)())3>?;:@55ESSLOSQSHKSSSSSSSSSQSPMJEESGFDDCCCFSHKSHIJQSAAAAASSSSLKSIHGGDFIJPGNJJINJGHKLI??GHJF886568:=>5<99EC:BEGESFFBFDGBFCHFLDDAFFGEDDGDSKPJHHMIMKFBCEDBCIFDJEF;@??ABBBBACGCB@CCBBELIHHDAFD9>>9FHHEKHF624.+*+,089?B+++DGGHSIPPKSS77777LSSSSSSNKNSSSSLKSSSSSSSSKNSSSSSSSSNSSSNSSSSSSSSSSIMSSSMSSSSRLSSSSSSSQOQNGAFLNMSSSSSOSSILLIJMQMIOSNQSSSSSSSSSOSSSSPSSNKIFFPSSSIJMJLSHSJJM=@<87:45PKOSSMKOSSSKKLNSLK@=HKSKSISSSSSSSNKSSNSSSSSSSSNS888779:9:999/++/04=66666;:;<BBH3212,1EIGFGM><4OSSSILHGILSSSLSSSJMSSSRSSOSQSSSSSSSSNSSSSSOJSMJQSSSSSSSSSNMQMJMSSSSSSSSQMLICEGA8IIF::JSSSSSSSSSSSSMSSSQSSSSSNSIFLOSJHBHSPSSSMLOISSSHGJFGA@@@@HFCCDCHFE@@A?B?32222FGGFGGDDLFSRSSSOSSSSSPSSNSOSSGEEJGHGAB88888FSSMSSSSSSSMIH3+++JJHKNSSBBA@IDDGSSSSSRSSSSSMSPSSSSSSSSSSSSSNSSSSSSSOSSSPSESEABASSNJSSSSSSSSSSISHBBEGCBACBSSSSQSNSSSSOSSSSSSSSSSSSSSSSSSSSSPSOMMMHSSSSSSRSSQSNOJLSSSPSSSSSSSSSSSSSSLSQSMJSSSKLSGDCC2/.,(&'&&))/=>?JHKSSSJNSSSSSSQSSSRSSSSRSSSSSSSSNSSSSSSSSSOSSSSRMINMHLHQSSSSSSRSSSFFGGFL=<??BBCBBC@KMISSSSSSSSSSSSJMSHHJLIOSSBNKJGMMSSSSSNSSSOSSSSSSSSSSQSSSSSSSSPROPPSSSRSMKSSSSSSSSSOSSSSSSSSSQSOSPSSSSSSLRLSILSSSSOSSNKKSNKLMHJKISCC@@A<@?;@AADGBCCCCELSSSSJSMJSSSSQSSOSSSSOSSSSSSRSSSSOSSSSSSSSSSSSMMSSSSSRMJSSKNSSSSSSNSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSQSSSSSSSSSSSSSSSSSSNSSSSSSSMJSSSSLSSILMGSSHSSSSSSKSSSMSSSPLSNKSSSSSRSRSRSOSSSSCA@A;=?@1000011555KSGFSSSSOSSSSLIRSSRMK?>>::FPLDSKJ@@@@@SSSRNLIBABBACQSEFSKJPKSRLNKOKBBAAE76,,,?CSSSSSSSSOSSSSSSNSSSSSSSNMSSSSSSSSSSSNSSSSSSSSSSSSSSSSSNSSPOLGFGEHKPSOHH@@@@@IHMLILSSSSSSSSSSSSSSSSSSNKP;FSFIHMGGA;BBLCSRSSOSOSSSSOSSNNKPSGFGJMHHSNSSSSSSSNJIJKSSSSSSSSNSSSSSSNSSOSQSSRRQSSSSLSSSSSSSKSSSSSQSSQSSQSMSSSSSSSSSRSQSSSONHHOSSSMJPSSSSSSOSSSNOI@D@:****8388878777754447>AA77663666556COSSSMOSSSSSOSSSSSSSSSSSSKSOSSSIGFFGHJJJHG====;;899:;<DDIHI>=>AAECEFF@G>763----1*;BRMSSSSSSLSNSSSSLSSSSSQLMSPLSKLSSNSSSSNSSSSSIIGB?JSSSSSQSSLSSSSSSSSSSNJRSSSKNSOSSSSOSSSQSSPSSSSSMJSSSSSSSSSSSSSSMSSSSSJJFFFFSSSSSSSSSSSNSSOSSRSSSSLSPSSSRSSSSSSSPSSSSSSRPSSSSSSSSSSSOKSJSRSSSRSSSSSSSSSSSSSSSSSLSSSSSSSSOSSRSSSSSSSSSSSSSSSNQSMSLSSRSOSSSSSSSSRSSNSSSSIISLRSKSMINSSR<863;>AJKRHSSSSSSSSSSSSSSMSSSSSSSOSSSSSSSSSSSSSOSPSSSOPSLSNLSJGG?FDFHGSSSSLSKNSSSSSSMQSSSSOSSSMSSSSSSSSSSSSSSSSSSSSSSOSSSSSSSSSHB=;;:8::::????HGG;E:2ICBADCFSMSPMHJHGSSSSSSSSQOMOSSOKLSSSSSRSSLSSSSSFFGHKIGMHG;++LJGHHILSSPSMJSSSOSOJJICBABBBSSSSOILSSSSNSSNQSSSSSNSSSSSSSSRSPMSSSPSSSOSQSSNSSSSSPSSSSLSSSSSQSNHSGHHJHG?SMIOPQLSSSSSSSSSSSSSSSSSKGLSJSSSSSSSNJSSLNSNSSSSSSSPSNSQSSSSRPSSSSSNSNRSSSSSRSSSSSSSSPSSSSJSSSSMJLSSSSSQPSSSSNSNLRKLKQQMSSSMKOSSSSSSSSSSSSSSSSSMSNKSSLMSSSSMJLSSSSSSSSRSSMSSLKNSSSSPSSNSSMSSSSSSSNSSSSSSMSSSPMJSSSSSSSSSSSSSSSRSSSSQMH>;3/CGSJSSSSSSSKB?<<=8S@SGO" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-T Revio HiFi SV_88 (~1,344 bp INS) length-varying reads.
+    pub const HIFI_SV88_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84101_240226_232018_s3/77663424/ccs", flags: 0, mapq: 60, cigar: "251M1396I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"DI<IIIDIII<IIDDIIDDIIDD7DDI+DIDDII22D7IDIDDI<IIII+III7ID+IDIDIDD2D7II72IIIDIIDIIIIIDDIIDDDDDDIIDIID<IIIIDIDIDDD<<I2D2+$+DD+<D2$$D+$DDIDDII7IIDDIII2IID7DD7I+DID<II<I2ID+IDI<IDII+I7DDIDD77DDIIIDDIDDIII<IDII2ID<DD<ID<DID7D7IDDIDIDI<IIDDI+2<DIDII+ID7II7IDIDI22222222222IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDIIIIIIIIIID<II7D+7DDIDI2I<IIIDIDIIDII+D<D2<+IDIIDD77IIDDDIDIII+D<ID7IIDDI2IIIIIIDD2D7IDDIDDI7II2IIIIIDID+III<IIIDDDIDDDDDIDIDI+IDIIDD7IIIDIIDIIDID2IIIIIIDD7DDIDIIDIDDIIDDDDID<IDD7I77DDDIIDDI<I<I7II7DIDI<IDIDI<D2II<<DIDIDDIDII<IIDIIIIDDDIDIDDIDI7IIIDID+IDIDIDIDD2I7II$IDDDDDDI<IDIDI7+7IDDDIIDID<ID7D7DDD7I7ID2I77IDDI<ID7IIIIDDI<DDDID2IIIIIIIDIIDI7IID$D22IDDII7IIDD<D2IIDI<I2IIDD+IDI<I2IIIDIDDIII<III<DDDDI7IDIIDDII<IIIDIIDII2IID2IDD77IIDI7DIDII2IIDIDIIIIIDID7IDIDDIIID<IIII+IDIIDDDII2II277I<IIIIIDD<IDIIIIDIIDDI2IIIDDIIDI<I+I7IDDIII<IIIIDDDIDDIIDDIDID<IIII7III<II7I7IDI<I<IIIIIDII+DII7IIDIIDII2IIIDDDDDDDI7IIIID27IIDIDDIIIDIIIDIDI<IIID<I<IID7IIDD<IID+IIIIIIID7IDIDI<I2ID<IIDDIIID7I77II<II<IID<IID7IIDDDII<<D2ID2+IIDD77IIDD7DIDID<ID27+ID7IDID<IIDIDI7IIII2IDDIDDIDD<ID7III<IIDDII+II+IIID<I<I7DDIDI7II7IDDD+$<DI7<ID2IIDI<IDIDDIII7IIDIIDDIII7<ID+2IIDIDID7I<IDIDIIIDIIDIDID<+IIIDDII7D<IDDI<IIDI<IDI<DIID<IIDI<IID2ID+<IDID7IIDDID7$2DD77+III2<IIIDIIDII<IDDDDIIDIDI+IIIIDDI<ID77IID7DDIIDIDID7DIDDI+D7<7ID<I<+27DDI7IDIIIII7II22DDIDID7DIDIDIDIDIDID2IIDI<IDIDIIDIDIIDIDIIDII<IDDIDIIDIIIDDI2<II<IIDDDI$IIIDI7I<ID7+IIDDDI2II+IIIIDIDDID7<I77DDIIIDID7IIIIII<IIDDIIII7II2IIIDIDI2IIIIIIDDIDIDDD2II+DI<IDIDDID+III<IIID<IIIDDDI7DDI<IDI<IIID+<II7I+IDIDIID2I<I2III<<IDII7IDIDDI<I2<DI+IDII<IIDDIDID2IIIDIDDID<D<DIDDI2D2IDIDDIIII<II<II+IDID<IIIDII<IDIIIDDDDDIIIDI<IDDID7<IDIIIDIIIDDID2IDDIDDDI2IIIDDDI+I<I$$<IIDIIDIDIDIDID7DDIDDIDDI+2ID2DDI<IDIIDIDIDIIDDI<II<IDI<IIDIDIDIDIIDII<IDIDDIDI7IIID2DDIIID<II7IIIIDIIDDD+DIIIDDIIDIDIIIIDDII7IIIDIDDIIDIIDDIIDID7+7IDIDDI" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/201856588/ccs", flags: 0, mapq: 60, cigar: "47M1D22M1I113M1I18M1I50M1375I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACTTTTGGGCCAAGACTATGGGGTTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAAATGCTATGTTGAATAGGAAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAATACATGTTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"DD7IID+DDD7I2D+II77II7<DDDIDDID+IIDD<DI<D+<D72<+7III+ID7I<I+D<DDD2IID+DDDD<+DD<D<D<<+ID<DD+D<DD<DD<+727DDDDDDDD<II7+7DI7ID<D<DI<D<+<+DDDID2II<+IID<II<<II<D<+DD7IDDDDID<D<D7I+DD$I<I7<$+IDDD<<DDDDIDDID<7I+IDD7IDDDD7I<DDI<DDDD<DIDD<D7ID<+I2<+DDDDD7ID7I++22DDI<$DDDDDDDDDDDDDDDDDDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIID<22DIIIIIIIIIIIIIIIIIIIIIIIIIIID2<D7ID+D<DDD<D+77DDI<DD<II7IDI<IDD<IIDDD<IID<<I+DD+<7IIDDD+DDI2III<+DD<D+2<<<ID<D+II2IIIIDDI<+III7+IIID<2D<D+D<+7I<+7IDID<D+IID++<DDD<D<2I222222<2D+D<DDD72<IDDDDDID2D7I2ID7D22<DDDI7I27+7<D<IDD7I2D<D$I2DD7I<D7+<<D7+$+IDD7<$7<7<DDID+I<D+IIDDI<+IIII<7<DD<DI+ID$D$72D<2<2+DD27+++2<DDIDDDD7IDDD2II<+I+7DDID7IDDDDI<7IIDDDDIDD<<ID$II7++<+<D<$++DDDDD++DDDID7IIID<D<II<D7I<II<DD+<<+2$DI<+777+IDD+III<IDDDI<ID<D<+D<+DII+DDDDD+IIDDDD7D7ID<2DDI2DD+IDDI<IIDDD<DDDIDD<<+II<DIDDD<D<7D<DDDD+ID<77<+++2772DDDDDDDD+IID727DII7$D2+I7I+I+<2272+$DIID2227D<+DDD2DDD<7IIID+DDD7D777DDDD7IDD<<+DDDDDIDD+I2++7DI2+IID7+<<D<<I+IIIID<+IDDD<7IID<IID<DDI<7D2D+D<II<$DDDD7IID+IIIID2DI<D<2+7$7<DD2IDD227DD2DD7I27ID$IDD7IDD+IIDD<<I<D$2DID<IID<D7I72+2+7<DD2I<7<+<DDD<D<7IDDD<D+IDD<D<<ID<D<22ID7IDI2DDD<DD2IID2IIDD<D+D$D27<2$IIDI<7<<+III7<D<7ID+D7I2DD+III2II<IDDDI7DD7IDD2II<IDI<DIDI<I+I2+<D+<D<D<D+<2772+D+27IDDD7IDDD2D7I2D27D7IDDD2IDD+IIDDI<D<<IID+DDDDD<27D7IIID7IIIDDI<DD2IIDD+IDDD<2D+<DD<DI7I<D$ID<2<<ID<DDID72II<D$I7IIID7ID++DDDD7I$IIIIID2II<D7<I<DD+<I<DDD<D<DDDD<II<77I<D7IIDD<II<D+II+DD7IDDDDDD<D<DD<D$DD<+ID+<<I2II<7IDI777D2II22IDD+DD7IDDD<D<2D<D7I+I<<IDD<D++<DIDDD7ID<DD+<+2II+IID7+7D2D7DIID<+27DDDI2ID2D++I7<72$77+2+7DD7+DIID<DIDD<D7I<D7IIID2IID7I<D27+77+277I2IIID2I<<<DI<DDDI2DDDDIDI<DD7IIDDI2DD<IIDDDD<D<DIDDI<DI<IDD7D<2DDDD7ID$ID7IDID7I<+<DD+I7IIDDDID7ID+<DDI<<IDD7I+IDDDDDDD<DDDD<<ID<2D2III2D<DD++<D7IID72DDD<DDIDDDD+<ID<DD+DDDID<2DD7I+ID<7+7+77++27DD7I<I7ID$DDI<DDDD<DD7I<DD+DDD2IID<+D27IID+D<2DI<+<DDD<DD2D7D<<27<DDIDDD72+D2IID+D<+II<DDD2DD<DDID7IDI<DI" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/16583243/ccs", flags: 16, mapq: 60, cigar: "251M1343I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIII2DII<IDDDIIDIIID7IIIIIIII2IIDIIDIIIIIIII<IIDIII<II7IDIIIIIIIIII2$III7IIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIII<IIIIII<DIIDID<IIIIIIIIIIII7<IIDIII<III+IIIIIIIDIIIIIDIIIIIDIIIIDIIIIIIIII<IIIIIIIIIIIIDIIIIDII<2IDIII<IIIII7IIIIIIIDIIIIIIIIDIIIIDIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IDII<IIIIIIIIIIIDII<IIIIIDIDIIII7III<IIIIIIIII<IIDIIIIIIIII7IIIIII<IIII7III7II7IIIIIIIIIDDIIIIIIDIII<DIIDIDIIIIIIIIIDIIDIIIIIDIIIIIIDIIIIDDIIIDDIDDIIIIIIIIDIIIIIIIIDIDID<I+IIIIDI<I2IDIIIDIIIIIDIIIII2IDIIDIIIII7IIIDIDIIIIII<IIIIIIIIIIII+IIIIIIIIDIIIIIIIIII<II<IIIIIIIDIIIIIDIIIIIDDIIIIDIIIII7IIDIDDIIIIDIIIIIIIIDIDIIIDDIII2<IIII+IIIIIIDIIDIIIIIIIIIIIII2IIIIIIIII2IIIIIIIIIIDIIIII7IIDIIIIIDIIIIIIIIIIIIIIIIII7II7IIIIIDDIIIDDIDIIIIIIIDIIIIIIIIDIIIIIIIIIIIIII7IIIIIIIDIIIIIIIIIIII<III+IIIII7IIIDIIIII<IIIIII7<IIDIIIDI<II<IIIIIIIII77<IIIIIII2IIIIIIDIIIIIIDIIDIIIIIDIIIIDDIIIIIIIII<IIIIDIIID2IIIIIIIIIIID2DDIIDIIDD2+D2D<DIIIIIIIIIIDID2IIII2III<IIIIIIIII$IIIIDDIDIIIIDIIIIIIIIIIIDIIDII<IDIDIIIII<DII<IIIII+DII7DIIIDI$<IIIIIII7II7IIIIIIIII7DIIIIII2II<IIIIDIIIII7II<IIIDIIIIIIIDIII<I2IIIIIII7IIII7IIIIIIIII<IDIDI27DIIDIIIIIIDII<IIIIIIIIII7I<II<IIIIIIIIIIIIIIIIIIDIIIIIIIDIIIIIIIIDIIIIDIIIIDIDDIII7IDIDIDIDIII<II<D2DIIDII7IIIIII7IIII7IIII+IIDIIIII+IIIIDIIIDIIII7IIIIDIIIDIIIIIIIIIIIIIIIDIIIDIIID2IDIIIIIIIIDIIIIIIII<IIIIIIIIIIII<2IIDIIIIIIIIIIIDIIIIDIIIIDDDIIDIIII+IIIIIIIIII7IIIII<D+I7IIIIII+IIIIIDIIII<III<IIIII$DIID<IIIIIIDIIIIIII<IIIIII<DIIDIIIIIIIII<IIDD2IIIIIIII<IIIIDDIIIIDIDIIIIDIIIIIIIDIDIIIIIID2IIIIIIII2IIIII7III<II<<IIIIIIIIIIDIIIDIIDIIIII<IIIIIIIIIIIIIIIII<II2IIIII$7IIIIIIIDIIIIIIIIIDIIIIDDIIIDIIDIIDIIIIDIIIIII<IIDI<ID<II2<IIIDIIDDIIDIIIIIII7$IIIIIII++IIIIIIDIIII<IID+<II<IIIIIIIIDIIIIIIIIII$IIIIIIIIIII2IIIIIIIIIDIII<7IIDIIIDIIIIIIIIIIIIIIDIIIIIIIII<IIIIIII2D<IDII<IIIIIIIIIIIIIIIIDIII+IIIIII7II<IIIIIIDIIIIIDIIIIIIIDIIIII" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/7275863/ccs", flags: 0, mapq: 60, cigar: "251M1342I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"II7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDI7IIIIIIIIIIIIIIIIIIIIIDIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/158403646/ccs", flags: 0, mapq: 60, cigar: "251M1313I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGAAGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIDIIIIIIIDIII<IIIIIIIDIIIIIIIIIIIIIIIIDIIII$IIIIDIIIDIIIIIIDIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIII+IIIIIIIIIIIIIIIIIDIIIIIDIIIIIIIII7IIIDIIIDIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIII7IIIIIIIIIIIIIIIDIIIIIIIIDIIIID+I+IIIIIIIIDIIIIII+IIIII<I<IIIIIDII<II<IIIIII$IIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIDIIDIIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII7IIIIIIIIDII2IIIIIIIIDIIIDIIIIIIIIIIIII<IIIIIIIIII<III2IIIIIDII2IIIIIIIIIIIIIIIIIIIIIIIIIII<IIIDII+IIIIIIIIII7IIIIIIIIIDIDIIIDIDIIDIIIIIIDIIIIIIIIIIIIIIDIIIIIIII<IIIIII7IIIIDIIIIIII2IIIIIIDIIIIIIIIIIIII7$IDIIIIIIIIIIIIIIDI<7IIIIIIIIIIII2IIIIIIIIIIIII<IIIIIIIIIIIIDIIIIIDIIIIIIDIIIIIIIIIIIII7IIIIIIII7I7IIIIII<III+IIIIIIIIIIIIIIIIIIDIIIDIIIII2IIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIDIII7IIIII22IIIDIIIIIIIIIIII<IIIDIIIIIIIIIIIIDIIIII<IIII2IIIIIIDIDIIIIIIDIIIIIIIIIIIIIIIIID+IIIDDIII7IIIIIIIIIIIIIDIIIIIIIIIDIIIIIIII2IIIIIIIIIII+IIIIIIDIIDIIIIIIIIIIIIIIIIIDI7IDIII7IIIDIIID$IIIIIIIIIIIII7$IIIIDIIIIIIIIIIIDIIIIIIIIIDIIIDIIIII7IIIIDIIIDIIIII<IIIIIIIIII7IIID<IIIIIIIIIDDIII<IIIIIIIIIIII+IIII<IIIDIIIIII7III<IIIIIII$7IIIIIDIIIIIIID2IIIIIIIDIIII7IIIIDIIIDIIIIIIIIIII$IID<IIIIIIIIIIIII<IIIIIIIIIIIIDIIIIIIIIIIIIII+IIDIIIIIIIDID<IIII7IIDIIIDIIIIIIIIIIIIIIIDIIIIIIIIDIIIIIIIIIDIIIIIIIIIII7IIIIIDIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIDII$<IIII<I$IIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIII7IIIIIIIIIDIIIIIIIIIIIIIIIIIIIIDIII<IIIIDI7IIIIIIIIIIIDIIIIIIIIII<IIIIIIIIIII7IDIIIIIIIII+III2<D+IIIIIIII2IIIIIDID+<<IIIIIIDIIIIIIIDIIIIIIIIIIIII2IIIDIIIDIIIIIIIIIIIIIIID<IIII2IIIIIIIIIIIID2IDIDIIIIIIDIIIIIIIII7III7I2IIIIIIII2IIIIDIIIIIIIIIII2IIIIIDIIIII2DIIDIIII<IIDIIIIDIIIIIIDI<IIII<II<IIIIIDIIIIIIIIIIIIIDDIIIIIIIDDIIIII7III7IIIIIIII2IIIIIIIIII7IIIIIDIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIDII2IIIDII7IIIIIIIIIIIDIIIIDIIIDIIII2IIIIII<II7IIIIIIIDIIIDIIIIIIDII2IIIIIDII<II7DI7DIIIII<IIIIIDIIDIDIIII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/218433378/ccs", flags: 16, mapq: 60, cigar: "251M1345I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIIIIIIIIIDIIIIDIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIIDIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IDIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIII<IIIIIIIIIIIIIIIII<IIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIIIIIIIIIDIIII<IIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIIIIIIIIIII7IIIIIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIDIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIDIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIDIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIII7IIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<II2IIIIIIIIIIIIIIIIIIIIIIIII<IIIIDIIIIIIIIIDIIDIIIIIIIIIIIIII<IIIIIIIIDIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIII2IIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIII+IIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIII7IIIIIIIIIDIIIIIIIIIIIIIIIIDIDIIDIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIII<IIIIIIIIIIIIDIIIDIIIIIIIII<IIIIIIIIIIIIIDIIIIIIIIIIIDIIII7IIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIDIIIIDIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIII7IIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIII" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-T Revio HiFi SV_88 modal 1327I pair reproducing legacy <DUP> misclassification.
+    pub const HIFI_SV88_MODAL2: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84101_240226_212100_s2/15402350/ccs", flags: 16, mapq: 60, cigar: "251M1327I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/63048691/ccs", flags: 16, mapq: 60, cigar: "251M1327I250M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTCCTGGATTCAGTCATTTATTCATAAAGGTTAAGATTTGTATTTGCAATTATCAAATGTAGTTAAAAATAGAGCAACAAGCATTTAAAAATAACTTTTAAAAGCAACATAGTAAGTGGTTACATTTTGATGATCACAAATATATGCCTACATGACAATGAGAAGCCAACCACCTAATGTTGGCCAAATAAGTCCTTCTGGCCTGGCACAGCAGTTCCTGTTATCACATTGAACAGGGATTCAAAAACAGTGCTTCCCAAACAACTTGGAAGTGAGTCGAATGAGCCTAGAAAGCCATGTTAGGTGATTCAAATAGAAGTCAAGAAAAAATACATGTAAAGTGTTTGAATAAAATCATTTCAGGAAACAGAGTGGAAAAAATAATATTTTAATATTAAGATGTTATTTTAAATATAAATGAGTACCTGTATTAATAAATTAAATATCTGTTGACATTTGAATATCTCATCTATATTTCTAAAATATATAGAGATATAAAGAATTTTCAAATTGGCCAAACATATTTTTTGCTCTTAGTTGTCTTTTATTTAGGTATATGTGGTATATAGTATTATAAACATAATGGGGCATCACTTAAAAAGCAAAGACAAATAAATCATTCATAGCCTTTCAAAAGAAAGAAAAAAAAACACAGAGGCAGCCTGAATAGAATGGAGGAGGAGCCTGAAAAGCAACAGCCCATTTGCTGGAGCACTCATGGCAGATGAGCACGGTGTCTGGGATCTCAAGCTGTCCTGGTTCCAGCATCCCTCCCAGAACTCCCCTTGGGAACACGTTTTACACAAAGACCTTGTTTTCCCAATGTTATAGGTGCCCAATTCTTAATTAAATCATCTCTCACCCACAATAGCCTGTGGAGACCAATGATGCCTGTGGAGAAAGAACACTTTGTTGTGTCATGTTTTGTTTTGAACATCCCTGAAAGTCTAAAAAGAAGGCACCTGACAATCATTGTAAACTGGAAAAGCCAGAAAGAGGAAAAAATGGGCTCTTCAGATTCTGACTCTGTGTTTCAGGCTAAAGATTTCATTTCTACCTGAGATCATAGCATTTTGGAGCAAGGGGAATTCCTAGGGATTGTCTAGGATACACTTCTGGTTCAATACAGAAAAATAGGACGATATCCCTTTACACATTTTTTACTTGTGTTCCCAATAAGAGATATTTTCCTAGAAAAGCTTATCAGGCATTTTACCCAGGCTAAGTAGAACCAAAAGTTCTATTCTATTAATGTTAACATAAAGTTAAGTTTAGAGCTCTTATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-N Revio HiFi chr11:42923723-42924223 WT reads.
+    pub const HIFI_SV88_WT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84059_240304_183205_s3/167317463/ccs", flags: 16, mapq: 60, cigar: "501M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIII$IIIDIDIDII<III7I<I7IDIIIDIIIII2I7DIIIDIDIIDIII<DI+IDIIIIIIIIIII<IIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIDII<IIIIIIDD<IIIIII7IIIIIIIIIII7IIIIIII27IID<IDD7DIDIIIII7IDII<DIIIIIIIDIIIIDIIIIDIIIIIIID+$2DI7I<27IIII2IIIIIDDDII$IDIIIIIIIIIIDIIIIIDII<IIDI<IDD$DDIII2IIDI7DD<I2III<IIDID2I72I<DI<IIIIIIDIIIIID+DDD2IIIIIIIIIIIDI<7DIIII<II7D+IIDIIIIDII7IIIIIII2IIII+IDII+III<DII<II<IIII2I7I7IIIIIIDIIIIDIIIIDIIII7IIDIIIDD<IIDDI<II7IIIDIII<IIIII<IIIIIII7IIIIII<IIIIIIDIID<IIIIIIIIIIDIIIIIIII7IDI7IIIIIIIIIDIII2IIDIIIII" },
+        PoaWinRead { qname: "m84059_240304_203144_s4/37029982/ccs", flags: 0, mapq: 60, cigar: "501M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84059_240304_203144_s4/140903843/ccs", flags: 16, mapq: 60, cigar: "501M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIII7IIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIDIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIIIIIIIIIIIIIIIIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIII<IIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$DIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84059_240304_183205_s3/68487635/ccs", flags: 16, mapq: 60, cigar: "501M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"<IIII<DIIIIDIIIIIIIIDDIIIIIIIIIIIIIIIIIIIIIII2II2III<II<IDI7$IIIIIIII7III+IIIIIIIIIIIIIIIIIIIII<2IIIIIIIIIIIII7IIIIIIIIIDIIIDD2DIIIIIIIII7II<IIIDIIIDIIID<IIIIIID<IIIIIDIDIIDIIIIDIIIDIIIIIIIIIIIIIIIIIIDIIIIDIIIIIDIIIIIIIIIIIIIIIDI2IDI<IDIIIIIIIDIII<IIIIIDDIIIDDID7IIIIIIIIDI2DIDIDIIDIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIII+<IIID<IIII<IDIII<IIIDII+IIIIIIIIIIIIIIIDIIDIIIIIIID<IDIIIIIII<IIIDIIIIIIIIIIIIIIDIIDIIIDI+IIDIDIIIIIIIDIIIIIIIII7IIIIIII7IIIDII+IIIIIIIIII7IIIIIIIIIIIIIIIIDIIDII<DII<IIIIIIIIIIDII7IIIII" },
+        PoaWinRead { qname: "m84059_240304_183205_s3/201067378/ccs", flags: 0, mapq: 60, cigar: "501M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIDIIII<IIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIII7IIIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84059_240304_183205_s3/263130588/ccs", flags: 0, mapq: 60, cigar: "501M", seq: b"GATTTTGTATCCTGAAACTTTGCTGAAGTTGTTTATCAACTGAAGGACCTTTTGGGCCAAGACTATGGGGTTTTCTAGATATAGAATCGTGTCATCTACAAATAGAGATAGTTTCACTTCCTCTCTTCGTATCTGAATGGGCTTTATTTCTTTCTCTTGCCTGATTGCTCTGGCTAGGACTTCAATGCTATGTTGAATAGGAATGGTGATGGCATTCGTGTCTTGACACCACTTAATTTGATCCTCCCAACATTCTTAAGAGACAATATGGAGGTGGTTGCCATCTAGGAAATGAAGAAATGTAACAAGAGGTTATGTATGCAGAAGAAGCTTAAAATTCTGAGGATTTTAATGTCATTGAGATAAGCAGCAGTTGTTGTCCTTACAGAGTAGAAGGTCCAAGGTCATTCTGTACTAGGCTGCTGTCCCTCTTTTTTGTTTCCCATGATGCTGTTATCAATCTAATATGTTTCCCATTCTTTCATGATACATTACCTTCTT", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-T Revio HiFi SV_19 (-3,190 bp > 3,072 bp DEL) inline CIGAR reads.
+    pub const HIFI_SV19_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84101_240226_232018_s3/46534097/ccs", flags: 16, mapq: 60, cigar: "251M3190D186M1D63M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGTTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGTAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"IDD$I7DI7DI2II<IDD<I$IDDIDDDIDIDIDI<2ID++<IDDI<IIDD27DDI<IDI<DII+DI<DDDDD<ID2I2DIDIDIDDIIIIIIIIIIII2DIIDIIDDIIIIIDD+<D<D7DDII+III<II<7DD27DI$7DDIDID7DII+77++2IIIDIDIDDDD<IDIIII7DIDIDDIIDI<II7D77IDIIDI<IIDIIDDIDID7DIIDDII7DIII+IDIDI<DDIDIII7IDIIDI7I<II<ID72DIIDIDDII<IDIIIDI++2IDDIII+II7I<7DII<IDI<IDI7<7IDDIIDIII+D2DID<D7DI+D+D+IDII7DDI2DI<D7I7DIDDIDDD<IDIDD2II<IDI<2IDI<<DII<I<DIID7D+IIDI<IDIDDDDIDDIIIII7IIDIIII7IDI<I7II+DDII<D7DDDDDDD7+7<D<DII2D<7+D7<$+I++D7DDDDI<III7II<77D7D++DDDII+IDII<ID7II<ID" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/202642559/ccs", flags: 16, mapq: 60, cigar: "86M1D155M1I9M3190D28M1I222M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTTCCGGAGGAGATGTACTTGTCCACTAAAAACATCGTTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGTAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"D2D<IDDI+7I+2I7I+DDI<ID+2+<D2DDDDDI2DDDDI<7<DI72I2<2<+DI7DDD$D2I2<7$DI<++DII7D2<22D<IDIIIIIIIIIIII$DII<DIDDDIDII<IDDDII<D<II+<II7D7<I<DDID7$72+2+D+DDDII27<+<DDD+D+IDIDIDDD+2+<<II+D<DDIDI<DIDDDDDD7D2D2IDDDDD<DDID7DDIDDII<<IDI7+<DDI<DDD<7II$DDDID+I+D7D2277<7<2D<IDDII$D<DIIII+<DIDDD+DI+II$DDDDDI<DDI7IDDDD<ID<IIDIII$2D<DDDD+II7DI7+22DI7DII2<I$DDI<<I<+DDII2DDID++DI<D+DD2D<72+<+I7IDDDDD<DDII<I7IDDDDI<IDDIIIII2D$$7III+22DDI7DI2$IDI<IDDDDD7IDD2DDIDDIII$DD<<+7D2II2+I7<DDDI7DII$2I7DDI+<I+<DDID+++2D7D222I7I<" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/231346766/ccs", flags: 16, mapq: 60, cigar: "251M3190D250M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGTAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"I7IIIDIIDII7II<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIDII<II+IIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIDIIII222II<IIIIIIDIIIIDIIIIIIDIIIIIIID<DIIIIDIIIII7II<$III<IIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIDIIIIDIIIIIIIIIIII2DIDIII<IIIIDIII<I<IIIIIIIDIDIIDIDI7II+IIIIIIIIIIIIIDIIIIIII2III<IIII2IIDIIIIIIDIIIDIIIDIDIIIIIIIII$IIIIIIIDDI$IIDIIIDIDIIIDIIDIII7IIIIIIIIDIIIIIIIIDIIIIDIIIDIIIIDIDIIIIIIIIIDIDIIIIIIIIIIIIIII+IIIIIIIDIIIIIDIIDIIII7IIIIIIDIIIDIIIIIIII<ID7IIIIIII2IIDIIIIIDIIIDIIDIIID<IIIIIII2IIIIDII+IIDII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/261227999/ccs", flags: 16, mapq: 60, cigar: "86M1D164M3190D250M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGTAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"I2DDIDDIDII7II<IDDID7IDDI2DDIDIDDDI2DIDDDDIDDI<IIDDIID7I<7DI+<DI2DI22I2DIDIDDID+IDIDIDIIIIIIIIIIII22IIDII7DDDIIIDIDDIIIDDDDI$III2IIDIDIDI2I<<7<77DDIDIII7DDID7IIDIDI27ID<IDIIIIDDIDIDDIIDD+IID<DDDDI7DI<IIDIIDDIDIDIDIIDDII<D7II<I<2+IDD+2D<II2DDII2I<I<I7$IDDDDIIDID2II<IDIIIDI$DIIDDIII7DD2IDIDII7<DI<IDIDIDIDDII2III+$DDIDII<II7II<DI<II<III2DI++DI<DIDDIDII+D<2DDDII<IDII+IDI<I<II<I22IIDIIDII2I7IDIIDIDIIDIDDII+II++<DD+I77DI<II<ID<I<IID7DIIIII<IIIIDIII$IDDII<IDII+DI<<D<DI2+DI+DI<D7<7DI2DI<7I2IDII<DI<II<ID" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/158532942/ccs", flags: 0, mapq: 60, cigar: "251M3190D149M1I101M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGTAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"IIIIIIIII<IIIDIDIIIIIIIIIIIIIIIIII2III<IIIIIIIIIIIIIIIIDIIIDII<IIIIIIIIIII2II<IDIIIIII$IIIIIIIIIIIIIIIIIIDIIIIIDIIIIIIDIIIIIIIIIIIIIIID<IIIII7I<I<DII7I2IIIDIDIDIIIIIIIIIIIIIIIIIDIIDIIIIIDIIDIIIIIIIIIDIIIIIIIIIIIII<IIII<IIIII2IIIIDIIIII<I<III<7II2IDIIDIIIIIIIIIII2IDIIIIDIIIIIIIIIIDIIDIIIIIIIDIIIDIDIIIIIDIIIIII+IIIIDII7II+III2DDIDI7II<IIIDIIIDIIIIIIIIDIIIIIIII2I<IIDIIIDIIIIDIIIIIIIIIIDIIDIIIIIII7II7+IIIII<DID2IIIIIIIIDII2I7<I<IIIIIIIIIIDIDDIDID2I772IIIIII<IIIDIIIDIDII<IIIDIII<II7IIIIDIIIIIDIIDII7IDI" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/62260071/ccs", flags: 16, mapq: 60, cigar: "86M1I165M3190D250M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGTAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"IIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIII7IIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIDDIIIIIIIIIIIIIIIIIIIIIIDIIDIIIDIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIII7IIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIII+IIIIIIIIIIDIIIIIIIIIIIIIIIIIII<IIIIIIIIDIIIIDIIIIIIII" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-N Revio HiFi chr3:101703098-101706788 WT reads.
+    pub const HIFI_SV19_WT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84059_240304_183205_s3/37225635/ccs", flags: 0, mapq: 60, cigar: "668M8D2300M1D714M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATTTACTTGTGAGTCAGTGGACTGAGAGGGAAGGACTCACCCTGAAGGTGGACAGGCACCATGCAATCAGCTGGCCCAACTAGGACAAAGCAGGCAGAAGAAGGGGGATACTCAGCTCATACTGCTTTATTTCTCTTGCTCCCTTCTCGAGTGGGATGCCATCTTTCTTCTGCCCTTGCACATCATACTCCAGGTTCTTTGGGTTTTGGACTCTGGAACTTGCACCAGCAGCCTCTCGGGGATTCTCAGGCCTTCAGCCACAGGTTGGGGACTACGCTTTTGTCTTTCCTAGTTCTAAGGCTTTTGGACTGGAATGAAGCCACCAGCTTTTCTGGTTCTCCAGTTTGTGGACACCCTGTTAGTGAGACTTCTTCACCTTTGTGATTGTGTAAGCCAATTCCGCCTAATAAAATCTCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTCCTATTGGTTCTGTCCTGAAGGGGTGGGTTGCCCCTCCACACCTGTGGGTGTTTCTCGTTAGGTGGAATGAGAGACTTGGAAAAGAAAAAGACACAGAGACAAAGTATAGAGAAAGAAATAAGGGAACCCAGGGAACCAGCGTTCAGCATATGGAGGATCCCGCCAGCTTCTGAGTTCCCTTAGTATTTATTGATCATTCGTGGGTGTTTCTCCGAGAGGGGGATGTGTCAGGGTCACAAGACAATAGTGGGGAGAGGGTCAGCAGACAAACACGTGAACAAAGGTCTTTGCATCACAGACAAGGTAAAGAATCAAGTGCTGTGCTTTTTGATACGCATACACATAAACATCTCAATGCTTTACAAAGCAGTATTGCTGCCCGCGTGTCCCACCTCCAGCCCTAAGGCGGTTTTTCCCTATCTCAGTAGATGGAACGTACAATCGGGTTTTATACCGAGACATTCCATTGCCCAGGGACGGGCAGGAGACAGATGCCTTCCTCTTGTCTCAACTGCAAGAGGCATGCCTTCCTCTTACACTAATCCTCCTCAGCACAGACCCTTTACGGGTGTCGGGCTGGGGGACGGTCAGGTCTTTCCCTTCCCATGAGGCCATATTTCAGACTATCACATGGGGAGAAACCTTGGACAATACCTGGCTTTCCTAGGCAGAGGTCCCTGCGGCCTTCCGCAGTTTTTGTGTCCCTGGGTACTTGAGATTAGGGAGTGGTGATGACTCTTAAGGAGCATGCTGCCTTCAAGCATTTGTTTAACAAAGCACATCTTGCACAACCCTTAATCCATTTAACCCTGAGTTTGACACAGCACCTGTCTCAGAGAGCACGGGGTTGGGGGTAAGGTCATAGATTAACAGAATCTCAAGGCAGAAGAATTTTTCTTAGTACAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCTCTCTTGCTTTTCCCCACACTGTCCCTCTGGAGAACCCTGACTAATACTGTGTGTAAGTCATTTATGAAAAATGATTCATGGGTAGGGTAGCTTATTCCTGTAATCCCAGTGCTTTGGGAGGCTGAGGTGGGAGAACTGCTTGAAGCCAGGGGTTCAAGACCAGCCTGGGCAACATGGTGAGACCCATCTCTACAAAAAATTTTAAAAATTCGTTGGGCATGGTGGTACACTCATGTAGTCCTAGGCATTTGGGAGGCTGAGGTGGGAGGATTGCTTGAGCCCAAGAACTGCAGGCTGCACAGGAGCTATGATCATACACTCTAGCCTAGACAACAGAATGAGACCTTGTCTCTAAAAATAAATAAATAAAGGGCTAGGCATGGTGGCTCACGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGCGGGCGGATCACTTGAGGTCAGGAGTTTGAGACCAGCCTGGCCAACAGGGTGAAACCTCGTCTCTACTAAAAATACAAAAATTAGCTGGGCATGGTGGCACATGCCTGTAATCCCAGCTACTTGGGAGGCTAAGGCAGGAGAATTGCTTGAACCAGTGGGCAGAGGTTGCAGTGAGCTGAGATCGCACCATTGCACTCTAGCCTGGGCAACAAGAGTGAAACTCTGTCTCAAAAAAAAAAAGGAAAGAAAAGAAAAGAAAGATGGTGGCCAGAAGTGGGTAATGGTTGAAGCTGGATATTAGGTACCAGGGTTCATCAAAATAGTCTCTATATTATTATATACTTTTAAATTACTTTTCCATGATGAAAAGTTTCAAACAATTATTATGTATCTTGGGATTAATTTATGTCCCACAATTCAGTCCTGAAAAATAAAGTAAGCACCAATTGTATTACTTTGTAATTAAAAAAATACTTTGCGGGAAAAAAATCCCCATACTTTATACAGGAATGCTTATAGCAGCTGTATTCATAATAGACAAATACAGGGAACAGCTTAGGTGCCCATCAGTAGGTGAATATATAGGCAAACTATAATACATATCAATGTACTACTACTTAACAATAAAGTAGAATGAACTGTTGATTTACACAACATGGATGAGTCTCAGACATTATATTAATTGAAAGACTTACATTGAAAGTACATACCATATGATTCCATATATATCAAGTTCTACATCATGCAAGATAACCTATGGTGGGGGGAAAAAGTCAGAACACTGGTTGCCTCTATATGGGAGGGGAAGGACTAACCGGAAAAGGGTAGGAGGGAACTTTCCATGTGAATAATAATTTTCTATATCCTTTTTTTTTTTGAGAAGGAGTTTCGCTCTTGTTGCCCAAGCTGGAGTGCAGTGGTGCAGTCTTGACCCACTGCAAACTCTGCCTCCCAGTTTCAAGCAATTCTCCCGCCTCAGCCTCCCAAGTTGCTGGGATAACAGGCGCCCGCCACCATGCCCAGTTAATTTTTGTATTTTTAGTAGAGATTGAGTTTCACCATGTTGGCCAGGCTGGTCTCAAACTCCTAGCCTCACGTGATCCAACAGCCTTGGCCTCTCGAAGTGCTGGGATTACAGGTATGAGCCACTGGGCCCAGCCAGTTTTCTATATCTTGATGAGTTTTGGTTTAATAATACAGTTTGTCAAACTCAGGGGATGCTAATTTAAGATTTGAAAATTTCAGTGTATATAAATTTTACTTCAGCAGAAAGGAAACTAAATAAATATTGAACACTAGTTAATGAAATACATGCTGAAGTATTTAGGGAGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGGAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIII7IIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIII+IIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIDIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIII2IIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIII<IIIIIIIIII<IIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIDIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84059_240304_183205_s3/159252702/ccs", flags: 0, mapq: 60, cigar: "2976M1I483M1D231M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATTTACTTGTGAGTCAGTGGACTGAGAGGGAAGGACTCACCCTGAAGGTGGACAGGCACCATGCAATCAGCTGGCCCAACTAGGACAAAGCAGGCAGAAGAAGGGGGATACTCAGCTCATACTGCTTTATTTCTCTTGCTCCCTTCTCGAGTGGGATGCCATCTTTCTTCTGCCCTTGCACATCATACTCCAGGTTCTTTGGGTTTTGGACTCTGGAACTTGCACCAGCAGCCTCTCGGGGATTCTCAGGCCTTCAGCCACAGGTTGGGGACTACGCTTTTGTCTTTCCTAGTTCTAAGGCTTTTGGACTGGAATGAAGCCACCAGCTTTTCTGGTTCTCCAGTTTGTGGACACCCTGTTAGTGAGACTTCTTCACCTTTGTGATTGTGTAAGCCAATTCCGCCTAATAAAATCTCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTCCTATTGGTTCTGTCCTGAAGGGGTGGGTTGCCCCTCCACACCTGTGGGTGTTTCTCGTTAGGTGGAATGAGAGACTTGGAAAAGAAAAAGACACAGAGACAAAGTATAGAGAAAGAAATAAGGGAACCCAGGGAACCAGCGTTCAGCATATGGAGGATCCCGCCAGCTTCTGAGTTCCCTTAGTATTTATTGATCATTCGTGGGTGTTTCTCCGAGAGGGGGATGTGTCAGGGTCACAAGACAATAGTGGGGAGAGGGTCAGCAGACAAACACGTGAACAAAGGTCTTTGCATCACAGACAAGGTAAAGAATCAAGTGCTGTGCTTTTTGATACGCATACACATAAACATCTCAATGCTTTACAAAGCAGTATTGCTGCCCGCGTGTCCCACCTCCAGCCCTAAGGCGGTTTTTCCCTATCTCAGTAGATGGAACGTACAATCGGGTTTTATACCGAGACATTCCATTGCCCAGGGACGGGCAGGAGACAGATGCCTTCCTCTTGTCTCAACTGCAAGAGGCATGCCTTCCTCTTACACTAATCCTCCTCAGCACAGACCCTTTACGGGTGTCGGGCTGGGGGACGGTCAGGTCTTTCCCTTCCCATGAGGCCATATTTCAGACTATCACATGGGGAGAAACCTTGGACAATACCTGGCTTTCCTAGGCAGAGGTCCCTGCGGCCTTCCGCAGTTTTTGTGTCCCTGGGTACTTGAGATTAGGGAGTGGTGATGACTCTTAAGGAGCATGCTGCCTTCAAGCATTTGTTTAACAAAGCACATCTTGCACAACCCTTAATCCATTTAACCCTGAGTTTGACACAGCACCTGTCTCAGAGAGCACGGGGTTGGGGGTAAGGTCATAGATTAACAGAATCTCAAGGCAGAAGAATTTTTCTTAGTACAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCTCTCTTGCTTTTCCCCACACTGTCCCTCTGGAGAACCCTGACTAATACTGTGTGTAAGTCATTTATGAAAAATGATTCATGGGTAGGGTAGCTTATTCCTGTAATCCCAGTGCTTTGGGAGGCTGAGGTGGGAGAACTGCTTGAAGCCAGGGGTTCAAGACCAGCCTGGGCAACATGGTGAGACCCATCTCTACAAAAAATTTTAAAAATTCGTTGGGCATGGTGGTACACTCATGTAGTCCTAGGCATTTGGGAGGCTGAGGTGGGAGGATTGCTTGAGCCCAAGAACTGCAGGCTGCACAGGAGCTATGATCATACACTCTAGCCTAGACAACAGAATGAGACCTTGTCTCTAAAAATAAATAAATAAAGGGCTAGGCATGGTGGCTCACGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGCGGGCGGATCACTTGAGGTCAGGAGTTTGAGACCAGCCTGGCCAACAGGGTGAAACCTCGTCTCTACTAAAAATACAAAAATTAGCTGGGCATGGTGGCACATGCCTGTAATCCCAGCTACTTGGGAGGCTAAGGCAGGAGAATTGCTTGAACCAGTGGGCAGAGGTTGCAGTGAGCTGAGATCGCACCATTGCACTCTAGCCTGGGCAACAAGAGTGAAACTCTGTCTCAAAAAAAAAAAGGAAAGAAAAGAAAAGAAAGATGGTGGCCAGAAGTGGGTAATGGTTGAAGCTGGATATTAGGTACCAGGGTTCATCAAAATAGTCTCTATATTATTATATACTTTTAAATTACTTTTCCATGATGAAAAGTTTCAAACAATTATTATGTATCTTGGGATTAATTTACGTCCCACAATTCAGTCCTGAAAAATAAAGTAAGCACCAATTGTATTACTTTGTAATTAAAAAAATACTTTGCGGGAAAAAAATCCCCATACTTTATACAGGAATGCTTATAGCAGCTGTATTCATAATAGACAAATACAGGGAACAGCTTAGGTGCCCATCAGTAGGTGAATATATAGGCAAACTATAATACATATCAATGTACTACTACTTAACAATAAAGTAGAATGAACTGTTGATTTACACAACATGGATGAGTCTCAGACATTATATTAATTGAAAGACTTACATTGAAAGTACATACCATATGATTCCATATATATCAAGTTCTACATCATGCAAAATAACCTATGGTGGGGGGAAAAAGTCAGAACACTGGTTGCCTCTATATGGGAGGGGAAGGACTAACCGGAAAAGGGTAGGAGGGAACTTTCCATGTGAATAATAATTTTCTATATCCTTTTTTTTTTTTTGAGAAGGAGTTTCGCTCTTGTTGCCCAAGCTGGAGTGCAGTGGTGCAGTCTTGACCCACTGCAAACTCTGCCTCCCAGTTTCAAGCAATTCTCCCGCCTCAGCCTCCCAAGTTGCTGGGATAACAGGCGCCCGCCACCATGCCCAGTTAATTTTTGTATTTTTAGTAGAGATTGAGTTTCACCATGTTGGCCAGGCTGGTCTCAAACTCCTAGCCTCACGTGATCCAACAGCCTTGGCCTCTCGAAGTGCTGGGATTACAGGTATGAGCCACTGGGCCCAGCCAGTTTTCTATATCTTGATGAGTTTTGGTTTAATAATACAGTTTGTCAAACTCAGGGGATGCTAATTTAAGATTTGAAAATTTCAGTGTATATAAATTTTACTTCAGCAGAAAGGAAACTAAATAAATATTGAACACTAGTTAATGAAATACATGCTGAAGTATTTAGGGAGAGATGTACTTGTCCACTAAAACATCGTGGGCCCAGTGTGGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGGAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"IIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7ID+7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIDIIIIIII2IIIIIIIIIIIIIIIIIIIIIII<IIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIII<IIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDI7IIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84059_240304_203144_s4/154079150/ccs", flags: 0, mapq: 60, cigar: "86M1D668M1D1855M1I365M1I322M1D185M1I207M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATTTACTTGTGAGTCAGTGGACTGAGAGGGAAGGACTCACCCTGAAGGTGGACAGGCACCATGCAATCAGCTGGCCCAACTAGGACAAAGCAGGCAGAAGAAGGGGGATACTCAGCTCATACTGCTTTATTTCTCTTGCTCCCTTCTCGAGTGGGATGCCATCTTTCTTCTGCCCTTGCACATCATACTCCAGGTTCTTTGGGTTTTGGACTCTGGAACTTGCACCAGCAGCCTCTCGGGGATTCTCAGGCCTTCAGCCACAGGTTGGGGACTACGCTTTTGTCTTTCCTAGTTCTAAGGCTTTTGGACTGGAATGAAGCCACCAGCTTTTCTGGTTCTCCAGTTTGTGGACACCCTGTTAGTGAGACTTCTTCACCTTTGTGATTGTGTAAGCCAATTCCGCCTAATAAAATCTCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTCCTATTGGTTCTGTCCTGAAGGGGTGGGTTGCCCCTCACACCTGTGGGTGTTTCTCGTTAGGTGGAATGAGAGACTTGGAAAAGAAAAAGACACAGAGACAAAGTATAGAGAAAGAAATAAGGGAACCCAGGGAACCAGCGTTCAGCATATGGAGGATCCCGCCAGCTTCTGAGTTCCCTTAGTATTTATTGATCATTCGTGGGTGTTTCTCCGAGAGGGGGATGTGTCAGGGTCACAAGACAATAGTGGGGAGAGGGTCAGCAGACAAACACGTGAACAAAGGTCTTTGCATCACAGACAAGGTAAAGAATCAAGTGCTGTGCTTTTTGATACGCATACACATAAACATCTCAATGCTTTACAAAGCAGTATTGCTGCCCGCGTGTCCCACCTCCAGCCCTAAGGCGGTTTTTCCCTTTCTCAGTAGATGGAACGTACAATCGGGTTTTATACCGAGACATTCCATTGCCCAGGGACGGGCAGGAGACAGATGCCTTCCTCTTGTCTCAACTGCAAGAGGCATGCCTTCCTCTTACACTAATCCTCCTCAGCACAGACCCTTTACGGGTGTCGGGCTGGGGGACGGTCAGGTCTTTCCCTTCCCATGAGGCCATATTTCAGACTATCACATGGGGAGAAACCTTGGACAATACCTGGCTTTCCTAGGCAGAGGTCCCTGCGGCCTTCCGCAGTTTTTGTGTCCCTGGGTACTTGAGATTAGGGAGTGGTGATGACTCTTAAGGAGCATGCTGCCTTCAAGCATTTGTTTAACAAAGCACATCTTGCACAACCCTTAATCCATTTAACCCTGAGTTTGACACAGCACCTGTCTCAGAGAGCACGGGGTTGGGGGTAAGGTCATAGATTAACAGAATCTCAAGGCAGAAGAATTTTTCTTAGTACAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCTCTCTTGCTTTTCCCCACACTGTCCCTCTGGAGAACCCTGACTAATACTGTGTGTAAGTCATTTATGAAAAATGATTCATGGGTAGGGTAGCTTATTCCTGTAATCCCAGTGCTTTGGGAGGCTGAGGTGGGAGAACTGCTTGAAGCCAGGGGTTCAAGACCAGCCTGGGCAACATGGTGAGACCCATCTCTACAAAAAATTTTAAAAATTCGTTGGGCATGGTGGTACACTCATGTAGTCCTAGGCATTTGGGAGGCTGAGGTGGGAGGATTGCTTGAGCCCAAGAACTGCAGGCTGCACAGGAGCTATGATCATACACTCTAGCCTAGACAACAGAATGAGACCTTGTCTCTAAAAATAAATAAATAAAGGGCTAGGCATGGTGGCTCACGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGCGGGCGGATCACTTGAGGTCAGGAGTTTGAGACCAGCCTGGCCAACAGGGTGAAACCTCGTCTCTACTAAAAATACAAAAATTAGCTGGGCATGGTGGCACATGCCTGTAATCCCAGCTACTTGGGAGGCTAAGGCAGGAGAATTGCTTGAACCAGTGGGCAGAGGTTGCAGTGAGCTGAGATCGCACCATTGCACTCTAGCCTGGGCAACAAGAGTGAAACTCTGTCTCAAAAAAAAAAAGGAAAGAAAAGAAAAGAAAGATGGTGGCCAGAAGTGGGTAATGGTTGAAGCTGGATATTAGGTACCAGGGTTCATCAAAATAGTCTCTATATTATTATATACTTTTAAATTACTTTTCCATGATGAAAAGTTTCAAACAATTATTATGTATCTTGGGATTAATTTACGTCCCACAATTCAGTCCTGAAAAATAAAGTAAGCACCAATTGTATTACTTTGTAATTAAAAAAATACTTTGCGGGAAAAAAATCCCCATACTTTAATACAGGAATGCTTATAGCAGCTGTATTCATAATAGACAAATACAGGGAACAGCTTAGGTGCCCATCAGTAGGTGAATATATAGGCAAACTATAATACATATCAATGTACTACTACTTAACAATAAAGTAGAATGAACTGTTGATTTACACAACATGGATGAGTCTCAGACATTATATTAATTGAAAGACTTACATTGAAAGTACATACCATATGATTCCATATATATCAAGTTCTACATCATGCAAAATAACCTATGGTGGGGGGAAAAAGTCAGAACACTGGTTGCCTCTATATGGGAGGGGAAGGACTAACCGGAAAAGGGTAGGAGGGAACTTTCCATGTGAATAATAATTTTCTATATCCTTTTTTTTTTTTTGAGAAGGAGTTTCGCTCTTGTTGCCCAAGCTGGAGTGCAGTGGTGCAGTCTTGACCCACTGCAAACTCTGCCTCCCAGTTTCAAGCAATTCTCCCGCCTCAGCCTCCCAAGTTGCTGGGATAACAGGCGCCCGCCACCATGCCCAGTTAATTTTTGTATTTTTAGTAGAGATTGAGTTTCACCATGTTGGCCAGGCTGGTCTCAAACTCCTAGCCTCACGTGATCCAACAGCCTTGGCCTCTCGAAGTGCTGGGATTACAGGTATGAGCCACTGGGCCCAGCCAGTTTTCTATATCTTGATGAGTTTTGGTTAATAATACAGTTTGTCAAACTCAGGGGATGCTAATTTAAGATTTGAAAATTTCAGTGTATATAAATTTTACTTCAGCAGAAAGGAAACTAAATAAATATTGAACACTAGTTAATGAAATACATGCTGAAGTATTTAGGGAGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGGTGGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGGAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"DI<<DID<D+III<IDI2I<IIIDDI2DIDIDI+<IDIDIIDID2<IIDID+2DI<IID+II7IID7IDDIDIDIIIDIDIDIDI2$IIIIIDDDIIIDD2DDI7I+7<D$I7<IDI<IIDD<I<+IIII<<IDIDDD+IDIDIDIII2D+ID<7<7IIDI$D<IIIIIIDIIIID$ID7D<D<I+I<DIDIDIDI7D$III<<ID2+D+2DDIDIDDIID7D<I<DI<IDIDIDI7IIIDDID<I+II<IDDD7IIIDDIDIDIDIDIDI+IIDDDIDI7IIII<IIDIDI7IIID2I<II<IIDI<ID77IDD+DDIIDIDDI<I7II7D2I<<I7DDIIDDI<IDIDIIDII2IIII7IIDIIID+<II7D2ID<7IID$IIDIDDID227IIDI2IDDIDI7IIDII<IIIDDII<<IDID7IIDIDDIDIIDIIIDD<II<I<ID<II7II2III+IDDDDI<IDID<I2DI+I77$D2<I7D7D2IIIIDI+DDD<I<IDIDIDDII<I<IDI+DIIIDIIDDDIII<7+DDII<IIIDDIDI2+$DD<III<IIDI<I<D7DDD+<II2D<DD7IIIDI<<$I+7<IIDDIIDI<II2I7II+<<IIDIDIDIDIIDIIDD<I7+2DIIIDIDDDDDID<D7IDI<ID7IIDII2IIIIDIDDIDDIIIDDIIDDID+IIID27I+IIIDIIIDID2DI7IDIIIDIIIDI+I7DDI<I<IDD7D<IDDII2III+7IIDID2IIIIIDDI<IIDDDII772DIDIDDIIIDII<IDIIDIDIDDD7D7I$IIID2DIIIDIDIDID7DI+7IIDIDI<DIDDDID2IIIDD7II<I7III7IIII<ID<2<2IDIDDDIII<II+III7IID2IID+<IDIDIDII7IIDIIDI77IDIDIDII<D2IDDI+IIIDDIIDI+IDIDI$II<DDDDIDIDI7IIIDDDDID<DDI7IDI2IIIIDI+IIDDIDDI+IDDIIDDD<IDIIDDII<IID+IIDDIIDIDIDIDDI<IIDIIDDI27DIDIDDIDDDD7IIDIDD7DDDDIIIDIDII7IIDDDDIDDIDDDDIIIDDIIDDIDII27DDI<$I7D+DDDI+IID+II+IID7I72<I7I2$I7IIID$II2$IDIDIDIIDII<I7IDIIIDDIID7II$IIIIII<DDIDD$7DI2I72ID7III7IIDD7IIDI+IIDIDIDIID<III<IID<I<DDIDDI<<DI<I7I7<2+D7<IDI+IDDDIIDIDIIII<II<IIDIDDIDIDI7ID+II7D2I7IDDD7IIDI2IIIIID<IIDD7IDDDII+IIII7IIIIDI<I<IDDDIIIDIDIDDIDDIDID$IIII+DII+I2II<IDDDII<II<ID2II<III<ID+DI2II7IIIDD<I22ID+DDDID2IIIIDIDI+I2I2IIIIDDIDIDIIII7IIIDI+IIDII2IDD7<IDI<IIDDIIDD77<IIIDDID+I7IID<II<ID<IIDIIDDI+DID2IDDI7IIDIDII<II2IIDI<IIIDIDDIID2+ID7DDI<IDDDDIDI$+DID777$III7I+IIIIIDI<II2IIIDIIIIIDID7IIDIDDI<ID727ID7D+IIDDD2IIDDD2<DIIDDIIII<IIDIDI<II+72DD7DD<I+7IIDIIDI7DDIIIDIDIIIDDIIDID7IDI2I2DIDD2DID2III7DIDIDI+IIIDI<IDDII7IIIIIDIDD<IDIDIDID7272IDIDIIDD72IIIIID7DIDII2DII77III7D2DIIDD+IDDI$DI2I72<2+D<DD+III<IDIDI<D7ID<<+<IDID<+IDDI<$II2IIIIIDDIDIDIID<ID+IID2IDII<IIDIDI+IIIIDI+II77IIIII2III2II<<2ID+DI7IIDII<II2IIID7DIDDD<IIDI<III<IDI7DI+III<IDIDI<II<III<I7<IDDDIDID7IIDID7IDIDDI<I7ID2IDI<IDDDIIDDDIDD2DDIDID7ID<II<7I<DIDIDIIIDIDI<I7I7IDID2+IIIIIDIII7I<I7DI7IIDII<I+7I<I7<IDI22DD<I+<DDII<IIIDDIDDII7II<7<+D<I7ID$IID<IIIDID<IDI+7+DI+IID7IIDDDI<IID<II<I<I2IDI+IDD2<DI<I7DD2DIDIIDI2IIIIII+$7<DIDIIDDI7ID+II<II<IIIDII+<IDDIDI2+DI2DDIIDDI7III2DDIDI<ID7<IIDIIDIIDDIDII<IIDD7IIDI2I<IDIDDIDIDIDDID7D7IDIDI<I7DID$22<2<ID<II+IIDDIDDIDIDID2IIDIDID7DID$D7DIIIIIID<IDIDD<IIID2IID2<IIDII<I<<77IIDDIDI7DIIIII+IDID<<DDI<IIIIIII7I7I<II2DD7IDIID<IIIIIDIDI2III7DII2ID7D7ID<IIIDIIDIID<III7IDID72D7DIDD7ID2<IID2IDIIDIDDDIIIDDD7IIIDI+D+DIIDII2II7DDIDIDIDI$I2<2<DIIIDIID77I<DIDIDDDIDID2IID2IDDIDID<7IIIIDD2DD<ID<D7II+IIIIIII2IIIIIIDDIID2DIDD<I7$IDDDIIIIDDIDDI7DI$DDIIDIII2IDDIIIIDI7IIIIDIDD7DDI<DD7DIID7IDII<IID2IDDIIII<I2+II+IIIIIIIDIIIID7D++2+<IIDIIDDIIIDDDDDIIDIDD7DDD<IDID++7IDIII2IDDID+<<IIIDDDI2I2DDDDDDIIII<DDI<ID+II+IDDIIDIDIDDIIDDD<III<IIIIIDIII<IIIIIIIIIDDID7<+$DDII<IDD+7IIII7I7I<$<<II+IIIII2IIIIDIDID<IDIDI<ID<D<IIDD72D72III$III7I<I<+D<I<I2+<III2IIII<II7II<IDDII<ID7DDD<ID$<DDI+IIIDDDDII<I7IIIII<DIIII72ID7I<IID+IIDDDI2DIDDID7IIDIDDI<IIDIDD7DI<IID2ID<D+<DI+IIIDID2+IDDIDID7II$DIID2IIDDIDDDIIIDI+IID<I7DID2IDIII2DDDIDDI7IIIIDDD7<IDI7IID<II7IDDD+IIIDIIDI<IIIIDI<7IIIIIDIIDIDI<<DIDD7DD7<IDDDDIDI<II7IDI<IIDIDDIIDI<IIID<IIDIDDIDII<IDIDID<IDI<DII22IDD<I227DI7III+D<7I<II2$$7D<IID2$II7II7D<IID<IIIDI<IIID2ID7I<DD7IDD+<$D2IIIII+DIDDIIDIDDIIDIDI$IIIIIDDIDD2IIDIDI7IID<DII<IDD7D7DIII7I<DD+IDDIDIIDIDDID<ID<I7IIDIDIIIDIIIIDID7IDI7<IDIIDIIDDIIIIDIIDDIDDIDIIDIII7DIIDIDIIDIIDDIDI<IIDI2IIIIDIIDDI+II2DIIDIDI<IIDI<IIDIDI+DIDI2DD<IIIDDD2<II7III<IDIDI<II+IID<IIIDID+22IDI7I7<IIDDI<II+I<IID7IIDI<I7IDIID++D<IIDIDID<DID<<D$IIIIIDDD+IIIDDI7D<II<IIDI+IIIDIDDIII<IIII7<<2IDIDDIIDDI7III<IDIDI+DI2IDI<III<IDDIDID7IID<I<ID7DI<IDI" },
+        PoaWinRead { qname: "m84059_240304_203144_s4/47055792/ccs", flags: 0, mapq: 60, cigar: "86M1D2639M1D144M1D104M2I443M1I62M1D209M", seq: b"TTGCTTGAACCCAGGAAGTGGAAGTTGCAGTGAGCCGTGATCACGCCATTGTACTCCAGCCTGGGCAACAAGAGAAATTCTGTCTCAAAAAAAAAAAAAGAAATAACATATTTAAGATTTGCTTTAAAATAATCTGAAGGCAGAGTTAGTGGGTGTGATAATTAATATTAGATATCAAATTGATTGGATTGACAGATGCCTAGATGCTGAATCATTGTTTCTAGGTGTGTCTGTGAGGGTGTTTCCGGAGGAGATTTACTTGTGAGTCAGTGGACTGAGAGGGAAGGACTCACCCTGAAGGTGGACAGGCACCATGCAATCAGCTGGCCCAACTAGGACAAAGCAGGCAGAAGAAGGGGGATACTCAGCTCATACTGCTTTATTTCTCTTGCTCCCTTCTCGAGTGGGATGCCATCTTTCTTCTGCCCTTGCACATCATACTCCAGGTTCTTTGGGTTTTGGACTCTGGAACTTGCACCAGCAGCCTCTCGGGGATTCTCAGGCCTTCAGCCACAGGTTGGGGACTACGCTTTTGTCTTTCCTAGTTCTAAGGCTTTTGGACTGGAATGAAGCCACCAGCTTTTCTGGTTCTCCAGTTTGTGGACACCCTGTTAGTGAGACTTCTTCACCTTTGTGATTGTGTAAGCCAATTCCGCCTAATAAAATCTCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTATCTCCTATTGGTTCTGTCCTGAAGGGGTGGGTTGCCCCTCCACACCTGTGGGTGTTTCTCGTTAGGTGGAATGAGAGACTTGGAAAAGAAAAAGACACAGAGACAAAGTATAGAGAAAGAAATAAGGGAACCCAGGGAACCAGCGTTCAGCATATGGAGGATCCCGCCAGCTTCTGAGTTCCCTTAGTATTTATTGATCATTCGTGGGTGTTTCTCCGAGAGGGGGATGTGTCAGGGTCACAAGACAATAGTGGGGAGAGGGTCAGCAGACAAACACGTGAACAAAGGTCTTTGCATCACAGACAAGGTAAAGAATCAAGTGCTGTGCTTTTTGATACGCATACACATAAACATCTCAATGCTTTACAAAGCAGTATTGCTGCCCGCGTGTCCCACCTCCAGCCCTAAGGCGGTTTTTCCCTATCTCAGTAGATGGAACGTACAATCGGGTTTTATACCGAGACATTCCATTGCCCAGGGACGGGCAGGAGACAGATGCCTTCCTCTTGTCTCAACTGCAAGAGGCATGCCTTCCTCTTACACTAATCCTCCTCAGCACAGACCCTTTACGGGTGTCGGGCTGGGGGACGGTCAGGTCTTTCCCTTCCCATGAGGCCATATTTCAGACTATCACATGGGGAGAAACCTTGGACAATACCTGGCTTTCCTAGGCAGAGGTCCCTGCGGCCTTCCGCAGTTTTTGTGTCCCTGGGTACTTGAGATTAGGGAGTGGTGATGACTCTTAAGGAGCATGCTGCCTTCAAGCATTTGTTTAACAAAGCACATCTTGCACAACCCTTAATCCATTTAACCCTGAGTTTGACACAGCACCTGTCTCAGAGAGCACGGGGTTGGGGGTAAGGTCATAGATTAACAGAATCTCAAGGCAGAAGAATTTTTCTTAGTACAGAACAAAATGGAGTCTCCTATGTCTACTTCTTTCTACACAGACACAGTAACAATCTGATCTCTCTTGCTTTTCCCCACACTGTCCCTCTGGAGAACCCTGACTAATACTGTGTGTAAGTCATTTATGAAAAATGATTCATGGGTAGGGTAGCTTATTCCTGTAATCCCAGTGCTTTGGGAGGCTGAGGTGGGAGAACTGCTTGAAGCCAGGGGTTCAAGACCAGCCTGGGCAACATGGTGAGACCCATCTCTACAAAAAATTTTAAAAATTCGTTGGGCATGGTGGTACACTCATGTAGTCCTAGGCATTTGGGAGGCTGAGGTGGGAGGATTGCTTGAGCCCAAGAACTGCAGGCTGCACAGGAGCTATGATCATACACTCTAGCCTAGACAACAGAATGAGACCTTGTCTCTAAAAATAAATAAATAAAGGGCTAGGCATGGTGGCTCACGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGCGGGCGGATCACTTGAGGTCAGGAGTTTGAGACCAGCCTGGCCAACAGGGTGAAACCTCGTCTCTACTAAAAATACAAAAATTAGCTGGGCATGGTGGCACATGCCTGTAATCCCAGCTACTTGGGAGGCTAAGGCAGGAGAATTGCTTGAACCAGTGGGCAGAGGTTGCAGTGAGCTGAGATCGCACCATTGCACTCTAGCCTGGGCAACAAGAGTGAAACTCTGTCTCAAAAAAAAAAAGGAAAGAAAAGAAAAGAAAGATGGTGGCCAGAAGTGGGTAATGGTTGAAGCTGGATATTAGGTACCAGGGTTCATCAAAATAGTCTCTATATTATTATATACTTTTAAATTACTTTTCCATGATGAAAAGTTTCAAACAATTATTATGTATCTTGGGATTAATTTACGTCCCACAATTCAGTCCTGAAAAATAAAGTAAGCACCAATTGTATTACTTTGTAATTAAAAAAATACTTTGCGGGAAAAAAATCCCCATACTTTATACAGGAATGCTTATAGCAGCTGTATTCATAATAGACAAATACAGGGAACAGCTTAGGTGCCCATCAGTAGGTGAATATATAGGCAAACTATAATACATATCAATGTACTACTATTAACAATAAAGTAGAATGAACTGTTGATTTACACAACATGGATGAGTCTCAGACATTATATTAATTGAAAGACTTACATTGAAAGTACATACCATATGATTCCATATATATCAAGTTCTACATCATGCAAAATAACCTATGGTGGGGGAAAAAGTCAGAACACTGGTTGCCTCTATATGGGAGGGGAAGGACTAACCGGAAAAGGGTAGGAGGGAACTTTCCATGTGAATAATAATTTTCTATATCCTTTTTTTTTTTTTTGAGAAGGAGTTTCGCTCTTGTTGCCCAAGCTGGAGTGCAGTGGTGCAGTCTTGACCCACTGCAAACTCTGCCTCCCAGTTTCAAGCAATTCTCCCGCCTCAGCCTCCCAAGTTGCTGGGATAACAGGCGCCCGCCACCATGCCCAGTTAATTTTTGTATTTTTAGTAGAGATTGAGTTTCACCATGTTGGCCAGGCTGGTCTCAAACTCCTAGCCTCACGTGATCCAACAGCCTTGGCCTCTCGAAGTGCTGGGATTACAGGTATGAGCCACTGGGCCCAGCCAGTTTTCTATATCTTGATGAGTTTTGGTTTAATAATACAGTTTGTCAAACTCAGGGGATGCTAATTTAAGATTTGAAAATTTCAGTGTATATAAATTTTACTTCAGCAGAAAGGAAACTAAATAAATATTGAACACTAGTTAATGAAATTACATGCTGAAGTATTTAGGGAGAGATGTACTTGTCCACTAAAAACATCGTGGGCCCAGTGTGTGCCTCACACTTCTAATCCCAGCAGTTTGGGAGGCTGAGGTGGGCGGATGGCTTGAGTCCAGGAGCTGGAGACCAGCCTGAGGAACATGATGAAACCTTATGTCTACAAAAAATACAAAAATTAGCCAGGTGTGGTAGTGTATACCTATAGTCCCAGCTACTTGGGAGGCTGAGGTGGGAGGATGGCTTGAGCCCAGAGGAGGAGGTT", qual: b"IIIIIIIII2III7IIIII2III7IIIIIIIIIIDI777IIIIIDDID7IIIIIIDIIIDII<II<IIIIIIIIDIIIIIIDIIII+IIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIDII$2DIIIIDIIDI2IIIIIIIII<IIIIIDIIIIIIDIIIIIIIIIIIIDIIDIIIII2I<2III<IIIIIDIIIIIIIIIIIIIIIIII<IIIIIDIIIIII<IIIII2IIIDIIIDIDII<IIDIIDIID7IIIIIIIIIIIDIIDIDIDI2IIII<IIIIII7IIIIDIDIIDIIIIDIIIDI<IIIIII7IIIIDI2IIDIIIIDIIIIIIIIIDIIIDIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIII<I+IIDIDIIIIIIDIIIIIIIDIIIIIIIIIID<IIIIIDI7IIIIIIIIDII2IDII<II<II7IIIDIIIIID$DIIIDIIIIDIIIIIIDIIDII+IIIIIIIIIIDIIIIIIIDDIIIIDIDI7IIII7IIIII2III7I<<IIDIIIIDIIIIIDII2III2IIIIDIIII<IIDDIIDIIII+IIIIDDIDIII+III2IIIIDII7I2IIIIIIIDIDIDIIDIIIIIIDI+II<DI<<I2I+IIIDDIIIIIDIDDIIIIIIIIIDDIDIIIIDIIIIII<ID2IIDIDIIIIIIIIIDIDIIIIIIIIDIIIIII<I7III<I2IIIIIII<IIIDI+IIII$ID2II2IIIIDIDIIDIIII2IIIIIII<IDIIII2II2IIIIIIII7DD$I2I<IIID+II72IIIIIIII<IIDIIIIIIIDIIDIIIIIIIII7IIII7III<IIDI+DIIIIII<IIIIIIIDIDDIII<IIIDIIIIIIIIIIIIIDIIIIIIDDDIIIIIIIIIIDII7I2IIIIDIIII7IIIII2IIIIIIIIIIII+IIIIIIII<IIIIIIII7IIIII2DIIIIIIIIIII7II7I2DI7IIIDIIDIIIIIIIIIIDI7IIIIIIDIIIIIIIIIIIIDIDIIDIDI7IIIIID7DIIDI7IIIIIIIIIIIIDIDDIIIIDIIIDDIIIIIIIIIII<II7IIIDD$2I<IIIDII<III<IIIII<ID+I7IIII+IIIIIIIIIIIIIII7I7IIIIIIIIIIDII<IIIIII<IDI+IIIII7IIDID<III<IIIIDIIIIDIIIIIIIII<DIII<IIIIIIIIIIIIIIIIIIIIDID2ID+IIIDIDIIIDIIIIIIIDID<IIIIIIDDIII7IIDIIIIDIIIII7+IIID2IIIIIIDIIII7IIIIIIIII7I<IIIIIIDIDIDIIIIII2IIDIIIIIIII7IIIID$IIDIII7III+IIIDIIDIIIIIDIIIDII2<I7II<IIIIIIIDI7I2IDIIIDIIIIDIII<III<ID7IDDIIIDIIII<IIIII2ID+II<IIIIIIIIDIII<IIIIDDDIIIIDIIIIIIII<IIIIDIIIIIIIIIIIIIIIIII7IIIIIII<IIDIIII<III$IIIIIIIIIDIIIIDIDDIIIIIIIIIIID<+II<DI$IIII7DI2IIIIIIII+I+IIIIDIIIIIIIDIIIIIIIII$IIIIIIIDIII<I<III7IIIDDIIIIIIDIIIIIIIIIIDI<DIIII7IIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIIII+IIIIIIII+I7IIDIDDIIIIIDIIIIIIDIIIIIIIIIIIIIIDIII<II+IIDIIIIIDIIIIII<IIII+IIIIIIIIIDIDIIIIIII7<IIIIDDIII<IIIDIIIIDDII<IIIIDIIIII2IIIIIDII<IID7IIDIII7II<DIIIIIIIIII<2II<III<IIDD<I<III<IIIII7III7IIIIDIII<I<IIIII7II7IIIIIIIIIIIIIDI7III7ID<III2IIIDIIIII<II<III+IIII<IIIIIIDIIIIIIIIIIIIDIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIDIII$IIII7IIDIIIIIIDIDIIIIIII+IIIIIDIIIIIII+II<IIIIIDIDID7II<IIIIIII+IIIIIIIDIIIIIII<II<III$DDIDIDII7III7IIDIIIIIII2IIDIDII2+IIII<I<IIIDIIDIDIII7I<IIIIIII<IIIIIIIIIIII2IIIIIDI7IIIIIIIIDIDIIIII2IIDIIIIIIIDIIIIIII<IIIIIIIIII+IIIDIIIII2IIIDIIIDI<IDDDIIIIDIIII7IIIDDIDIDIDDIIIDDIDIIIDIIIIIIIIIIIIIIIIIIIIDIIDIIIII2DIII2DI<IIIIIIIIIIIDIIIIIIIIIIDIIIII7IIII7IIIIIIIIIIDIIDIDIIDII7I2IIIDIIDIIIIIIIIIDIIIIIII7III<ID2IIDIIII22IIII7II<I<IIIIIIIIIIIIIII7IIIIIIIIIIIIII2IIIIII+DIII7DIII2II<DIIII+IIIIIIIDDI$IIIDIIIDIID<II+IIIIIIIIIIDIDIII$III7<7IIDDIIIII7I<IIIIIIIIIIIIIIIDIII2IIIIIIIIDDIIII<II$IIIIIII+72<DIIIIIIIIIII2II2+IIIIIIIDDIIIIIIIDIIIIIIII<ID<IIIIIIDIIIIDIIIIII7II<7IIIIIIIIIDIIIDIIIIIIDDIIDIIIIIIIIIIIIIIIIIIIII<<IIDI$I$IIIIIIDIIDIIIIIIIIIIIIDIIIDIIIIIIIIDII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIDIIIIIIIIIIIII<IIIIIDIII7IIIIIIIIIIDIIII<IIIIIIIIIIIIIIIIIDIIIIDIIIIIIIDIIIIIIIIIDIIIIIIIIIIDIIIIIIII2ID<+DIIIIDIIID+I<I2I<II7<IIII2II<IIIIIIII7IIIIIIIIIIIIII7IIIIIIIIIDI7IIIIIIIIIIIIIIII+I7II+IIIIIIIDIIIDIIDIIIIIII<IIIIDIIIDIIIIIIIIIIIII7IIIIIIIIIIII2IIDIIDIIIDDIIIIIIIDIIIIIDII<DIIIDIDIIDIIDI<DIIII$DDID2DDIDIDI$IIIDIIDIII+DIIIDDIII2IIIIIII7IIIIIIIIIIIIIIIIIDII<IDIII7DIDI2I72III+IIIIIIIIII<IIIIDIIII7IIII<DIIIIIIDIIIDI+IIIIID2IIIIIIDIIIIIIIIDIIIIIIIDIIII7ID2IIIIDII++IIIIIIIIIIIIIIIIII+IIIDIIIIIII<IDIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIII$III7IIIIIIIIIIIIIIIIIII2IIIIIDIIIIIIIIII7I<IIII2IIIDIIIIIIIDIIIIIDI7IIIII+II+IIIIII7IIIIIIIIIIIDIIIIIIIIDIIIDII<DIIII7IIIIIIIIII<IIDIIIDI7DI+$DIIIIIIIIII<IIIDIIIIIII<II<IIIDIIIIIDII+III2IIIDIIDIII7I+72$7I2II2IIII7IIIDIIII2IIIIDIDIII<II2IIIIIIIIIII2IIIIIDIIDIIII<IDIDIIDII<IDIIIII2DIIIDIIIIIII7IIIIDIIIII2II<DI+7IIDII7IIIDIII7IIDI<<I<IIIIIDII2II+I7I" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-T Revio HiFi SV_242 (~2,450 bp VNTR INS) reads.
+    pub const HIFI_SV242_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84101_240226_232018_s3/4784967/ccs", flags: 16, mapq: 60, cigar: "28M4D156M1D43M1D27M2432I112M11D118M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGAATGGAATGGAGGAATGGAATGGAATGGAAGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAGTATGGAATGGAATGGAATTGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAAAGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAAAGGAATGGAATGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATTGAAATGGAAATGAATGGAATGGGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAAGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGTGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGATGGAATGGAATGGAATGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGAATGGATGGAATGGAATGGATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGATGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGACTCGAATGGAATGGAATGGACTGGAATGGATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGACCGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIII7III2IIIIII7IIII+IIIIIIIII<IIIIIIIIIDIIIIIIIIIIIIIIII2IIDIIIDIIIIIDIIIIIIIIIDIIIIII+<III7IIDIIII7IIII7IIIIDIIII7IDIIIIIIIIIIIIIID+IIID2I2IIIIDDDII+IIIIDIIDIDDD7IDIII2II7III<$IDI7DI7IDDIDIIIIIIIIIDIDIIIIIIIDIDIIIIIIIIIIIDIIIIDIIIIDIIIIDIIIIDIIIIII2IIIIIIIDIDIIDIDIIDIIIIDI<IIIIDIIIIIIIIIIIIDI<<IDIIIIDIDIIIIIIIDI<II7IDIIDIIIIDIIIIDIIII+IIIIDI<DI2IIIIDIIIIDIDIIDIIIIDI2+IDI2II<I<II<IDIIII<IIIIDIDDIIII$IIII2III<IIIII7<+IIDIDII7IDIIIIIII<IIIIDIDIIDIDII<IDIIDIDIIDIIII+I2DI$IIIIDI<IIDIIIIDIIIIDI<IIDIIII<IIIIDIIIIDI<IIDIIIIDIIDD7IIIIDIDIIDIIIIIID7I<IIIIDIIIIIIIIIIII7I7IIIIII++I2IIIIDIIIIDIIII<IIDIDIIII<DDI7+2$IIIIII<IDIIDIIII7ID+I<IIIIIIIII<IIII7I<IIDIDIIDIDIIDIIIIDIDDIIIIIIIII7I$IIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIII<II<IDIIII<IIII2<27D7I7DI7I7IIDIII22+++2$DDID2+$IIIIIIIII<IDDD2ID+IDIIDI<D++DI+7IIDIDIIDIID$$DD<IDIIDI7IDDI<IIIIDIIIIDIID$IIIIDIIIIDIID+$$D+7<22I<IIII+I2+IIII2I$D$<$++$I2<I$$727I+IDII2IDIIDID7IDII$IDIDDD2<IIIDIIIIDIIIIDIIII2I<<I<IIII<D++I2D2IIDIIII2I<II7IIIDIIII<IDDI2I<II2IIIIDIDII2I<IIDIIIID+$$I<IDIDDIDIDII<D+2$D<I<7++IDDI<D$<I27DII7I7II<I2D27$IIDIIIIIIIIIIIIIIDID<+IIIIDIIIIDI<IIDID$II$+<II7D2IIIIIIIIIIIIDIIIIDIIIIDIDIIDI2DIDIDII77+DI<7I2ID<DDD+I7<I<DDDI7DD2I<D<DI<IDDI<IDII<I++I2IIIIDD$<+<I<DI<I2+2<I<DI<IIDIDIIII7+DD7+ID<I2D<+22IIII7IDD27IIDI<IDDI2D<DI<D<DI2I+II$I7IIDID7IDD++I+D<2IDDIIIIIIIIDIIIIII7<IDIIII++2II<IDIIDI<DIDIDD+7D<DD$77I<I<<D2I7DIDIDDD7ID72$IDDI<I$+I<IDIIDIDIIDIDII+D2IIDI72I<DDI777++I++272+2+$2I77I7I72+$+IIDD$II+IDII+2<I<$$D7<D$222D2II<IDD7+IDDIDI<7<+DDDI<I7DIDI+$IIDDDDDDIDI2IDD<7DI2D2D7I<7I2D++++IDII7I<272D++<2D7$+<D7D+D2DI22D7+2D7D<I7+++I+II2+7DD7I7DIDIDDD7IDI<7D<DI$I7+7I2D2$D+2ID7I27277+IDDIDI2II<ID7I<++DIDI<72+I$IIDIDIIDI7<D7DDDIDI<2D72+2I7D7+<<DDDI<D$+I+I<$I7IDII<IDDIDI++D2+D7IDIDDIDI<<<27ID7IDI2+<+I<D<<7+<+2D2DI<I272+IDDI2I<DI2I<DI2I<7<2+2II<IDDI7IDDI2I77I<DDDD<IDDIDIDIIIDI<7+<I7D2DI7I<DI$I<DIDIDDI<IDDD<IDDD2D<IIDI<DIDD+DIDIDDI2DDIIDI+7DDIDII$<<<22+DI7I<DI2I<DI7I<DI2I+II+IDIIDIDDI<I2DI<IDI++II<<I7IDII<I+DI<IDIIDI2II<I2II<IDIID22<7+D7DI7IDD<2D7$I<I2II<I$D7IDIIDIDDI$DDDD$D2I2<+2D7<2IIDIDDII+<I<D<DI<I2D2D<<I$+2DIDI2I<777<I2D7I77DD7I<IDII7I<ID+I$DI2IDIID+2DI7<7<I<DDD7+$2II+DDI77I+72$ID+III22I2D7DD<D7IID7+IIDI<<D+$2I<<DDDDDII2<DDI2II7727D27++<+$+<$+IDDI<D+DI<I<DD<7++$$D7DI2I<DDDD7II<IDIID$+2D277DD+<7DI<IDDD+77DIDD7II<I<DI<I<DD$I27I<I<DI<I<DI<I<DI2D2DI<I<DI<$2I<I<<ID<DI<I<DI<I2DI<I<DI<I<DI<I27I<I<DI<I<DI<I<DD+I7+D7I7+D7I<DI<I7277D22D<I<DI<I<+D7I<DI2I<DI<+<I<<2DI7I2<I2I77I2I77I2D2<+727I2DDI<I<DI2I<DI772D27<D+I<D+<I<DI<I<DI<I<DI<D+DI<D2$I+2$++$DI<I<DI2I+2<2I++D7+<D2<2DI<I<DI<<2DI<I<DI<7$$7I<DI<I<DI<I<DI<I2DI<I<D2727<22DI<I<DI2I<DI<I<DI<I<DI77<II+27D+$22DI<I<DI<I<DI<I<DI<I<2D++2D277I7DD$DI<I<DI<<2DI<D7DI<I727+$$D+I<DI<I<I7DD727I2IID<7+II<D2IDD<7IDIID<I777II22<<I7DIII2$DD77I<DID++2+$2DII<22II+2$I22+7<+7++DD+$$I$7IDII+I<D22DII7$27++ID+DDI7DD+IIIIIIIIID<7IIII$II<++<IIIIIIDIIIIIII<IIID<I<IIIIIIIIDDIDIIIIDIIIIIIIDIIIIIIIIIIIDIIIIIII7IIIIDI7" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/200020773/ccs", flags: 16, mapq: 60, cigar: "28M4D236M2434I24M1D74M11D123M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGATGGATGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGATAGGAATGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGAATGGATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGACATGGAATGGAATGGAATGGAATGGAAGATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGATGGATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGATGGAATGGAATGGACTCGAATGGAATGGAATGGACTGGAATGGAATGGAATGAATCGACTCGAGTGGAATGGAATGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIDDIIIII<IIIDIIIIIIIIIIIIIIIDIIDIIIIIIII2IIIIIIIDIIIIIIDIIDIIIIIIIIIIIIIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIII<IDIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIII<IIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIII+I+DDIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIII<IIIIII7IIIIDIIIIII+IIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIDIIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDI2IIIIIIIIIDIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIII<I7IIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIII<IIIIIDIIIIIIIIIIIDIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIII7IIDIDIDIIIDIIIIIIIIIIIIIIIDIII+IIII<IIIIIIIIIIIIIIDIIIIIIIIIDIIII2IIIIIIIIIIIIDIIIIIIIIIIIIIIDI7II2IDDI+IIIIII<IIIIIIIIIDIIIIDIIIIIIIDIDIIII<II7IIIDDI$II7IIIIIIIIIIIIII7IDIIII<DDDIIII<IIIIIIIIIII+IIDIIIIIIIIIIIIIIDI<IIIID7I7IDII7I7IIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII2DDIDIDI<IIII7I<IIIIDIIDD7IIIDD7IDIDIIDID<I2IDII2IDID+IDII<ID<$DDIIDIDII<IDIIDIDIIDIDIIIDII2IDII<I+DIDIDIIII<IIIDDII<7$$+7$+IDIDII2IIDI$IDII<DDIIDII<I$+IIII<IIDIDI<<IDID7IDII2IDIIDI2II<IDII<IDIIDI+7ID772DD<DIIDIDII2IDII<7<IIDDDIIDI2IIDI<DIDIDID+IDII<IDIIDIDIIDIDII<IDIIDI<IID<7$I7IDIIIDIIDIDIIDI2IIDIDII$7<IDIDIIDIDII<IDIIDIDIIDIDII<I2DI+I2II+272++++$+2$$$7D27$72IDII<IDII2IDII<D2IIDIDIIDIDIIDIDIID+<I<I<IIDIDIIDIDD72IDID<ID7I+7DI7ID+<DDDDI+DDDD$7$$I2DD<D77DI7IDI<DIDIIDIDIIDI2I7IDII<I<IIDIDII2IDIIDIDIIDI<IIDIDII2ID<IDI7DD<<++I$I<IIDID<IDI<IIDI2IID7+$2+DI<IDIIDIDIID$DI<IDDI7IDIIDIDIIDIDIIDIDII$IDII+IDII<2$D$IDIIDIDIIDIDID<IDII22I$IIDID<IDI<D7IDIIDIDIIDIDIIDIDIIDIDII22D2DDDID++<2$I7II7777+72+$+I+DIDIDIIDIDIIDIDIIDID<I2IDIIDIDII<IDIIDI<D7<I<IIDD2DIDIDIIDI<DD<IDIIDD<DI<I+DI7I<II2IDIIDIDIIDIDII<I2II22$$2D2+D<IDIIDIDII2ID+D+DIIDDDD<+I<IIDIDIIDI27I7I<IIDIDID+I2II<ID<II$D<DII7II<IDI<2I7DIDDIIDIDDIDIDII<I7IIIIDIID2DD+IDIIDIDIIDID<IDI27IDI2II<IDID<IDIIDIDIIDIDII2$7D$IDID2I2II22<D7IDDI2D+7D$IDII7D<II<I7D2IDIIDIDII$IDII2IDDIDD22I<IDIIDIDII7I$DIDIDIIDIDIIDIDII<I+II<IDIDDD7DD2IDIIDI2IIDIDIIDIDIIDIDDIDIDIIDIDIIDI++I<DIIDIDIIDIDID22I2II2IDIIDIDIIDIDII<IDII<IDII7DDD$+DII72DII<D2IID<+2IIDIDIIDIDIIDD277+I2IID<++<<I$7II<IDII2I$2IDIDIIDIDIIDIDIIDI<DIDIDIIDIDIID<$D$277++$D+I<DI<I2DII<II<IDII<I+IIDID7IDI2IIDIDIIDIDIIDIDIIDIDII<IDIIDIDI<DIDIDD7I7$<<22I<IDII<I27I2IDII<ID<I<I<DI2IDIIDIDII+D2$I2IDIIDIDIIDIDIIDI2IIDIDIIDI2II<ID7IDI<DI2+$<<I<ID7IDID<IDIDII<IDII<IDII<IDIIDI7<I2I2II<IDIIDIDIIDI2D<DID+D$7+D$2+D$<<7I$IDII<D<IDII2II<IDII2I2IIDIDIIDIDII<I2$+$<D<++2I+2I7I+IIIII<DD<I<I27$D+<+DII<III<IIDI2D2DID$IDIDII<I<IDIIDII<IDDDI+<IIDI+IIDD2<IID<IIID<DDI<7I7+DIID227D<77IIIIIIDD7IIIDI2ID<D2IIIIDIII<2II<+$+IIIIIIII<III2<IIIIIDIDIIIIII7IIIIIII<IIIIIIIIIDIIIIIDIIIIIIII777IIDIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/233049854/ccs", flags: 16, mapq: 60, cigar: "28M4D147M1I72M2462I90M1I21M10D129M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGGAATGGAATGGATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGATTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGGAATGGATGAGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGACTCGAATGGAATGGAATGGACTGGAATGGAATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATTGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIID<III27IIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIDIIIIDIIIIDIDIIIIIIIDIIII+$7+IIDIIII<IIIIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIDIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIDIIIIIII<IIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIDIIII<IIIIDD<IIDIIIIDIIIIIIIII2IIIIIIIIIIIIIIIIIIIDIIIIII<IIDIIIIIIDIIIIIIIIIIDIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIDIDIIIIDII7IDIIIIIIIDIIIIIIIIIDIIIII7$IIDIDII<IIIIIIDIIIIIIIDIDIIDIIIIIIIII<I$DI7IIIIIIIIIDIIII7IIIIIIDIIIIIIIDIIIIIIIIIIIIIIIIIII2<DIIII+DIIIIII7IDDIDIIIIIIIIIDIIIIIIDIIDIIIIDIDIIIIIIIIIDIIDIDDIIIIII2IIIIIIDII<II7IDIDIIIIIIIDIIIIDIIIIDIIIIIIIIIDIIIIIID<IDIIIIIIIIIIIIIIDI2IIDI27I2$$DIDIIII+IIII<IIIIIIIIIDIIIIDIDII7IIIIDIDIID2<DI2I<IID$DIDI$+IDID2I2IIDIDI<IIDI7DIDIDIIDIIIIDIDIID7<+2IDIDIIDIIIIDIIIIDI7<IDIDDDDD+2<I<2I2IIIIDI<DID<DIIDDDI77$DIDIII+7I<<DDI7<I7III7DI2II<<2<7DI<2I+IDII7I7II7DDII<77ID2I++I+7ID7IIIDIIDIID2$2II7IDIIDIDIIDIDIIDIIII7IIII7IIII7I<II7I7<I2IDDIDIIDID7+$2<77IIDIDIID77IIDIDID+I<2I<I7DIIIIIIII2II<IIII7IDII<DD++DDDIIDDDIDDDDII<I2<DDIDIIDIDI<2I2IDII2<<27<II<I2II7I7DI2IDII7ID7I<I2<IDIDIDDI2II7I2DI2I7II2IDID2IIII7IIII2IIII$IDIIDI+II<2$2D+D+I7DDDDD+DDIDD<7II27+DI2IDIII+IDII$<<II+2+D$IIIIDIDII2<<I7IIIIDIDII<IDD72ID77<I+IIDI2IIDI2D77I7IIDIDIIDI27IDDDI<I<II7IIII<I<IIDIIIIDDD7I<IDI7DI<DIDIDIIDIIII<DDIID+22+I$IIIIDIIII7IIII<IIIIDI<II2IDIIDIDII<IDII<I+I7<IDIIDI<DI<IDIIDIDIID27<+I<7I7I7II<D2I7DI2IIDIDIIDIDI+2IDD2+I+D<2I+IIDI<D7DIDI2IDII27+IIDIDII<D2D2ID<I7<IDDD+IDI7DIDIIDD<+I7DIIDD2II<<7<72IDIII<DII<2$7I<27II<IDIIDIDIIDIDII7IIIID727IDIDII$22I7D7IIDI+II2D2<I<2D2I<I+IIDI7IIDIIIIDIIII<IDIIDIIIIDIDII7+2IIDIIIIDIIIIDI7IIDIIIIDI<DD2I<II2IDIIDIIIIDIDIIDIIIIDI+IDDID2IDIDII<I<II2IIIIDIDDI2I7IIDD<$IIDI7IIDIDIIDIIIIDIIIIDIIDI<IDII7IDII7IIDIDIIIIIIDIIDIIIIII7DIIIIIIDIIIIIIIIIIIIIIIIIII<DIIDDIDDIIIDIIIIIII77$I2IIIIIIIII7IIIIIIIIIIIIIIIIDII<IIDI2IIIIIIIIIIIIIIDI<IIIIIIIIIDIIIIIIIDIIIIIIIII<I<DIIIIIIII+IIIIIIIIIIII2IIIIIIDIIII2DIDI<II7<+IIII7IIII7IIIIIII7IIII<I<IIIIDIIDIIIIDIIIIIIIIIDI2IIIIIIIDIIIIID<DIIIIII$IDDD<+I2IIII<IIID2IDIIDIDIIII7IIII$<IDIDDDDDDIIDIDIID+I<<I7IDIIIIIIIIIDIIII+7D+I7IIIIIIDDI7IID<D+ID7ID$I22III7IDDD<DIII7IIDDDDDIIIII+IIII7IDIIIID<<<D$2IIDDIIIIIDII$77D$IIII7+D<IIDIDII2<+IIDI<IIIIIDI2IDIIIIIIIII22IIIIIIII7DIDIIIIIIIIIII2<I$IIIIIIIIIIIIIIII7IIIIDIIDIIID<I<D7DD+2I2D7II2IID$+<IDIIIIIIIIIIDID$I<I2DI2I7IIIIDDIDI7DIDIDIDDIIIIIIIIIIIIIIIIDIIIIIIDIII<7DI<II+IIIIII<IIII$DID7II<IIIIIIIDII+++27IDI7<I7II22II<IDI+<I<IIDDD7IDIIIIIIIDI<IIIIIII<I+IIIDIDDIIIIIIIIII<IDII7$$IIIIIIIIIIIIIIIIIDIIDIIIIII2I$IIIIIIII++IIIIIIII<IIIII<IIII<III<IIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/243402163/ccs", flags: 16, mapq: 60, cigar: "28M4D219M2458I111M10D129M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGATGGAATGGATGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGAATGGAATGGAATGGACATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGATGGAATGGATGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACTCGAATGGAATGGAATGGACTGGAATGGAATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIII<IIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDDI2IIIIIII+IIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIII<IIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIII<IIIIIIIIIIII+IIIIIIIIIIIIIID77II<IIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIII2IDII<IIIIIIDIIDIIIIIIIII++DIDIDII7III+7I+IIIIII2$$IIIIIIIIIII2IIIIIIIIIIIIDIDDI<I<III7DIIIIDIIII2<IIIDIIIIDIIIIIII<I<IIDIIIIDIDIIIIDIIDIDIIDIIIIDIIIIIIIDDI+IDIIDIIIIIIIIIIIDIIDIIIIIIDIIIIDIIIIDIIIIIII<IIIIDIDIIDI<IIIIDDI2IIIIIIIIIDIII+7I7DI2I+II+IIIIIIII2IDIIDIIIII+IIDIIIIIIIIIDIIIIII7IIIIIIIIIDD+IIIIIIIIIII<DIIIIIIII+IIIIIIIIID<IDI7II2IDDIIID<DIIIIIIDD+I<IIII<IIIIIIIIIIIDIDDIIDIDIDIIDIIIIIII<IIIIIIIIID7DI<IDIIDIDDIDIII+D<IIIIIIIDI2IIID2DIIIIDIIIIIIIDIDIIIIDIIIIDII<IIII7I2IDIIIIIDD<II7IDIIIDIIIDIIDIIIIIIII<IIDI$<IDI77IIIIIIDIIDIII7IID$DIIIDIIIIIIIDI<II7IIII2IDDI2I+II<IIIIII<IIIIIDIDIIIIIIIIIIIIIIIIIIDI+IIIIDIIII<II2I<+IDDIIDIDIIIIDIIIIIIIIIIIIIIIII+IIIIDIIIIDIIDIIIIIIIIIIIII<IIIIIII<IIIIDI<IIIIIIIIIIIIIIIIIDIIIDI7IIIIDIIIIIIIIIIIIDIIIIID22I<IDIIIIDIIIIIII<I7II<IIIIDII<I<I<IIIIIIIDIIIIIIIDIDIDIIII2DIII<ID2+IIIIDIII+I<IIIIIDIIIIIIIIIIIIIIIIIII+I<IIIDIIDIIIIDIIII<D7II7IIIIDIDIIDID<IDIIIIIIIII+IIIIII2IID22ID2IIDIDIIIIIDID$<I+IIDIII<IIII<IIII<IIII<DIDIIDII<IDIIDI7DI7I7IIDIDID+D2DIDIIII<I2IIIII+IIIIIIII<IIIIIIIII<IIII<DIIIIIIIIIII+<2IDIIIIIIIII2<DIIIIII+D$$DDIIIIIII<IIIDI<IIDIIIIIIIIIIIIIDIIIIIIIIIIIIIII<IIIIIIIIIIIIII2I7IIIIIII<IDIIDI$IIIIIIIDIDIIII+DI2I2IDIDII<IIIIDIIIIIIIDIIIIIIIIIIIIIIII<IIIIDI2II<I7II<IDIIDIIIIIIIIIII<II7IIIIIIDID+I<IIIIIIIIIDIIDIIIIIIDII<IIIIIIIIIII<IIIIIIIII<IIIIIIIIIIIIDIIIIIIDIIDI+II<IIIIDID<I<ID2IDIIII<IIII2IIIIDIIIII+IIDI<IDII+II7I<II2IIIIDI+IIIIIIIDIDIIIIDID2D2III<IIDIII+IDIIDIIIIDIIIIIIIIIDIIDI2IIDIDIDIIIIIIIDIIDIIIIIID<DDDIIIIIIIIIII77I2IDDIIDII7IDDIIIIII<7IIIIIIIII2IIII2IIIIIIIIIIIIIIDIDIIDI<IIII<IIIIIIIDI7II+<2DI27<77<IDI2<IIIIIIDIIIIIII<<$DIDI<IIIIDI2+$DIIIIIIIIIIIIII2IDIIIIDII$IIIIIIIIIIIDIIIIDIIIIIIIIIDIIDIDIIIIIIIIIIIIDIIII+IIIDIIDIDI<IIIIIIIIIIDIIID7IIIIIIIIIIIIIIIII2IIIIDIIII7IDIDIIDIIIIDIIIIDIIDIDII+IIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIIDDIDIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDIIIIIIIIIIIIIII" },
+    ];
+
+    /// Verbatim NIST GIAB HG008-T Revio HiFi SV_219 (~4,785 bp VNTR INS, seq > 4,096 bp) reads.
+    pub const HIFI_SV219_MUT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84101_240226_232018_s3/53739982/ccs", flags: 16, mapq: 60, cigar: "28M4D231M4785I14M1I85M10D129M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACTGGAATGGAATGGACTGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATTGGAATGGAATGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGATGGATGGATGGAAGGAAGAGTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGGAATGGAATGGAATGGAATGGAATGGAATGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATTGGAATGGAATGGAATGGAATGGAATGGAATGGATGAATGGAATGGAATGAATGGAAGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATTGGAATGGAATGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGATGAATGGAATGGAATGGAATGGAATGGACTGGAATGGAATGGAATGGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAAGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGATGGATGGAATGGAATGGAATGGAAGATGGAATGGAATGGATGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGAATGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGATTGGAATGGAATGATGGAATGGAATGGAATGGAATGAATGGAATGGAATGAATGGAATGGAATGGAATGGATGGAAATGGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGGAATTCCAGGTAATTAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGATGGATGGAATGGAATGGAATTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGTGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATTGGAATGGAAGGAATGGAATGGAATGGATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGATGGCATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGATGGAAAGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGAGAATGGAGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGAATGGAATGGAATGGATGAAGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGATGATGGAATGGATGAAATGGAATGGAATGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGATGGAATGGAATGGAATGAATGGATGGAATGGAATGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAAGGATGGAATTGGAATGGATGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGACTGGAATGGAATGGAATGGAATGGAATGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATTGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAAGGGAATGAAGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGACTCGAATGGAATGGAATGGACTGGAATGGAATGAATGGAATCGACTCCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDI7IIDIIIIII<<IDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIDIIIIIIIIIDIIIIIIIIIII<7IDIIIIIIIIIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIDIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIDIDIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIIIID+IIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIIIIII2II2IIIIIIIIIDII7I2IIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIDIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIID<IIIIIIIIIIIIIDDIIIIIIIIIIIII7II7IIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<<IIIIIIIIIDIIIIIIIIIII2IIDIIIIDIIIIDI7272D2I7IIIIII7IIIIIIIIIIIIIIIII2IIIIDI+IIIIIDIIIIIIIIIIIII7II7I<IIIIIIIIIIII+IIIIIIIIIIIIIIID<IIDIII7IIIIDIDIIIIIIIDI<IIIIIIIDIIII+IDDIIIIII<ID<I$+DI<ID<IIIIIIIIIII<IIII<IIIIIIIIIIIIII<IIIIDIIIIIIDIIDIIIIIDDI7IIII7IDIIIIIIIIIIDIIIIIIIIIIIIIDII<I7IIDIIIIIIIIIDIDIIIIIIIIIIIIII7IIDIIIIIIIIIDIIIIIIIIIIIIII<IIIIIIIIIIIDIIIIDIIIIIIIIII7I2IIIIIIIIIIIIIIII2IIIIDIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIII2$I7IDD$D+<II<IIIIDIIIIDIDIIDIIIID7DDIDIDIIDIDIIDIIIIIIIIIDIDI72D+DIDI2IIDIDDID72DIDI7II7I$II$77III<7IIIIIII+2D<IDDDII<7$I<IDIIDIDII<D<IIDD<DI$D+7I2+27I<I77+<$2II7<7II$I+<I7D<I<++2DIDD<IIDD2<IDI<<I<I<DIDI<D7I<IIDD22+IDD$$D2722ID7+<<++D<D7+I2IDIIDI2<IDIDIID<27I2D7DI2+DIDIDII7$2D22+++2IIDI$$7D2$$D$D+<2<IDIDIIDI2<D+D+<<+<<DI<ID<D7<7+I2I<DIDIDDD+D+DI<DDIID++D+27<2+2D2DD<I7DD727DD<D2<I<I72I7I<<I<I2DI2I222D27I7+2ID$<<II2IDIIDIDD72D27IDDDIIDD+2I2IDII+D+2I$I72I2IDIIDIIDI<7+22D+$+D<2I$DDIIDI<DIDD7<IDI2<DDIDII<I+<IDI2IIDDIDI7IDDI2IDIIDIDIIDI7DD+I<DIDI<DI<+++D7DI7<7<IDID2$ID7I2$$2D22I7D<IIDD7DIDI<<I+I2IIDI+<IDIDDIDI<DI7D<DIDIDII<D<D<+D<DIDIDDIDD2IIDD27<7IDD<+I<DIDI7<D+22I2IDDI7D2<I<DIIDIDDI<I2IIDI<DIDI<DII<2DI<I2IIDD+DI7I<DI2DDIIDDDII2IDI7DI+II227<D7I<IIDDD7$IDIID<<DI<IDII<D2IIDIDD<IDIIDI+II+27II<D<+I2DDI<7IDIIDI2$IDIDI7IDI<$+2I<72DIIDIIDI+I<+IDID7IDIIDD7IIDIDIIDIDII<DD<$$7<7D<DD<IDIIII++DIIDI27I<D<ID<77I7+I<DI<D<DIDID$I7IDID<D<II<IDII<I+IIDID7IDI<2I$I7IDIDDIDIDIIDDDII$7D2D<+2$<7277II<D7<IDD22I+DIIDI<2I7IDII$I2II$$2DI+27II<I2IIDIDII$I+<D$IDII<I2II<I2IIDID7I2$+2<+<2II<IDII2D<<<2I<D2+727D2DDII<72+I+7<II27+II+D7<I+<227<I<DIDD<2I2I2DI<D+2I7<2D7<2DD<D<I<+<+I2$DDDDDDI7I77I7D2<I7722227+IDI<DDDIID+2+$2+D+<+2D+2+<I2II<IDDID7<7DDI<+++22<<2<2IDDI7IDIIDD2<I7I+$IDIDI7+7<II2$2DIDI<DIDI<2I7I+II2I+<ID7+D<+D2DD<I2+I<77IIDI<D<+I<DI+DDID7D<+<$I7DI<I2<72D$<$2$+I7D++7<ID<7772IDD<D7IDIIDDD<II<DDII277II272DIDI22D<ID<I27$DD<D2DI2DI+277I7DD<I77D7I77I<7<II<IDII<<+<D++2$D<I<7D2D+D2++D2I$IIDI7DI<IIII++$$D27DD727DD<D2++I7DD72+7I2+$2D7D2D<$7$D2<7+2D7++722DI<I+<7277DD<I77D7D2DD<22DD<I7DD<I2DD<I7+I7D+++$+2+++$$<2<2<I27$II<7++<<2+DD22<IIDI7DID2DID<<DIDDDII7<2DIDI2D2+D2DD<IDIIDI<$7IDIIDI+DI7DDDI$D<<2+$$$+D+D2I7DD<I7DD+IDIII+$+7$DIDIIDIDIIDIDIIDIDID+D2D<2IDII2I2IIDIDII<777I<+<<2D<D<+IDIIDDDDDDI<IDDIDIIDI<IIDI7I<7I<II2<$II<DD+I2IDIIDI7DIDIDII7D<IIDIDII<7+IIDIDII<IDII<I2IIDIDIIDIDIIDD<IIDIDI7D2DI+$DIDIDII+I<D7DI+7I<77IIDIDDI<<+DI<I7IIDIDII<IDIIDIDII<IDIIDI<DDDI272277<I<DDIIDDDID+7$$I7D+I+DI7D+IIDIDDD+IDDI<IDII$I<IIDI2IIDIDII2IDIID77IIDIDI7<IDI2D<<I<D<IIDI<7I<I2<I$I<+I<I22I7I<IIDIDII<IDIIDI<$I2IDIIDD7IIDI+27I+IIDIDIIDD<DID7<IIDIII<DD+<7<<DIDDDII7IDDI$27D7DDDDDIIDI2$IDI<DI<I<DD2I7IIDID7IDIDID277DD7+DDIDI<+D2IIDD+D+I$2I++I+IIDIDID+D<IDI<DIDI++7II+2I<D<IIDIDD+IDII<IDII$I27ID7+IIDIDII<I+IIDI<DI<I2II<I<DI<IDIIDIIII22IID2IDI27I+D2I<IDI$2I$++I<IIDI<DI<I2DI2<722I<DID<<IDIDII<IDIIDIDII<I2IIDIDIIDIDDIDI2IIDIDIIDIDII<7+<IDIDIIDI2D7D+II+I2IIDI7D<IIDIIDI<7I<I<<$++2D$2DDI7D<2I<D2D<<I<2<2$<$D$I72I<I2IIDI7++I2DI<IDII<IDIIDIDII<I2IIDIDIIDI2IIDIDII<IDI7IDIIDIDIIDIDIIDIDII<IDIIDDDIIDIDI72+$D$72IDII2I2IDIIDIDIIDI2II<IDIIDIDI<+<DIDIDIIDIDIIDID<DD2<ID<DDDIDIDIID2ID7<$7D2D7IIDIDIID77I<+<I2II2++I<IIDIDII<I<DIDIDII2IDIIIIDIIDIDII7$2I7I<DD+I+D7$2$<DDD<DDIDII<DII2D<IDDD<DIDI+7IDI2IIDIDDI2D27I+I<II2IDII<IDIID7++DDIIID+2+777IDII<I2+IDDDIDDDDIIDIIIIDI<<<+I<$+$I2+I7IDDI2<77DDD7II<<7<I$<2D+2D<DI++27D+DI7I2II$I+<I$7+II$I7<<IDIDDI7IDII<ID7I<IDIIDI<<22DIID<<II+2$++DI<IDIID+<2+D++I2I+<I<IDI7I22I<IDII<D+7$DI$D7I2II<IDII+D7IIDD<DI<DDI<DIDII++IIDIDIIDI<II<72II+22I2IDIIDI+ID<I<DIDID7II<DI<<DDIDID<I7IDDDDDDIIDIDII<<$II<IDIIDD<2D7I<IIDI2$I2<IIII+D<ID++7D2IDIIDIDIIDDDII<I2IDIDII+<2+I7IDII<<7IIDIDIIDIDII2I++2IDIIDI2IIDIDID2<<7<D77I2I2IIDIDII<2II7DDIDI7II2<$22$I2I++I+++7I2I<+I$I+DIDIDI7DD<IIDIDII7I7IIDIDII<D<7I<I2II<I<DD$27<I2IDDIDII+II<IDD<+ID7I<D2<I7<2I7$7I<2<++IDIIIIDD+<2+7I2D2+<DIDI<<I2D2IDII7D<DI$22IID<7+I2DDII2IDID<I2D<+7<IIDIDII<III$DDID2727D7III7I2DIDIDIID772<$IDII<IDII<I+DIIDIID<+II$7IIDIDIIDI2I<DIID22IDIIDIDID$77DIDII2D+I<2I27I<IDII+I2II<IDIIDIDII$IDIIDID72I<IDD<+IDI7<7I7DI<<I<IDII<I+II<I<7I<I<DIDD77I+IDIIDID<ID2DI2<+DI<I<+<IDII<<<II<IDII<I2DI$I<+<7I7+IDIDIIDIDD7<7II<IDII72++D7IDI$+$I7277<+2IIDIDII2ID7<2I<DI2DDIIDIDII<IDIIDD<IIDIDII7I<IIDID7D2D+IIDIDII<I<7I<IDIIDDDII<I<22IDII<IDII$IDII<IDIIDD+ID<D+I<<D2IIDI<7I<IDDIDI<IIDIDDI<IDDII2IIDI+I<IIDI<DIIIII+DIDI<IIII7I<I<IIIDDDD2IIDID+I+IIIIID2<DDIII7IIIIID<+IID<DII+<+II22DII<ID7<ID+II+2$II<IDIID$$DI7<DIIIIIDII+++III7IIII7II+I2<IDD$DI2+I+IIIIIIIDIIIIIDDD<IIIIDII<I<I<IIIIIII<IIIIIIIII<DIIIIIIIIIIIIIIDIIIIIIIIII2" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/205195797/ccs", flags: 16, mapq: 59, cigar: "28M4D219M4749I111M10D100M1D28M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGATGGAATGGAATGGAATGAATAATGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACTCGAATGGAATGGAATGGACTGGAATGGAATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<I7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIDIIIIIIIIIIIIIIIIIIIIIIII<IIIDDD+$IDIIIIIIIIIIIII<IIIIDIIII7IIIIDIIIIIIIIIIIIIIIIIIIIIIIII<IDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIIIIIIIIII7IIIIDIIIIIIIDIIIIIID7+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIII2IDIIIIIII+I7IIIIIIIIIIIIIIIIIIIDI+IIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIII2IIIIIIIIIIIIIIIIDIIIIIIIDIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIDDDIII7IIIIIDIIII+IIID7IIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIII2IIII7IIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIII7II<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDI<IIIIIIIIII<IIID+IIIIIIIIIIIDDIIIIIII$IIIIIIIIIIIIIIIIIIIDIIIIIIIII7IDIIDIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIDIIII2IDDIIDIIIDIDIIIIIIIIIIIIIIIIDIIIIIIIII7II7IIIIIIIII<IDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IDII<IIIIIIIIIIIIIIIIIIIDI+DIDIIIIIDIIII<IIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIDIIIIIIIDIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIDII2IIIIII$$IIIIDIII<DI7IIIIIIIIIIIIIIDIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIDIIII7I7IIIIIIIDIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIII$IIIIIIIIIIIIII2IIIIIIIIIIIIII<I<II<IIIIIIDII2<7IDIIIIIIIIIIIIIIII<IIIIIIIIDIIIIIIIIIIDIIIIIIIIIIIIIIIIIII$2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIII2$<III7IIDI<IIIIII<IIIIIIIIIIIIIII7IIII7IIIIDIIIIDIIIIIIIIIIIDIIIIIIIDIIII2IIIIIIIII7+IIIIIIIIIIIIIIIIIIIIIDIDIIIIIIIDIIIIDI7II<IIIIII2IIDIIIIIIDIIIIIII<IIIIIIIIIIIIIIII+II2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIII<IDID<IIIIIIIIIIIIIII<<IIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIII2IIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII7I<IIII2II7IDIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIDIDII<DIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIID7DDI$7IIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIIIDII7IIIIIIIIIIIIIIIIIIIIIIDIIIIII<IIIIIIIIIIIIIIIIII+IDIIIIDIIIII2IDIDIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIDI2IIDIIIIIIIIIIIII2<2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDI<IIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIIIIIIII+IDIIIIIII7IIIIIIIIIIIIII<IIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIII2IDIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIDDIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIID2<IIIIIIIIII<IIIIDIIIIIIIIIIIIIIIII7IIIIII7IIIIIIIIIDIIIIIIIIIIIIIIDIIDIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDDIII7IIIIIIIIIIIIDIIIIIIIIIII<IIIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDIIIIIIIIIIIDIIIIIIIIII7IIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIII<IIIIIIIIIIIDIII2<IIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/80352492/ccs", flags: 16, mapq: 60, cigar: "28M4D219M4860I111M10D129M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGAATTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGATGGAATGGAATGGAATGGAATGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAAATGGAATGGAAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGATGGCATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGACTCGAATGGAATGGAATGGACTGGAATGGAATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIII<IIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDI<IIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIII+I<IIIIIIIIIIIIIIIIIIIIIIIIII<I<IIIIIIIIIIIIIIIIIIIIIIIDIIIIIDIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIDIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIII<DIDIDIIIIIIIII<IIIIIIIDIDIIIIIIIII2IIIIIII<IIIIIIIIIIID7IIIIIIIIIIIIIIIIIIIIIIID$+IIIIIIIIIIIIIIDIIIIIIII7IIIIIIIIIIIIDI<II$IDIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIDIDIDIIIIIIIII7IIIIIIIIIDIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIII+IIIIDIIIIIIIII7IIDIIIIIIIIIIIIII72IIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIII<IIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDIIIIIIIIIDIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIII+IIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIID$+IIII+IIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIII<IDIIIIIIIII+DIIII<IIIIDIIDI+IIIIIIIIIDIIII<IIIIIIIIIIIIIIDIIIIIII7IIIIIIIIIIDI+IIDI7IIIIIII<IIII+IIII+IIIIIIDIIID2II2IDIIIDDD2$27IDID27+I2DDIDIIIIDIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIID7IIIIDIIIIDIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIDIIDIIII7IIIIIIIIIIIIIIIIDIIIIIIIII7IIIIDIIIIIIIIIDIIIIDIIDIIII77+I+I+II+IIII7III2IIII7IIIIII<IIIIIIIIIIIIIIDIIIIIIIIIIII2IIIIIIII+DDDIIIIIIDIIIIIIIIIDDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIDIDIIII72IIIIIIIIIII7IIIIIIIIIIIII2IIIIIIIIIII<I$IIIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIII+<7DIIIIIIIII<DDIIIIIIIIDI<III2I7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIII7IDIIDIIIIIIIIIIIIIIIIIII<DIID<I7II7IDIIDII7D7I7IIIIIDI<IDIIIIDIIIIIIIIIIIIIIIIIIIIII<I+IIIIIIIIIIIIII$IIII<<2IIIIIIIIIIIDIIII<IIIIIIIIIIIIIIIIII<DIIIIIII7IIIIIIIIIIIDDIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIIIIIIDIIIIIIIIIIIII72<2I<I7IIII<IIIIIIIDIIII<D2II<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIIIII7IIDIIIIDIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIDDIIIIIIIIDIIIIIIIII$$IIIIIIDIIIIIIDIIIIIIIIIIIIIIIIIIIIIIDIIIII27IIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIII<IIII2IIIIDIIIIIIIDI7IIIIIIIIII2IIIIIIIIIIIIIIIIIIDIIIDIIII<IIIIIIIIIIIIDID2<DIDIIIIIIIDIIIIDIDIIIIIIIIIDIIIIIIIII2IIIIIIIIIDIIIIIIIIIIIIDIIIIII7IIIIIIIDIIIIIIIIIII+IIDIDIIII$IIIIIIIDIIIIDIIII7IIIIIIIIIIDIIII<+IIII2IIIIIIIIIIIIIDIIIDIIII7IIIIIIIIIIIIIIIIIIIIIIIIIID+<DIIIIIIIII2+7IIIIIIIIIIIIIIIDIIIIIIII+IIIIDIIDIDDIDIIII2++7IIIIDII<IIIIDIDIIDD<IIDIIIIIIIIIIIIID+IDIIDID<+I<+I+++I++<IIIIIIIIIIIIIIIIIIIIIIIIIII2I7IIIIIIIIIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDDIIIIIIIIIIIIIDIIDI<IIIIIIIDIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIDIIIDDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDIDIIIIDIIII$I7IDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDII<IIIIDIDIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIII$I<<I7D7III+++IDIIDIIIIIIIIIII2IIIIIIIIIIIIIDIDIII7$IIIIIIIIIIIIIIIIIDIIIIIIII7<I7IIIIIIIIIDIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIDIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIII<IIIIIDI7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIDIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IDIIII2IIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIDIIIIIIIII2IIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIDIDIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIDIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII<IIIIIIIIIIIIIIIIIDI+IIIIIII2IDIIDIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIDI<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII$IIIIIIIIIIIIIIIIIIIIIIIIII<IIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIDI+$$<7IIIIIIIIIIIIDIIIIIIIIIIIII7ID<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIDIIIIIIIIIDIIIIIIIIIII<$IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<II7IIIIIIDDIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIDII7IIII+IIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDII7IIII2IIIIIIIIIIIDIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIDI7IIII<I<IIIDIIIDIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIII+DIIIIDIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIDIIII+IDIIIIDIIIIIIIIIID+$2IIIIIIIIIIIIIIIIIII2III2+I+2DIIIIIIIII2DIIIIIII7I<+2IIIIIIIIIIIIIIIIIIIIII" },
+    ];
+
+    /// Verbatim NIST GIAB HG008 Revio HiFi chr1:224013522-224014022 WT reads.
+    pub const HIFI_SV242_WT: &[PoaWinRead] = &[
+        PoaWinRead { qname: "m84101_240226_232018_s3/63378014/ccs", flags: 16, mapq: 60, cigar: "28M4D150M1D318M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIII<IIIIIIIIIDI<IIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIID$I<IIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIII+IIIIDIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIII" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/149293337/ccs", flags: 16, mapq: 60, cigar: "28M4D320M1D148M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/125307447/ccs", flags: 16, mapq: 60, cigar: "28M4D170M1D56M1D53M1D187M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII<IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII2IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/185337347/ccs", flags: 16, mapq: 60, cigar: "28M4D108M4I267M1D93M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIII+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII+DIIIIIIIIIIIIIIIIIIIIIIIIII7IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_232018_s3/148177018/ccs", flags: 0, mapq: 60, cigar: "28M4D289M1D139M1D39M", seq: b"AGTTGAATTGAATGGACCCGAAAGCAATGGAATGGAATGGAACGGATTGGAAGGGAATGGAATGGAATGAAATGGAAAAGACTGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAAGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAA", qual: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" },
+        PoaWinRead { qname: "m84101_240226_212100_s2/194707908/ccs", flags: 16, mapq: 51, cigar: "32M1I49M2I1M1I118M1D161M10D129M", seq: b"AATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGAATGGATGGAATGGAATGGAATGGAATGGAATGGACTCGAATGGAATGGAATGGACTGGAATGGAATGGAATGGAATCGACTCGAGTGGAATGGAATGGACTCGAAAGAAATGGAATGCAGTGGAATGGACTCGAATGGAATGCAATGGAATGGAATAGACTCGAACGGAATGGAATGGAATGGAATGGAACGGAATGGACGCGAATGAAATGGAATGGAACGGAATGGACTCGGATGGAACGGAACGGAATGGAACGGAATGGAATGGAATTTACTCGAATGGGATGGAATGGAA", qual: b"IIIIIIIIIIIDII2I7IIDI<II<I<IIII$II7IIIIDIIIIIIIIIII<II7IDIIDIIII+<7DI<D+IIII<IIIIID$$2I2IDIIII<IIII<DIII<IIDI7IIIIIDIIIIIIDIIII<IIIIIIIIIII7DIDIIIIII<IIIIIII7IDIIIIIIIDIIIIDIIIIIIIIIIIDIIDIIIIIIIIIIIIIID$ID+IIII7I<IIIIIIIDIIIIDIIIIIIDIIII+IIII<IIIIIII+IDIIIIIDIIIDIIIIIIID+II<2I<IIIIIDIII<II<IIIIDIDIIIIIDIIIDIIIIIIIDIDI<7+DIIII2IID72IIIIIII<I<DI2I7II2+IIIDI2IIIID7IIIIIIIIDIIDIIIIIIIII<IIII<IIII<III7IIIIIIIIII2IIDI<II+II7<IIIIIIIIIIIIIIIII<IDDIDIIIIII<7IIIIIID+DII<IDII7IIIIII<IIIIIIIIIIIIIII" },
+    ];
+
+    /// Builds `n_pairs` split `SA:Z` primary + supplementary (`0x0800`) read pairs across a deletion
+    /// `[del_first_1 ..= del_last_1]` (`del_len = del_last_1 - del_first_1 + 1`) using verbatim
+    /// left/right flanks from `contig_ref` (zero synthetic bases).
+    pub fn build_real_flank_sa_del_pairs(
+        rname: &'static str,
+        contig_ref: &[u8],
+        del_first_1: u32,
+        del_last_1: u32,
+        flank_len: usize,
+        n_pairs: usize,
+        qname_prefix: &str,
+    ) -> Vec<E2eReadSpec> {
+        let anchor_0 = (del_first_1 as usize) - 1;
+        let left_s0 = anchor_0 - flank_len;
+        let right_s0 = del_last_1 as usize;
+        let left_seq = &contig_ref[left_s0..anchor_0];
+        let right_seq = &contig_ref[right_s0..right_s0 + flank_len];
+        let full_seq = [left_seq, right_seq].concat();
+        let left_pos1 = (left_s0 + 1) as u32;
+        let right_pos1 = del_last_1 + 1;
+        let prim_cigar: &'static str =
+            Box::leak(format!("{flank_len}M{flank_len}S").into_boxed_str());
+        let supp_cigar: &'static str =
+            Box::leak(format!("{flank_len}S{flank_len}M").into_boxed_str());
+
+        let mut specs = Vec::with_capacity(n_pairs * 2);
+        for idx in 0..n_pairs {
+            let is_rev = idx % 2 == 1;
+            let strand_ch = if is_rev { '-' } else { '+' };
+            let prim_flags: u16 = if is_rev { 16 } else { 0 };
+            let supp_flags: u16 = 0x0800 | prim_flags;
+            let qn: &'static str = Box::leak(format!("{qname_prefix}_{idx}").into_boxed_str());
+            specs.push(E2eReadSpec {
+                qname: qn,
+                flags: prim_flags,
+                rname: Some(rname),
+                pos1: Some(left_pos1),
+                mapq: Some(60),
+                cigar: prim_cigar,
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: full_seq.clone(),
+                qual: vec![b'I'; full_seq.len()],
+                sa: Some(format!(
+                    "{rname},{right_pos1},{strand_ch},{supp_cigar},60,0;"
+                )),
+                mc: None,
+                mq: None,
+            });
+            specs.push(E2eReadSpec {
+                qname: qn,
+                flags: supp_flags,
+                rname: Some(rname),
+                pos1: Some(right_pos1),
+                mapq: Some(60),
+                cigar: supp_cigar,
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq: full_seq.clone(),
+                qual: vec![b'I'; full_seq.len()],
+                sa: Some(format!(
+                    "{rname},{left_pos1},{strand_ch},{prim_cigar},60,0;"
+                )),
+                mc: None,
+                mq: None,
+            });
+        }
+        specs
+    }
+}
+
+/// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, NIST GIAB `HG002` ONT R10.4.1 SUP on `GRCh38.d1.vd1.fa`):
+/// Verifies single-sample ONT POA wiring across:
+/// - `ONT_INS200`: explicit `+200 bp` `TYPE=Insertion` (`1 bp -> 201 bp`) inside a `50 bp` VNTR with
+///   an upstream `174M2I` germline indel cleanly isolated (`0` duplicate indels);
+/// - `ONT_DEL189`: explicit `-189 bp` `TYPE=Deletion` (`190 bp -> 1 bp`, `0/1` with real WT reads);
+/// - `ONT_INS3979` (`> 3,596 bp` split-junction POA, primary reads `4,469..4,484 bp > MAX_READ_LEN_BP`):
+///   symbolic `ALT=<INS>`, `SVTYPE=INS`, `SVLEN=+3978`, `END == POS` (including under `-L 5000`);
+/// - Lazy `> 4,096 bp` collector activation when `preset == None` (`--compat=off --sv=local`);
+/// - Multi-threaded split-tile `Tiled == Untiled` (`tile_size = Some(250), threads = 4`);
+/// - Default `--compat=vardictjava` zero-diff parity (`--sv=off` == `--nosv` and zero `##VarDictRustSv`).
+#[test]
+fn sv_local_long_read_poa_ont_single_ins200_del189_large_ins3979_and_lazy_activation() {
+    use sv_graph_e2e_fixtures::*;
+    use sv_long_read_poa_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, WorkflowPreset, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+    let dir = TempDir::new().unwrap();
+    let contigs: &[(&'static str, &[u8])] = &[
+        ("chr21_ins200", ONT_INS200_REF_501),
+        ("chr21_del189", ONT_DEL189_REF_690),
+        ("chr21_ins3979", ONT_INS3979_REF_501),
+    ];
+    let fa_path = dir.path().join("hg002_ont_poa.fa");
+    write_fasta_with_fai(&fa_path, contigs);
+
+    let mut specs = Vec::new();
+    specs.extend(to_e2e_specs("chr21_ins200", 1, ONT_INS200_MUT, ""));
+    specs.extend(to_e2e_specs("chr21_del189", 1, ONT_DEL189_MUT, ""));
+    specs.extend(to_e2e_specs("chr21_del189", 1, ONT_DEL189_WT, ""));
+    specs.extend(to_e2e_specs("chr21_ins3979", 1, ONT_INS3979_MUT, ""));
+    // Add 4 verbatim real WT spans on `chr21_ins3979` from `ONT_INS3979_REF_501` (`0/1` het depth = 8 >= min_depth 8):
+    for (i, mut_read) in ONT_INS3979_MUT.iter().enumerate().take(4) {
+        specs.push(E2eReadSpec {
+            qname: Box::leak(format!("hg002_chr21_17729997_wt_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr21_ins3979"),
+            pos1: Some(1),
+            mapq: Some(60),
+            cigar: "501M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: ONT_INS3979_REF_501.to_vec(),
+            qual: mut_read.qual[..501].to_vec(),
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    for (i, mut_read) in ONT_INS200_MUT.iter().enumerate().take(2) {
+        specs.push(E2eReadSpec {
+            qname: Box::leak(format!("hg002_chr21_15030853_wt_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr21_ins200"),
+            pos1: Some(1),
+            mapq: Some(60),
+            cigar: "501M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: ONT_INS200_REF_501.to_vec(),
+            qual: mut_read.qual[..501].to_vec(),
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+
+    let bam_path = dir.path().join("hg002_ont_poa.bam");
+    write_multi_contig_bam(&bam_path, contigs, specs);
+
+    let bed_path = dir.path().join("hg002_ont_poa.bed");
+    fs::write(
+        &bed_path,
+        format!(
+            "chr21_ins200\t0\t{}\tINS200\nchr21_del189\t0\t{}\tDEL189\nchr21_ins3979\t0\t{}\tINS3979\n",
+            ONT_INS200_REF_501.len(),
+            ONT_DEL189_REF_690.len(),
+            ONT_INS3979_REF_501.len()
+        ),
+    )
+    .unwrap();
+
+    let mut ont_cfg = Config::from_preset(WorkflowPreset::Ont);
+    ont_cfg.reference = fa_path.to_string_lossy().into_owned();
+    ont_cfg.bam = bam_path.to_string_lossy().into_owned();
+    ont_cfg.sample = "HG002_ONT".to_string();
+    ont_cfg.sample_explicit = true;
+    ont_cfg.bed = Some(bed_path.to_string_lossy().into_owned());
+    ont_cfg.zero_based = true;
+    ont_cfg.zero_based_defined = true;
+    ont_cfg.col_chr = 0;
+    ont_cfg.col_start = 1;
+    ont_cfg.col_end = 2;
+    ont_cfg.col_seg_start = 1;
+    ont_cfg.col_seg_end = 2;
+    ont_cfg.col_gene = Some(3);
+    ont_cfg.column_for_chromosome = Some(0);
+    ont_cfg.compat = COMPAT_OFF;
+    ont_cfg.sv_mode = SvMode::Local;
+    ont_cfg.sv_min_len = 5_000;
+    ont_cfg.threads = 1;
+
+    let vcf_untiled = run_core_vcf(&ont_cfg).expect("ONT single --sv=local untiled");
+    let rows = extract_variants(&vcf_untiled);
+
+    // 1. `ONT_INS200`: exact 1 -> 201 bp explicit `PASS` Insertion (`VD=6`), zero duplicate >=30bp indels:
+    let ins200_hits: Vec<&String> = rows
+        .iter()
+        .filter(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr21_ins200"
+                && (c[3].len() >= 30 || c[4].len() >= 30 || c[4].starts_with('<'))
+        })
+        .collect();
+    assert_eq!(
+        ins200_hits.len(),
+        1,
+        "expected exactly 1 SV/large-indel call on chr21_ins200:\n{vcf_untiled}"
+    );
+    let c_ins200: Vec<&str> = ins200_hits[0].split('\t').collect();
+    assert_eq!(
+        (c_ins200[3].len(), c_ins200[4].len(), c_ins200[6]),
+        (1, 201, "PASS")
+    );
+    assert!(c_ins200[7].contains("TYPE=Insertion;") && c_ins200[7].contains(";VD=6;"));
+
+    // 2. `ONT_DEL189`: exact 190 -> 1 bp explicit `PASS` Deletion (`VD=6`), zero duplicate deletions:
+    let del189_hits: Vec<&String> = rows
+        .iter()
+        .filter(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr21_del189"
+                && (c[3].len() >= 30 || c[4].len() >= 30 || c[4].starts_with('<'))
+        })
+        .collect();
+    assert_eq!(
+        del189_hits.len(),
+        1,
+        "expected exactly 1 SV/large-indel call on chr21_del189:\n{vcf_untiled}"
+    );
+    let c_del189: Vec<&str> = del189_hits[0].split('\t').collect();
+    assert_eq!(
+        (c_del189[3].len(), c_del189[4].len(), c_del189[6]),
+        (190, 1, "PASS")
+    );
+    assert!(c_del189[7].contains("TYPE=Deletion;") && c_del189[7].contains(";VD=6;"));
+
+    // 3. `ONT_INS3979` (> 3,596 bp split-junction POA): symbolic `<INS>`, `END == POS`, `SVTYPE=INS`, `SVLEN=3978`:
+    let ins3979_hits: Vec<&String> = rows
+        .iter()
+        .filter(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr21_ins3979" && (c[4] == "<INS>" || c[4].len() >= 30)
+        })
+        .collect();
+    assert_eq!(
+        ins3979_hits.len(),
+        1,
+        "expected exactly 1 symbolic <INS> call on chr21_ins3979 even at -L 5000:\n{vcf_untiled}"
+    );
+    let c_ins3979: Vec<&str> = ins3979_hits[0].split('\t').collect();
+    assert_eq!(
+        (c_ins3979[3].len(), c_ins3979[4], c_ins3979[6]),
+        (1, "<INS>", "PASS")
+    );
+    assert!(
+        c_ins3979[7].contains(&format!(";END={};", c_ins3979[1]))
+            && c_ins3979[7].contains(";VD=4;")
+            && c_ins3979[7].contains(";SVTYPE=INS;SVLEN=3978;"),
+        "unexpected ONT_INS3979 INFO: {}",
+        c_ins3979[7]
+    );
+
+    // 4. Lazy `> 4,096 bp` activation (`preset == None`, `--compat=off --sv=local` on `chr21_ins3979`):
+    let lazy_vcf = run_core_vcf(&Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: bam_path.to_string_lossy().into_owned(),
+        sample: "HG002_ONT".to_string(),
+        sample_explicit: true,
+        region: Some(format!("chr21_ins3979:1-{}", ONT_INS3979_REF_501.len())),
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("lazy >4096bp activation without --preset");
+    assert!(
+        extract_variants(&lazy_vcf).iter().any(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr21_ins3979"
+                && c[4] == "<INS>"
+                && c[6] == "PASS"
+                && c[7].contains(";SVTYPE=INS;SVLEN=3978;")
+        }),
+        "lazy >4096bp activation without --preset must emit ONT_INS3979 <INS>:\n{lazy_vcf}"
+    );
+
+    // 5. Split-tile `Tiled == Untiled` (`tile_size = Some(250), threads = 4`):
+    let vcf_tiled = run_core_vcf(&Config {
+        tile_size: Some(250),
+        threads: 4,
+        ..ont_cfg.clone()
+    })
+    .expect("ONT single --sv=local tiled");
+    assert_eq!(
+        vcf_tiled, vcf_untiled,
+        "ONT single Tiled == Untiled mismatch"
+    );
+
+    // 6. Default `--compat=vardictjava` zero-diff parity:
+    let default_cfg = Config {
+        reference: fa_path.to_string_lossy().into_owned(),
+        bam: bam_path.to_string_lossy().into_owned(),
+        sample: "HG002_ONT".to_string(),
+        sample_explicit: true,
+        bed: Some(bed_path.to_string_lossy().into_owned()),
+        zero_based: true,
+        zero_based_defined: true,
+        col_chr: 0,
+        col_start: 1,
+        col_end: 2,
+        col_seg_start: 1,
+        col_seg_end: 2,
+        col_gene: Some(3),
+        column_for_chromosome: Some(0),
+        compat: COMPAT_VARDICTJAVA_1_8_3,
+        threads: 1,
+        ..Config::default()
+    };
+    let vcf_default = run_core_vcf(&default_cfg).expect("default --compat=vardictjava");
+    assert!(!vcf_default.contains("##VarDictRustSv"));
+    assert!(!vcf_default.contains("\t<INS>\t"));
+    let vcf_sv_off = run_core_vcf(&Config {
+        sv_mode: SvMode::Off,
+        ..default_cfg.clone()
+    })
+    .expect("default --sv=off");
+    let vcf_nosv = run_core_vcf(&Config {
+        no_sv: true,
+        ..default_cfg
+    })
+    .expect("default --nosv");
+    assert_eq!(vcf_sv_off, vcf_nosv);
+}
+
+/// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, NIST GIAB `HG008-T/N` PacBio Revio HiFi on `GRCh38_GIABv3.fasta`):
+/// Verifies paired somatic HiFi POA wiring across:
+/// - `HIFI_SV88`: upgrades legacy misclassified `<DUP>` (`VD=2`) into a single `PASS` `STATUS=StrongSomatic`
+///   `INS` (`VD=8`, `0` `<DUP>` / `0` duplicate calls; `<INS>` under `-L 1000` and explicit `+1,344 bp` under `-L 2000`);
+/// - `HIFI_SV19` (`3,190 bp > 3,072 bp` `DEL`):
+///   (a) preserves combined inline (`5` modal) + `SA:Z` `plant_sa_split_candidates` (`SPLITREAD=3`) `VD=8` with `0` duplicates;
+///   (b) standalone `DEL > 3,072 bp` POA split-anchor path rescues all `6` inline reads (`VD=6`), locking exact
+///   `END - POS == 3,190` (`ALT=<DEL>`, `SVLEN=-3190`) under `-L 1000` and explicit `3,191 -> 1 bp` `TYPE=Deletion` under `-L 5000`;
+/// - Compound-het `HIFI_SV242 + HIFI_SV219` (`--vcf-all-alleles`): emits both `<INS>` alleles at the same VNTR locus;
+/// - Normal veto at `min_reads = 3`: Normal `VD=3` (even at `Normal AF = 3/28 = 0.1071 < config.freq = 0.15`) vetoes
+///   `SV_242` out of Somatic (`STATUS=Germline|AFDiff`, Normal `VD=3`), whereas `1`-read Normal VNTR stutter
+///   (`VD=1 < min_reads`) leaves `SV_219` `STATUS=StrongSomatic` (`Normal VD=0`);
+/// - `> 16 kb` (`16,800 bp > MAX_EXPLICIT_SV_SEQ_BP`) `SA:Z` split `<DEL>` + `build_normal_sa_vetoes` remain active;
+/// - Multi-threaded split-tile `Tiled == Untiled` (`tile_size = Some(2_500), threads = 4`).
+#[test]
+fn sv_local_long_read_poa_hifi_somatic_sv88_sv19_compound_het_all_alleles_normal_veto_and_16kb_sa()
+{
+    use sv_graph_e2e_fixtures::*;
+    use sv_long_read_poa_e2e_fixtures::*;
+    use vardictrust_core::config::{SvMode, WorkflowPreset, COMPAT_OFF};
+
+    let dir = TempDir::new().unwrap();
+    let contigs: &[(&'static str, &[u8])] = &[
+        ("chr1", HIFI_SV242_REF_501),
+        ("chr3", HIFI_CHR3_REF_17500),
+        ("chr3_poa_only", &HIFI_CHR3_REF_17500[..3_691]),
+        ("chr11", HIFI_SV88_REF_501),
+    ];
+    let fa_path = dir.path().join("hg008_hifi_poa.fa");
+    write_fasta_with_fai(&fa_path, contigs);
+
+    // Tumor BAM:
+    // - `chr11`: 6 length-varying `HIFI_SV88` + 2 modal `1327I` (`8` mutant reads) + 4 WT reads
+    // - `chr3`: 6 inline `HIFI_SV19` (`3,190D` at `252..=3441`) + 3 `SA:Z` split pairs for `SV_19` (`VD=9`)
+    //           + 4 `SA:Z` split pairs for a `16,800 bp` (`> 16 kb`) deletion at `401..=17200` + 4 WT reads
+    // - `chr3_poa_only`: 6 inline `HIFI_SV19` (`3,190D`, 0 `SA:Z` reads -> pure `DEL > 3,072 bp` POA path) + 4 WT reads
+    // - `chr1`: 4 `HIFI_SV242` (~2,450 bp INS) + 3 `HIFI_SV219` (~4,785 bp INS) + 6 WT reads
+    let mut tumor_specs = Vec::new();
+    tumor_specs.extend(to_e2e_specs("chr11", 1, HIFI_SV88_MUT, ""));
+    tumor_specs.extend(to_e2e_specs("chr11", 1, HIFI_SV88_MODAL2, "modal"));
+    tumor_specs.extend(to_e2e_specs("chr11", 1, &HIFI_SV88_WT[..4], "twt11"));
+
+    tumor_specs.extend(to_e2e_specs("chr3", 1, HIFI_SV19_MUT, ""));
+    tumor_specs.extend(build_real_flank_sa_del_pairs(
+        "chr3",
+        HIFI_CHR3_REF_17500,
+        252,
+        3_441,
+        180,
+        3,
+        "hg008_sv19_sa",
+    ));
+    tumor_specs.extend(build_real_flank_sa_del_pairs(
+        "chr3",
+        HIFI_CHR3_REF_17500,
+        401,
+        17_200,
+        180,
+        4,
+        "hg008_16k8_sa",
+    ));
+    tumor_specs.extend(to_e2e_specs("chr3", 1, HIFI_SV19_WT, "twt3"));
+    for i in 0..4usize {
+        tumor_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("twt3_right_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr3"),
+            pos1: Some(17_001),
+            mapq: Some(60),
+            cigar: "500M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: HIFI_CHR3_REF_17500[17_000..17_500].to_vec(),
+            qual: vec![b'I'; 500],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+
+    tumor_specs.extend(to_e2e_specs("chr3_poa_only", 1, HIFI_SV19_MUT, "poa19"));
+    tumor_specs.extend(to_e2e_specs("chr3_poa_only", 1, HIFI_SV19_WT, "poa19wt"));
+
+    tumor_specs.extend(to_e2e_specs("chr1", 1, HIFI_SV242_MUT, ""));
+    tumor_specs.extend(to_e2e_specs("chr1", 1, HIFI_SV219_MUT, ""));
+    tumor_specs.extend(to_e2e_specs("chr1", 1, HIFI_SV242_WT, "twt1"));
+
+    // WT Normal BAM (`normal_wt.bam`): pure WT across all 4 contigs:
+    let mut normal_wt_specs = Vec::new();
+    normal_wt_specs.extend(to_e2e_specs("chr11", 1, HIFI_SV88_WT, "nwt11"));
+    normal_wt_specs.extend(to_e2e_specs("chr3", 1, HIFI_SV19_WT, "nwt3a"));
+    normal_wt_specs.extend(to_e2e_specs("chr3", 1, HIFI_SV19_WT, "nwt3b"));
+    for i in 0..6usize {
+        normal_wt_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("nwt3_right_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr3"),
+            pos1: Some(17_001),
+            mapq: Some(60),
+            cigar: "500M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: HIFI_CHR3_REF_17500[17_000..17_500].to_vec(),
+            qual: vec![b'I'; 500],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    normal_wt_specs.extend(to_e2e_specs("chr3_poa_only", 1, HIFI_SV19_WT, "nwt3poa_a"));
+    normal_wt_specs.extend(to_e2e_specs("chr3_poa_only", 1, HIFI_SV19_WT, "nwt3poa_b"));
+    normal_wt_specs.extend(to_e2e_specs("chr1", 1, HIFI_SV242_WT, "nwt1"));
+
+    // Veto Normal BAM (`normal_veto.bam`):
+    // - On `chr1`: 24 real WT reads (`DP >= 28`) + 3 `HIFI_SV242` reads (`VD = 3 == min_reads`,
+    //   `AF = 3/28 = 0.107` or at `freq = 0.15`: `3/28 = 0.107 < freq = 0.15` -> MUST veto `SV_242` to `Germline`!)
+    //   + 1 `HIFI_SV219` stutter read (`VD = 1 < min_reads = 3` -> MUST NOT veto `SV_219`, stays `StrongSomatic`!)
+    // - On `chr3`: 3 matching `16,800 bp` `SA:Z` split pairs (`>= min_reads = 3` -> `build_normal_sa_vetoes`
+    //   flips the `16,800 bp` `<DEL>` to `STATUS=Germline`!).
+    let mut normal_veto_specs = normal_wt_specs.clone();
+    for rep in 0..3usize {
+        normal_veto_specs.extend(to_e2e_specs(
+            "chr1",
+            1,
+            HIFI_SV242_WT,
+            &format!("nveto_wt_{rep}"),
+        ));
+    }
+    normal_veto_specs.extend(to_e2e_specs("chr1", 1, &HIFI_SV242_MUT[..3], "nveto_242"));
+    normal_veto_specs.extend(to_e2e_specs(
+        "chr1",
+        1,
+        &HIFI_SV219_MUT[..1],
+        "nstutter_219",
+    ));
+    normal_veto_specs.extend(build_real_flank_sa_del_pairs(
+        "chr3",
+        HIFI_CHR3_REF_17500,
+        401,
+        17_200,
+        180,
+        3,
+        "hg008_16k8_norm_sa",
+    ));
+
+    let t_bam = dir.path().join("hg008_t.bam");
+    let n_wt_bam = dir.path().join("hg008_n_wt.bam");
+    let n_veto_bam = dir.path().join("hg008_n_veto.bam");
+    write_multi_contig_bam(&t_bam, contigs, tumor_specs);
+    write_multi_contig_bam(&n_wt_bam, contigs, normal_wt_specs);
+    write_multi_contig_bam(&n_veto_bam, contigs, normal_veto_specs);
+
+    let bed_path = dir.path().join("hg008_hifi_poa.bed");
+    fs::write(
+        &bed_path,
+        format!(
+            "chr1\t0\t{}\tVNTR\nchr3\t0\t{}\tSV19_AND_16K\nchr3_poa_only\t0\t3691\tSV19_POA\nchr11\t0\t{}\tSV88\n",
+            HIFI_SV242_REF_501.len(),
+            HIFI_CHR3_REF_17500.len(),
+            HIFI_SV88_REF_501.len(),
+        ),
+    )
+    .unwrap();
+
+    // Baseline check: without `--sv=local` (`SvMode::Legacy`, `min_reads = 2`), `chr11` `HIFI_SV88`
+    // is misclassified by legacy `ToVarsBuilder` as `<DUP>` with fragmented `VD=2`:
+    let mut legacy_sv88_cfg = Config::from_preset(WorkflowPreset::Hifi);
+    legacy_sv88_cfg.reference = fa_path.to_string_lossy().into_owned();
+    legacy_sv88_cfg.bam = format!("{}|{}", t_bam.display(), n_wt_bam.display());
+    legacy_sv88_cfg.sample = "HG008_T|HG008_N".to_string();
+    legacy_sv88_cfg.sample_explicit = true;
+    legacy_sv88_cfg.region = Some(format!("chr11:1-{}", HIFI_SV88_REF_501.len()));
+    legacy_sv88_cfg.min_reads = 2;
+    legacy_sv88_cfg.vcf_min_vd = None;
+    legacy_sv88_cfg.compat = COMPAT_OFF;
+    legacy_sv88_cfg.sv_mode = SvMode::Legacy;
+    legacy_sv88_cfg.threads = 1;
+    let legacy_sv88_vcf = run_core_vcf(&legacy_sv88_cfg).expect("legacy SV88");
+    assert!(
+        extract_variants(&legacy_sv88_vcf)
+            .iter()
+            .any(|r| r.contains("\t<DUP>\t") && r.contains(";VD=2;")),
+        "expected legacy SvMode::Legacy to misclassify modal HIFI_SV88 reads as <DUP> VD=2:\n{legacy_sv88_vcf}"
+    );
+
+    // Main paired somatic `--preset hifi --sv=local --vcf-all-alleles` run:
+    let mut hifi_cfg = Config::from_preset(WorkflowPreset::Hifi);
+    hifi_cfg.reference = fa_path.to_string_lossy().into_owned();
+    hifi_cfg.bam = format!("{}|{}", t_bam.display(), n_wt_bam.display());
+    hifi_cfg.sample = "HG008_T|HG008_N".to_string();
+    hifi_cfg.sample_explicit = true;
+    hifi_cfg.bed = Some(bed_path.to_string_lossy().into_owned());
+    hifi_cfg.zero_based = true;
+    hifi_cfg.zero_based_defined = true;
+    hifi_cfg.col_chr = 0;
+    hifi_cfg.col_start = 1;
+    hifi_cfg.col_end = 2;
+    hifi_cfg.col_seg_start = 1;
+    hifi_cfg.col_seg_end = 2;
+    hifi_cfg.col_gene = Some(3);
+    hifi_cfg.column_for_chromosome = Some(0);
+    hifi_cfg.freq = 0.10;
+    hifi_cfg.af_threshold = 0.10;
+    hifi_cfg.vcf_all_alleles = true;
+    hifi_cfg.compat = COMPAT_OFF;
+    hifi_cfg.sv_mode = SvMode::Local;
+    hifi_cfg.threads = 1;
+
+    // Also verify `-r 2` on `chr11` upgrades the `<DUP> VD=2` directly into `INS VD=8` with 0 `<DUP>`:
+    let upgraded_sv88_r2 = run_core_vcf(&Config {
+        sv_mode: SvMode::Local,
+        ..legacy_sv88_cfg
+    })
+    .expect("upgraded SV88 -r 2");
+    let sv88_r2_rows = extract_variants(&upgraded_sv88_r2);
+    assert!(
+        !sv88_r2_rows.iter().any(|r| r.contains("\t<DUP>\t")),
+        "POA upgrade must eliminate misclassified <DUP> on HIFI_SV88:\n{upgraded_sv88_r2}"
+    );
+    assert_eq!(
+        sv88_r2_rows
+            .iter()
+            .filter(|r| r.contains("\t<INS>\t") && r.contains(";VD=8;"))
+            .count(),
+        1,
+        "expected single upgraded <INS> VD=8 on HIFI_SV88:\n{upgraded_sv88_r2}"
+    );
+
+    let vcf_untiled = run_core_vcf(&hifi_cfg).expect("HiFi somatic --sv=local untiled");
+    let rows = extract_variants(&vcf_untiled);
+
+    // 1. `HIFI_SV88` on `chr11`: 0 `<DUP>`, 1 `PASS` `StrongSomatic` `<INS>` (`VD=8`, `END == POS`, `SVLEN ~ 1344`):
+    let chr11_svs: Vec<&String> = rows
+        .iter()
+        .filter(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr11" && (c[4].starts_with('<') || c[4].len() >= 30)
+        })
+        .collect();
+    assert_eq!(
+        chr11_svs.len(),
+        1,
+        "expected 1 SV on chr11 (0 dup):\n{vcf_untiled}"
+    );
+    let c11: Vec<&str> = chr11_svs[0].split('\t').collect();
+    assert_eq!((c11[4], c11[6]), ("<INS>", "PASS"));
+    assert!(
+        c11[7].starts_with("STATUS=StrongSomatic;")
+            && c11[7].contains(&format!(";END={};", c11[1]))
+            && c11[7].contains(";VD=8;")
+            && c11[7].contains(";SVTYPE=INS;SVLEN="),
+        "unexpected HIFI_SV88 INFO: {}",
+        c11[7]
+    );
+
+    // Also verify explicit `-L 2000` materializes the ~1,344 bp POA consensus sequence on `chr11`:
+    let sv88_explicit_vcf = run_core_vcf(&Config {
+        bed: None,
+        region: Some(format!("chr11:1-{}", HIFI_SV88_REF_501.len())),
+        sv_min_len: 2_000,
+        ..hifi_cfg.clone()
+    })
+    .expect("HiFi SV88 explicit -L 2000");
+    assert!(
+        extract_variants(&sv88_explicit_vcf).iter().any(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr11"
+                && c[3].len() == 1
+                && (1_310..=1_400).contains(&c[4].len())
+                && c[6] == "PASS"
+                && c[7].contains("STATUS=StrongSomatic;")
+                && c[7].contains(";TYPE=Insertion;")
+                && c[7].contains(";VD=8;")
+        }),
+        "expected explicit ~1,344 bp Insertion under -L 2000:\n{sv88_explicit_vcf}"
+    );
+
+    // 2a. `HIFI_SV19` on `chr3` (inline 5 modal + SA:Z 3 = `VD=8` preserved, ZERO duplicate `<DEL>`):
+    let chr3_sv19: Vec<&String> = rows
+        .iter()
+        .filter(|r| r.starts_with("chr3\t") && r.contains("SVLEN=-3190;"))
+        .collect();
+    assert_eq!(
+        chr3_sv19.len(),
+        1,
+        "HIFI_SV19 must emit once without duplicate POA call:\n{vcf_untiled}"
+    );
+    assert!(
+        chr3_sv19[0].contains("\t<DEL>\t")
+            && chr3_sv19[0].contains("STATUS=StrongSomatic;")
+            && chr3_sv19[0].contains(";VD=8;")
+            && chr3_sv19[0].contains(";SPLITREAD=3;"),
+        "HIFI_SV19 combined VD=8 (SPLITREAD=3) must be preserved: {}",
+        chr3_sv19[0]
+    );
+
+    // 2b. `> 16 kb` (`16,800 bp`) `SA:Z` split `<DEL>` on `chr3` remains active (`StrongSomatic` on WT Normal):
+    let chr3_16k: Vec<&String> = rows
+        .iter()
+        .filter(|r| r.starts_with("chr3\t") && r.contains("SVLEN=-16800;"))
+        .collect();
+    assert_eq!(
+        chr3_16k.len(),
+        1,
+        "expected >16kb SA:Z split <DEL> to remain active:\n{vcf_untiled}"
+    );
+    assert!(chr3_16k[0].contains("STATUS=StrongSomatic;") && chr3_16k[0].contains(";VD=4;"));
+
+    // 2c. Standalone `DEL > 3,072 bp` POA split-anchor alignment on `chr3_poa_only` (`0` SA:Z reads):
+    let chr3_poa_del: Vec<&String> = rows
+        .iter()
+        .filter(|r| r.starts_with("chr3_poa_only\t") && r.contains("\t<DEL>\t"))
+        .collect();
+    assert_eq!(
+        chr3_poa_del.len(),
+        1,
+        "standalone DEL > 3,072 bp POA split-anchor must emit exact <DEL>:\n{vcf_untiled}"
+    );
+    assert!(
+        chr3_poa_del[0].contains("STATUS=StrongSomatic;")
+            && chr3_poa_del[0].contains(";VD=6;")
+            && chr3_poa_del[0].contains(";SVTYPE=DEL;SVLEN=-3190;"),
+        "unexpected standalone POA >3072bp DEL row: {}",
+        chr3_poa_del[0]
+    );
+    let poa_del_explicit = run_core_vcf(&Config {
+        bed: None,
+        region: Some("chr3_poa_only:1-3691".to_string()),
+        sv_min_len: 5_000,
+        ..hifi_cfg.clone()
+    })
+    .expect("standalone POA >3072bp explicit -L 5000");
+    assert!(
+        extract_variants(&poa_del_explicit).iter().any(|r| {
+            let c: Vec<&str> = r.split('\t').collect();
+            c[0] == "chr3_poa_only"
+                && c[3].len() == 3_191
+                && c[4].len() == 1
+                && c[6] == "PASS"
+                && c[7].contains(";TYPE=Deletion;")
+                && c[7].contains(";VD=6;")
+        }),
+        "expected explicit 3,191->1 bp Deletion under -L 5000:\n{poa_del_explicit}"
+    );
+
+    // 3. Compound-het `HIFI_SV242 + HIFI_SV219` on `chr1` (`--vcf-all-alleles`): both `<INS>` emit!
+    let chr1_ins: Vec<&String> = rows
+        .iter()
+        .filter(|r| r.starts_with("chr1\t") && r.contains("\t<INS>\t"))
+        .collect();
+    assert_eq!(
+        chr1_ins.len(),
+        2,
+        "expected both compound-het SV_242 and SV_219 <INS> calls under --vcf-all-alleles:\n{vcf_untiled}"
+    );
+    assert!(
+        chr1_ins
+            .iter()
+            .any(|r| r.contains(";VD=4;") && r.contains("STATUS=StrongSomatic;"))
+            && chr1_ins
+                .iter()
+                .any(|r| r.contains(";VD=3;") && r.contains("STATUS=StrongSomatic;")),
+        "expected VD=4 (SV_242) and VD=3 (SV_219) StrongSomatic calls: {chr1_ins:?}"
+    );
+
+    // 4. Normal veto at `min_reads = 3` (`normal_veto.bam`):
+    //    - `SV_242` (`Normal VD = 3 == min_reads`, `Normal AF = 3/40 = 0.075 < freq = 0.10`) -> `STATUS=Germline`!
+    //    - `SV_219` (`Normal VD = 1 < min_reads` stutter) -> stays `STATUS=StrongSomatic` (`Normal VD = 0`)!
+    //    - `chr3` `16,800 bp` `SA:Z` `<DEL>` (`Normal SA VD = 3 >= min_reads`) -> `build_normal_sa_vetoes` flips to `STATUS=Germline`!
+    let veto_bed_path = dir.path().join("hg008_hifi_veto.bed");
+    fs::write(
+        &veto_bed_path,
+        format!(
+            "chr1\t0\t{}\tVNTR\nchr3\t0\t{}\tSV19_AND_16K\n",
+            HIFI_SV242_REF_501.len(),
+            HIFI_CHR3_REF_17500.len(),
+        ),
+    )
+    .unwrap();
+    let veto_vcf = run_core_vcf(&Config {
+        bam: format!("{}|{}", t_bam.display(), n_veto_bam.display()),
+        bed: Some(veto_bed_path.to_string_lossy().into_owned()),
+        freq: 0.15,
+        af_threshold: 0.15,
+        ..hifi_cfg.clone()
+    })
+    .expect("HiFi somatic normal veto");
+    let veto_rows = extract_variants(&veto_vcf);
+    let veto_chr1_ins: Vec<&String> = veto_rows
+        .iter()
+        .filter(|r| r.starts_with("chr1\t") && r.contains("\t<INS>\t"))
+        .collect();
+    assert_eq!(
+        veto_chr1_ins.len(),
+        2,
+        "both compound-het alleles must still emit:\n{veto_vcf}"
+    );
+    let sv242_vetoed = veto_chr1_ins
+        .iter()
+        .find(|r| r.contains(";VD=4;"))
+        .expect("SV_242 row");
+    assert!(
+        (sv242_vetoed.contains("STATUS=Germline;") || sv242_vetoed.contains("STATUS=AFDiff;"))
+            && sv242_vetoed
+                .split('\t')
+                .nth(10)
+                .is_some_and(|n_col| n_col.starts_with("0/0:28:3:")),
+        "Normal VD=3 (even at AF=0.1071 < freq=0.15) must veto SV_242 out of Somatic with Normal VD=3: {sv242_vetoed}"
+    );
+    let sv219_unvetoed = veto_chr1_ins
+        .iter()
+        .find(|r| r.contains(";VD=3;"))
+        .expect("SV_219 row");
+    assert!(
+        sv219_unvetoed.contains("STATUS=StrongSomatic;")
+            && sv219_unvetoed
+                .split('\t')
+                .nth(10)
+                .is_some_and(|n_col| n_col.starts_with("0/0:")),
+        "1-read Normal stutter (< min_reads=3) must NOT veto SV_219: {sv219_unvetoed}"
+    );
+    let veto_16k = veto_rows
+        .iter()
+        .find(|r| r.starts_with("chr3\t") && r.contains("SVLEN=-16800;"))
+        .expect(">16kb SA:Z row under normal SA veto");
+    assert!(
+        veto_16k.contains("STATUS=Germline;"),
+        "build_normal_sa_vetoes must flip >16kb SA:Z split <DEL> to Germline: {veto_16k}"
+    );
+
+    // 5. Split-tile `Tiled == Untiled` (`tile_size = Some(2_500), threads = 4`):
+    let vcf_tiled = run_core_vcf(&Config {
+        tile_size: Some(2_500),
+        threads: 4,
+        ..hifi_cfg
+    })
+    .expect("HiFi somatic --sv=local tiled");
+    assert_eq!(
+        vcf_tiled, vcf_untiled,
+        "HiFi somatic Tiled == Untiled mismatch"
+    );
+}
+
+#[test]
+fn sv_cap_transparency_child_entrypoint() {
+    let Ok(mode) = std::env::var("VDR_SV_CAP_CHILD_MODE") else {
+        return;
+    };
+    use vardictrust_core::config::{SvMode, WorkflowPreset, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+
+    let fa = std::env::var("VDR_SV_CAP_FA").expect("VDR_SV_CAP_FA");
+    let bam = std::env::var("VDR_SV_CAP_BAM").expect("VDR_SV_CAP_BAM");
+    let bed = std::env::var("VDR_SV_CAP_BED").expect("VDR_SV_CAP_BED");
+    let out_vcf = std::env::var("VDR_SV_CAP_OUT").expect("VDR_SV_CAP_OUT");
+    let stats_json = std::env::var("VDR_SV_CAP_STATS").expect("VDR_SV_CAP_STATS");
+    let threads: usize = std::env::var("VDR_SV_CAP_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    let mut cfg = match mode.as_str() {
+        "hifi_clean_poa_subsampled" => {
+            let mut c = Config::from_preset(WorkflowPreset::Hifi);
+            c.sv_mode = SvMode::Local;
+            c
+        }
+        "full_capped" | "full_clean" => Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Full,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        "sv_off_capped" => Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Off,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        "legacy_compat_off" => Config {
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Legacy,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        "legacy_default" => Config {
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            sv_mode: SvMode::Legacy,
+            map_qual: Some(10),
+            ..Config::default()
+        },
+        other => panic!("unknown VDR_SV_CAP_CHILD_MODE: {other}"),
+    };
+
+    cfg.zero_based = true;
+    cfg.zero_based_defined = true;
+    cfg.col_chr = 0;
+    cfg.col_start = 1;
+    cfg.col_end = 2;
+    cfg.col_seg_start = 1;
+    cfg.col_seg_end = 2;
+    cfg.col_gene = Some(3);
+    cfg.column_for_chromosome = Some(0);
+    cfg.reference = fa;
+    cfg.bam = bam;
+    cfg.bed = Some(bed);
+    cfg.output_path = Some(out_vcf);
+    cfg.stats_json_path = Some(stats_json);
+    cfg.threads = threads;
+    cfg.verbose = false; // Must NOT be gated by `-v` / `verbose`!
+
+    vardictrust_core::run(&cfg).expect("child vardictrust_core::run");
+}
+
+/// Real-data provenance (`scratch/m0/m0_bnd_ont.json`, NIST GIAB `HG008-T/N` PacBio Revio HiFi
+/// `HIFI_CHR3_REF_17500`, `HIFI_SV88_REF_501`, and `HG008_SV1_CHR5_201` on `GRCh38_GIABv3.fasta`):
+/// Verifies end-to-end `--sv` resource-cap transparency across multi-threaded child processes:
+/// - Unconditional deterministic `stderr` warning + `--stats-json "sv_caps"` (`-th 1 == -th 4`)
+///   retaining the 3 lexicographically-smallest `chrom:start-end` example loci;
+/// - Zero `stderr` bytes and `"any_triggered": false` on clean `--sv` runs (even when informational
+///   subsampling counters such as `poa_clusters_subsampled` are non-zero);
+/// - Byte-identical `SvMode::Legacy` / `SvMode::Off` stdout, `0` stderr, and legacy `--stats-json`.
+#[test]
+fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
+    use sv_graph_e2e_fixtures::*;
+    use sv_long_read_poa_e2e_fixtures::*;
+
+    let dir = TempDir::new().unwrap();
+    let exe = std::env::current_exe().expect("test binary path");
+
+    // Verbatim `2,000 bp` `GRCh38_GIABv3` reference slices from `HIFI_CHR3_REF_17500` plus `chr11` (`HIFI_SV88_REF_501`).
+    let ref_2000: &[u8] = &HIFI_CHR3_REF_17500[..2_000];
+    let contigs: &[(&'static str, &[u8])] = &[
+        ("chr3", ref_2000),
+        ("chr2", &HIFI_CHR3_REF_17500[2_000..4_000]),
+        ("chr1", &HIFI_CHR3_REF_17500[4_000..6_000]),
+        ("chr10", &HIFI_CHR3_REF_17500[6_000..8_000]),
+        ("chr11", HIFI_SV88_REF_501),
+    ];
+    let fa_path = dir.path().join("sv_cap_trans.fa");
+    write_fasta_with_fai(&fa_path, contigs);
+
+    // 1. Cap-triggering BAM (`capped.bam`):
+    //    - Across `chr3`, `chr2`, `chr1`, `chr10` (4 contigs > 3 example-locus limit):
+    //      520 `1,500 bp` soft-clipped SV-candidate reads (`10S1490M`, `MAPQ=60`) per window
+    //      (`~1.74 MiB > 1.5 MiB` `win_sv_budget` -> triggers `local_sv_reads_evicted` on all 4 contigs).
+    //    - On `chr1:100`: 25,005 `10M` `MAPQ=0` reads (filtered from pileup by `-Q 10` while
+    //      `observe_rejected_mapped_for_local_sv_sink` trips Tier 2 `sink_guard_local_windows` = 1).
+    let mut capped_specs: Vec<E2eReadSpec> = Vec::new();
+    let clip_prefix: &[u8] = &HG008_SV1_CHR5_201[100..110];
+    for &(cname, cref) in &contigs[..4] {
+        for i in 0..520usize {
+            let pos1 = 10 + (i % 40) as u32;
+            let start0 = (pos1 - 1) as usize;
+            let mut seq = Vec::with_capacity(1_500);
+            seq.extend_from_slice(clip_prefix);
+            seq.extend_from_slice(&cref[start0..start0 + 1_490]);
+            capped_specs.push(E2eReadSpec {
+                qname: Box::leak(format!("{cname}_sv_ev_{i}").into_boxed_str()),
+                flags: if i % 2 == 0 { 0 } else { 16 },
+                rname: Some(cname),
+                pos1: Some(pos1),
+                mapq: Some(60),
+                cigar: "10S1490M",
+                rnext: None,
+                pnext1: None,
+                tlen: 0,
+                seq,
+                qual: vec![b'I'; 1_500],
+                sa: None,
+                mc: None,
+                mq: None,
+            });
+        }
+    }
+    let sink_seq = contigs[2].1[99..109].to_vec();
+    let sink_qual = vec![b'I'; 10];
+    for i in 0..25_005usize {
+        capped_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("chr1_sink_{i}").into_boxed_str()),
+            flags: 0,
+            rname: Some("chr1"),
+            pos1: Some(100),
+            mapq: Some(0),
+            cigar: "10M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: sink_seq.clone(),
+            qual: sink_qual.clone(),
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    let capped_bam = dir.path().join("capped.bam");
+    write_multi_contig_bam(&capped_bam, contigs, capped_specs);
+
+    // Order BED `chr3`, `chr2`, `chr1`, `chr10` (non-lexicographical!) to verify deterministic
+    // 3-lexicographically-smallest locus selection (`chr10`, `chr1`, `chr2`).
+    let capped_bed = dir.path().join("capped.bed");
+    fs::write(
+        &capped_bed,
+        "chr3\t0\t1024\tG3\nchr2\t0\t1024\tG2\nchr1\t0\t1024\tG1\nchr10\t0\t1024\tG10\n",
+    )
+    .unwrap();
+
+    use std::path::Path;
+    use std::process::Command;
+
+    let run_child = |mode: &str, bam: &Path, bed: &Path, threads: usize, tag: &str| {
+        let out_vcf = dir.path().join(format!("{tag}.vcf"));
+        let stats_path = dir.path().join(format!("{tag}.stats.json"));
+        let out = Command::new(&exe)
+            .args([
+                "sv_cap_transparency_child_entrypoint",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("VDR_SV_CAP_CHILD_MODE", mode)
+            .env("VDR_SV_CAP_FA", &fa_path)
+            .env("VDR_SV_CAP_BAM", bam)
+            .env("VDR_SV_CAP_BED", bed)
+            .env("VDR_SV_CAP_OUT", &out_vcf)
+            .env("VDR_SV_CAP_STATS", &stats_path)
+            .env("VDR_SV_CAP_THREADS", threads.to_string())
+            .output()
+            .expect("spawn child test binary");
+        assert!(
+            out.status.success(),
+            "child {tag} ({mode}) failed ({}):\nstderr:\n{}\nstdout:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+        let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+        let stats = fs::read_to_string(&stats_path).expect("read stats json");
+        (stderr, stats)
+    };
+
+    // A. Cap-triggered `--sv=full` at `-th 1` and `-th 4`: unconditional deterministic stderr + JSON!
+    let (stderr_th1, stats_th1) = run_child("full_capped", &capped_bam, &capped_bed, 1, "cap_th1");
+    let (stderr_th4, stats_th4) = run_child("full_capped", &capped_bam, &capped_bed, 4, "cap_th4");
+    assert_eq!(
+        stderr_th1, stderr_th4,
+        "--sv cap stderr warning must be 100% identical between -th 1 and -th 4"
+    );
+    let warn_lines: Vec<&str> = stderr_th1.lines().collect();
+    assert_eq!(
+        warn_lines.len(),
+        3,
+        "expected header + 2 triggered cap bullets, got:\n{stderr_th1}"
+    );
+    assert_eq!(
+        warn_lines[0],
+        "vardictrust: warning: --sv resource cap(s) reached; SV sensitivity may be reduced in affected loci (use --stats-json <path> for full machine-readable counts):"
+    );
+    assert_eq!(
+        warn_lines[1],
+        "  - sink_guard_local_windows: 1 (tier2_min_raw_reads=25000/tier3_min_raw_reads=250000; e.g. chr1:1-1024)"
+    );
+    assert!(
+        warn_lines[2].starts_with("  - local_sv_reads_evicted: ")
+            && warn_lines[2].ends_with(
+                "(MAX_WINDOW_BYTES=2MiB/MAX_TILE_BYTES=16MiB; e.g. chr10:1-1024, chr1:1-1024, chr2:1-1024)"
+            ),
+        "unexpected local_sv_reads_evicted bullet:\n{}",
+        warn_lines[2]
+    );
+    assert!(
+        !stderr_th1.contains("chr3:1-1024"),
+        "4th lexicographical locus chr3:1-1024 must be capped out at 3 example loci:\n{stderr_th1}"
+    );
+
+    let extract_sv_caps_block = |s: &str| -> String {
+        let idx = s.find("\"sv_caps\":").expect("sv_caps in stats json");
+        s[idx..].to_string()
+    };
+    let sv_caps_th1 = extract_sv_caps_block(&stats_th1);
+    let sv_caps_th4 = extract_sv_caps_block(&stats_th4);
+    assert_eq!(
+        sv_caps_th1, sv_caps_th4,
+        "--stats-json sv_caps block must be byte-identical between -th 1 and -th 4"
+    );
+    assert!(sv_caps_th1.contains("\"any_triggered\": true,"));
+    assert!(sv_caps_th1.contains("\"sink_guard_local_windows\": 1,"));
+    assert!(!sv_caps_th1.contains("\"local_sv_reads_evicted\": 0,"));
+
+    // B. Clean `--sv` runs (`!any_triggered()`, even when informational `poa_clusters_subsampled > 0`):
+    //    ZERO stderr + `"any_triggered": false` in `--stats-json`!
+    let mut clean_poa_specs = Vec::new();
+    for rep in 0..5usize {
+        clean_poa_specs.extend(to_e2e_specs(
+            "chr11",
+            1,
+            HIFI_SV88_MUT,
+            &format!("sub24_{rep}"),
+        ));
+    }
+    clean_poa_specs.extend(to_e2e_specs("chr11", 1, &HIFI_SV88_WT[..4], "clean_wt"));
+    let clean_bam = dir.path().join("clean_hifi.bam");
+    write_multi_contig_bam(&clean_bam, contigs, clean_poa_specs);
+    let clean_bed = dir.path().join("clean_hifi.bed");
+    fs::write(
+        &clean_bed,
+        format!("chr11\t0\t{}\tSV88\n", HIFI_SV88_REF_501.len()),
+    )
+    .unwrap();
+
+    let (stderr_clean_poa, stats_clean_poa) = run_child(
+        "hifi_clean_poa_subsampled",
+        &clean_bam,
+        &clean_bed,
+        2,
+        "clean_poa",
+    );
+    assert!(
+        stderr_clean_poa.is_empty(),
+        "clean --preset hifi --sv=local run with >24 POA reads (informational subsampling only) MUST emit zero stderr, got:\n{stderr_clean_poa}"
+    );
+    assert!(stats_clean_poa.contains("\"sv_caps\": {"));
+    assert!(stats_clean_poa.contains("\"any_triggered\": false,"));
+    assert!(
+        stats_clean_poa.contains("\"poa_clusters_subsampled\": 1,"),
+        "expected poa_clusters_subsampled == 1 (30 > 24 reads) in stats json:\n{stats_clean_poa}"
+    );
+    assert!(stats_clean_poa.contains("\"example_loci\": {}"));
+
+    // Clean short-read `--sv=full` BAM with 180 1,500-bp WT reads (~576 KiB > 512 KiB
+    // `win_wt_budget` -> informational `local_wt_reads_downsampled > 0`) + 6 clean 60-bp DEL
+    // reads: ZERO stderr and `"any_triggered": false`!
+    let mut clean_sr_specs = Vec::with_capacity(186);
+    for i in 0..180usize {
+        let pos1 = 1 + ((i % 10) as u32) * 5;
+        let start0 = (pos1 - 1) as usize;
+        clean_sr_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("clean_sr_wt_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr1"),
+            pos1: Some(pos1),
+            mapq: Some(60),
+            cigar: "1500M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: ref_2000[start0..start0 + 1_500].to_vec(),
+            qual: vec![b'I'; 1_500],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    let mut del60_seq = Vec::with_capacity(150);
+    del60_seq.extend_from_slice(&ref_2000[150..195]);
+    del60_seq.extend_from_slice(&ref_2000[255..360]);
+    for i in 0..6usize {
+        clean_sr_specs.push(E2eReadSpec {
+            qname: Box::leak(format!("clean_sr_del60_{i}").into_boxed_str()),
+            flags: if i % 2 == 0 { 0 } else { 16 },
+            rname: Some("chr1"),
+            pos1: Some(151),
+            mapq: Some(60),
+            cigar: "45M60D105M",
+            rnext: None,
+            pnext1: None,
+            tlen: 0,
+            seq: del60_seq.clone(),
+            qual: vec![b'I'; 150],
+            sa: None,
+            mc: None,
+            mq: None,
+        });
+    }
+    let clean_sr_bam = dir.path().join("clean_sr.bam");
+    write_multi_contig_bam(&clean_sr_bam, contigs, clean_sr_specs);
+    let clean_sr_bed = dir.path().join("clean_sr.bed");
+    fs::write(&clean_sr_bed, "chr1\t0\t1024\tCLEAN_SR\n").unwrap();
+
+    let (stderr_clean_full, stats_clean_full) =
+        run_child("full_clean", &clean_sr_bam, &clean_sr_bed, 2, "clean_full");
+    assert!(
+        stderr_clean_full.is_empty(),
+        "clean --sv=full run must emit zero stderr, got:\n{stderr_clean_full}"
+    );
+    assert!(stats_clean_full.contains("\"any_triggered\": false,"));
+    assert!(
+        !stats_clean_full.contains("\"local_wt_reads_downsampled\": 0,"),
+        "expected informational local_wt_reads_downsampled > 0 in stats json:\n{stats_clean_full}"
+    );
+    assert!(stats_clean_full.contains("\"example_loci\": {}"));
+
+    // C. Legacy (`--sv` omitted = `SvMode::Legacy`) and `--sv=off` invariance on the cap-heavy BAM:
+    //    ZERO stderr AND 100% byte-identical Legacy `--stats-json` schema (no `"sv_caps"` key)!
+    let normalize_timing_and_rss = |s: &str| -> String {
+        s.lines()
+            .map(|ln| {
+                if ln.trim_start().starts_with("\"elapsed_ms\":") {
+                    "  \"elapsed_ms\": 0,"
+                } else if ln.trim_start().starts_with("\"peak_rss_kb\":") {
+                    "  \"peak_rss_kb\": 0,"
+                } else {
+                    ln
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for (legacy_mode, tag) in [
+        ("legacy_default", "leg_def"),
+        ("legacy_compat_off", "leg_off"),
+        ("sv_off_capped", "sv_off"),
+    ] {
+        let (stderr_leg, stats_leg) = run_child(legacy_mode, &capped_bam, &capped_bed, 2, tag);
+        assert!(
+            stderr_leg.is_empty(),
+            "{legacy_mode} MUST emit zero stderr, got:\n{stderr_leg}"
+        );
+        assert!(
+            !stats_leg.contains("sv_caps"),
+            "{legacy_mode} --stats-json MUST NOT contain sv_caps:\n{stats_leg}"
+        );
+        let expected_legacy_json = "{\n  \"mode\": \"Simple\",\n  \"threads\": 2,\n  \"regions_count\": 4,\n  \"tiles_count\": 4,\n  \"elapsed_ms\": 0,\n  \"peak_rss_kb\": 0,\n  \"exceptions_caught\": 0\n}";
+        assert_eq!(
+            normalize_timing_and_rss(&stats_leg),
+            expected_legacy_json,
+            "{legacy_mode} --stats-json must remain 100% byte-identical to Legacy schema"
         );
     }
 }
