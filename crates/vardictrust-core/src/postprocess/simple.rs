@@ -427,7 +427,18 @@ fn simple_post_process_core<'a>(
             vrefs.extend(pos_tail);
         }
 
-        if let Some((last, prior)) = vrefs.get_mut(pos_start..).and_then(|s| s.split_last_mut()) {
+        if config.sv_mode.is_new_engine() && !config.no_sv {
+            if let Some(slice) = vrefs.get_mut(pos_start..) {
+                for (_, r) in slice {
+                    r.sv.clear();
+                    if super::variant_owns_new_sv_metadata(r) {
+                        r.sv.push_str(&sv_cow);
+                    }
+                }
+            }
+        } else if let Some((last, prior)) =
+            vrefs.get_mut(pos_start..).and_then(|s| s.split_last_mut())
+        {
             for (_, r) in prior {
                 r.sv.clear();
                 r.sv.push_str(&sv_cow);
@@ -1924,5 +1935,50 @@ mod tests {
         assert_eq!(out_sw29[0].start_pos, 1011);
         assert_eq!(out_sw29[0].var_allele, "T");
         assert_eq!(out_sw29[0].pos_coverage, 12);
+    }
+
+    #[test]
+    fn pr2b_round2d_simple_sv_metadata_does_not_leak_to_colocated_small_snv() {
+        let region = Region {
+            chr: "chr6".to_string(),
+            start: Pos1(100),
+            end: Pos1(200),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let splice = rustc_hash::FxHashSet::default();
+        let mut vars_map = crate::javamap::JavaHashMap::new();
+        let mut vars_150 = Vars::new();
+        vars_150.sv = "3-0-1".to_string();
+        let mut snv = mk_variant(150, 150, "T", "C", 0.35);
+        snv.description = "C".to_string();
+        snv.pos_coverage = 7;
+        snv.total_pos_cov = 20;
+        let mut del = mk_variant(150, 1167, "G", "<DEL>", 0.25);
+        del.description = "-1017".to_string();
+        del.pos_coverage = 5;
+        del.total_pos_cov = 20;
+        vars_150.variants.push(snv);
+        vars_150.variants.push(del);
+        vars_map.insert(150, vars_150);
+
+        let mut cfg_local = Config::default();
+        cfg_local.emit_intermediate = true;
+        cfg_local.sv_mode = crate::config::SvMode::Local;
+        cfg_local.no_sv = false;
+        let out_local = simple_post_process(&cfg_local, &region, &vars_map, &splice);
+        let snv_local = out_local.iter().find(|v| v.var_allele == "C").unwrap();
+        let del_local = out_local.iter().find(|v| v.var_allele == "<DEL>").unwrap();
+        assert_eq!(snv_local.sv, "");
+        assert_eq!(del_local.sv, "3-0-1");
+
+        let mut cfg_off = Config::default();
+        cfg_off.emit_intermediate = true;
+        cfg_off.sv_mode = crate::config::SvMode::Off;
+        let out_off = simple_post_process(&cfg_off, &region, &vars_map, &splice);
+        let snv_off = out_off.iter().find(|v| v.var_allele == "C").unwrap();
+        let del_off = out_off.iter().find(|v| v.var_allele == "<DEL>").unwrap();
+        assert_eq!(snv_off.sv, "3-0-1");
+        assert_eq!(del_off.sv, "3-0-1");
     }
 }

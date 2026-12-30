@@ -59,12 +59,14 @@ use crate::sv_graph::{
     MIN_SA_CLIP_BP,
 };
 use crate::sv_kmer::QualSlice;
+use crate::sv_local::{is_unspanned_ref_homopolymer_expansion, SHORT_READ_DEFAULT_MIN_MEAN_MAPQ};
 #[cfg(test)]
 use crate::sv_score::score_single_read;
 use crate::sv_score::{
-    build_haplotype_pair, score_reads_against_haplotypes_detailed_with_caps,
-    score_single_read_with_caps, HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig,
-    DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_SV_SCORE_CONFIG,
+    build_haplotype_pair, score_event_reads_detailed_cached_with_caps,
+    score_reads_against_haplotypes_detailed_with_caps, score_single_read_with_caps,
+    HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_HAPLOTYPE_FLANK_BP,
+    DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{should_hard_skip_sv_rescan, SinkGuardConfig};
 use crate::types::{round_half_even_compat, Pos0, Pos1, StackBuf, VardictError};
@@ -119,7 +121,7 @@ pub const OEA_LOCAL_SV_DEDUP_RADIUS_BP: u32 = 128;
 /// Maximum intra-chromosomal breakpoint span (`1,000 bp`) for suppressing collinear
 /// (`PlusMinus` / `MinusPlus`) Pass 2 `BND` pairs duplicated by an existing `PASS` Pass 1 local
 /// SV within [`OEA_LOCAL_SV_DEDUP_RADIUS_BP`] of either breakend.
-pub const MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP: u32 = 1_000;
+pub const MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP: u32 = 4_096;
 
 /// Hard memory ceiling (`128 MiB`) on junction-overlapping reads retained simultaneously between Wave A and Wave B.
 pub const MAX_PASS2_RETAINED_READ_BYTES: usize = 128 * 1024 * 1024;
@@ -5715,6 +5717,7 @@ struct RescuedCandidateMeta<'a> {
     is_unplaced_oea: bool,
 }
 
+#[cfg(test)]
 fn build_rescued_ins_from_scored_haplotypes(
     tid: u32,
     chrom: &str,
@@ -5738,17 +5741,101 @@ fn build_rescued_ins_from_scored_haplotypes(
     config: &Config,
     sv_caps: Option<&SvCapTelemetry>,
 ) -> Option<Pass2RescuedIns> {
-    let loc = sv_caps.map(|_| format!("{chrom}:{}", pos.0));
-    let (support, detailed_scores) = score_reads_against_haplotypes_detailed_with_caps(
+    build_rescued_ins_inner(
+        tid,
+        chrom,
+        pos,
+        ref_allele,
+        alt_allele,
+        sv_len,
+        imprecise,
         ref_hap,
         alt_hap,
+        None,
         score_reads,
+        metas,
+        raw_tumor_dp_at_pos,
+        raw_tumor_ref_fwd,
+        raw_tumor_ref_rev,
+        raw_normal_dp_at_pos,
+        raw_normal_ref_fwd,
+        raw_normal_ref_rev,
         score_cfg,
+        is_somatic,
+        config,
         sv_caps,
-        loc.as_deref(),
-    )?;
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Pass 2 rescued-insertion builder shares scoring, depth, and optional event-level breakpoint verification"
+)]
+fn build_rescued_ins_inner(
+    tid: u32,
+    chrom: &str,
+    pos: Pos1,
+    ref_allele: Vec<u8>,
+    alt_allele: Vec<u8>,
+    sv_len: i32,
+    imprecise: bool,
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    event_ctx: Option<(&AlignedSvEvent, &[u8], Pos1)>,
+    score_reads: &[ScoreRead<'_>],
+    metas: &[RescuedCandidateMeta<'_>],
+    raw_tumor_dp_at_pos: u32,
+    raw_tumor_ref_fwd: u32,
+    raw_tumor_ref_rev: u32,
+    raw_normal_dp_at_pos: u32,
+    raw_normal_ref_fwd: u32,
+    raw_normal_ref_rev: u32,
+    score_cfg: &SvScoreConfig,
+    is_somatic: bool,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+) -> Option<Pass2RescuedIns> {
+    let loc = sv_caps.map(|_| format!("{chrom}:{}", pos.0));
+    let (support, detailed_scores) = if let Some((ev, ref_seq, ref_start)) = event_ctx {
+        score_event_reads_detailed_cached_with_caps(
+            ref_seq,
+            ref_start,
+            ev,
+            score_reads,
+            score_cfg,
+            None,
+            sv_caps,
+            loc.as_deref(),
+        )?
+    } else {
+        score_reads_against_haplotypes_detailed_with_caps(
+            ref_hap,
+            alt_hap,
+            score_reads,
+            score_cfg,
+            sv_caps,
+            loc.as_deref(),
+        )?
+    };
     if !support.passes_margin_gate {
         return None;
+    }
+    if let Some((ev, ref_seq, ref_start)) = event_ctx {
+        if is_unspanned_ref_homopolymer_expansion(
+            ev,
+            ref_seq,
+            ref_start,
+            score_reads
+                .iter()
+                .zip(detailed_scores.iter())
+                .filter_map(|(r, so)| {
+                    (!r.is_placed_oea
+                        && matches!(so, Some((sc, _)) if sc.class == ReadSupportClass::Alt))
+                    .then_some(r.seq)
+                }),
+        ) {
+            return None;
+        }
     }
 
     let mut sr = 0u32;
@@ -5814,6 +5901,9 @@ fn build_rescued_ins_from_scored_haplotypes(
     }
     let alt_fwd = support.alt_fwd;
     let alt_rev = vd.saturating_sub(alt_fwd);
+    if event_ctx.is_some() && sp < 2 {
+        return None;
+    }
     let dp = raw_tumor_dp_at_pos.max(
         raw_tumor_ref_fwd
             .saturating_add(raw_tumor_ref_rev)
@@ -6431,10 +6521,15 @@ fn rescue_eof_unplaced_oea_insertions(
     };
 
     let asm_cfg: SvAssemblerConfig = DEFAULT_SV_ASSEMBLER_CONFIG;
+    let eff_min_mapq = config
+        .map_qual
+        .map_or(SHORT_READ_DEFAULT_MIN_MEAN_MAPQ, f64::from)
+        .max(config.out_mapq)
+        .clamp(0.0, 255.0);
     let score_cfg = SvScoreConfig {
         min_score_margin: PASS2_MIN_SCORE_MARGIN,
         min_alt_reads: 2,
-        min_mean_mapq: 10.0,
+        min_mean_mapq: eff_min_mapq,
         rescue_reverse_complement_oea: true,
         ..DEFAULT_SV_SCORE_CONFIG
     };
@@ -6576,9 +6671,9 @@ fn rescue_eof_unplaced_oea_insertions(
             *windows_refined = windows_refined.saturating_add(1);
 
             // Pair OEA anchors in `[win_start, win_end]` with their EOF `*` unplaced mates
-            // and index anchor MAPQs by `qname_hash` for placed (`0x4`) OEA mates lacking `MQ:i:`.
-            let mut tumor_anchor_mq_by_qh: BTreeMap<u64, u8> = BTreeMap::new();
-            let mut paired_tumor_unplaced: Vec<(&UnplacedOeaRead, u8)> = Vec::new();
+            // and index anchor `(MAPQ, is_rev)` by `qname_hash` for placed (`0x4`) OEA mates.
+            let mut tumor_anchor_info_by_qh: BTreeMap<u64, (u8, bool)> = BTreeMap::new();
+            let mut paired_tumor_unplaced: Vec<(&UnplacedOeaRead, u8, bool)> = Vec::new();
             let mut seen_t_unplaced: BTreeSet<(u64, u16)> = BTreeSet::new();
             for rec in &tumor_records {
                 if (rec.flags & SAM_FLAG_UNMAPPED) != 0
@@ -6590,10 +6685,15 @@ fn rescue_eof_unplaced_oea_insertions(
                 }
                 let qh = qname_hash(&rec.name);
                 let anchor_mq = sanitize_mapq(rec.mapping_quality);
-                tumor_anchor_mq_by_qh
+                let anchor_is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
+                tumor_anchor_info_by_qh
                     .entry(qh)
-                    .and_modify(|m| *m = (*m).max(anchor_mq))
-                    .or_insert(anchor_mq);
+                    .and_modify(|entry| {
+                        if anchor_mq >= entry.0 {
+                            *entry = (anchor_mq, anchor_is_rev);
+                        }
+                    })
+                    .or_insert((anchor_mq, anchor_is_rev));
                 let anchor_mate_bits = rec.flags & 0x00C0;
                 if let Some(mates) = tumor_unplaced_map.get(&qh) {
                     for u in mates {
@@ -6602,25 +6702,25 @@ fn rescue_eof_unplaced_oea_insertions(
                             continue;
                         }
                         if seen_t_unplaced.insert((u.qname_hash, u_bits)) {
-                            paired_tumor_unplaced.push((u, anchor_mq));
+                            paired_tumor_unplaced.push((u, anchor_mq, anchor_is_rev));
                         }
                     }
                 }
             }
-            let has_local_tumor_oea_or_clip = tumor_records.iter().any(|rec| {
-                if (rec.flags & SAM_FLAG_UNMAPPED) != 0 {
-                    true
-                } else {
-                    parse_cigar_ops_geom(&rec.cigar)
-                        .is_some_and(|g| g.lead_soft.max(g.trail_soft) >= MIN_SA_CLIP_BP)
-                }
-            });
-            if paired_tumor_unplaced.is_empty() && !has_local_tumor_oea_or_clip {
+            let placed_tumor_oea_cnt = tumor_records
+                .iter()
+                .filter(|rec| (rec.flags & SAM_FLAG_UNMAPPED) != 0)
+                .count();
+            if paired_tumor_unplaced
+                .len()
+                .saturating_add(placed_tumor_oea_cnt)
+                < 2
+            {
                 continue;
             }
 
-            let mut normal_anchor_mq_by_qh: BTreeMap<u64, u8> = BTreeMap::new();
-            let mut paired_normal_unplaced: Vec<(&UnplacedOeaRead, u8)> = Vec::new();
+            let mut normal_anchor_info_by_qh: BTreeMap<u64, (u8, bool)> = BTreeMap::new();
+            let mut paired_normal_unplaced: Vec<(&UnplacedOeaRead, u8, bool)> = Vec::new();
             let mut seen_n_unplaced: BTreeSet<(u64, u16)> = BTreeSet::new();
             for rec in &normal_records {
                 if (rec.flags & SAM_FLAG_UNMAPPED) != 0
@@ -6632,10 +6732,15 @@ fn rescue_eof_unplaced_oea_insertions(
                 }
                 let qh = qname_hash(&rec.name);
                 let anchor_mq = sanitize_mapq(rec.mapping_quality);
-                normal_anchor_mq_by_qh
+                let anchor_is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
+                normal_anchor_info_by_qh
                     .entry(qh)
-                    .and_modify(|m| *m = (*m).max(anchor_mq))
-                    .or_insert(anchor_mq);
+                    .and_modify(|entry| {
+                        if anchor_mq >= entry.0 {
+                            *entry = (anchor_mq, anchor_is_rev);
+                        }
+                    })
+                    .or_insert((anchor_mq, anchor_is_rev));
                 let anchor_mate_bits = rec.flags & 0x00C0;
                 if let Some(mates) = normal_unplaced_map.get(&qh) {
                     for u in mates {
@@ -6644,7 +6749,7 @@ fn rescue_eof_unplaced_oea_insertions(
                             continue;
                         }
                         if seen_n_unplaced.insert((u.qname_hash, u_bits)) {
-                            paired_normal_unplaced.push((u, anchor_mq));
+                            paired_normal_unplaced.push((u, anchor_mq, anchor_is_rev));
                         }
                     }
                 }
@@ -6683,10 +6788,17 @@ fn rescue_eof_unplaced_oea_insertions(
                 if is_oea {
                     let eff_anchor_mq = rec.mq.filter(|&m| m != u8::MAX).or_else(|| {
                         (!rec.name.is_empty())
-                            .then(|| tumor_anchor_mq_by_qh.get(&qname_hash(&rec.name)).copied())
+                            .then(|| {
+                                tumor_anchor_info_by_qh
+                                    .get(&qname_hash(&rec.name))
+                                    .map(|&(m, _)| m)
+                            })
                             .flatten()
                     });
                     sr = sr.with_placed_oea(true, eff_anchor_mq);
+                } else if let Some(s) = rec.alignment_start {
+                    let e = rec.alignment_end.unwrap_or(s);
+                    sr = sr.with_span(s, e);
                 }
                 score_reads.push(sr);
                 metas.push(RescuedCandidateMeta {
@@ -6694,7 +6806,7 @@ fn rescue_eof_unplaced_oea_insertions(
                     is_unplaced_oea: is_oea,
                 });
             }
-            for &(u, anchor_mq) in &paired_tumor_unplaced {
+            for &(u, anchor_mq, _) in &paired_tumor_unplaced {
                 asm_reads.push(AsmRead::tumor_oea(&u.seq, QualSlice::Phred33(&u.qual)));
                 score_reads.push(
                     ScoreRead::tumor(
@@ -6733,10 +6845,17 @@ fn rescue_eof_unplaced_oea_insertions(
                 if is_oea {
                     let eff_anchor_mq = rec.mq.filter(|&m| m != u8::MAX).or_else(|| {
                         (!rec.name.is_empty())
-                            .then(|| normal_anchor_mq_by_qh.get(&qname_hash(&rec.name)).copied())
+                            .then(|| {
+                                normal_anchor_info_by_qh
+                                    .get(&qname_hash(&rec.name))
+                                    .map(|&(m, _)| m)
+                            })
                             .flatten()
                     });
                     sr = sr.with_placed_oea(true, eff_anchor_mq);
+                } else if let Some(s) = rec.alignment_start {
+                    let e = rec.alignment_end.unwrap_or(s);
+                    sr = sr.with_span(s, e);
                 }
                 score_reads.push(sr);
                 metas.push(RescuedCandidateMeta {
@@ -6744,7 +6863,7 @@ fn rescue_eof_unplaced_oea_insertions(
                     is_unplaced_oea: is_oea,
                 });
             }
-            for &(u, anchor_mq) in &paired_normal_unplaced {
+            for &(u, anchor_mq, _) in &paired_normal_unplaced {
                 asm_reads.push(AsmRead::normal_oea(&u.seq, QualSlice::Phred33(&u.qual)));
                 score_reads.push(
                     ScoreRead::normal(
@@ -6828,16 +6947,17 @@ fn rescue_eof_unplaced_oea_insertions(
                 };
                 let (t_dp, t_rf, t_rr) = summarize_oea_local_depth(&tumor_scan.pileup_obs, ev.pos);
                 let (n_dp, n_rf, n_rr) = summarize_oea_local_depth(&normal_scan.pileup_obs, ev.pos);
-                let Some(cand_ins) = build_rescued_ins_from_scored_haplotypes(
+                let Some(cand_ins) = build_rescued_ins_inner(
                     tid,
                     chrom,
                     ev.pos,
-                    ev.ref_allele,
-                    ev.alt_allele,
+                    ev.ref_allele.clone(),
+                    ev.alt_allele.clone(),
                     ev.sv_len,
                     false,
                     &ref_hap,
                     &alt_hap,
+                    Some((&ev, &ref_seq, ref_start)),
                     &score_reads,
                     &metas,
                     t_dp,
@@ -6892,7 +7012,7 @@ fn rescue_eof_unplaced_oea_insertions(
                 let mut u_rev = 0u32;
 
                 let mut seen_t_novel: BTreeSet<(u64, u16)> = BTreeSet::new();
-                for &(u, anchor_mq) in &paired_tumor_unplaced {
+                for &(u, anchor_mq, anchor_is_rev) in &paired_tumor_unplaced {
                     if anchor_mq < 20
                         || !seen_t_novel.insert((u.qname_hash, u.flags & 0x00C0))
                         || !is_verified_novel_unplaced_mate(
@@ -6910,7 +7030,7 @@ fn rescue_eof_unplaced_oea_insertions(
                     novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
                     u_q_sum += mean_read_phred(&u.qual);
                     u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
-                    if (u.flags & SAM_FLAG_REVERSE) != 0 {
+                    if anchor_is_rev {
                         u_rev = u_rev.saturating_add(1);
                     } else {
                         u_fwd = u_fwd.saturating_add(1);
@@ -6924,11 +7044,13 @@ fn rescue_eof_unplaced_oea_insertions(
                     if !seen_t_novel.insert((qh, rec.flags & 0x00C0)) {
                         continue;
                     }
+                    let anchor_info = tumor_anchor_info_by_qh.get(&qh).copied();
                     let anchor_mq = rec
                         .mq
                         .filter(|&m| m != u8::MAX)
-                        .or_else(|| tumor_anchor_mq_by_qh.get(&qh).copied())
+                        .or_else(|| anchor_info.map(|(m, _)| m))
                         .unwrap_or(0);
+                    let anchor_is_rev = anchor_info.map_or((rec.flags & 0x0020) != 0, |(_, r)| r);
                     if anchor_mq < 20
                         || !is_verified_novel_oea_seq(
                             &rec.sequence,
@@ -6947,21 +7069,21 @@ fn rescue_eof_unplaced_oea_insertions(
                     novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
                     u_q_sum += mean_read_phred(&rec.quality_scores);
                     u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
-                    if (rec.flags & SAM_FLAG_REVERSE) != 0 {
+                    if anchor_is_rev {
                         u_rev = u_rev.saturating_add(1);
                     } else {
                         u_fwd = u_fwd.saturating_add(1);
                     }
                 }
 
-                if novel_unplaced_mates >= MIN_IMPRECISE_DP_SUPPORT {
+                if novel_unplaced_mates >= MIN_IMPRECISE_DP_SUPPORT && u_fwd >= 2 && u_rev >= 2 {
                     let mut normal_novel_mates = 0u32;
                     let mut n_fwd = 0u32;
                     let mut n_rev = 0u32;
                     let mut n_q_sum = 0.0f64;
                     let mut n_mq_sum = 0u64;
                     let mut seen_n_novel: BTreeSet<(u64, u16)> = BTreeSet::new();
-                    for &(u, anchor_mq) in &paired_normal_unplaced {
+                    for &(u, anchor_mq, anchor_is_rev) in &paired_normal_unplaced {
                         if !seen_n_novel.insert((u.qname_hash, u.flags & 0x00C0))
                             || !is_verified_novel_unplaced_mate(
                                 u,
@@ -6978,7 +7100,7 @@ fn rescue_eof_unplaced_oea_insertions(
                         normal_novel_mates = normal_novel_mates.saturating_add(1);
                         n_q_sum += mean_read_phred(&u.qual);
                         n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
-                        if (u.flags & SAM_FLAG_REVERSE) != 0 {
+                        if anchor_is_rev {
                             n_rev = n_rev.saturating_add(1);
                         } else {
                             n_fwd = n_fwd.saturating_add(1);
@@ -6992,13 +7114,16 @@ fn rescue_eof_unplaced_oea_insertions(
                         if !seen_n_novel.insert((qh, rec.flags & 0x00C0)) {
                             continue;
                         }
+                        let anchor_info = normal_anchor_info_by_qh.get(&qh).copied();
                         let Some(anchor_mq) = rec
                             .mq
                             .filter(|&m| m != u8::MAX)
-                            .or_else(|| normal_anchor_mq_by_qh.get(&qh).copied())
+                            .or_else(|| anchor_info.map(|(m, _)| m))
                         else {
                             continue;
                         };
+                        let anchor_is_rev =
+                            anchor_info.map_or((rec.flags & 0x0020) != 0, |(_, r)| r);
                         if !is_verified_novel_oea_seq(
                             &rec.sequence,
                             &rec.quality_scores,
@@ -7015,7 +7140,7 @@ fn rescue_eof_unplaced_oea_insertions(
                         normal_novel_mates = normal_novel_mates.saturating_add(1);
                         n_q_sum += mean_read_phred(&rec.quality_scores);
                         n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
-                        if (rec.flags & SAM_FLAG_REVERSE) != 0 {
+                        if anchor_is_rev {
                             n_rev = n_rev.saturating_add(1);
                         } else {
                             n_fwd = n_fwd.saturating_add(1);
@@ -7149,17 +7274,18 @@ fn is_suppressed_by_local_sv(
         if is_somatic && !local.is_somatic_status && ev.status != "Germline" {
             return false;
         }
+        let span_tol = OEA_LOCAL_SV_DEDUP_RADIUS_BP.max(span / 5);
         match (ev.bp1.orient, local.kind) {
             (BndOrientation::PlusMinus, LocalSvKind::DelLike) => {
-                local.pos.0.abs_diff(ev.bp1.pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
-                    && local.end_pos.0.abs_diff(ev.bp2.pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                local.pos.0.abs_diff(ev.bp1.pos.0) <= span_tol
+                    && local.end_pos.0.abs_diff(ev.bp2.pos.0) <= span_tol
             }
             (BndOrientation::MinusPlus, LocalSvKind::InsDupLike) => {
                 let lo = ev.bp1.pos.0.saturating_sub(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
                 let hi = ev.bp2.pos.0.saturating_add(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
                 local.pos.0 >= lo
                     && local.pos.0 <= hi
-                    && local.sv_len_abs.abs_diff(span) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                    && local.sv_len_abs.abs_diff(span) <= span_tol
             }
             _ => false,
         }
@@ -12375,32 +12501,60 @@ mod tests {
             true
         ));
 
-        // 5. `> 1,000 bp` intra-chr & `HG008 SV_1` inter-chr (`chr1:23272628 <-> chr5:52747359`) never suppressed:
+        // 5. `> MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP` (`4,096 bp`) intra-chr & `HG008 SV_1`
+        // inter-chr (`chr1:23272628 <-> chr5:52747359`) never suppressed; `1,393 bp` collinear
+        // `<DUP>` (`chr19:54964248..54965641` vs `1,239 bp`) IS suppressed:
         let mut long_and_inter_map = BTreeMap::new();
         long_and_inter_map.insert(
             3u32,
             vec![ExistingLocalSv {
                 pos: Pos1(23_272_628),
-                end_pos: Pos1(23_273_629),
-                sv_len_abs: 1_001,
+                end_pos: Pos1(23_276_725),
+                sv_len_abs: 4_097,
                 kind: LocalSvKind::DelLike,
                 is_pass: true,
                 is_somatic_status: true,
             }],
         );
-        let ev_1001 = mk_pending(
+        let ev_4097 = mk_pending(
             3,
             23_272_628,
             3,
-            23_273_629,
+            23_276_725,
             BndOrientation::PlusMinus,
             "PASS",
             "StrongSomatic",
         );
         assert!(!is_suppressed_by_local_sv(
-            &ev_1001,
+            &ev_4097,
             &long_and_inter_map,
             true
+        ));
+        let mut dup_1239_map = BTreeMap::new();
+        dup_1239_map.insert(
+            18u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(54_964_361),
+                end_pos: Pos1(54_965_600),
+                sv_len_abs: 1_239,
+                kind: LocalSvKind::InsDupLike,
+                is_pass: true,
+                is_somatic_status: false,
+            }],
+        );
+        let ev_dup_1393 = mk_pending(
+            18,
+            54_964_248,
+            18,
+            54_965_641,
+            BndOrientation::MinusPlus,
+            "PASS",
+            "",
+        );
+        assert!(is_suppressed_by_local_sv(
+            &ev_dup_1393,
+            &dup_1239_map,
+            false
         ));
         let ev_sv1_inter = mk_pending(
             3,

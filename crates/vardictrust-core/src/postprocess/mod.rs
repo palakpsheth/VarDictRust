@@ -50,6 +50,13 @@ impl CowVarIter<'_> {
 }
 
 #[inline]
+pub(crate) fn variant_owns_new_sv_metadata(v: &crate::variations::Variant) -> bool {
+    v.var_allele.contains('<')
+        || v.ref_allele.len().max(v.var_allele.len())
+            >= crate::sv_local::MIN_LOCAL_SV_INDEL_BP as usize
+}
+
+#[inline]
 pub(crate) fn unpack_cow_vars<'a>(
     vars: Cow<'a, Vars>,
 ) -> (Option<Cow<'a, Variant>>, CowVarIter<'a>, Cow<'a, str>) {

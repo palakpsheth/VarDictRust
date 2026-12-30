@@ -1862,65 +1862,49 @@ struct ReadThreadLinks {
     co_threaded_unitigs: FxHashSet<(u32, u32)>,
     has_downstream_cothread: FxHashSet<u32>,
     spanned_self_loop_steps: BTreeMap<(u32, u32), usize>,
-    max_homopolymer_runs: [usize; 4],
+    unspanned_self_loop_max_run: FxHashMap<u32, usize>,
     max_obs_read_len: usize,
 }
 
-fn update_max_homopolymer_runs(
-    q_masked_seq: &[u8],
-    was_rc_flipped: bool,
-    k: usize,
-    out_runs: &mut [usize; 4],
-) {
-    for (b_idx, &target_base) in [b'A', b'C', b'G', b'T'].iter().enumerate() {
-        let dest_idx = if was_rc_flipped {
-            3usize.saturating_sub(b_idx)
-        } else {
-            b_idx
-        };
-        let mut best = 0usize;
-        let mut cur_run = 0usize;
-        let mut prev_run_across_1bp: Option<usize> = None;
-        let mut non_match_gap = 0usize;
+fn max_homopolymer_run_for_base(q_masked_seq: &[u8], target_base: u8, k: usize) -> usize {
+    let mut best = 0usize;
+    let mut cur_run = 0usize;
+    let mut prev_run_across_1bp: Option<usize> = None;
+    let mut non_match_gap = 0usize;
 
-        for &b in q_masked_seq {
-            if b == target_base {
-                cur_run = cur_run.saturating_add(1);
+    for &b in q_masked_seq {
+        if b == target_base {
+            cur_run = cur_run.saturating_add(1);
+        } else {
+            if cur_run > 0 {
+                best = best.max(cur_run);
+                if let Some(prev_r) = prev_run_across_1bp {
+                    if prev_r.max(cur_run) >= k
+                        && prev_r.min(cur_run) >= MIN_HOMOPOLYMER_GLITCH_FLANK_BP
+                    {
+                        best = best.max(prev_r.saturating_add(1).saturating_add(cur_run));
+                    }
+                }
+                prev_run_across_1bp = Some(cur_run);
+                cur_run = 0;
+                non_match_gap = 1;
             } else {
-                if cur_run > 0 {
-                    best = best.max(cur_run);
-                    if let Some(prev_r) = prev_run_across_1bp {
-                        if prev_r.max(cur_run) >= k
-                            && prev_r.min(cur_run) >= MIN_HOMOPOLYMER_GLITCH_FLANK_BP
-                        {
-                            best = best.max(prev_r.saturating_add(1).saturating_add(cur_run));
-                        }
-                    }
-                    prev_run_across_1bp = Some(cur_run);
-                    cur_run = 0;
-                    non_match_gap = 1;
-                } else {
-                    non_match_gap = non_match_gap.saturating_add(1);
-                    if non_match_gap > 1 {
-                        prev_run_across_1bp = None;
-                    }
+                non_match_gap = non_match_gap.saturating_add(1);
+                if non_match_gap > 1 {
+                    prev_run_across_1bp = None;
                 }
             }
-        }
-        if cur_run > 0 {
-            best = best.max(cur_run);
-            if let Some(prev_r) = prev_run_across_1bp {
-                if prev_r.max(cur_run) >= k
-                    && prev_r.min(cur_run) >= MIN_HOMOPOLYMER_GLITCH_FLANK_BP
-                {
-                    best = best.max(prev_r.saturating_add(1).saturating_add(cur_run));
-                }
-            }
-        }
-        if let Some(slot) = out_runs.get_mut(dest_idx) {
-            *slot = (*slot).max(best.min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP));
         }
     }
+    if cur_run > 0 {
+        best = best.max(cur_run);
+        if let Some(prev_r) = prev_run_across_1bp {
+            if prev_r.max(cur_run) >= k && prev_r.min(cur_run) >= MIN_HOMOPOLYMER_GLITCH_FLANK_BP {
+                best = best.max(prev_r.saturating_add(1).saturating_add(cur_run));
+            }
+        }
+    }
+    best.min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP)
 }
 
 /// Step 5: Thread deduplicated unique reads onto compacted unitigs, flushing `uwalk_buf` across
@@ -1937,12 +1921,13 @@ fn thread_reads_onto_unitigs_dedup(
     let mut co_threaded_unitigs: FxHashSet<(u32, u32)> = FxHashSet::default();
     let mut has_downstream_cothread: FxHashSet<u32> = FxHashSet::default();
     let mut spanned_self_loop_steps: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    let mut max_homopolymer_runs = [0usize; 4];
+    let mut unspanned_self_loop_max_run: FxHashMap<u32, usize> = FxHashMap::default();
     let mut max_obs_read_len = 0usize;
     let has_homopolymer_self_loop = compacted
         .unitigs
         .iter()
         .any(|u| u.homopolymer_self_loop_base.is_some());
+    let mut read_hp_uids_buf: Vec<(u32, u8)> = Vec::new();
     let max_self_loop_extra = MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP
         .saturating_sub(k.saturating_sub(1))
         .max(1);
@@ -2036,15 +2021,8 @@ fn thread_reads_onto_unitigs_dedup(
             &mut steps_buf,
             &mut run_bounds_buf,
         );
-        if has_homopolymer_self_loop {
-            update_max_homopolymer_runs(
-                &read.q_masked_seq,
-                was_rc_flipped,
-                k,
-                &mut max_homopolymer_runs,
-            );
-        }
         read_uwalk_buf.clear();
+        read_hp_uids_buf.clear();
         for &(r_start, r_end) in &run_bounds_buf {
             let Some(run_slice) = steps_buf.get(r_start..r_end) else {
                 continue;
@@ -2065,12 +2043,20 @@ fn thread_reads_onto_unitigs_dedup(
                     if read_uwalk_buf.last().copied() != Some(uid) {
                         read_uwalk_buf.push(uid);
                     }
-                    let is_nr = usize::try_from(uid)
+                    if let Some(u) = usize::try_from(uid)
                         .ok()
                         .and_then(|idx| compacted.unitigs.get(idx))
-                        .is_some_and(|u| u.has_nonref);
-                    if is_nr && nr_walk_buf.last().copied() != Some(uid) {
-                        nr_walk_buf.push(uid);
+                    {
+                        if has_homopolymer_self_loop {
+                            if let Some(b_code) = u.homopolymer_self_loop_base {
+                                if !read_hp_uids_buf.iter().any(|&(id, _)| id == uid) {
+                                    read_hp_uids_buf.push((uid, b_code));
+                                }
+                            }
+                        }
+                        if u.has_nonref && nr_walk_buf.last().copied() != Some(uid) {
+                            nr_walk_buf.push(uid);
+                        }
                     }
                 } else {
                     // If the read contradicted the currently entered unitig within `<= 32 bp`
@@ -2140,6 +2126,37 @@ fn thread_reads_onto_unitigs_dedup(
                 }
             }
         }
+        if !read_hp_uids_buf.is_empty() {
+            let mut cached_runs = [None::<usize>; 4];
+            for &(uid, b_code) in &read_hp_uids_buf {
+                let code_idx = usize::from(b_code);
+                if code_idx >= 4 {
+                    continue;
+                }
+                let run_len = if let Some(Some(v)) = cached_runs.get(code_idx).copied() {
+                    v
+                } else {
+                    let scan_idx = if was_rc_flipped {
+                        3usize.saturating_sub(code_idx)
+                    } else {
+                        code_idx
+                    };
+                    let target_base = [b'A', b'C', b'G', b'T']
+                        .get(scan_idx)
+                        .copied()
+                        .unwrap_or(b'A');
+                    let v = max_homopolymer_run_for_base(&read.q_masked_seq, target_base, k);
+                    if let Some(slot) = cached_runs.get_mut(code_idx) {
+                        *slot = Some(v);
+                    }
+                    v
+                };
+                unspanned_self_loop_max_run
+                    .entry(uid)
+                    .and_modify(|cur| *cur = (*cur).max(run_len))
+                    .or_insert(run_len);
+            }
+        }
     }
 
     ReadThreadLinks {
@@ -2148,7 +2165,7 @@ fn thread_reads_onto_unitigs_dedup(
         co_threaded_unitigs,
         has_downstream_cothread,
         spanned_self_loop_steps,
-        max_homopolymer_runs,
+        unspanned_self_loop_max_run,
         max_obs_read_len,
     }
 }
@@ -2188,22 +2205,35 @@ fn should_prune_child_before_push(
     sink_saturated: &mut bool,
     caps: &mut AsmWindowCaps,
 ) -> bool {
-    let target_exhausted = next_n_nr > 0
-        && (node_total_expansions.get(target).copied().unwrap_or(0) >= MAX_EXPANSIONS_PER_NODE
-            || node_len_expansions
-                .get(&(target, new_len))
-                .copied()
-                .unwrap_or(0)
-                >= MAX_EXPANSIONS_PER_NODE_LEN
-            || node_len_pushes
-                .get(&(target, new_len))
-                .copied()
-                .unwrap_or(0)
-                >= MAX_PUSHES_PER_NODE_LEN);
+    let total_exhausted =
+        node_total_expansions.get(target).copied().unwrap_or(0) >= MAX_EXPANSIONS_PER_NODE;
+    let len_only_exhausted = node_len_expansions
+        .get(&(target, new_len))
+        .copied()
+        .unwrap_or(0)
+        >= MAX_EXPANSIONS_PER_NODE_LEN
+        || node_len_pushes
+            .get(&(target, new_len))
+            .copied()
+            .unwrap_or(0)
+            >= MAX_PUSHES_PER_NODE_LEN;
+    let target_exhausted = next_n_nr > 0 && (total_exhausted || len_only_exhausted);
     let new_isize = isize::try_from(new_len).unwrap_or(isize::MAX);
     let child_delta = new_isize.saturating_sub(ctx.ref_span_isize);
     if target_exhausted {
-        if target == ctx.graph.sink_node && child_delta == 0 {
+        let is_eq_len_spine_bubble = !total_exhausted
+            && len_only_exhausted
+            && ctx
+                .graph
+                .node_ref_bounds
+                .get(target)
+                .copied()
+                .flatten()
+                .is_some_and(|(first, last)| {
+                    let ref_pos = new_len.saturating_sub(ctx.node_k);
+                    first <= ref_pos && ref_pos <= last
+                });
+        if (target == ctx.graph.sink_node && child_delta == 0) || is_eq_len_spine_bubble {
             caps.snp_bubble_dedup_capped = true;
         } else {
             caps.search_truncated = true;
@@ -2355,8 +2385,8 @@ fn try_expand_unitig(
                 next_unspanned_hp_mask |= bit;
                 let raw_run = ctx
                     .links
-                    .max_homopolymer_runs
-                    .get(usize::from(b_code))
+                    .unspanned_self_loop_max_run
+                    .get(&unitig.id)
                     .copied()
                     .unwrap_or(0);
                 if raw_run > MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP {

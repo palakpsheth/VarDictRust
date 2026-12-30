@@ -1491,23 +1491,10 @@ fn calling_for_one_sample(
         }
     }
 
-    if let Some((last, prior)) = results
-        .get_mut(start_idx..)
-        .and_then(|s| s.split_last_mut())
-    {
-        if is_first_cover {
-            for r in prior {
-                r.sv2.clear();
-                r.sv2.push_str(&sv_cow);
-            }
-            last.sv2 = sv_cow.into_owned();
-        } else {
-            for r in prior {
-                r.sv1.clear();
-                r.sv1.push_str(&sv_cow);
-            }
-            last.sv1 = sv_cow.into_owned();
-        }
+    if is_first_cover {
+        stamp_somatic_sv2(results, start_idx, sv_cow, config);
+    } else {
+        stamp_somatic_sv1(results, start_idx, sv_cow, config);
     }
 }
 
@@ -1586,12 +1573,30 @@ fn calling_for_both_samples_with_ref(
 }
 
 #[inline]
+fn somatic_row_owns_new_sv_metadata(r: &SomaticVariant) -> bool {
+    super::variant_owns_new_sv_metadata(&r.variant1)
+        || r.variant2
+            .as_ref()
+            .is_some_and(super::variant_owns_new_sv_metadata)
+}
+
+#[inline]
 fn stamp_somatic_sv1(
     results: &mut [SomaticVariant],
     start_idx: usize,
     sv1_cow: std::borrow::Cow<'_, str>,
+    config: &Config,
 ) {
-    if let Some((last, prior)) = results
+    if config.sv_mode.is_new_engine() && !config.no_sv {
+        if let Some(slice) = results.get_mut(start_idx..) {
+            for r in slice {
+                r.sv1.clear();
+                if somatic_row_owns_new_sv_metadata(r) {
+                    r.sv1.push_str(&sv1_cow);
+                }
+            }
+        }
+    } else if let Some((last, prior)) = results
         .get_mut(start_idx..)
         .and_then(|s| s.split_last_mut())
     {
@@ -1608,8 +1613,18 @@ fn stamp_somatic_sv2(
     results: &mut [SomaticVariant],
     start_idx: usize,
     sv2_cow: std::borrow::Cow<'_, str>,
+    config: &Config,
 ) {
-    if let Some((last, prior)) = results
+    if config.sv_mode.is_new_engine() && !config.no_sv {
+        if let Some(slice) = results.get_mut(start_idx..) {
+            for r in slice {
+                r.sv2.clear();
+                if somatic_row_owns_new_sv_metadata(r) {
+                    r.sv2.push_str(&sv2_cow);
+                }
+            }
+        }
+    } else if let Some((last, prior)) = results
         .get_mut(start_idx..)
         .and_then(|s| s.split_last_mut())
     {
@@ -1779,11 +1794,19 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             if called_norm_keys.is_some_and(|keys| norm_keys_contains_variant(keys, &v1nt_out)) {
                 continue;
             }
+            let sv1_out = if !config.sv_mode.is_new_engine()
+                || config.no_sv
+                || super::variant_owns_new_sv_metadata(&v1nt_out)
+            {
+                v1.sv.clone()
+            } else {
+                String::new()
+            };
             results.push(SomaticVariant {
                 variant1: v1nt_out,
                 variant2: Some(v2var),
                 status: type_str.to_string(),
-                sv1: v1.sv.clone(),
+                sv1: sv1_out,
                 sv2: String::new(),
                 end_is_variant2: true,
                 tumor_amplicon: None,
@@ -1822,11 +1845,19 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                     if v1_matched.var_type.is_empty() {
                         v1_matched.var_type = v1_matched.var_type();
                     }
+                    let sv1_out = if !config.sv_mode.is_new_engine()
+                        || config.no_sv
+                        || super::variant_owns_new_sv_metadata(&v1_matched)
+                    {
+                        v1.sv.clone()
+                    } else {
+                        String::new()
+                    };
                     results.push(SomaticVariant {
                         variant1: v1_matched,
                         variant2: Some(v2var_out),
                         status: type_str.to_string(),
-                        sv1: v1.sv.clone(),
+                        sv1: sv1_out,
                         sv2: String::new(),
                         end_is_variant2: true,
                         tumor_amplicon: None,
@@ -2069,7 +2100,7 @@ fn print_variations_from_first_sample_inner_with_ref(
         let start_idx = results.len();
         let sv2_cow =
             emit_v2_loh_fallback_with_ref(config, &v1, v2, splice, None, None, ref_ctx, results);
-        stamp_somatic_sv2(results, start_idx, sv2_cow);
+        stamp_somatic_sv2(results, start_idx, sv2_cow, config);
         return;
     }
 
@@ -2283,7 +2314,8 @@ fn print_variations_from_first_sample_inner_with_ref(
                 // when combined Tumor+Normal AF dips below `config.freq`.
                 let local_sv_scored = config.sv_mode.is_new_engine()
                     && !config.no_sv
-                    && (!sv1_cow.is_empty() || !vref.sv.is_empty());
+                    && (!sv1_cow.is_empty() || !vref.sv.is_empty())
+                    && super::variant_owns_new_sv_metadata(&vref);
                 if !local_sv_scored
                     && vref.var_type != SNV
                     && (nt.len() > 10 || minus_num_num_find(nt))
@@ -2407,7 +2439,7 @@ fn print_variations_from_first_sample_inner_with_ref(
 
         // Stamp `sv1` ONLY onto rows emitted by the `v1` loop so normal-only `StrongLOH`
         // rows appended by `emit_v2_loh_fallback` preserve `sv1 == ""` (`SomaticPostProcessModule.java:270`).
-        stamp_somatic_sv1(results, start_idx, sv1_cow);
+        stamp_somatic_sv1(results, start_idx, sv1_cow, config);
     }
 
     let sv2_cow: std::borrow::Cow<'_, str> = match (run_trailing_v2, v1_slot.as_deref()) {
@@ -2426,7 +2458,7 @@ fn print_variations_from_first_sample_inner_with_ref(
             std::borrow::Cow::Owned(vars) => std::borrow::Cow::Owned(vars.sv),
         },
     };
-    stamp_somatic_sv2(results, start_idx, sv2_cow);
+    stamp_somatic_sv2(results, start_idx, sv2_cow, config);
 }
 
 /// Analyse and output variations from BAM2 based on variations from BAM1.
@@ -2483,7 +2515,8 @@ fn print_variations_from_second_sample(
         // description or a -\d\d pattern (MINUS_NUM_NUM, Patterns.java:18)
         let local_sv_scored = config.sv_mode.is_new_engine()
             && !config.no_sv
-            && (!sv2_cow.is_empty() || !v2var.sv.is_empty());
+            && (!sv2_cow.is_empty() || !v2var.sv.is_empty())
+            && super::variant_owns_new_sv_metadata(&v2var);
         let description = &v2var.description;
         let should_combine = !local_sv_scored
             && i64::from(v2var.pos_coverage) < i64::from(config.min_reads) + 3
@@ -8590,5 +8623,70 @@ mod tests {
             determinate_type(&cfg_off, None, &t_tie, &mut n_nan_bad.clone(), &splice),
             AF_DIFF
         );
+    }
+
+    #[test]
+    fn pr2b_round2d_somatic_sv_metadata_does_not_leak_to_colocated_small_snv() {
+        let region = Region {
+            chr: "chr6".to_string(),
+            start: Pos1(100),
+            end: Pos1(200),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_v = |pos: i32, end: i32, ref_a: &str, var_a: &str, desc: &str, vd: i32| {
+            let mut v = Variant::new();
+            v.start_pos = pos;
+            v.end_pos = end;
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = var_a.to_string();
+            v.description = desc.to_string();
+            v.var_type = v.var_type();
+            v.total_pos_cov = 20;
+            v.pos_coverage = vd;
+            v.frequency = f64::from(vd) / 20.0;
+            v.hi_freq = v.frequency;
+            v.hicnt = vd;
+            v.hicov = 20;
+            v.mean_quality = 35.0;
+            v.mean_position = 40.0;
+            v.mean_mapping_quality = 60.0;
+            v.ref_fwd_cov = 6;
+            v.ref_rev_cov = 6;
+            v.fwd = vd / 2;
+            v.rev = vd - v.fwd;
+            v.qstd = true;
+            v.pstd = true;
+            v.bias = "2;2".to_string();
+            v.hq_lq_ratio = 6.0;
+            v.nm = 0.5;
+            v
+        };
+        let mut t_map = JavaHashMap::new();
+        let mut t_vars = Vars::new();
+        t_vars.sv = "3-0-1".to_string();
+        t_vars.variants.push(mk_v(150, 150, "T", "C", "C", 6));
+        t_vars
+            .variants
+            .push(mk_v(150, 1167, "G", "<DEL>", "-1017", 5));
+        t_map.insert(150, t_vars);
+
+        let n_map = JavaHashMap::new();
+        let mut cfg_local = Config::default();
+        cfg_local.sv_mode = crate::config::SvMode::Local;
+        cfg_local.no_sv = false;
+        let out_local =
+            somatic_post_process(&cfg_local, &region, &t_map, &n_map, &splice, None, 150);
+        let snv = out_local
+            .iter()
+            .find(|r| r.variant1.var_allele == "C")
+            .unwrap();
+        let del = out_local
+            .iter()
+            .find(|r| r.variant1.var_allele == "<DEL>")
+            .unwrap();
+        assert_eq!(snv.sv1, "");
+        assert_eq!(del.sv1, "3-0-1");
     }
 }

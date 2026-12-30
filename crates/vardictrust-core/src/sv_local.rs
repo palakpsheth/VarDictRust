@@ -44,8 +44,7 @@ use crate::sv_poa::{
 };
 use crate::sv_score::{
     aggregate_haplotype_support, HaplotypeSupport, ReadHaplotypeScore, ReadSupportClass, ScoreRead,
-    SvScoreConfig, WindowHapScoreCache, DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_MIN_MEAN_MAPQ,
-    DEFAULT_SV_SCORE_CONFIG,
+    SvScoreConfig, WindowHapScoreCache, DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{BinDensityTracker, DEFAULT_SINK_GUARD_CONFIG};
 use crate::tovars::{CompactRefSite, RefSiteMode, ToVarsBuilder};
@@ -95,7 +94,7 @@ const DEFAULT_FALLBACK_MAPQ_I32: i32 = 60;
 
 /// Minimum indel / duplication / complex net-length threshold (`30 bp`) eligible for `--sv=local`
 /// assembly planting (leaving `< 30 bp` indels to inline CIGAR / Smith-Waterman realignment).
-const MIN_LOCAL_SV_INDEL_BP: u32 = 30;
+pub(crate) const MIN_LOCAL_SV_INDEL_BP: u32 = 30;
 
 /// Minimum CIGAR `I`/`D` length (`15 bp`) promoting a read to [`ReadStratum::SvCandidate`] in
 /// [`new_local_sv_context`] while keeping [`crate::sv_collect::DEFAULT_MIN_INDEL_BP`] (`3 bp`) intact.
@@ -630,6 +629,288 @@ fn passes_local_sv_vd_af_gate(
     true
 }
 
+/// Default minimum mean mapping quality (`20.0`) enforced on short-read `--sv=local` / `--sv=full`
+/// calls when `config.map_qual` is unset (`None`), keeping HiFi/ONT presets (`Some(10)`) at `10.0`.
+pub(crate) const SHORT_READ_DEFAULT_MIN_MEAN_MAPQ: f64 = 20.0;
+
+#[inline]
+fn is_non_dom_acgt(b: u8, dom_upper: u8) -> bool {
+    let u = b.to_ascii_uppercase();
+    matches!(u, b'A' | b'C' | b'G' | b'T') && u != dom_upper
+}
+
+fn has_bilateral_hp_span(seq: &[u8], dom_upper: u8, is_ins: bool, target_run: usize) -> bool {
+    const MIN_FLANK: usize = 6;
+    const MIN_NON_DOM_IN_FLANK: usize = 4;
+    let n = seq.len();
+    if n < MIN_FLANK.saturating_mul(2) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n {
+        let Some(&b) = seq.get(i) else {
+            break;
+        };
+        if !b.eq_ignore_ascii_case(&dom_upper) {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let run_start = i;
+        while let Some(&rb) = seq.get(i) {
+            if !rb.eq_ignore_ascii_case(&dom_upper) {
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        let run_len = i.saturating_sub(run_start);
+        let len_ok = if is_ins {
+            run_len >= target_run.saturating_sub(2)
+        } else {
+            run_len <= target_run.saturating_add(2)
+        };
+        if !len_ok || run_start < MIN_FLANK || n.saturating_sub(i) < MIN_FLANK {
+            continue;
+        }
+        let Some(left_win) = seq.get(run_start - MIN_FLANK..run_start) else {
+            continue;
+        };
+        let Some(right_win) = seq.get(i..i + MIN_FLANK) else {
+            continue;
+        };
+        let left_ok = left_win
+            .iter()
+            .filter(|&&lb| is_non_dom_acgt(lb, dom_upper))
+            .count();
+        let right_ok = right_win
+            .iter()
+            .filter(|&&rb| is_non_dom_acgt(rb, dom_upper))
+            .count();
+        if left_ok >= MIN_NON_DOM_IN_FLANK && right_ok >= MIN_NON_DOM_IN_FLANK {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `event` is a `>= 30 bp` net-indel non-symbolic pure homopolymer
+/// (`>= 80%` single base `B`) expanding/contracting a pre-existing reference homopolymer
+/// (`ref_hp_run >= 12` of base `B`) without `>= 2` mapped `Alt` reads spanning both non-`B`
+/// flanks across the full allele run.
+pub(crate) fn is_unspanned_ref_homopolymer_expansion<'a>(
+    event: &AlignedSvEvent,
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    mapped_alt_seqs: impl IntoIterator<Item = &'a [u8]>,
+) -> bool {
+    if event.alt_allele.contains(&b'<') || event.ref_allele.len() == event.alt_allele.len() {
+        return false;
+    }
+    let cp = event
+        .ref_allele
+        .iter()
+        .zip(event.alt_allele.iter())
+        .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+        .count();
+    let rem_min = event
+        .ref_allele
+        .len()
+        .min(event.alt_allele.len())
+        .saturating_sub(cp);
+    let cs = event
+        .ref_allele
+        .iter()
+        .rev()
+        .zip(event.alt_allele.iter().rev())
+        .take(rem_min)
+        .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+        .count();
+    let ref_end = event.ref_allele.len().saturating_sub(cs);
+    let alt_end = event.alt_allele.len().saturating_sub(cs);
+    let (Some(net_ref), Some(net_alt)) = (
+        event.ref_allele.get(cp..ref_end),
+        event.alt_allele.get(cp..alt_end),
+    ) else {
+        return false;
+    };
+    let net_delta = net_alt.len().abs_diff(net_ref.len());
+    if net_delta < (MIN_LOCAL_SV_INDEL_BP as usize) {
+        return false;
+    }
+    let is_ins = net_alt.len() > net_ref.len();
+    let payload = if is_ins { net_alt } else { net_ref };
+    let mut counts = [0usize; 4];
+    for &b in payload {
+        match b.to_ascii_uppercase() {
+            b'A' => counts[0] = counts[0].saturating_add(1),
+            b'C' => counts[1] = counts[1].saturating_add(1),
+            b'G' => counts[2] = counts[2].saturating_add(1),
+            b'T' => counts[3] = counts[3].saturating_add(1),
+            _ => {}
+        }
+    }
+    let (dom_idx, dom_cnt) = counts
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by_key(|&(_, c)| c)
+        .unwrap_or((0, 0));
+    if dom_cnt.saturating_mul(100) < payload.len().saturating_mul(80) {
+        return false;
+    }
+    let dom_upper = [b'A', b'C', b'G', b'T']
+        .get(dom_idx)
+        .copied()
+        .unwrap_or(b'A');
+    let Ok(off_raw) = event
+        .pos
+        .0
+        .saturating_add(u32::try_from(cp).unwrap_or(0))
+        .checked_sub(ref_start.0)
+        .ok_or(())
+        .and_then(|d| usize::try_from(d).map_err(|_| ()))
+    else {
+        return false;
+    };
+    let anchor_off = if ref_seq
+        .get(off_raw)
+        .is_some_and(|&b| b.eq_ignore_ascii_case(&dom_upper))
+    {
+        off_raw
+    } else if ref_seq
+        .get(off_raw.saturating_add(1))
+        .is_some_and(|&b| b.eq_ignore_ascii_case(&dom_upper))
+    {
+        off_raw.saturating_add(1)
+    } else if off_raw > 0
+        && ref_seq
+            .get(off_raw - 1)
+            .is_some_and(|&b| b.eq_ignore_ascii_case(&dom_upper))
+    {
+        off_raw - 1
+    } else {
+        return false;
+    };
+    let mut l = anchor_off;
+    while l > 0
+        && ref_seq
+            .get(l - 1)
+            .is_some_and(|&b| b.eq_ignore_ascii_case(&dom_upper))
+    {
+        l -= 1;
+    }
+    let mut r = anchor_off;
+    while ref_seq
+        .get(r)
+        .is_some_and(|&b| b.eq_ignore_ascii_case(&dom_upper))
+    {
+        r = r.saturating_add(1);
+    }
+    let ref_hp_run = r.saturating_sub(l);
+    if ref_hp_run < 12 {
+        return false;
+    }
+    let target_run = if is_ins {
+        ref_hp_run.saturating_add(net_delta)
+    } else {
+        ref_hp_run.saturating_sub(net_delta)
+    };
+    let mut spanning = 0usize;
+    for seq in mapped_alt_seqs {
+        if has_bilateral_hp_span(seq, dom_upper, is_ins, target_run) {
+            spanning += 1;
+            if spanning >= 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn encode_sorted_11mers(seq: &[u8]) -> Option<Vec<u32>> {
+    const K: usize = 11;
+    if seq.len() < K {
+        return None;
+    }
+    let mask = (1u32 << (2 * K)) - 1;
+    let mut out = Vec::with_capacity(seq.len().saturating_sub(K - 1));
+    let mut cur = 0u32;
+    let mut valid_run = 0usize;
+    for &b in seq {
+        let code = match b.to_ascii_uppercase() {
+            b'A' => 0u32,
+            b'C' => 1u32,
+            b'G' => 2u32,
+            b'T' => 3u32,
+            _ => {
+                valid_run = 0;
+                cur = 0;
+                continue;
+            }
+        };
+        cur = ((cur << 2) | code) & mask;
+        valid_run = valid_run.saturating_add(1);
+        if valid_run >= K {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+fn payload_kmer_jaccard_ge_half(a: &[u8], b: &[u8]) -> bool {
+    let (Some(ka), Some(kb)) = (encode_sorted_11mers(a), encode_sorted_11mers(b)) else {
+        return false;
+    };
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while let (Some(&va), Some(&vb)) = (ka.get(i), kb.get(j)) {
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = ka.len().saturating_add(kb.len()).saturating_sub(inter);
+    union > 0 && inter.saturating_mul(2) >= union
+}
+
+fn dedup_symbolic_same_pos_candidates(
+    items: Vec<(DiscoveredCandidate, PlantSpec)>,
+) -> Vec<(DiscoveredCandidate, PlantSpec)> {
+    const MAX_SYM_LEN_DIFF_BP: u32 = 16;
+    let mut kept: Vec<(DiscoveredCandidate, PlantSpec)> = Vec::with_capacity(items.len());
+    for (cand, spec) in items {
+        if spec.desc_key.contains('<') {
+            let cand_len = cand.event.sv_len.unsigned_abs();
+            if let Some(pos_idx) = kept.iter().position(|(k_cand, k_spec)| {
+                k_spec.desc_key.contains('<')
+                    && k_spec.target_pos == spec.target_pos
+                    && k_spec.sv_tag == spec.sv_tag
+                    && k_cand.event.sv_len.unsigned_abs().abs_diff(cand_len) <= MAX_SYM_LEN_DIFF_BP
+            }) {
+                let replace = kept
+                    .get(pos_idx)
+                    .is_some_and(|(k_cand, _)| cand.strength_key() > k_cand.strength_key());
+                if replace {
+                    if let Some(slot) = kept.get_mut(pos_idx) {
+                        *slot = (cand, spec);
+                    }
+                }
+                continue;
+            }
+        }
+        kept.push((cand, spec));
+    }
+    kept
+}
+
 /// Runs single-sample local assembly, alignment, scoring, and planting into `var_data`.
 ///
 /// # Errors
@@ -693,6 +974,8 @@ pub(crate) fn run_local_sv_single(
         .min(MAX_EXPLICIT_SV_SEQ_BP);
     let mut pos_tracker = PlantPosTracker::default();
 
+    let mut resolved_cands: Vec<(DiscoveredCandidate, PlantSpec)> =
+        Vec::with_capacity(deduped.len());
     for cand in deduped.into_values() {
         if !cand.tumor_passes_intrinsic(min_reads_i32, config) {
             continue;
@@ -700,6 +983,9 @@ pub(crate) fn run_local_sv_single(
         let Some(spec) = resolve_plant_spec(&cand.event, reference, chr, chr_len, config)? else {
             continue;
         };
+        resolved_cands.push((cand, spec));
+    }
+    for (cand, spec) in dedup_symbolic_same_pos_candidates(resolved_cands) {
         let owning_range = var_data.owning_range;
         let split_parent_start = var_data.split_parent_start;
         let col_start = ctx.collector.tile_start();
@@ -810,6 +1096,7 @@ pub(crate) fn run_local_sv_single(
             chr,
             chr_len,
             config,
+            true,
         );
         let resolved_plant_pos = existing_match
             .as_ref()
@@ -969,11 +1256,15 @@ pub(crate) fn run_local_sv_somatic(
     let mut normal_pos_tracker = PlantPosTracker::default();
     let mut any_tumor_sv_planted = false;
 
+    let mut resolved_cands: Vec<(DiscoveredCandidate, PlantSpec)> =
+        Vec::with_capacity(deduped.len());
     for cand in deduped.into_values() {
         let Some(spec) = resolve_plant_spec(&cand.event, reference, chr, chr_len, config)? else {
             continue;
         };
-
+        resolved_cands.push((cand, spec));
+    }
+    for (cand, spec) in dedup_symbolic_same_pos_candidates(resolved_cands) {
         let owning_range = var_data2.owning_range;
         let split_parent_start = var_data2.split_parent_start;
         let reg_start = builder_region.start;
@@ -1435,6 +1726,7 @@ pub(crate) fn run_local_sv_somatic(
                     chr,
                     chr_len,
                     config,
+                    false,
                 ) {
                     if (ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key)
                         && owns_pos(ep2, false)
@@ -1518,6 +1810,7 @@ pub(crate) fn run_local_sv_somatic(
             && (tumor_passes || normal_passes_primary || normal_veto_for_tumor)
         {
             let mut normal_same_pos_removed_prior = 0i32;
+            let mut normal_rekeyed_stronger = false;
             if let Some((ep2, eins2, edesc2, ecnt2)) = find_existing_inline_match(
                 var_data2,
                 &cand.event,
@@ -1526,40 +1819,56 @@ pub(crate) fn run_local_sv_somatic(
                 chr,
                 chr_len,
                 config,
+                false,
             ) {
                 if ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key {
                     let same_pos = ep2 == somatic_spec.target_pos;
-                    remove_variant_from_variation_data(var_data2, ep2, eins2, &edesc2, !same_pos);
-                    if same_pos {
-                        normal_same_pos_removed_prior = ecnt2.max(0);
+                    if same_pos && ecnt2 >= scaled_normal_accum.variation.cnt {
+                        normal_rekeyed_stronger = rekey_same_pos_variation(
+                            var_data2,
+                            ep2,
+                            eins2,
+                            &edesc2,
+                            somatic_spec.is_insertion,
+                            &somatic_spec.desc_key,
+                        );
+                    } else {
+                        remove_variant_from_variation_data(
+                            var_data2, ep2, eins2, &edesc2, !same_pos,
+                        );
+                        if same_pos {
+                            normal_same_pos_removed_prior = ecnt2.max(0);
+                        }
                     }
                 }
             }
-            let normal_mode = if normal_same_pos_removed_prior > 0 {
-                PlantMode::PinnedWithRemovedSamePosPrior(normal_same_pos_removed_prior)
-            } else {
-                PlantMode::PinnedToSpec
-            };
-            if plant_into_variation_data_ext(
-                var_data2,
-                &cand.event,
-                &somatic_spec,
-                &scaled_normal_accum,
-                cand.support.normal_ref_rd,
-                Some(&cand.normal_ref_var),
-                PlantOptions {
-                    mode: normal_mode,
-                    is_somatic: true,
-                    wt_downsampled: cand.wt_downsampled,
-                    tandem_dup_obs_factor: normal_tandem_dup_factor,
-                },
-                Some(&mut normal_pos_tracker),
-                reference,
-                chr,
-                chr_len,
-                config,
-            ) {
-                summary.events_planted_normal = summary.events_planted_normal.saturating_add(1);
+            if !normal_rekeyed_stronger {
+                let normal_mode = if normal_same_pos_removed_prior > 0 {
+                    PlantMode::PinnedWithRemovedSamePosPrior(normal_same_pos_removed_prior)
+                } else {
+                    PlantMode::PinnedToSpec
+                };
+                if plant_into_variation_data_ext(
+                    var_data2,
+                    &cand.event,
+                    &somatic_spec,
+                    &scaled_normal_accum,
+                    cand.support.normal_ref_rd,
+                    Some(&cand.normal_ref_var),
+                    PlantOptions {
+                        mode: normal_mode,
+                        is_somatic: true,
+                        wt_downsampled: cand.wt_downsampled,
+                        tandem_dup_obs_factor: normal_tandem_dup_factor,
+                    },
+                    Some(&mut normal_pos_tracker),
+                    reference,
+                    chr,
+                    chr_len,
+                    config,
+                ) {
+                    summary.events_planted_normal = summary.events_planted_normal.saturating_add(1);
+                }
             }
             if scaled_tumor_at_target.variation.cnt == 0
                 && !tumor_already_covered
@@ -2305,9 +2614,10 @@ struct WindowEventCandidate {
 
 #[inline]
 fn effective_min_mapq(config: &Config) -> f64 {
-    DEFAULT_MIN_MEAN_MAPQ
+    config
+        .map_qual
+        .map_or(SHORT_READ_DEFAULT_MIN_MEAN_MAPQ, f64::from)
         .max(config.out_mapq)
-        .max(config.map_qual.map_or(0.0, f64::from))
         .clamp(0.0, 255.0)
 }
 
@@ -3528,6 +3838,149 @@ fn recompute_top_bucket_tiers(
     filled
 }
 
+struct ScoredWindowCandidate {
+    key: CanonicalEventKey,
+    event: AlignedSvEvent,
+    contig_min_support: u32,
+    suppress_emit: bool,
+    support: HaplotypeSupport,
+    read_scores: Vec<Option<(ReadHaplotypeScore, bool)>>,
+    recount_indices: Vec<usize>,
+    hp_ref: Option<(Vec<u8>, Pos1)>,
+}
+
+fn is_unspanned_hp_for_scores(
+    event: &AlignedSvEvent,
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    active_ordered: &[&CollectedSvRead],
+    read_scores: &[Option<(ReadHaplotypeScore, bool)>],
+) -> bool {
+    is_unspanned_ref_homopolymer_expansion(
+        event,
+        ref_seq,
+        ref_start,
+        active_ordered
+            .iter()
+            .zip(read_scores.iter())
+            .filter_map(|(&r, so)| {
+                (!r.is_placed_oea()
+                    && matches!(
+                        so,
+                        Some((sc, _)) if sc.class == ReadSupportClass::Alt
+                    ))
+                .then_some(r.seq())
+            }),
+    )
+}
+
+// Pairwise-conflict competitive read assignment across co-occurring candidate
+// haplotypes (including up to `MAX_SMALL_COMPETITORS_PER_WINDOW` conflicting `< 30 bp`
+// indel/complex competitors and suppressed unspanned ref-homopolymer expansions):
+// - competes ONLY overlapping/conflicting events (`events_conflict`),
+// - NEVER clears `ReadSupportClass::Ref`, and
+// - breaks `ev_m == best_m` ties deterministically so each `Alt` read goes
+//   exclusively to 1 winner per conflict component ordered by
+//   `(alt_margin, contig_min_support, Reverse(edit_distance), event.score, Reverse(canonical_key))`.
+fn compete_window_scored_reads(
+    window_scored: &mut [ScoredWindowCandidate],
+    num_reads: usize,
+    min_score_margin: i32,
+) -> Vec<bool> {
+    let mut claimed_by_strict_alt = vec![false; num_reads];
+    for (r_idx, strict_claimed) in claimed_by_strict_alt.iter_mut().enumerate() {
+        let mut alt_cands = [0usize; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
+        let mut alt_len = 0usize;
+        for (c_idx, cand) in window_scored.iter().enumerate() {
+            if let Some(Some((sc, _))) = cand.read_scores.get(r_idx) {
+                if sc.class == ReadSupportClass::Alt && sc.alt_margin >= min_score_margin {
+                    if let Some(slot) = alt_cands.get_mut(alt_len) {
+                        *slot = c_idx;
+                        alt_len += 1;
+                    }
+                }
+            }
+        }
+        if alt_len > 0 {
+            *strict_claimed = true;
+        }
+        if alt_len <= 1 {
+            continue;
+        }
+        if let Some(active_slice) = alt_cands.get_mut(..alt_len) {
+            active_slice.sort_unstable_by(|&ia, &ib| {
+                let (Some(ca), Some(cb)) = (window_scored.get(ia), window_scored.get(ib)) else {
+                    return std::cmp::Ordering::Equal;
+                };
+                let ma = ca
+                    .read_scores
+                    .get(r_idx)
+                    .and_then(Option::as_ref)
+                    .map_or(i32::MIN, |(s, _)| s.alt_margin);
+                let mb = cb
+                    .read_scores
+                    .get(r_idx)
+                    .and_then(Option::as_ref)
+                    .map_or(i32::MIN, |(s, _)| s.alt_margin);
+                (
+                    mb,
+                    cb.contig_min_support,
+                    Reverse(cb.event.edit_distance),
+                    cb.event.score,
+                    Reverse(&cb.key),
+                )
+                    .cmp(&(
+                        ma,
+                        ca.contig_min_support,
+                        Reverse(ca.event.edit_distance),
+                        ca.event.score,
+                        Reverse(&ca.key),
+                    ))
+            });
+        }
+        let mut kept = [0usize; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
+        let mut kept_len = 0usize;
+        let mut drop_mask = [false; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
+        for pos_idx in 0..alt_len {
+            let Some(&c_idx) = alt_cands.get(pos_idx) else {
+                continue;
+            };
+            let mut conflicts_with_winner = false;
+            for k_pos in 0..kept_len {
+                let Some(&w_idx) = kept.get(k_pos) else {
+                    continue;
+                };
+                if let (Some(cand_c), Some(cand_w)) =
+                    (window_scored.get(c_idx), window_scored.get(w_idx))
+                {
+                    if events_conflict(&cand_c.event, &cand_w.event) {
+                        conflicts_with_winner = true;
+                        break;
+                    }
+                }
+            }
+            if conflicts_with_winner {
+                if let Some(d_slot) = drop_mask.get_mut(c_idx) {
+                    *d_slot = true;
+                }
+            } else if let Some(k_slot) = kept.get_mut(kept_len) {
+                *k_slot = c_idx;
+                kept_len += 1;
+            }
+        }
+        for (c_idx, &should_drop) in drop_mask.iter().enumerate() {
+            if should_drop {
+                if let Some(cand) = window_scored.get_mut(c_idx) {
+                    if let Some(score_opt) = cand.read_scores.get_mut(r_idx) {
+                        *score_opt = None;
+                    }
+                }
+            }
+        }
+    }
+    claimed_by_strict_alt
+}
+
 #[cfg(test)]
 fn discover_candidates(
     ctx: &LocalSvContext,
@@ -3951,15 +4404,6 @@ fn discover_candidates_with_poa(
             min_alt_reads: asm_cfg.min_edge_support,
             ..score_cfg
         };
-        type ScoredWindowCandidate = (
-            CanonicalEventKey,
-            AlignedSvEvent,
-            u32,
-            bool,
-            HaplotypeSupport,
-            Vec<Option<(ReadHaplotypeScore, bool)>>,
-            Vec<usize>,
-        );
         let mut win_hap_cache = WindowHapScoreCache::default();
         let mut window_scored: Vec<ScoredWindowCandidate> = Vec::new();
         let flank_max_u32 = u32::try_from(MAX_SCORE_FLANK_BP).unwrap_or(8_192);
@@ -4041,8 +4485,19 @@ fn discover_candidates_with_poa(
                     )
                     .passes_margin_gate);
             if has_candidate_reads {
+                // Keep unspanned ref-homopolymer expansions in `window_scored` with
+                // `suppress_emit = true` so they still compete for overlapping reads
+                // against conflicting chimeric bridges (e.g. `chr21:15570061` 626->40).
+                let suppress_emit = is_small_competitor
+                    || is_unspanned_hp_for_scores(
+                        &event,
+                        &score_ref_seq,
+                        score_ref_start,
+                        &active_ordered,
+                        &read_scores,
+                    );
                 let mut recount_indices = Vec::new();
-                if !is_small_competitor {
+                if !suppress_emit {
                     for (r_idx, (&r, sc_opt)) in
                         active_ordered.iter().zip(read_scores.iter()).enumerate()
                     {
@@ -4062,15 +4517,21 @@ fn discover_candidates_with_poa(
                         }
                     }
                 }
-                window_scored.push((
+                let hp_ref = (!suppress_emit
+                    && !event.alt_allele.contains(&b'<')
+                    && event.alt_allele.len().abs_diff(event.ref_allele.len())
+                        >= (MIN_LOCAL_SV_INDEL_BP as usize))
+                    .then_some((score_ref_seq, score_ref_start));
+                window_scored.push(ScoredWindowCandidate {
                     key,
                     event,
                     contig_min_support,
-                    is_small_competitor,
+                    suppress_emit,
                     support,
                     read_scores,
                     recount_indices,
-                ));
+                    hp_ref,
+                });
             }
         }
 
@@ -4081,17 +4542,17 @@ fn discover_candidates_with_poa(
         let wt_downsampled = ctx.collector.window_wt_downsampled(win.window_index());
 
         if window_scored.len() <= 1 {
-            for (
+            for ScoredWindowCandidate {
                 key,
                 event,
-                _,
-                is_small_competitor,
+                suppress_emit,
                 mut support,
                 mut read_scores,
                 recount_indices,
-            ) in window_scored
+                ..
+            } in window_scored
             {
-                if is_small_competitor {
+                if suppress_emit {
                     continue;
                 }
                 let tumor_confirmed = support.passes_margin_gate
@@ -4174,128 +4635,27 @@ fn discover_candidates_with_poa(
                     .or_insert(cand);
             }
         } else {
-            // Pairwise-conflict competitive read assignment across co-occurring candidate
-            // haplotypes (including up to `MAX_SMALL_COMPETITORS_PER_WINDOW` conflicting `< 30 bp`
-            // indel/complex competitors) in the same window:
-            // - competes ONLY overlapping/conflicting events (`events_conflict`),
-            // - NEVER clears `ReadSupportClass::Ref`, and
-            // - breaks `ev_m == best_m` ties deterministically so each `Alt` read goes
-            //   exclusively to 1 winner per conflict component ordered by
-            //   `(alt_margin, contig_min_support, Reverse(edit_distance), event.score, Reverse(canonical_key))`.
-            let mut claimed_by_strict_alt = vec![false; active_ordered.len()];
-            for (r_idx, strict_claimed) in claimed_by_strict_alt.iter_mut().enumerate() {
-                let mut alt_cands = [0usize; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
-                let mut alt_len = 0usize;
-                for (c_idx, (_, _, _, _, _, read_scores, _)) in window_scored.iter().enumerate() {
-                    if let Some(Some((sc, _))) = read_scores.get(r_idx) {
-                        if sc.class == ReadSupportClass::Alt
-                            && sc.alt_margin >= score_cfg.min_score_margin
-                        {
-                            if let Some(slot) = alt_cands.get_mut(alt_len) {
-                                *slot = c_idx;
-                                alt_len += 1;
-                            }
-                        }
-                    }
-                }
-                if alt_len > 0 {
-                    *strict_claimed = true;
-                }
-                if alt_len <= 1 {
-                    continue;
-                }
-                if let Some(active_slice) = alt_cands.get_mut(..alt_len) {
-                    active_slice.sort_unstable_by(|&ia, &ib| {
-                        let (
-                            Some((ka, eva, sup_a, _, _, rsa, _)),
-                            Some((kb, evb, sup_b, _, _, rsb, _)),
-                        ) = (window_scored.get(ia), window_scored.get(ib))
-                        else {
-                            return std::cmp::Ordering::Equal;
-                        };
-                        let ma = rsa
-                            .get(r_idx)
-                            .and_then(Option::as_ref)
-                            .map_or(i32::MIN, |(s, _)| s.alt_margin);
-                        let mb = rsb
-                            .get(r_idx)
-                            .and_then(Option::as_ref)
-                            .map_or(i32::MIN, |(s, _)| s.alt_margin);
-                        (
-                            mb,
-                            *sup_b,
-                            Reverse(evb.edit_distance),
-                            evb.score,
-                            Reverse(kb),
-                        )
-                            .cmp(&(
-                                ma,
-                                *sup_a,
-                                Reverse(eva.edit_distance),
-                                eva.score,
-                                Reverse(ka),
-                            ))
-                    });
-                }
-                let mut kept = [0usize; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
-                let mut kept_len = 0usize;
-                let mut drop_mask = [false; MAX_COMPETITIVE_EVENTS_PER_WINDOW];
-                for pos_idx in 0..alt_len {
-                    let Some(&c_idx) = alt_cands.get(pos_idx) else {
-                        continue;
-                    };
-                    let mut conflicts_with_winner = false;
-                    for k_pos in 0..kept_len {
-                        let Some(&w_idx) = kept.get(k_pos) else {
-                            continue;
-                        };
-                        if let (Some((_, ev_c, _, _, _, _, _)), Some((_, ev_w, _, _, _, _, _))) =
-                            (window_scored.get(c_idx), window_scored.get(w_idx))
-                        {
-                            if events_conflict(ev_c, ev_w) {
-                                conflicts_with_winner = true;
-                                break;
-                            }
-                        }
-                    }
-                    if conflicts_with_winner {
-                        if let Some(d_slot) = drop_mask.get_mut(c_idx) {
-                            *d_slot = true;
-                        }
-                    } else if let Some(k_slot) = kept.get_mut(kept_len) {
-                        *k_slot = c_idx;
-                        kept_len += 1;
-                    }
-                }
-                for (c_idx, &should_drop) in drop_mask.iter().enumerate() {
-                    if should_drop {
-                        if let Some((_, _, _, _, _, read_scores, _)) = window_scored.get_mut(c_idx)
-                        {
-                            if let Some(score_opt) = read_scores.get_mut(r_idx) {
-                                *score_opt = None;
-                            }
-                        }
-                    }
-                }
-            }
+            let claimed_by_strict_alt = compete_window_scored_reads(
+                &mut window_scored,
+                active_ordered.len(),
+                score_cfg.min_score_margin,
+            );
 
             // Evaluate strict `>= 12`-margin confirmation per candidate BEFORE short-overhang recounting.
             let mut strict_confirmations: Vec<(HaplotypeSupport, bool, Option<f64>, bool)> =
                 Vec::with_capacity(window_scored.len());
             let mut recount_by_read: Vec<Vec<usize>> = Vec::new();
             let mut any_confirmed_has_recount = false;
-            for (c_idx, (_, _, _, is_small_competitor, _, read_scores, recount_indices)) in
-                window_scored.iter().enumerate()
-            {
-                if *is_small_competitor {
+            for (c_idx, cand) in window_scored.iter().enumerate() {
+                if cand.suppress_emit {
                     strict_confirmations.push((HaplotypeSupport::default(), false, None, false));
                     continue;
                 }
-                let sup = aggregate_haplotype_support(&score_reads, read_scores, &score_cfg);
+                let sup = aggregate_haplotype_support(&score_reads, &cand.read_scores, &score_cfg);
                 let norm_sup_opt = if is_somatic && sup.normal_alt_vd >= min_reads_u32 {
                     Some(aggregate_normal_only_support(
                         &active_ordered,
-                        read_scores,
+                        &cand.read_scores,
                         &score_cfg,
                     ))
                 } else {
@@ -4316,12 +4676,12 @@ fn discover_candidates_with_poa(
                     .map(|ns| ns.median_alt_margin);
                 if passes_after
                     && (tumor_conf || norm_conf_med.is_some())
-                    && !recount_indices.is_empty()
+                    && !cand.recount_indices.is_empty()
                 {
                     if recount_by_read.is_empty() {
                         recount_by_read.resize(active_ordered.len(), Vec::new());
                     }
-                    for &r_idx in recount_indices {
+                    for &r_idx in &cand.recount_indices {
                         if claimed_by_strict_alt.get(r_idx).copied().unwrap_or(true) {
                             continue;
                         }
@@ -4348,34 +4708,34 @@ fn discover_candidates_with_poa(
                     }
                     if cand_list.len() > 1 {
                         cand_list.sort_unstable_by(|&ia, &ib| {
-                            let (
-                                Some((ka, eva, sup_a, _, _, rsa, _)),
-                                Some((kb, evb, sup_b, _, _, rsb, _)),
-                            ) = (window_scored.get(ia), window_scored.get(ib))
+                            let (Some(ca), Some(cb)) =
+                                (window_scored.get(ia), window_scored.get(ib))
                             else {
                                 return std::cmp::Ordering::Equal;
                             };
-                            let ma = rsa
+                            let ma = ca
+                                .read_scores
                                 .get(r_idx)
                                 .and_then(Option::as_ref)
                                 .map_or(i32::MIN, |(s, _)| s.alt_margin);
-                            let mb = rsb
+                            let mb = cb
+                                .read_scores
                                 .get(r_idx)
                                 .and_then(Option::as_ref)
                                 .map_or(i32::MIN, |(s, _)| s.alt_margin);
                             (
                                 mb,
-                                *sup_b,
-                                Reverse(evb.edit_distance),
-                                evb.score,
-                                Reverse(kb),
+                                cb.contig_min_support,
+                                Reverse(cb.event.edit_distance),
+                                cb.event.score,
+                                Reverse(&cb.key),
                             )
                                 .cmp(&(
                                     ma,
-                                    *sup_a,
-                                    Reverse(eva.edit_distance),
-                                    eva.score,
-                                    Reverse(ka),
+                                    ca.contig_min_support,
+                                    Reverse(ca.event.edit_distance),
+                                    ca.event.score,
+                                    Reverse(&ca.key),
                                 ))
                         });
                     }
@@ -4384,12 +4744,10 @@ fn discover_candidates_with_poa(
                     for &c_idx in &cand_list {
                         let mut conflicts = false;
                         for &w_idx in winners.get(..winners_len).unwrap_or(&[]) {
-                            if let (
-                                Some((_, ev_c, _, _, _, _, _)),
-                                Some((_, ev_w, _, _, _, _, _)),
-                            ) = (window_scored.get(c_idx), window_scored.get(w_idx))
+                            if let (Some(cand_c), Some(cand_w)) =
+                                (window_scored.get(c_idx), window_scored.get(w_idx))
                             {
-                                if events_conflict(ev_c, ev_w) {
+                                if events_conflict(&cand_c.event, &cand_w.event) {
                                     conflicts = true;
                                     break;
                                 }
@@ -4400,10 +4758,9 @@ fn discover_candidates_with_poa(
                                 *slot = c_idx;
                                 winners_len += 1;
                             }
-                            if let Some((_, _, _, _, _, read_scores, _)) =
-                                window_scored.get_mut(c_idx)
-                            {
-                                if let Some(Some((ref mut sc, _))) = read_scores.get_mut(r_idx) {
+                            if let Some(cand) = window_scored.get_mut(c_idx) {
+                                if let Some(Some((ref mut sc, _))) = cand.read_scores.get_mut(r_idx)
+                                {
                                     if sc.class == ReadSupportClass::Ambiguous {
                                         sc.class = ReadSupportClass::Alt;
                                     }
@@ -4415,12 +4772,30 @@ fn discover_candidates_with_poa(
             }
 
             for (
-                (key, event, _, is_small_competitor, _, read_scores, _),
+                ScoredWindowCandidate {
+                    key,
+                    event,
+                    suppress_emit,
+                    read_scores,
+                    hp_ref,
+                    ..
+                },
                 (strict_sup, _, norm_conf_med, passes_after),
             ) in window_scored.into_iter().zip(strict_confirmations)
             {
-                if is_small_competitor || !passes_after {
+                if suppress_emit || !passes_after {
                     continue;
+                }
+                if let Some((ref hp_ref_seq, hp_ref_start)) = hp_ref {
+                    if is_unspanned_hp_for_scores(
+                        &event,
+                        hp_ref_seq,
+                        hp_ref_start,
+                        &active_ordered,
+                        &read_scores,
+                    ) {
+                        continue;
+                    }
                 }
                 let mut support = if any_confirmed_has_recount {
                     let mut rec_sup =
@@ -4818,6 +5193,10 @@ fn read_ref_bytes(reference: &Reference, chr: &str, lo: i32, hi: i32) -> Option<
 /// representing the same canonical `(event.pos, event.ref_allele, event.alt_allele)`.
 ///
 /// Returns `(existing_pos, is_insertion, existing_desc, existing_cnt)` for the highest-count match.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inline deduplication lookup needs variant data, event, spec, reference context, config, and near-shift policy"
+)]
 fn find_existing_inline_match(
     var_data: &VariationData,
     event: &AlignedSvEvent,
@@ -4826,6 +5205,7 @@ fn find_existing_inline_match(
     chr: &str,
     chr_len: u32,
     config: &Config,
+    allow_near_shift: bool,
 ) -> Option<(i32, bool, String, i32)> {
     let target_key = (
         event.pos,
@@ -4986,6 +5366,132 @@ fn find_existing_inline_match(
                             && best.as_ref().is_none_or(|b| var.cnt > b.3)
                         {
                             best = Some((pos, false, desc.to_string(), var.cnt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best.is_some() {
+        return best;
+    }
+
+    if allow_near_shift
+        && event.sv_len.unsigned_abs() >= MIN_LOCAL_SV_INDEL_BP
+        && !spec.desc_key.contains('<')
+    {
+        const NEAR_SHIFT_RADIUS_BP: i32 = 32;
+        const NEAR_SHIFT_LEN_TOL_BP: usize = 2;
+        let cp = event
+            .ref_allele
+            .iter()
+            .zip(event.alt_allele.iter())
+            .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+            .count();
+        let rem_min = event
+            .ref_allele
+            .len()
+            .min(event.alt_allele.len())
+            .saturating_sub(cp);
+        let cs = event
+            .ref_allele
+            .iter()
+            .rev()
+            .zip(event.alt_allele.iter().rev())
+            .take(rem_min)
+            .take_while(|(&a, &b)| a.eq_ignore_ascii_case(&b))
+            .count();
+        let ref_end = event.ref_allele.len().saturating_sub(cs);
+        let alt_end = event.alt_allele.len().saturating_sub(cs);
+        if let (Some(ev_net_ref), Some(ev_net_alt)) = (
+            event.ref_allele.get(cp..ref_end),
+            event.alt_allele.get(cp..alt_end),
+        ) {
+            if ev_net_ref.len() != ev_net_alt.len() {
+                let ev_is_net_ins = ev_net_alt.len() > ev_net_ref.len();
+                let ev_net_len = ev_net_alt.len().abs_diff(ev_net_ref.len());
+                let ev_payload = if ev_is_net_ins {
+                    ev_net_alt
+                } else {
+                    ev_net_ref
+                };
+                let near_lo = spec.target_pos.saturating_sub(NEAR_SHIFT_RADIUS_BP).max(1);
+                let near_hi = spec.target_pos.saturating_add(NEAR_SHIFT_RADIUS_BP);
+                for pos in near_lo..=near_hi {
+                    if ev_is_net_ins {
+                        if let Some(vm) = var_data.insertion_variants.get(&pos) {
+                            for (desc, var) in vm.map.iter() {
+                                if var.cnt <= 0
+                                    || desc.contains('<')
+                                    || desc.contains('&')
+                                    || desc.contains('#')
+                                {
+                                    continue;
+                                }
+                                let Some(ins_body) = desc.strip_prefix('+') else {
+                                    continue;
+                                };
+                                if ins_body.len().abs_diff(ev_net_len) <= NEAR_SHIFT_LEN_TOL_BP
+                                    && payload_kmer_jaccard_ge_half(ev_payload, ins_body.as_bytes())
+                                    && best.as_ref().is_none_or(|b| var.cnt > b.3)
+                                {
+                                    best = Some((pos, true, desc.to_string(), var.cnt));
+                                }
+                            }
+                        }
+                    } else if let Some(vm) = var_data.non_insertion_variants.get(&pos) {
+                        for (desc, var) in vm.map.iter() {
+                            if var.cnt <= 0
+                                || desc == "SV"
+                                || desc == "I"
+                                || desc.contains('<')
+                                || desc.contains('&')
+                                || desc.contains('#')
+                            {
+                                continue;
+                            }
+                            let Some(rest) = desc.strip_prefix('-') else {
+                                continue;
+                            };
+                            let n_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                            if n_digits == 0 {
+                                continue;
+                            }
+                            let Some(Ok(d_len)) = rest.get(..n_digits).map(str::parse::<i32>)
+                            else {
+                                continue;
+                            };
+                            if d_len <= 0 || d_len > MAX_EXPLICIT_SV_SEQ_BP {
+                                continue;
+                            }
+                            let tail = rest.get(n_digits..).unwrap_or("");
+                            let cand_len_opt = if tail.is_empty() {
+                                usize::try_from(d_len).ok()
+                            } else if let Some(caret_seq) = tail.strip_prefix('^') {
+                                usize::try_from(d_len)
+                                    .ok()
+                                    .filter(|&dl| dl > caret_seq.len())
+                                    .map(|dl| dl - caret_seq.len())
+                            } else {
+                                None
+                            };
+                            if let Some(cand_net_len) = cand_len_opt {
+                                if cand_net_len.abs_diff(ev_net_len) <= NEAR_SHIFT_LEN_TOL_BP {
+                                    if let Some(raw_ref) = read_ref_bytes(
+                                        reference,
+                                        chr,
+                                        pos,
+                                        pos.saturating_add(d_len - 1),
+                                    ) {
+                                        if payload_kmer_jaccard_ge_half(ev_payload, &raw_ref)
+                                            && best.as_ref().is_none_or(|b| var.cnt > b.3)
+                                        {
+                                            best = Some((pos, false, desc.to_string(), var.cnt));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5484,6 +5990,49 @@ fn remove_variant_from_variation_data(
     }
 }
 
+/// Moves a same-position inline allele under `new_desc` without altering `ref_coverage` or `REF`.
+/// If `new_desc` already exists at `pos`, retains whichever entry has the higher `cnt`.
+fn rekey_same_pos_variation(
+    var_data: &mut VariationData,
+    pos: i32,
+    old_is_insertion: bool,
+    old_desc: &str,
+    new_is_insertion: bool,
+    new_desc: &str,
+) -> bool {
+    let removed = if old_is_insertion {
+        var_data
+            .insertion_variants
+            .get_mut(&pos)
+            .and_then(|vm| vm.map.shift_remove(old_desc))
+    } else {
+        var_data
+            .non_insertion_variants
+            .get_mut(&pos)
+            .and_then(|vm| vm.map.shift_remove(old_desc))
+    };
+    let Some(entry) = removed else {
+        return false;
+    };
+    let dst_map = if new_is_insertion {
+        var_data
+            .insertion_variants
+            .get_or_put_with(pos, VariationMap::new)
+    } else {
+        var_data
+            .non_insertion_variants
+            .get_or_put_with(pos, VariationMap::new)
+    };
+    if let Some(existing) = dst_map.map.get_mut(new_desc) {
+        if entry.cnt > existing.cnt {
+            *existing = entry;
+        }
+    } else {
+        dst_map.map.insert(new_desc.to_string(), entry);
+    }
+    true
+}
+
 #[inline]
 fn is_small_non_sv_var_entry(is_insertion: bool, desc: &str, v: &Variation) -> bool {
     if v.tile_planted || desc.contains('<') {
@@ -5494,6 +6043,47 @@ fn is_small_non_sv_var_entry(is_insertion: bool, desc: &str, v: &Variation) -> b
     } else {
         parse_var_data_del_len(desc).is_none_or(|l| l < MIN_LOCAL_SV_INDEL_BP)
     }
+}
+
+fn has_co_located_small_non_sv_at(
+    var_data: &VariationData,
+    pos: i32,
+    ref_base_opt: Option<u8>,
+    plant_is_ins: bool,
+    plant_desc: &str,
+    min_reads_i32: i32,
+) -> bool {
+    let ref_upper = ref_base_opt.map(|b| b.to_ascii_uppercase());
+    if let Some(vm) = var_data.non_insertion_variants.get(&pos) {
+        for (desc, v) in vm.map.iter() {
+            if v.cnt < min_reads_i32 || desc == "SV" || desc == "I" {
+                continue;
+            }
+            if !plant_is_ins && desc == plant_desc {
+                continue;
+            }
+            if desc.len() == 1 && desc.as_bytes().first().copied() == ref_upper {
+                continue;
+            }
+            if is_small_non_sv_var_entry(false, desc, v) {
+                return true;
+            }
+        }
+    }
+    if let Some(vm) = var_data.insertion_variants.get(&pos) {
+        for (desc, v) in vm.map.iter() {
+            if v.cnt < min_reads_i32 {
+                continue;
+            }
+            if plant_is_ins && desc == plant_desc {
+                continue;
+            }
+            if is_small_non_sv_var_entry(true, desc, v) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_higher_vd_co_located_non_sv_at(
@@ -5538,7 +6128,7 @@ fn has_higher_vd_co_located_non_sv_at(
 }
 
 #[inline]
-fn plant_desc_has_orthogonal_sv_bucket(plant_is_ins: bool, plant_desc: &str) -> bool {
+pub(crate) fn plant_desc_has_orthogonal_sv_bucket(plant_is_ins: bool, plant_desc: &str) -> bool {
     if plant_desc.contains('<') {
         return true;
     }
@@ -5593,8 +6183,9 @@ fn plant_into_variation_data_ext(
 
     let (plant_pos, plant_is_ins, plant_desc, prior_cnt, removed_same_pos_prior) = match mode {
         PlantMode::AutoInlineScan => {
-            let existing_match =
-                find_existing_inline_match(var_data, event, spec, reference, chr, chr_len, config);
+            let existing_match = find_existing_inline_match(
+                var_data, event, spec, reference, chr, chr_len, config, true,
+            );
             if let Some((_, _, _, existing_cnt)) = existing_match.as_ref() {
                 if *existing_cnt >= alt_cnt {
                     return false;
@@ -5682,6 +6273,18 @@ fn plant_into_variation_data_ext(
         return false;
     }
 
+    let min_reads_i32 = i32::try_from(config.min_reads.max(1)).unwrap_or(1);
+    let preserve_co_located_small_ref = shadowed_by_higher_vd_non_sv
+        || (plant_desc_has_orthogonal_sv_bucket(plant_is_ins, &plant_desc)
+            && has_co_located_small_non_sv_at(
+                var_data,
+                plant_pos,
+                ref_base_at_pos,
+                plant_is_ins,
+                &plant_desc,
+                min_reads_i32,
+            ));
+
     let lookup_pileup_ref_cnt = |vd: &VariationData| -> i32 {
         ref_base_at_pos
             .and_then(|rb| {
@@ -5696,8 +6299,8 @@ fn plant_into_variation_data_ext(
     };
     let alt_hp_pair = (accum.variation.hp1, accum.variation.hp2);
 
-    if shadowed_by_higher_vd_non_sv {
-        // Preserve `ref_coverage` and `REF` (`REFBIAS`) of the higher-VD co-located non-SV allele.
+    if preserve_co_located_small_ref {
+        // Preserve `ref_coverage` and `REF` (`REFBIAS`) of the co-located non-SV allele.
     } else if raw_existing_cov > 0 && mode == PlantMode::LongReadPoaPinned {
         // Inline CIGAR long-read alignments already incremented `ref_coverage` during
         // `CigarParser`; unshifted CIGAR indels were already excluded from `pileup_ref_cnt`
@@ -5773,7 +6376,7 @@ fn plant_into_variation_data_ext(
         let net_self_tot = self_tot_raw
             .saturating_sub(eff_prior_self)
             .max(min_ref_sub_from_scored_rd)
-            .clamp(0, cov_delta_add.min(unclaimed_cov_budget));
+            .clamp(0, cov_delta_add.min(unclaimed_cov_budget).max(0));
         let net_self_fwd = if self_tot_raw > 0 && net_self_tot != self_tot_raw {
             ((f64::from(self_fwd_raw) * (f64::from(net_self_tot) / f64::from(self_tot_raw))).round()
                 as i32)
@@ -5800,7 +6403,7 @@ fn plant_into_variation_data_ext(
         *cov_slot = cov_slot
             .saturating_add(cov_delta_add)
             .saturating_sub(net_self_tot)
-            .max(alt_cnt);
+            .max(existing_non_ref_cnt.saturating_add(net_new));
     } else {
         if scored_ref_rd > 0 {
             seed_fallback_wildtype_ref_with_accum(
@@ -5869,7 +6472,7 @@ fn plant_into_variation_data_ext(
     // Fix C08-A1 (`realign.rs:3258-3282` / `variations::util::adj_ref_factor:687`):
     // Apply bounded partial-span observability adjustment on verified local tandem duplications,
     // shrinking the shared `REF` entry at most once per `plant_pos` across multi-allelic ITDs.
-    if !shadowed_by_higher_vd_non_sv {
+    if !preserve_co_located_small_ref {
         if let Some(factor) = opts.tandem_dup_obs_factor.filter(|&f| f > 0.0) {
             let should_adj_ref = match pos_tracker.as_deref_mut() {
                 Some(tr) => {
@@ -15332,5 +15935,626 @@ mod tests {
             1,
             "genuine empty SEQ=* rejection must trigger SvCollectorOrSinkEvicted"
         );
+    }
+
+    #[test]
+    fn pr2b_step1b_orthogonal_sv_preserves_co_located_small_snv_dp_and_ref() {
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let pos: i32 = 10;
+        let reference = make_in_memory_reference("chr7", Pos1(1), ref_seq);
+        let cfg = compat_off_config();
+        let mut vd = VariationData::new();
+        vd.ref_coverage.insert(pos, 8);
+        let mut rv = Variation::new();
+        rv.cnt = 5;
+        rv.fwd = 2;
+        rv.rev = 3;
+        rv.hicnt = 5;
+        vd.non_insertion_variants
+            .get_or_put_with(pos, VariationMap::new)
+            .map
+            .insert("T".to_string(), rv);
+        let mut snv = Variation::new();
+        snv.cnt = 3;
+        snv.fwd = 1;
+        snv.rev = 2;
+        snv.hicnt = 3;
+        vd.non_insertion_variants
+            .get_or_put_with(pos, VariationMap::new)
+            .map
+            .insert("C".to_string(), snv);
+
+        let event = AlignedSvEvent {
+            kind: SvEventKind::Deletion,
+            pos: Pos1(9),
+            ref_allele: ref_seq[8..69].to_vec(),
+            alt_allele: vec![ref_seq[8]],
+            sv_len: -60,
+            edit_distance: 60,
+            score: 120,
+        };
+        let spec = PlantSpec {
+            target_pos: pos,
+            is_insertion: false,
+            desc_key: "-60".to_string(),
+            sv_tag: "DEL",
+            pre_anchored_dup: false,
+        };
+        let mut accum = SampleAltAccum::default();
+        accum.variation.cnt = 8;
+        accum.variation.fwd = 4;
+        accum.variation.rev = 4;
+        accum.variation.hicnt = 8;
+        accum.mapped_alt_cnt = 8;
+
+        assert!(plant_into_variation_data(
+            &mut vd, &event, &spec, &accum, 2, &reference, "chr7", 1000, &cfg,
+        ));
+        assert_eq!(vd.ref_coverage.get(&pos).copied(), Some(8));
+        let ref_after = &vd.non_insertion_variants.get(&pos).unwrap().map["T"];
+        assert_eq!((ref_after.fwd, ref_after.rev), (2, 3));
+        assert!(vd
+            .non_insertion_variants
+            .get(&pos)
+            .unwrap()
+            .map
+            .contains_key("-60"));
+        let sv = vd
+            .non_insertion_variants
+            .get(&pos)
+            .unwrap()
+            .sv
+            .as_ref()
+            .expect("orthogonal SV must populate vm.sv so symbolic <DEL> is not dropped");
+        assert_eq!(sv.splits, 8);
+        assert_eq!(sv.r#type, "DEL");
+
+        // Second check: a weaker symbolic `<DEL>` shadowed by a higher-VD small SNV
+        // (`snv.cnt = 20 > alt_cnt = 3`) must leave `vm.sv == None` and preserve `ref_coverage`/`REF`.
+        let mut vd_shadow = VariationData::new();
+        vd_shadow.ref_coverage.insert(pos, 25);
+        let mut rv2 = Variation::new();
+        rv2.cnt = 5;
+        rv2.fwd = 2;
+        rv2.rev = 3;
+        rv2.hicnt = 5;
+        vd_shadow
+            .non_insertion_variants
+            .get_or_put_with(pos, VariationMap::new)
+            .map
+            .insert("T".to_string(), rv2);
+        let mut snv2 = Variation::new();
+        snv2.cnt = 20;
+        snv2.fwd = 10;
+        snv2.rev = 10;
+        snv2.hicnt = 20;
+        vd_shadow
+            .non_insertion_variants
+            .get_or_put_with(pos, VariationMap::new)
+            .map
+            .insert("C".to_string(), snv2);
+
+        let sym_ev = AlignedSvEvent {
+            kind: SvEventKind::Deletion,
+            pos: Pos1(9),
+            ref_allele: ref_seq[8..69].to_vec(),
+            alt_allele: vec![ref_seq[8]],
+            sv_len: -1017,
+            edit_distance: 1017,
+            score: 120,
+        };
+        let sym_spec = PlantSpec {
+            target_pos: pos,
+            is_insertion: false,
+            desc_key: "<del1017>".to_string(),
+            sv_tag: "DEL",
+            pre_anchored_dup: false,
+        };
+        let mut sym_accum = SampleAltAccum::default();
+        sym_accum.variation.cnt = 3;
+        sym_accum.variation.fwd = 2;
+        sym_accum.variation.rev = 1;
+        sym_accum.variation.hicnt = 3;
+        sym_accum.mapped_alt_cnt = 3;
+
+        assert!(!plant_into_variation_data(
+            &mut vd_shadow,
+            &sym_ev,
+            &sym_spec,
+            &sym_accum,
+            2,
+            &reference,
+            "chr7",
+            1000,
+            &cfg,
+        ));
+        assert_eq!(vd_shadow.ref_coverage.get(&pos).copied(), Some(25));
+        assert!(vd_shadow
+            .non_insertion_variants
+            .get(&pos)
+            .unwrap()
+            .sv
+            .is_none());
+
+        let mut cfg_all = cfg.clone();
+        cfg_all.vcf_all_alleles = true;
+        assert!(plant_into_variation_data(
+            &mut vd_shadow,
+            &sym_ev,
+            &sym_spec,
+            &sym_accum,
+            2,
+            &reference,
+            "chr7",
+            1000,
+            &cfg_all,
+        ));
+        assert_eq!(vd_shadow.ref_coverage.get(&pos).copied(), Some(25));
+        let ref_after2 = &vd_shadow.non_insertion_variants.get(&pos).unwrap().map["T"];
+        assert_eq!((ref_after2.fwd, ref_after2.rev), (2, 3));
+        assert!(vd_shadow
+            .non_insertion_variants
+            .get(&pos)
+            .unwrap()
+            .sv
+            .is_none());
+    }
+
+    #[test]
+    fn pr2b_step1c_near_shift_inline_dedup_and_same_pos_symbolic_dedup() {
+        let mut ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".to_vec();
+        let ins_payload = b"GGGGCGGCTGGCCGGGCGGGGGGCGGGGCGGCTGGCCGGGCGGGGGGCGG";
+        ref_seq.extend_from_slice(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let reference = make_in_memory_reference("chr19", Pos1(1), &ref_seq);
+        let cfg = compat_off_config();
+        let mut vd = VariationData::new();
+        let mut iv = Variation::new();
+        iv.cnt = 12;
+        vd.insertion_variants
+            .get_or_put_with(26, VariationMap::new)
+            .map
+            .insert(format!("+{}", String::from_utf8_lossy(ins_payload)), iv);
+
+        let mut alt = vec![ref_seq[41]];
+        alt.extend_from_slice(&ins_payload[1..]);
+        alt.push(ins_payload[0]);
+        let ev = AlignedSvEvent {
+            kind: SvEventKind::Insertion,
+            pos: Pos1(42),
+            ref_allele: vec![ref_seq[41]],
+            alt_allele: alt,
+            sv_len: 50,
+            edit_distance: 50,
+            score: 100,
+        };
+        let spec = PlantSpec {
+            target_pos: 42,
+            is_insertion: true,
+            desc_key: "+<ins50>".replace("<ins50>", "GGGGCGG"),
+            sv_tag: "INS",
+            pre_anchored_dup: false,
+        };
+        let hit = find_existing_inline_match(&vd, &ev, &spec, &reference, "chr19", 200, &cfg, true);
+        assert_eq!(hit.map(|(p, ins, _, c)| (p, ins, c)), Some((26, true, 12)));
+        assert!(
+            find_existing_inline_match(&vd, &ev, &spec, &reference, "chr19", 200, &cfg, false)
+                .is_none(),
+            "allow_near_shift=false must match exact canonical events only"
+        );
+
+        let mk_cand = |len: i32, vd_cnt: u32| -> (DiscoveredCandidate, PlantSpec) {
+            let mut c = DiscoveredCandidate {
+                event: AlignedSvEvent {
+                    kind: SvEventKind::TandemDuplication,
+                    pos: Pos1(100),
+                    ref_allele: vec![b'A'],
+                    alt_allele: b"<DUP>".to_vec(),
+                    sv_len: len,
+                    edit_distance: len as u32,
+                    score: len,
+                },
+                support: HaplotypeSupport {
+                    alt_vd: vd_cnt,
+                    ..HaplotypeSupport::default()
+                },
+                tumor_accum: SampleAltAccum::default(),
+                normal_accum: SampleAltAccum::default(),
+                tumor_ref_var: Variation::new(),
+                normal_ref_var: Variation::new(),
+                tumor_sv_seen: 0,
+                tumor_sv_retained: 0,
+                normal_sv_seen: 0,
+                normal_sv_retained: 0,
+                wt_downsampled: false,
+                from_long_read_poa: false,
+                poa_cluster_anchor_pos: None,
+                poa_ref_window: None,
+            };
+            c.tumor_accum.variation.cnt = vd_cnt as i32;
+            (
+                c,
+                PlantSpec {
+                    target_pos: 100,
+                    is_insertion: true,
+                    desc_key: format!("+<dup{len}>"),
+                    sv_tag: "DUP",
+                    pre_anchored_dup: false,
+                },
+            )
+        };
+        let ded = dedup_symbolic_same_pos_candidates(vec![mk_cand(1239, 3), mk_cand(1240, 4)]);
+        assert_eq!(ded.len(), 1);
+        assert_eq!(ded[0].0.event.sv_len, 1240);
+    }
+
+    #[test]
+    fn pr2b_step2a_2b_homopolymer_span_and_mapq_gate() {
+        // Pre-existing 18-A reference homopolymer (`ref_hp_run >= 12`):
+        let mut ref_hp = b"GCTCGCTG".to_vec();
+        ref_hp.extend(std::iter::repeat_n(b'A', 18));
+        ref_hp.extend_from_slice(b"TCGATCGA");
+        let mut alt_61a = vec![b'A'];
+        alt_61a.extend(std::iter::repeat_n(b'A', 61));
+        let ev_hp = AlignedSvEvent {
+            kind: SvEventKind::Insertion,
+            pos: Pos1(9),
+            ref_allele: vec![b'A'],
+            alt_allele: alt_61a,
+            sv_len: 61,
+            edit_distance: 61,
+            score: 120,
+        };
+        let unspanned = b"GCTCGCTGAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut spanned = b"GCTCGCTG".to_vec();
+        spanned.extend(std::iter::repeat_n(b'A', 79));
+        spanned.extend_from_slice(b"TCGATCGA");
+        assert!(is_unspanned_ref_homopolymer_expansion(
+            &ev_hp,
+            &ref_hp,
+            Pos1(1),
+            [unspanned.as_slice(), spanned.as_slice()],
+        ));
+        assert!(!is_unspanned_ref_homopolymer_expansion(
+            &ev_hp,
+            &ref_hp,
+            Pos1(1),
+            [spanned.as_slice(), spanned.as_slice()],
+        ));
+        // `ref_hp_run == 0` (like `SV_169`) is never rejected:
+        let no_hp_ref = b"GCTAGCTACGATCGATCGATCGATCGATCGATCGA";
+        assert!(!is_unspanned_ref_homopolymer_expansion(
+            &ev_hp,
+            no_hp_ref,
+            Pos1(1),
+            [unspanned.as_slice()],
+        ));
+        // Unset `map_qual` defaults to `SHORT_READ_DEFAULT_MIN_MEAN_MAPQ` (`20.0`), while
+        // explicit `Some(10)` (e.g. long-read presets) is preserved:
+        let mut cfg = Config::default();
+        cfg.map_qual = None;
+        cfg.out_mapq = 0.0;
+        assert_eq!(effective_min_mapq(&cfg), SHORT_READ_DEFAULT_MIN_MEAN_MAPQ);
+        cfg.map_qual = Some(10);
+        assert_eq!(effective_min_mapq(&cfg), 10.0);
+    }
+
+    #[test]
+    fn pr2b_round2_somatic_normal_stronger_same_pos_no_panic() {
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let reference = make_in_memory_reference("chr1", Pos1(1), ref_seq);
+        let config = Config::default();
+
+        // 1. `plant_into_variation_data_ext` with `removed_same_pos_prior = 24 > alt_cnt = 5`
+        // must not panic on `.clamp(0, ...)` and must keep `ref_coverage[pos] >= alt_cnt`.
+        let mut vd = VariationData::new();
+        vd.ref_coverage.insert(10, 40);
+        let mut ref_v = Variation::new();
+        ref_v.cnt = 35;
+        ref_v.fwd = 18;
+        ref_v.rev = 17;
+        ref_v.hicnt = 35;
+        vd.non_insertion_variants
+            .get_or_put_with(10, VariationMap::new)
+            .map
+            .insert("G".to_string(), ref_v);
+
+        let event = AlignedSvEvent {
+            kind: SvEventKind::Deletion,
+            pos: Pos1(9),
+            ref_allele: ref_seq[8..69].to_vec(),
+            alt_allele: vec![ref_seq[8]],
+            sv_len: -60,
+            edit_distance: 60,
+            score: 120,
+        };
+        let spec = PlantSpec {
+            target_pos: 10,
+            is_insertion: false,
+            desc_key: "-60".to_string(),
+            sv_tag: "DEL",
+            pre_anchored_dup: false,
+        };
+        let mut accum = SampleAltAccum::default();
+        accum.variation.cnt = 5;
+        accum.variation.fwd = 2;
+        accum.variation.rev = 3;
+        accum.variation.hicnt = 5;
+        accum.mapped_alt_cnt = 5;
+        accum.mapped_spans = vec![(1, 50, false); 5];
+        accum.mapped_read_ids = (0u64..5)
+            .map(|id| MappedAltReadId {
+                qname_hash: id,
+                pos: 1,
+                end_pos: 50,
+                flags: 0,
+            })
+            .collect();
+        assert!(plant_into_variation_data_ext(
+            &mut vd,
+            &event,
+            &spec,
+            &accum,
+            30,
+            None,
+            PlantOptions {
+                mode: PlantMode::PinnedWithRemovedSamePosPrior(24),
+                is_somatic: true,
+                wt_downsampled: false,
+                tandem_dup_obs_factor: None,
+            },
+            None,
+            &reference,
+            "chr1",
+            ref_seq.len() as u32,
+            &config,
+        ));
+        assert!(vd.ref_coverage.get(&10).copied().unwrap_or(0) >= 5);
+
+        // 2. `rekey_same_pos_variation` preserves a 24-read allele under `new_desc` without
+        // altering `ref_coverage` or `REF`.
+        let mut vd2 = VariationData::new();
+        vd2.ref_coverage.insert(10, 50);
+        let mut r2 = Variation::new();
+        r2.cnt = 26;
+        r2.fwd = 13;
+        r2.rev = 13;
+        r2.hicnt = 26;
+        let mut strong = Variation::new();
+        strong.cnt = 24;
+        strong.fwd = 12;
+        strong.rev = 12;
+        strong.hicnt = 24;
+        let map = vd2
+            .non_insertion_variants
+            .get_or_put_with(10, VariationMap::new);
+        map.map.insert("G".to_string(), r2);
+        map.map.insert("-58".to_string(), strong);
+
+        assert!(rekey_same_pos_variation(
+            &mut vd2, 10, false, "-58", false, "-60"
+        ));
+        assert_eq!(vd2.ref_coverage.get(&10).copied(), Some(50));
+        assert_eq!(
+            vd2.non_insertion_variants
+                .get(&10)
+                .and_then(|vm| vm.map.get("G"))
+                .map(|v| v.cnt),
+            Some(26)
+        );
+        assert!(vd2
+            .non_insertion_variants
+            .get(&10)
+            .and_then(|vm| vm.map.get("-58"))
+            .is_none());
+        assert_eq!(
+            vd2.non_insertion_variants
+                .get(&10)
+                .and_then(|vm| vm.map.get("-60"))
+                .map(|v| v.cnt),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn pr2b_round2f_unspanned_hp_competitor_suppresses_conflicting_chimeric_bridge() {
+        let mk_alt = |alt_margin: i32| {
+            Some((
+                ReadHaplotypeScore {
+                    ref_score: 80,
+                    alt_score: 80 + alt_margin,
+                    alt_margin,
+                    class: ReadSupportClass::Alt,
+                },
+                false,
+            ))
+        };
+        let count_alt = |scores: &[Option<(ReadHaplotypeScore, bool)>]| {
+            scores
+                .iter()
+                .filter(|so| matches!(so, Some((sc, _)) if sc.class == ReadSupportClass::Alt))
+                .count()
+        };
+
+        let mut alt_45a = vec![b'A'];
+        alt_45a.extend(std::iter::repeat_n(b'A', 45));
+        let hp_ev = AlignedSvEvent {
+            kind: SvEventKind::Insertion,
+            pos: Pos1(9),
+            ref_allele: vec![b'A'],
+            alt_allele: alt_45a.clone(),
+            sv_len: 45,
+            edit_distance: 45,
+            score: 100,
+        };
+        let bridge_ref = vec![b'G'; 626];
+        let bridge_alt = vec![b'A'; 40];
+        let bridge_ev = AlignedSvEvent {
+            kind: SvEventKind::Complex,
+            pos: Pos1(9),
+            ref_allele: bridge_ref.clone(),
+            alt_allele: bridge_alt.clone(),
+            sv_len: -586,
+            edit_distance: 626,
+            score: 100,
+        };
+
+        // Case 1: pre-competition `suppress_emit = true` stays suppressed and starves the
+        // conflicting chimeric bridge to 0 Alt reads on 6 tied reads via `Reverse(edit_distance)`.
+        let mut c1 = vec![
+            ScoredWindowCandidate {
+                key: (Pos1(9), vec![b'A'], alt_45a.clone()),
+                event: hp_ev.clone(),
+                contig_min_support: 2,
+                suppress_emit: true,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![mk_alt(20); 6],
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+            ScoredWindowCandidate {
+                key: (Pos1(9), bridge_ref.clone(), bridge_alt.clone()),
+                event: bridge_ev.clone(),
+                contig_min_support: 2,
+                suppress_emit: false,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![mk_alt(20); 6],
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+        ];
+        let claimed1 = compete_window_scored_reads(&mut c1, 6, 12);
+        assert!(claimed1.iter().all(|&c| c));
+        assert!(c1[0].suppress_emit);
+        assert_eq!(count_alt(&c1[0].read_scores), 6);
+        assert_eq!(count_alt(&c1[1].read_scores), 0);
+
+        // Case 2: anchored deletion with higher `alt_margin` on reads `2..6` retains those
+        // 4 reads while the suppressed HP competitor keeps only tied reads `0..2`.
+        let mut c2 = vec![
+            ScoredWindowCandidate {
+                key: (Pos1(9), vec![b'A'], alt_45a.clone()),
+                event: hp_ev.clone(),
+                contig_min_support: 2,
+                suppress_emit: true,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![mk_alt(20); 6],
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+            ScoredWindowCandidate {
+                key: (Pos1(9), bridge_ref.clone(), bridge_alt.clone()),
+                event: bridge_ev.clone(),
+                contig_min_support: 2,
+                suppress_emit: false,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![
+                    mk_alt(20),
+                    mk_alt(20),
+                    mk_alt(40),
+                    mk_alt(40),
+                    mk_alt(40),
+                    mk_alt(40),
+                ],
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+        ];
+        let _ = compete_window_scored_reads(&mut c2, 6, 12);
+        assert!(c2[0].suppress_emit);
+        assert_eq!(count_alt(&c2[0].read_scores), 2);
+        assert_eq!(count_alt(&c2[1].read_scores), 4);
+        assert!(c2[1].read_scores[..2].iter().all(Option::is_none));
+        assert!(c2[1].read_scores[2..].iter().all(Option::is_some));
+
+        // Case 3: post-competition `is_unspanned_hp_for_scores` suppresses an HP expansion after
+        // a higher-margin conflicting candidate steals its 2 bilaterally-flanked spanning reads.
+        let mut ref_hp = b"GCTCGCTG".to_vec();
+        ref_hp.extend(std::iter::repeat_n(b'A', 18));
+        ref_hp.extend_from_slice(b"TCGATCGA");
+        let mut alt_61a = vec![b'A'];
+        alt_61a.extend(std::iter::repeat_n(b'A', 61));
+        let ev_hp61 = AlignedSvEvent {
+            kind: SvEventKind::Insertion,
+            pos: Pos1(9),
+            ref_allele: vec![b'A'],
+            alt_allele: alt_61a.clone(),
+            sv_len: 61,
+            edit_distance: 61,
+            score: 120,
+        };
+        let mut spanned = b"GCTCGCTG".to_vec();
+        spanned.extend(std::iter::repeat_n(b'A', 79));
+        spanned.extend_from_slice(b"TCGATCGA");
+        let unspanned = b"GCTCGCTGAAAAAAAAAAAAAAAAAAAAAA".to_vec();
+
+        let cfg = compat_off_config();
+        let mut ctx = new_local_sv_context("chr1", Pos1(1), Pos1(200), &cfg).unwrap();
+        for i in 0..6usize {
+            let seq = if i < 2 { &spanned } else { &unspanned };
+            let rec = SamRecord {
+                name: format!("hp_read_{i}").into_bytes(),
+                flags: 0,
+                reference_name: Some("chr1".to_string()),
+                alignment_start: Some(Pos1(1)),
+                alignment_end: Some(Pos1(8)),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (8, CigarKind::Match),
+                    ((seq.len() - 8) as u32, CigarKind::SoftClip),
+                ],
+                sequence: seq.clone(),
+                quality_scores: vec![b'I'; seq.len()],
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(1)),
+                mq: Some(60),
+                nm: Some(0),
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut ctx, &rec, SampleColor::Tumor, &cfg);
+        }
+        let win = ctx.collector.windows().values().next().unwrap();
+        let active_ordered = win.ordered_reads();
+        assert_eq!(active_ordered.len(), 6);
+        let competitor_scores: Vec<_> = active_ordered
+            .iter()
+            .map(|r| if r.seq().len() > 50 { mk_alt(40) } else { None })
+            .collect();
+        let mut c3 = vec![
+            ScoredWindowCandidate {
+                key: (Pos1(9), vec![b'A'], alt_61a),
+                event: ev_hp61.clone(),
+                contig_min_support: 2,
+                suppress_emit: false,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![mk_alt(20); 6],
+                recount_indices: Vec::new(),
+                hp_ref: Some((ref_hp.clone(), Pos1(1))),
+            },
+            ScoredWindowCandidate {
+                key: (Pos1(9), bridge_ref, bridge_alt),
+                event: bridge_ev,
+                contig_min_support: 2,
+                suppress_emit: false,
+                support: HaplotypeSupport::default(),
+                read_scores: competitor_scores,
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+        ];
+        assert!(!is_unspanned_hp_for_scores(
+            &ev_hp61,
+            &ref_hp,
+            Pos1(1),
+            &active_ordered,
+            &c3[0].read_scores,
+        ));
+        let _ = compete_window_scored_reads(&mut c3, active_ordered.len(), 12);
+        assert!(is_unspanned_hp_for_scores(
+            &ev_hp61,
+            &ref_hp,
+            Pos1(1),
+            &active_ordered,
+            &c3[0].read_scores,
+        ));
     }
 }
