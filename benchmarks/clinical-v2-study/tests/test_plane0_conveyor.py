@@ -81,6 +81,89 @@ class _QuietHTTPHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):  # noqa: A002
         pass
 
+    def do_HEAD(self):
+        path = pathlib.Path(self.translate_path(self.path))
+        if not path.is_file():
+            super().do_HEAD()
+            return
+        total = path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(str(path)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(total))
+        self.end_headers()
+
+    def _send_416(self, total: int) -> None:
+        self.send_response(416)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Range", f"bytes */{total}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _stream_file_range(self, path: pathlib.Path, start: int, length: int) -> None:
+        remaining = length
+        try:
+            with open(path, "rb") as fh:
+                if start:
+                    fh.seek(start)
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        path = pathlib.Path(self.translate_path(self.path))
+        if not path.is_file():
+            super().do_GET()
+            return
+        total = path.stat().st_size
+        rng = self.headers.get("Range")
+        if rng and rng.lower().startswith("bytes="):
+            if total == 0:
+                self._send_416(total)
+                return
+            spec = rng[len("bytes=") :].split(",", 1)[0].strip()
+            if "-" not in spec:
+                self._send_416(total)
+                return
+            s_tok, e_tok = (part.strip() for part in spec.split("-", 1))
+            try:
+                if s_tok == "" and e_tok != "":
+                    suffix = int(e_tok)
+                    if suffix <= 0:
+                        self._send_416(total)
+                        return
+                    start = max(0, total - suffix)
+                    end = total - 1
+                else:
+                    start = int(s_tok)
+                    end = (total - 1) if e_tok == "" else min(total - 1, int(e_tok))
+            except ValueError:
+                self._send_416(total)
+                return
+            if start < 0 or start >= total or start > end:
+                self._send_416(total)
+                return
+            length = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", self.guess_type(str(path)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            self._stream_file_range(path, start, length)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(str(path)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(total))
+        self.end_headers()
+        self._stream_file_range(path, 0, total)
+
 
 class _ReusableHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
@@ -3140,6 +3223,10 @@ class TestPlane0Conveyor(unittest.TestCase):
                     out_p = pathlib.Path(st.argv[st.argv.index("-o") + 1])
                     out_p.write_bytes(b"CRAM")
                     pathlib.Path(str(out_p) + ".crai").write_bytes(b"CRAI")
+                elif st.shell_cmd and st.label == "sort_markdup_realigned_cram31":
+                    out_p = pathlib.Path(shlex.split(st.shell_cmd)[-1])
+                    out_p.write_bytes(b"CRAM")
+                    pathlib.Path(str(out_p) + ".crai").write_bytes(b"CRAI")
             return True, "OK"
 
         sup = self.mod.ProcessGroupSupervisor()
@@ -3168,8 +3255,11 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(len(captured_steps), 3)
         self.assertIn(f"collate -@ {plan_24.view_threads}", captured_steps[0].shell_cmd or "")
         self.assertIn(f"mem -t {plan_24.align_threads} -p -K 40000000 -Y", captured_steps[1].shell_cmd or "")
-        self.assertIn(str(plan_24.sort_threads), captured_steps[2].argv or ())
-        self.assertIn(f"{plan_24.sort_mem_mib}M", captured_steps[2].argv or ())
+        self.assertEqual(captured_steps[2].label, "sort_markdup_realigned_cram31")
+        step2_cmd = captured_steps[2].shell_cmd or ""
+        self.assertIn(f"fixmate -@ {plan_24.view_threads} -m -u", step2_cmd)
+        self.assertIn(f"sort -@ {plan_24.sort_threads} -m {plan_24.sort_mem_mib}M", step2_cmd)
+        self.assertIn(f"markdup -@ {plan_24.sort_threads} -S -d 2500", step2_cmd)
 
     def test_payg_p3_whatshap_prestage_statvfs_and_pruned_raw_ref_archives(self):
         # 1. env/study-cli-tools.yml must declare whatshap
@@ -3702,6 +3792,26 @@ class TestPlane0Conveyor(unittest.TestCase):
             t.start()
             base_url = f"http://127.0.0.1:{port}"
             try:
+                clear_snap = self.mod.MediaQoSSnapshot(
+                    state_fresh=True,
+                    state_age_sec=1.0,
+                    minimal_mode_active=False,
+                    is_video_streaming=False,
+                    audio_only_abs_excluded=False,
+                    remote_video_count=0,
+                    local_video_count=0,
+                    livetv_count=0,
+                    high_bitrate_4k_count=0,
+                    video_transcode_count=0,
+                    teamviewer_active=False,
+                    load_1min=1.0,
+                    load_shed_applied=False,
+                    domain_backup_saturated=False,
+                    domain_backup_util_pct=0.0,
+                    domain_backup_total_mb_s=0.0,
+                    backup_or_maintenance_lock_active=False,
+                    in_maintenance_blackout=False,
+                )
                 dest_cram = work_dir / "out_reconciled.cram"
                 ok, msg, sz = self.mod.stage_per_contig_https_cram(
                     item={"id": "P8_masked_m5_test", "contigs": ["1"]},
@@ -3713,6 +3823,7 @@ class TestPlane0Conveyor(unittest.TestCase):
                     max_rate_mbps=500,
                     env=sandbox.env,
                     supervisor=sup,
+                    qos_probe_fn=lambda: clear_snap,
                     ignore_blackout=True,
                 )
                 self.assertTrue(ok, msg)
@@ -3735,6 +3846,7 @@ class TestPlane0Conveyor(unittest.TestCase):
                     max_rate_mbps=500,
                     env=sandbox.env,
                     supervisor=sup,
+                    qos_probe_fn=lambda: clear_snap,
                     ignore_blackout=True,
                 )
                 self.assertFalse(ok_bad)
