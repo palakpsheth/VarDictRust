@@ -3755,11 +3755,7 @@ fn realignlgdel_with_split_origin(
         if let Some(max_bp) = max_net_indel_bp {
             let extra_len = extra.len().max(extra_str.len());
             let d_abs = dellen.max(0) as usize;
-            if dellen < 0
-                || d_abs > max_bp
-                || d_abs.abs_diff(extra_len) > max_bp
-                || gt.contains(&b'<')
-            {
+            if dellen < 0 || d_abs > max_bp || d_abs.abs_diff(extra_len) > max_bp {
                 continue;
             }
         }
@@ -4281,11 +4277,7 @@ fn realignlgdel_with_split_origin(
         if let Some(max_bp) = max_net_indel_bp {
             let extra_len = extra.len().max(extra_str.len());
             let d_abs = dellen.max(0) as usize;
-            if dellen < 0
-                || d_abs > max_bp
-                || d_abs.abs_diff(extra_len) > max_bp
-                || gt.contains(&b'<')
-            {
+            if dellen < 0 || d_abs > max_bp || d_abs.abs_diff(extra_len) > max_bp {
                 continue;
             }
         }
@@ -4478,7 +4470,10 @@ pub fn realignlgins30(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ports VarDictJava realignlgins30 state maps plus optional max_net_indel_bp cap"
+)]
 fn realignlgins30_with_max_net_indel(
     bams: Option<&[String]>,
     reference: &mut Reference,

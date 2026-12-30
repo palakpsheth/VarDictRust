@@ -52,7 +52,7 @@ impl CowVarIter<'_> {
 #[inline]
 pub(crate) fn variant_owns_new_sv_metadata(v: &crate::variations::Variant) -> bool {
     v.var_allele.contains('<')
-        || v.ref_allele.len().max(v.var_allele.len())
+        || v.ref_allele.len().abs_diff(v.var_allele.len())
             >= crate::sv_local::MIN_LOCAL_SV_INDEL_BP as usize
 }
 

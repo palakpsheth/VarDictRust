@@ -118,9 +118,9 @@ pub const NORMAL_VETO_MIN_SR: u32 = 1;
 /// existing `PASS` `--sv=local` calls.
 pub const OEA_LOCAL_SV_DEDUP_RADIUS_BP: u32 = 128;
 
-/// Maximum intra-chromosomal breakpoint span (`1,000 bp`) for suppressing collinear
+/// Maximum intra-chromosomal breakpoint span (`4,096 bp`) for suppressing collinear
 /// (`PlusMinus` / `MinusPlus`) Pass 2 `BND` pairs duplicated by an existing `PASS` Pass 1 local
-/// SV within [`OEA_LOCAL_SV_DEDUP_RADIUS_BP`] of either breakend.
+/// SV using `span_tol = OEA_LOCAL_SV_DEDUP_RADIUS_BP.max(span / 5)` (and requiring matching span).
 pub const MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP: u32 = 4_096;
 
 /// Hard memory ceiling (`128 MiB`) on junction-overlapping reads retained simultaneously between Wave A and Wave B.
@@ -7030,6 +7030,7 @@ fn rescue_eof_unplaced_oea_insertions(
                     novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
                     u_q_sum += mean_read_phred(&u.qual);
                     u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
+                    // Track anchor-mate strands symmetrically (bilateral `u_fwd >= 2 && u_rev >= 2` gate).
                     if anchor_is_rev {
                         u_rev = u_rev.saturating_add(1);
                     } else {
@@ -7279,6 +7280,7 @@ fn is_suppressed_by_local_sv(
             (BndOrientation::PlusMinus, LocalSvKind::DelLike) => {
                 local.pos.0.abs_diff(ev.bp1.pos.0) <= span_tol
                     && local.end_pos.0.abs_diff(ev.bp2.pos.0) <= span_tol
+                    && local.sv_len_abs.abs_diff(span) <= span_tol
             }
             (BndOrientation::MinusPlus, LocalSvKind::InsDupLike) => {
                 let lo = ev.bp1.pos.0.saturating_sub(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
@@ -12569,6 +12571,33 @@ mod tests {
             &ev_sv1_inter,
             &long_and_inter_map,
             true
+        ));
+        // Distinct 4,000 bp `PlusMinus` BND must not be suppressed by a 2,600 bp local DEL
+        // whose breakends fall within `span_tol` (800 bp) but whose length differs by 1,400 bp.
+        let del_2600_map = BTreeMap::from([(
+            18u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(10_700),
+                end_pos: Pos1(13_300),
+                sv_len_abs: 2_600,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: false,
+            }],
+        )]);
+        let ev_del_4000 = mk_pending(
+            18,
+            10_000,
+            18,
+            14_000,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_del_4000,
+            &del_2600_map,
+            false
         ));
     }
 

@@ -503,7 +503,11 @@ fn banded_convex_affine_dp(
     let max_neg_drift = i64::try_from(n.saturating_add(m))
         .unwrap_or(i64::MAX)
         .saturating_mul(max_step_pen);
-    let safe_unchecked_arith = max_neg_drift < i64::from((NEG_INF / 2).unsigned_abs());
+    let max_pos_drift = i64::try_from(n.min(m))
+        .unwrap_or(i64::MAX)
+        .saturating_mul(i64::from(config.scoring.match_score));
+    let safe_unchecked_arith = max_neg_drift < i64::from((NEG_INF / 2).unsigned_abs())
+        && max_pos_drift < i64::from(i32::MAX / 2);
 
     // Rows i = 1..=n
     for i in 1..=n {

@@ -555,10 +555,11 @@ fn v8_slli(a: V8) -> V8 {
 
 #[inline(always)]
 fn v8_hmax(a: V8) -> i16 {
-    let m0 = a.0[0].max(a.0[4]);
-    let m1 = a.0[1].max(a.0[5]);
-    let m2 = a.0[2].max(a.0[6]);
-    let m3 = a.0[3].max(a.0[7]);
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let m0 = a0.max(a4);
+    let m1 = a1.max(a5);
+    let m2 = a2.max(a6);
+    let m3 = a3.max(a7);
     m0.max(m2).max(m1.max(m3))
 }
 
@@ -2810,7 +2811,10 @@ fn sw_local_2piece_dp(
 /// Paired local two-piece convex-affine Smith-Waterman DP against `(ref_upper, alt_upper)` sharing
 /// identical `0..common_prefix_len` DP rows before branching onto `ref_tail` and `alt_tail` with
 /// exact achieved lower bounds (`ref_lb`, `alt_lb`) to enable early piece-2 shutoff and row exits.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired prefix-sharing DP takes ref/alt slices, read buffer, lower bounds, and scratch"
+)]
 fn sw_local_2piece_dp_pair_with_lb(
     ref_upper: &[u8],
     alt_upper: &[u8],
@@ -3264,7 +3268,10 @@ fn sw_local_2piece_dp_pair(
 /// around complete non-overflowed seed diagonals and returns `(Some(best_local), best_local)` iff
 /// `best_local >= exact_floor` (provably equal to the global `hap_upper` maximum), else
 /// `(None, best_local)` so full DP can reuse the achieved lower bound.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local gapped DP takes haplotype, probed diagonals, read buffer, scoring config, and scratch"
+)]
 fn try_verified_local_gapped_dp(
     hap_upper: &[u8],
     diags: &[isize; MAX_PROBED_DIAGONALS],
@@ -4658,7 +4665,9 @@ fn crosses_sv_cutpoint(
         .saturating_add(scoring.gap_open2)
         .saturating_add(scoring.gap_extend2);
     let max_ext = scoring.gap_extend1.max(scoring.gap_extend2);
-    let can_use_i16 = max_possible <= 8_000
+    let can_use_i16 = scoring_params_valid(scoring)
+        && min_flank >= 1
+        && max_possible <= 8_000
         && min_flank.saturating_mul(usize::try_from(param_sum.max(0)).unwrap_or(usize::MAX))
             <= 2_000
         && m.saturating_mul(usize::try_from(max_ext.max(0)).unwrap_or(usize::MAX)) <= 4_000;
@@ -4669,7 +4678,6 @@ fn crosses_sv_cutpoint(
             i16::try_from(scoring.match_score),
             i16::try_from(-scoring.mismatch_penalty),
         ) {
-            let h_len = mp.saturating_add(1);
             cut_scratch.rev_read.clear();
             cut_scratch.rev_read.extend(trimmed.iter().rev().copied());
             cut_scratch
@@ -4706,7 +4714,6 @@ fn crosses_sv_cutpoint(
                     &mut cut_scratch.suf_d2_i16,
                 ),
             ) {
-                let _ = h_len;
                 let o1 = i32::from(i16::try_from(scoring.gap_open1).unwrap_or(0));
                 let o2 = i32::from(i16::try_from(scoring.gap_open2).unwrap_or(0));
                 for j in min_flank..=m.saturating_sub(min_flank) {
@@ -8506,6 +8513,14 @@ mod tests {
                 gap_open1: 12,
                 gap_extend1: 3,
                 gap_open2: 40,
+                gap_extend2: 0,
+            },
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 12,
+                gap_extend1: 4,
+                gap_open2: 10,
                 gap_extend2: 0,
             },
         ];

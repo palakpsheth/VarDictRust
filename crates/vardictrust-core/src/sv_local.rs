@@ -639,11 +639,12 @@ fn is_non_dom_acgt(b: u8, dom_upper: u8) -> bool {
     matches!(u, b'A' | b'C' | b'G' | b'T') && u != dom_upper
 }
 
+const HP_MIN_FLANK: usize = 6;
+
 fn has_bilateral_hp_span(seq: &[u8], dom_upper: u8, is_ins: bool, target_run: usize) -> bool {
-    const MIN_FLANK: usize = 6;
     const MIN_NON_DOM_IN_FLANK: usize = 4;
     let n = seq.len();
-    if n < MIN_FLANK.saturating_mul(2) {
+    if n < HP_MIN_FLANK.saturating_mul(2) {
         return false;
     }
     let mut i = 0usize;
@@ -666,15 +667,15 @@ fn has_bilateral_hp_span(seq: &[u8], dom_upper: u8, is_ins: bool, target_run: us
         let len_ok = if is_ins {
             run_len >= target_run.saturating_sub(2)
         } else {
-            run_len <= target_run.saturating_add(2)
+            run_len >= target_run.saturating_sub(2) && run_len <= target_run.saturating_add(2)
         };
-        if !len_ok || run_start < MIN_FLANK || n.saturating_sub(i) < MIN_FLANK {
+        if !len_ok || run_start < HP_MIN_FLANK || n.saturating_sub(i) < HP_MIN_FLANK {
             continue;
         }
-        let Some(left_win) = seq.get(run_start - MIN_FLANK..run_start) else {
+        let Some(left_win) = seq.get(run_start - HP_MIN_FLANK..run_start) else {
             continue;
         };
-        let Some(right_win) = seq.get(i..i + MIN_FLANK) else {
+        let Some(right_win) = seq.get(i..i + HP_MIN_FLANK) else {
             continue;
         };
         let left_ok = left_win
@@ -690,6 +691,16 @@ fn has_bilateral_hp_span(seq: &[u8], dom_upper: u8, is_ins: bool, target_run: us
         }
     }
     false
+}
+
+fn has_complete_hp_del_junction_span(seq: &[u8], junc: &[u8]) -> bool {
+    seq.windows(junc.len()).any(|w| {
+        w.iter()
+            .zip(junc.iter())
+            .filter(|(&a, &b)| !a.eq_ignore_ascii_case(&b))
+            .count()
+            <= 1
+    })
 }
 
 /// Returns `true` when `event` is a `>= 30 bp` net-indel non-symbolic pure homopolymer
@@ -814,6 +825,28 @@ pub(crate) fn is_unspanned_ref_homopolymer_expansion<'a>(
     } else {
         ref_hp_run.saturating_sub(net_delta)
     };
+    if !is_ins && target_run == 0 {
+        let (Some(left_flank), Some(right_flank)) = (
+            l.checked_sub(HP_MIN_FLANK).and_then(|s| ref_seq.get(s..l)),
+            ref_seq.get(r..r.saturating_add(HP_MIN_FLANK)),
+        ) else {
+            return false;
+        };
+        let mut junc = [0u8; HP_MIN_FLANK * 2];
+        let (jl, jr) = junc.split_at_mut(HP_MIN_FLANK);
+        jl.copy_from_slice(left_flank);
+        jr.copy_from_slice(right_flank);
+        let mut spanning = 0usize;
+        for seq in mapped_alt_seqs {
+            if has_complete_hp_del_junction_span(seq, &junc) {
+                spanning += 1;
+                if spanning >= 2 {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     let mut spanning = 0usize;
     for seq in mapped_alt_seqs {
         if has_bilateral_hp_span(seq, dom_upper, is_ins, target_run) {
@@ -1823,7 +1856,11 @@ pub(crate) fn run_local_sv_somatic(
             ) {
                 if ep2 != somatic_spec.target_pos || edesc2 != somatic_spec.desc_key {
                     let same_pos = ep2 == somatic_spec.target_pos;
-                    if same_pos && ecnt2 >= scaled_normal_accum.variation.cnt {
+                    if same_pos
+                        && eins2 == somatic_spec.is_insertion
+                        && !somatic_spec.desc_key.contains('<')
+                        && ecnt2 >= scaled_normal_accum.variation.cnt
+                    {
                         normal_rekeyed_stronger = rekey_same_pos_variation(
                             var_data2,
                             ep2,
@@ -6053,7 +6090,9 @@ fn has_co_located_small_non_sv_at(
     plant_desc: &str,
     min_reads_i32: i32,
 ) -> bool {
-    let ref_upper = ref_base_opt.map(|b| b.to_ascii_uppercase());
+    let Some(ref_upper) = ref_base_opt.map(|b| b.to_ascii_uppercase()) else {
+        return false;
+    };
     if let Some(vm) = var_data.non_insertion_variants.get(&pos) {
         for (desc, v) in vm.map.iter() {
             if v.cnt < min_reads_i32 || desc == "SV" || desc == "I" {
@@ -6062,7 +6101,7 @@ fn has_co_located_small_non_sv_at(
             if !plant_is_ins && desc == plant_desc {
                 continue;
             }
-            if desc.len() == 1 && desc.as_bytes().first().copied() == ref_upper {
+            if desc.len() == 1 && desc.as_bytes().first().copied() == Some(ref_upper) {
                 continue;
             }
             if is_small_non_sv_var_entry(false, desc, v) {
@@ -6399,11 +6438,16 @@ fn plant_into_variation_data_ext(
                 alt_hp_pair,
             );
         }
+        let pileup_ref_after = lookup_pileup_ref_cnt(var_data);
         let cov_slot = var_data.ref_coverage.entry(plant_pos).or_insert(0);
         *cov_slot = cov_slot
             .saturating_add(cov_delta_add)
             .saturating_sub(net_self_tot)
-            .max(existing_non_ref_cnt.saturating_add(net_new));
+            .max(
+                pileup_ref_after
+                    .saturating_add(existing_non_ref_cnt)
+                    .saturating_add(net_new),
+            );
     } else {
         if scored_ref_rd > 0 {
             seed_fallback_wildtype_ref_with_accum(
@@ -16228,6 +16272,63 @@ mod tests {
             Pos1(1),
             [unspanned.as_slice()],
         ));
+        // Partial deletion contraction (`ref_hp_run = 40, net_delta = 30 -> target_run = 10`)
+        // must reject a random 1-bp `A` flanked by non-`A` bases, and accept a spanned `10-A` read:
+        let mut ref_hp40 = b"GCTCGCTG".to_vec();
+        ref_hp40.extend(std::iter::repeat_n(b'A', 40));
+        ref_hp40.extend_from_slice(b"TCGATCGA");
+        let ev_del30 = AlignedSvEvent {
+            kind: SvEventKind::Deletion,
+            pos: Pos1(9),
+            ref_allele: ref_hp40[8..39].to_vec(),
+            alt_allele: vec![b'A'],
+            sv_len: -30,
+            edit_distance: 30,
+            score: 120,
+        };
+        let random_1a = b"CTGACGATCATGCA";
+        let mut spanned_10a = b"GCTCGCTG".to_vec();
+        spanned_10a.extend(std::iter::repeat_n(b'A', 10));
+        spanned_10a.extend_from_slice(b"TCGATCGA");
+        assert!(is_unspanned_ref_homopolymer_expansion(
+            &ev_del30,
+            &ref_hp40,
+            Pos1(1),
+            [random_1a.as_slice(), random_1a.as_slice()],
+        ));
+        assert!(!is_unspanned_ref_homopolymer_expansion(
+            &ev_del30,
+            &ref_hp40,
+            Pos1(1),
+            [spanned_10a.as_slice(), spanned_10a.as_slice()],
+        ));
+        // Complete deletion (`ref_hp_run = 35, net_delta = 35 -> target_run = 0`) accepts `>= 2`
+        // reads spanning the concatenated `left_flank + right_flank` junction and rejects unspanned:
+        let mut ref_hp35 = b"GCTCGCTG".to_vec();
+        ref_hp35.extend(std::iter::repeat_n(b'A', 35));
+        ref_hp35.extend_from_slice(b"TCGATCGA");
+        let ev_del35 = AlignedSvEvent {
+            kind: SvEventKind::Deletion,
+            pos: Pos1(8),
+            ref_allele: ref_hp35[7..43].to_vec(),
+            alt_allele: vec![b'G'],
+            sv_len: -35,
+            edit_distance: 35,
+            score: 120,
+        };
+        let del_junc_read = b"GCTCGCTGTCGATCGA";
+        assert!(is_unspanned_ref_homopolymer_expansion(
+            &ev_del35,
+            &ref_hp35,
+            Pos1(1),
+            [unspanned.as_slice(), del_junc_read.as_slice()],
+        ));
+        assert!(!is_unspanned_ref_homopolymer_expansion(
+            &ev_del35,
+            &ref_hp35,
+            Pos1(1),
+            [del_junc_read.as_slice(), del_junc_read.as_slice()],
+        ));
         // Unset `map_qual` defaults to `SHORT_READ_DEFAULT_MIN_MEAN_MAPQ` (`20.0`), while
         // explicit `Some(10)` (e.g. long-read presets) is preserved:
         let mut cfg = Config::default();
@@ -16308,7 +16409,10 @@ mod tests {
             ref_seq.len() as u32,
             &config,
         ));
-        assert!(vd.ref_coverage.get(&10).copied().unwrap_or(0) >= 5);
+        assert!(
+            vd.ref_coverage.get(&10).copied().unwrap_or(0) >= 40,
+            "ref_coverage must stay >= RD (35) + VD (5)"
+        );
 
         // 2. `rekey_same_pos_variation` preserves a 24-read allele under `new_desc` without
         // altering `ref_coverage` or `REF`.

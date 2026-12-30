@@ -1573,14 +1573,6 @@ fn calling_for_both_samples_with_ref(
 }
 
 #[inline]
-fn somatic_row_owns_new_sv_metadata(r: &SomaticVariant) -> bool {
-    super::variant_owns_new_sv_metadata(&r.variant1)
-        || r.variant2
-            .as_ref()
-            .is_some_and(super::variant_owns_new_sv_metadata)
-}
-
-#[inline]
 fn stamp_somatic_sv1(
     results: &mut [SomaticVariant],
     start_idx: usize,
@@ -1591,7 +1583,7 @@ fn stamp_somatic_sv1(
         if let Some(slice) = results.get_mut(start_idx..) {
             for r in slice {
                 r.sv1.clear();
-                if somatic_row_owns_new_sv_metadata(r) {
+                if super::variant_owns_new_sv_metadata(&r.variant1) {
                     r.sv1.push_str(&sv1_cow);
                 }
             }
@@ -1619,7 +1611,10 @@ fn stamp_somatic_sv2(
         if let Some(slice) = results.get_mut(start_idx..) {
             for r in slice {
                 r.sv2.clear();
-                if somatic_row_owns_new_sv_metadata(r) {
+                if r.variant2
+                    .as_ref()
+                    .is_some_and(super::variant_owns_new_sv_metadata)
+                {
                     r.sv2.push_str(&sv2_cow);
                 }
             }
@@ -2660,16 +2655,7 @@ fn print_variations_from_second_sample(
         });
     }
 
-    if let Some((last, prior)) = results
-        .get_mut(start_idx..)
-        .and_then(|s| s.split_last_mut())
-    {
-        for r in prior {
-            r.sv2.clear();
-            r.sv2.push_str(&sv2_cow);
-        }
-        last.sv2 = sv2_cow.into_owned();
-    }
+    stamp_somatic_sv2(results, start_idx, sv2_cow, config);
 }
 
 /// Verdict of `combineAnalysis` — ports the `CombineAnalysisData.type` string.
@@ -8688,5 +8674,25 @@ mod tests {
             .unwrap();
         assert_eq!(snv.sv1, "");
         assert_eq!(del.sv1, "3-0-1");
+
+        // Second-sample (`print_variations_from_second_sample`) must also isolate `sv2`.
+        let empty_t = JavaHashMap::new();
+        let mut n_only = JavaHashMap::new();
+        let mut n_vars = Vars::new();
+        n_vars.sv = "4-0-1".to_string();
+        n_vars.variants.push(mk_v(150, 150, "T", "C", "C", 6));
+        n_vars
+            .variants
+            .push(mk_v(150, 1167, "G", "<DEL>", "-1017", 5));
+        n_only.insert(150, n_vars);
+        let out_n =
+            somatic_post_process(&cfg_local, &region, &empty_t, &n_only, &splice, None, 150);
+        let snv_n = out_n.iter().find(|r| r.variant1.var_allele == "C").unwrap();
+        let del_n = out_n
+            .iter()
+            .find(|r| r.variant1.var_allele == "<DEL>")
+            .unwrap();
+        assert_eq!(snv_n.sv2, "");
+        assert_eq!(del_n.sv2, "4-0-1");
     }
 }

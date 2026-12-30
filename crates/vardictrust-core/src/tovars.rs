@@ -1836,7 +1836,7 @@ impl<'a> ToVarsBuilder<'a> {
                     continue;
                 }
                 let var_hicov = if self.is_planted_orthogonal_sv(false, description_string, cnt) {
-                    ctx.hicov
+                    ctx.hicov.min(ctx.total_pos_coverage.max(cnt.cnt.max(0)))
                 } else {
                     ctx.non_sv_hicov
                 };
@@ -2132,7 +2132,7 @@ impl<'a> ToVarsBuilder<'a> {
                         if reconcile_dp || reconcile_strand_hq {
                             hc = hc.max(0);
                         }
-                        hc
+                        hc.min(ttcov.max(0))
                     } else if local_ins_hicov {
                         let mut hc = non_sv_hicov.max(hicnt);
                         if reconcile_dp || reconcile_strand_hq {
@@ -10383,7 +10383,8 @@ mod tests {
         let sv_rec = vars_l.iter().find(|v| v.description == "-189").expect("sv");
         assert_eq!(snv_rec.hicov, 5);
         assert!((snv_rec.hi_freq - 0.4).abs() < 1e-12);
-        assert_eq!(sv_rec.hicov, 13);
+        assert_eq!(sv_rec.hicov, 8);
+        assert!(sv_rec.hicov <= sv_rec.total_pos_cov);
 
         // Under `--sv=off`, existing `full_hicov` behavior is unchanged for all alleles.
         let mut cfg_off = cfg_local.clone();

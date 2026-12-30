@@ -2070,6 +2070,7 @@ fn thread_reads_onto_unitigs_dedup(
                             .map_or(0, |u| u.suffix.len());
                         if steps_taken < full_len && steps_taken <= FWD_JUMP_REPEAT_COLLAR_BP {
                             let _ = ucount_buf.pop();
+                            read_hp_uids_buf.retain(|&(id, _)| id != aborted_uid);
                             if uwalk_buf.last().copied() == Some(aborted_uid) {
                                 let _ = uwalk_buf.pop();
                                 if let Some(&prev_uid) = uwalk_buf.last() {

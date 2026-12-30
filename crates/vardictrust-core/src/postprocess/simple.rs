@@ -1980,5 +1980,14 @@ mod tests {
         let del_off = out_off.iter().find(|v| v.var_allele == "<DEL>").unwrap();
         assert_eq!(snv_off.sv, "3-0-1");
         assert_eq!(del_off.sv, "3-0-1");
+
+        // `variant_owns_new_sv_metadata` checks net indel length (not 1-bp anchored length)
+        // and does not classify equal-length MNVs as SV-owned.
+        let del29 = mk_variant(150, 179, &"A".repeat(30), "A", 0.25);
+        let mnv35 = mk_variant(150, 184, &"A".repeat(35), &"C".repeat(35), 0.25);
+        let del30 = mk_variant(150, 180, &"A".repeat(31), "A", 0.25);
+        assert!(!super::super::variant_owns_new_sv_metadata(&del29));
+        assert!(!super::super::variant_owns_new_sv_metadata(&mnv35));
+        assert!(super::super::variant_owns_new_sv_metadata(&del30));
     }
 }
