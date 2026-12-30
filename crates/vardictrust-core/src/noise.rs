@@ -162,9 +162,9 @@ pub fn lgamma(z: f64) -> f64 {
     }
 }
 
-/// Modified Lentz continued fraction for regularized incomplete beta (`<= 200` iterations, `0` allocs).
+/// Modified Lentz continued fraction for regularized incomplete beta (`<= 2000` iterations, `0` allocs).
 #[inline]
-fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
+pub(crate) fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
     const FPMIN: f64 = 1e-300;
     const EPS: f64 = 1e-14;
     let qab = a + b;
@@ -177,7 +177,7 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
     }
     d = 1.0 / d;
     let mut h = d;
-    for m_int in 1..=200u32 {
+    for m_int in 1..=2000u32 {
         let m = f64::from(m_int);
         let m2 = 2.0 * m;
         let aa_even = m * (b - m) * x / ((qam + m2) * (a + m2));
