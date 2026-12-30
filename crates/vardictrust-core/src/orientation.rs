@@ -51,18 +51,27 @@ pub const MAX_TRAIN_REF_F1_RATIO: f64 = 0.90;
 const ARTIFACT_BETA_ALPHA: f64 = 2.0;
 const ARTIFACT_BETA_BETA: f64 = 60.0;
 
-/// Per-read background sequencing error rate on the undamaged mate orientation.
-const UNDAMAGED_STRAND_EPS: f64 = 0.001;
+/// Upper bound $\epsilon_{\max} = 5\times 10^{-4}$ for the undamaged-strand background error
+/// prior $\epsilon \sim \text{Uniform}(0, \epsilon_{\max})$. Because $\epsilon_{\max} < 1 / \beta_{\text{art}}$
+/// (`1/60`), $p_{\text{art}}(f) / p_{\text{err}}(f)$ is strictly increasing on $[0, 1]$ (MLRP),
+/// guaranteeing zero strand-direction inversions at all sequencing depths (`10x..300,000x+`).
+const UNDAMAGED_STRAND_MAX_EPS: f64 = 0.0005;
 
-const R_DEPTH_BIN_COUNT: usize = 8;
+const R_DEPTH_BIN_COUNT: usize = 14;
 const P_RATIO_BIN_COUNT: usize = 9;
-const ALT_COUNT_BIN_COUNT: usize = 10;
-const CHANNEL_HIST_STRIDE: usize =
-    R_DEPTH_BIN_COUNT * P_RATIO_BIN_COUNT * ALT_COUNT_BIN_COUNT * ALT_COUNT_BIN_COUNT;
+const MAX_QUANT_ALT_SUM: usize = 10;
+/// Compact triangular slot count for `(a1_q, a2_q)` with `1 <= a1_q + a2_q <= 10` (`65` slots).
+const ALT_TRIANGLE_BIN_COUNT: usize = ((MAX_QUANT_ALT_SUM + 1) * (MAX_QUANT_ALT_SUM + 2)) / 2 - 1;
+const CHANNEL_HIST_STRIDE: usize = R_DEPTH_BIN_COUNT * P_RATIO_BIN_COUNT * ALT_TRIANGLE_BIN_COUNT;
 const TOTAL_HIST_BINS: usize = NUM_SUBSTITUTION_CHANNELS * CHANNEL_HIST_STRIDE;
 
-const R_DEPTH_EDGES: [u32; R_DEPTH_BIN_COUNT - 1] = [15, 30, 50, 80, 120, 200, 400];
-const R_DEPTH_REPS: [f64; R_DEPTH_BIN_COUNT] = [10.0, 23.0, 40.0, 65.0, 100.0, 160.0, 280.0, 500.0];
+const R_DEPTH_EDGES: [u32; R_DEPTH_BIN_COUNT - 1] = [
+    15, 30, 50, 80, 120, 200, 400, 800, 2_000, 5_000, 15_000, 50_000, 150_000,
+];
+const R_DEPTH_REPS: [f64; R_DEPTH_BIN_COUNT] = [
+    10.0, 23.0, 40.0, 65.0, 100.0, 160.0, 280.0, 550.0, 1_300.0, 3_200.0, 9_000.0, 28_000.0,
+    85_000.0, 220_000.0,
+];
 
 /// Operating mode for `--orientation-bias`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,10 +202,125 @@ fn lbeta(a: f64, b: f64) -> f64 {
     lgamma(a) + lgamma(b) - lgamma(a + b)
 }
 
+/// Numerical Recipes Lentz continued fraction for the regularized incomplete beta function
+/// factor $I_x(a, b) / (x^a (1 - x)^b / (a B(a, b)))$, deterministic in IEEE-754 `f64`.
+fn betacf(x: f64, a: f64, b: f64) -> f64 {
+    const FPMIN: f64 = 1e-300;
+    const MAX_ITERS: usize = 200;
+    const EPS: f64 = 1e-14;
+
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=MAX_ITERS {
+        let m_f = m as f64;
+        let m2 = 2.0 * m_f;
+        let aa_even = m_f * (b - m_f) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa_even * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_even / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+
+        let aa_odd = -(a + m_f) * (qab + m_f) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa_odd * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_odd / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < EPS {
+            break;
+        }
+    }
+    if h.is_finite() && h > FPMIN {
+        h
+    } else {
+        FPMIN
+    }
+}
+
+/// Exact log marginal likelihood $\ln\!\left(\frac{1}{\epsilon_{\max}} \int_0^{\epsilon_{\max}}
+/// \epsilon^a (1 - \epsilon)^r\,d\epsilon\right)$ for the undamaged mate orientation.
+fn log_trunc_unif_undamaged(alt_cnt: f64, ref_cnt: f64) -> f64 {
+    if alt_cnt <= 0.0 {
+        let qp = ref_cnt + 1.0;
+        let x = qp * (-UNDAMAGED_STRAND_MAX_EPS).ln_1p();
+        let denom_ln = (qp * UNDAMAGED_STRAND_MAX_EPS).ln();
+        if x < -40.0 {
+            return -denom_ln;
+        } else if x.abs() < 1e-12 {
+            return 0.5 * x;
+        }
+        return (-x.exp_m1()).ln() - denom_ln;
+    }
+    let p = alt_cnt + 1.0;
+    let q = ref_cnt + 1.0;
+    if UNDAMAGED_STRAND_MAX_EPS < (p + 1.0) / (p + q + 2.0) {
+        let cf = betacf(UNDAMAGED_STRAND_MAX_EPS, p, q);
+        alt_cnt * UNDAMAGED_STRAND_MAX_EPS.ln() + q * (-UNDAMAGED_STRAND_MAX_EPS).ln_1p() - p.ln()
+            + cf.ln()
+    } else {
+        let omx = 1.0 - UNDAMAGED_STRAND_MAX_EPS;
+        let cf = betacf(omx, q, p);
+        let log_tail =
+            q * omx.ln() + p * UNDAMAGED_STRAND_MAX_EPS.ln() - q.ln() + cf.ln() - lbeta(p, q);
+        let log_i = if log_tail < -40.0 {
+            0.0
+        } else {
+            (-log_tail.exp().min(1.0 - 1e-15)).ln_1p()
+        };
+        lbeta(p, q) + log_i - UNDAMAGED_STRAND_MAX_EPS.ln()
+    }
+}
+
+/// Compute `(ll_bio, ll_f1r2, ll_f2r1)` log marginal likelihoods shared by EM training and scoring.
+#[inline]
+fn channel_log_likelihoods(
+    r1_f: f64,
+    r2_f: f64,
+    a1_f: f64,
+    a2_f: f64,
+    lb0: f64,
+    la0: f64,
+) -> (f64, f64, f64) {
+    let r_f = r1_f + r2_f;
+    let a_f = a1_f + a2_f;
+    let ll_b = lbeta(a_f + 1.0, r_f + 1.0) - lb0;
+    let ll_1 = (lbeta(a1_f + ARTIFACT_BETA_ALPHA, r1_f + ARTIFACT_BETA_BETA) - la0)
+        + log_trunc_unif_undamaged(a2_f, r2_f);
+    let ll_2 = log_trunc_unif_undamaged(a1_f, r1_f)
+        + (lbeta(a2_f + ARTIFACT_BETA_ALPHA, r2_f + ARTIFACT_BETA_BETA) - la0);
+    (ll_b, ll_1, ll_2)
+}
+
+/// Bijection mapping `(a1_q, a2_q)` with `1 <= a1_q + a2_q <= MAX_QUANT_ALT_SUM` to `0..65`.
+#[inline]
+const fn alt_triangle_index(a1_q: usize, a2_q: usize) -> usize {
+    let s = a1_q + a2_q;
+    ((s * (s + 1)) / 2).saturating_sub(1) + a1_q
+}
+
 #[inline]
 fn quantize_obs(ref_f1r2: u32, ref_f2r1: u32, alt_f1r2: u32, alt_f2r1: u32) -> usize {
     let r_tot = u64::from(ref_f1r2) + u64::from(ref_f2r1);
-    let p_ref = (ref_f1r2 as f64) / (r_tot as f64);
     let mut r_bin = 0usize;
     for &edge in &R_DEPTH_EDGES {
         if r_tot > u64::from(edge) {
@@ -205,39 +329,34 @@ fn quantize_obs(ref_f1r2: u32, ref_f2r1: u32, alt_f1r2: u32, alt_f2r1: u32) -> u
             break;
         }
     }
-    let p_scaled = ((p_ref - MIN_TRAIN_REF_F1_RATIO) * 10.0).round();
-    let p_bin = if p_scaled <= 0.0 {
-        0usize
-    } else if p_scaled >= 8.0 {
-        8usize
+    let p_small = (ref_f1r2.min(ref_f2r1) as f64) / (r_tot as f64);
+    let p_off = ((p_small - MIN_TRAIN_REF_F1_RATIO) * 10.0)
+        .round()
+        .clamp(0.0, 4.0) as usize;
+    let p_bin = if ref_f1r2 <= ref_f2r1 {
+        p_off
     } else {
-        p_scaled as usize
+        (P_RATIO_BIN_COUNT - 1) - p_off
     };
     let a_tot = u64::from(alt_f1r2) + u64::from(alt_f2r1);
-    let (a1_q, a2_q) = if a_tot > 9 {
-        let scale = 9.0 / (a_tot as f64);
-        let raw_a1 = ((alt_f1r2 as f64) * scale).round();
-        let mut q1 = if raw_a1 <= 0.0 {
+    let (a1_q, a2_q) = if a_tot > MAX_QUANT_ALT_SUM as u64 {
+        let small = alt_f1r2.min(alt_f2r1);
+        let q_small = if small == 0 {
             0usize
-        } else if raw_a1 >= 9.0 {
-            9usize
         } else {
-            raw_a1 as usize
+            (((small as f64) * (MAX_QUANT_ALT_SUM as f64) / (a_tot as f64)).round() as usize)
+                .clamp(1, MAX_QUANT_ALT_SUM / 2)
         };
-        let mut q2 = 9usize.saturating_sub(q1);
-        if alt_f1r2 > 0 && q1 == 0 {
-            q1 = 1;
-            q2 = 8;
-        } else if alt_f2r1 > 0 && q2 == 0 {
-            q1 = 8;
-            q2 = 1;
+        let q_large = MAX_QUANT_ALT_SUM - q_small;
+        if alt_f1r2 <= alt_f2r1 {
+            (q_small, q_large)
+        } else {
+            (q_large, q_small)
         }
-        (q1, q2)
     } else {
         (alt_f1r2 as usize, alt_f2r1 as usize)
     };
-    (((r_bin * P_RATIO_BIN_COUNT + p_bin) * ALT_COUNT_BIN_COUNT + a1_q) * ALT_COUNT_BIN_COUNT)
-        + a2_q
+    (r_bin * P_RATIO_BIN_COUNT + p_bin) * ALT_TRIANGLE_BIN_COUNT + alt_triangle_index(a1_q, a2_q)
 }
 
 /// Bounded-memory (`< 500 KiB`, `O(1)` at any WGS depth) 12-channel orientation histogram
@@ -269,7 +388,7 @@ impl SampleOrientationAggregator {
     pub const APPROX_BYTES: usize =
         std::mem::size_of::<Self>() + TOTAL_HIST_BINS * std::mem::size_of::<u32>();
 
-    /// Construct an empty `O(1)`-memory 12-channel orientation aggregator (`~337.6 KiB`).
+    /// Construct an empty `O(1)`-memory 12-channel orientation aggregator (`~384 KiB`).
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -331,8 +450,6 @@ impl SampleOrientationAggregator {
         }
         let lb0 = lbeta(1.0, 1.0);
         let la0 = lbeta(ARTIFACT_BETA_ALPHA, ARTIFACT_BETA_BETA);
-        let le = UNDAMAGED_STRAND_EPS.ln();
-        let l1e = (1.0 - UNDAMAGED_STRAND_EPS).ln();
         let prior_sum = DIRICHLET_ALPHA_BIO + DIRICHLET_ALPHA_F1 + DIRICHLET_ALPHA_F2;
         let seed_bio = DIRICHLET_ALPHA_BIO / prior_sum;
         let seed_f1 = DIRICHLET_ALPHA_F1 / prior_sum;
@@ -348,31 +465,26 @@ impl SampleOrientationAggregator {
             for (rb, &r_rep) in R_DEPTH_REPS.iter().enumerate() {
                 let p_base = rb * P_RATIO_BIN_COUNT;
                 for pb in 0..P_RATIO_BIN_COUNT {
-                    let p_rep = MIN_TRAIN_REF_F1_RATIO + 0.10 * (pb as f64);
-                    let r1_rep = r_rep * p_rep;
-                    let r2_rep = r_rep * (1.0 - p_rep);
-                    let a1_base = (p_base + pb) * ALT_COUNT_BIN_COUNT;
-                    for a1_q in 0..ALT_COUNT_BIN_COUNT {
-                        let row_base = ch_base + (a1_base + a1_q) * ALT_COUNT_BIN_COUNT;
-                        for a2_q in 0..ALT_COUNT_BIN_COUNT {
-                            let cnt = self.bins.get(row_base + a2_q).copied().unwrap_or(0);
+                    let r1_rep = r_rep * ((pb + 1) as f64) / 10.0;
+                    let r2_rep = r_rep * ((P_RATIO_BIN_COUNT - pb) as f64) / 10.0;
+                    let cell_base = ch_base + (p_base + pb) * ALT_TRIANGLE_BIN_COUNT;
+                    for s in 1..=MAX_QUANT_ALT_SUM {
+                        for a1_q in 0..=s {
+                            let a2_q = s - a1_q;
+                            let tri_off = alt_triangle_index(a1_q, a2_q);
+                            let cnt = self.bins.get(cell_base + tri_off).copied().unwrap_or(0);
                             if cnt == 0 {
                                 continue;
                             }
-                            let a1_f = a1_q as f64;
-                            let a2_f = a2_q as f64;
-                            let a_f = a1_f + a2_f;
-                            let ll_b = lbeta(a_f + 1.0, r_rep + 1.0) - lb0;
-                            let ll_1 =
-                                (lbeta(a1_f + ARTIFACT_BETA_ALPHA, r1_rep + ARTIFACT_BETA_BETA)
-                                    - la0)
-                                    + a2_f * le
-                                    + r2_rep * l1e;
-                            let ll_2 = a1_f * le
-                                + r1_rep * l1e
-                                + (lbeta(a2_f + ARTIFACT_BETA_ALPHA, r2_rep + ARTIFACT_BETA_BETA)
-                                    - la0);
-                            let m = ll_b.max(ll_1).max(ll_2);
+                            let (ll_b, ll_1, ll_2) = channel_log_likelihoods(
+                                r1_rep,
+                                r2_rep,
+                                a1_q as f64,
+                                a2_q as f64,
+                                lb0,
+                                la0,
+                            );
+                            let m = ll_b.max(ll_1.max(ll_2));
                             cells.push((
                                 f64::from(cnt),
                                 (ll_b - m).exp(),
@@ -398,7 +510,7 @@ impl SampleOrientationAggregator {
                     let wb = pi_b * eb;
                     let w1 = pi_1 * e1;
                     let w2 = pi_2 * e2;
-                    let t = wb + w1 + w2;
+                    let t = wb + (w1 + w2);
                     if t > 0.0 {
                         sb += cnt_f * (wb / t);
                         s1 += cnt_f * (w1 / t);
@@ -408,7 +520,7 @@ impl SampleOrientationAggregator {
                 let nb = sb + DIRICHLET_ALPHA_BIO;
                 let n1 = s1 + DIRICHLET_ALPHA_F1;
                 let n2 = s2 + DIRICHLET_ALPHA_F2;
-                let nt = nb + n1 + n2;
+                let nt = nb + (n1 + n2);
                 pi_b = nb / nt;
                 pi_1 = n1 / nt;
                 pi_2 = n2 / nt;
@@ -478,28 +590,19 @@ pub fn evaluate_learned_obp(
     }
     let lb0 = lbeta(1.0, 1.0);
     let la0 = lbeta(ARTIFACT_BETA_ALPHA, ARTIFACT_BETA_BETA);
-    let le = UNDAMAGED_STRAND_EPS.ln();
-    let l1e = (1.0 - UNDAMAGED_STRAND_EPS).ln();
-
-    let r1_f = f64::from(ref_f1r2);
-    let r2_f = f64::from(ref_f2r1);
-    let r_f = r1_f + r2_f;
-    let a1_f = f64::from(alt_f1r2);
-    let a2_f = f64::from(alt_f2r1);
-    let a_f = a1_f + a2_f;
-
-    let ll_b = lbeta(a_f + 1.0, r_f + 1.0) - lb0;
-    let ll_1 = (lbeta(a1_f + ARTIFACT_BETA_ALPHA, r1_f + ARTIFACT_BETA_BETA) - la0)
-        + a2_f * le
-        + r2_f * l1e;
-    let ll_2 = a1_f * le
-        + r1_f * l1e
-        + (lbeta(a2_f + ARTIFACT_BETA_ALPHA, r2_f + ARTIFACT_BETA_BETA) - la0);
-    let m = ll_b.max(ll_1).max(ll_2);
+    let (ll_b, ll_1, ll_2) = channel_log_likelihoods(
+        f64::from(ref_f1r2),
+        f64::from(ref_f2r1),
+        f64::from(alt_f1r2),
+        f64::from(alt_f2r1),
+        lb0,
+        la0,
+    );
+    let m = ll_b.max(ll_1.max(ll_2));
     let wb = cp.pi_bio * (ll_b - m).exp();
     let w1 = cp.pi_f1 * (ll_1 - m).exp();
     let w2 = cp.pi_f2 * (ll_2 - m).exp();
-    let denom = wb + w1 + w2;
+    let denom = wb + (w1 + w2);
     let p_bio = if denom > 0.0 {
         (wb / denom).clamp(0.0, 1.0)
     } else {
@@ -700,6 +803,254 @@ mod tests {
         assert_eq!(
             parse_orientation_bias_spec("off").unwrap(),
             OrientationBiasConfig::off()
+        );
+    }
+
+    #[test]
+    fn b1_truncated_uniform_undamaged_likelihood_exactness_and_mlrp_zero_inversion() {
+        let logsumexp = |terms: &[f64]| -> f64 {
+            let m = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            m + terms.iter().map(|&t| (t - m).exp()).sum::<f64>().ln()
+        };
+        for &(a, r, tol) in &[
+            (0.0, 50.0, 1e-6),
+            (0.0, 37_500.0, 1e-4),
+            (1.0, 37_500.0, 1e-4),
+            (5.0, 37_500.0, 1e-6),
+            (14.0, 13_774.0, 1e-4),
+            (38.0, 37_500.0, 1e-4),
+        ] {
+            let exact = log_trunc_unif_undamaged(a, r);
+            let n = 512usize;
+            let h = UNDAMAGED_STRAND_MAX_EPS / (n as f64);
+            let terms: Vec<f64> = (0..n)
+                .map(|i| {
+                    let e = ((i as f64) + 0.5) * h;
+                    a * e.ln() + r * (-e).ln_1p()
+                })
+                .collect();
+            let quad = logsumexp(&terms) - (n as f64).ln();
+            assert!(
+                (exact - quad).abs() < tol,
+                "a={a}, r={r}: exact={exact} vs mp512={quad}"
+            );
+        }
+
+        let umax = f64::from(u32::MAX);
+        for &(a, r) in &[
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, umax),
+            (umax, 0.0),
+            (umax, umax),
+            (100.0, umax),
+            (umax, 100.0),
+            (500_000.0, 1_000_000_000.0),
+            (1_000.0, 2_000_000.0),
+        ] {
+            let v = log_trunc_unif_undamaged(a, r);
+            assert!(v.is_finite(), "non-finite value for a={a}, r={r}: {v}");
+        }
+
+        let lb0 = lbeta(1.0, 1.0);
+        let la0 = lbeta(ARTIFACT_BETA_ALPHA, ARTIFACT_BETA_BETA);
+        for &depth in &[
+            20.0, 100.0, 400.0, 1_000.0, 3_000.0, 10_000.0, 30_000.0, 75_000.0, 150_000.0,
+            300_000.0,
+        ] {
+            let half = depth * 0.5;
+            for &a2 in &[0.0, 1.0, 2.0, 5.0, 10.0, 20.0] {
+                for &delta in &[1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0] {
+                    let a1 = a2 + delta;
+                    let (_, ll_1, ll_2) = channel_log_likelihoods(half, half, a1, a2, lb0, la0);
+                    assert!(
+                        ll_1 > ll_2,
+                        "MLRP inversion at depth={depth}, a1={a1}, a2={a2}: ll_1={ll_1} <= ll_2={ll_2}"
+                    );
+                }
+            }
+            for &a_each in &[2.0, 3.0, 5.0, 10.0, 15.0, 25.0, 38.0, 75.0, 150.0] {
+                if a_each > half {
+                    continue;
+                }
+                let (ll_b, ll_1, _) = channel_log_likelihoods(half, half, a_each, a_each, lb0, la0);
+                let m = ll_b.max(ll_1);
+                let wb = 0.70 * (ll_b - m).exp();
+                let w1 = 0.30 * (ll_1 - m).exp();
+                let obp = wb / (wb + w1);
+                assert!(
+                    obp >= 0.05,
+                    "balanced false OB at depth={depth}, a_each={a_each}: obp={obp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn b1_triangular_quantizer_bijection_and_exact_strand_swap_equivariance() {
+        const {
+            assert!(SampleOrientationAggregator::APPROX_BYTES < 500 * 1024);
+        }
+        let mut seen = [false; ALT_TRIANGLE_BIN_COUNT];
+        for s in 1..=MAX_QUANT_ALT_SUM {
+            for a1_q in 0..=s {
+                let a2_q = s - a1_q;
+                let idx = alt_triangle_index(a1_q, a2_q);
+                assert!(
+                    idx < ALT_TRIANGLE_BIN_COUNT && !seen[idx],
+                    "invalid or duplicate triangle slot {idx} for ({a1_q}, {a2_q})"
+                );
+                seen[idx] = true;
+            }
+        }
+        assert!(seen.iter().all(|&b| b));
+
+        for &(rf1, rf2, af1, af2) in &[
+            (25u32, 75u32, 7u32, 13u32),
+            (100, 200, 100, 1),
+            (37_500, 37_500, 38, 38),
+            (14_000, 14_000, 10, 10),
+            (13_774, 13_587, 14, 38),
+            (50, 150, 3, 0),
+        ] {
+            let qa = quantize_obs(rf1, rf2, af1, af2);
+            let qb = quantize_obs(rf2, rf1, af2, af1);
+            let r_a = qa / (P_RATIO_BIN_COUNT * ALT_TRIANGLE_BIN_COUNT);
+            let rem_a = qa % (P_RATIO_BIN_COUNT * ALT_TRIANGLE_BIN_COUNT);
+            let p_a = rem_a / ALT_TRIANGLE_BIN_COUNT;
+            let tri_a = rem_a % ALT_TRIANGLE_BIN_COUNT;
+
+            let r_b = qb / (P_RATIO_BIN_COUNT * ALT_TRIANGLE_BIN_COUNT);
+            let rem_b = qb % (P_RATIO_BIN_COUNT * ALT_TRIANGLE_BIN_COUNT);
+            let p_b = rem_b / ALT_TRIANGLE_BIN_COUNT;
+            let tri_b = rem_b % ALT_TRIANGLE_BIN_COUNT;
+
+            assert_eq!(r_a, r_b);
+            assert_eq!(p_a + p_b, P_RATIO_BIN_COUNT - 1);
+            let mut matched = false;
+            for s in 1..=MAX_QUANT_ALT_SUM {
+                for a1_q in 0..=s {
+                    let a2_q = s - a1_q;
+                    if alt_triangle_index(a1_q, a2_q) == tri_a {
+                        assert_eq!(alt_triangle_index(a2_q, a1_q), tri_b);
+                        matched = true;
+                    }
+                }
+            }
+            assert!(matched, "triangle index {tri_a} not found");
+        }
+
+        let mut agg_f = SampleOrientationAggregator::new();
+        let mut agg_s = SampleOrientationAggregator::new();
+        for &(r, a, rf1, rf2, af1, af2) in &[
+            (b'C', b'A', 14_000u32, 14_000u32, 30u32, 2u32),
+            (b'G', b'T', 37_500, 37_500, 38, 38),
+            (b'G', b'A', 13_774, 13_587, 14, 38),
+            (b'T', b'C', 2_245, 4_345, 11, 3),
+        ] {
+            agg_f.observe_snv(r, a, rf1, rf2, af1, af2, false);
+            agg_s.observe_snv(r, a, rf2, rf1, af2, af1, false);
+        }
+        let pf = agg_f.fit();
+        let ps = agg_s.fit();
+        for (cf, cs) in pf.channels.iter().zip(ps.channels.iter()) {
+            assert_eq!(cf.pi_bio.to_bits(), cs.pi_bio.to_bits());
+            assert_eq!(cf.pi_f1.to_bits(), cs.pi_f2.to_bits());
+            assert_eq!(cf.pi_f2.to_bits(), cs.pi_f1.to_bits());
+        }
+
+        for &(rf, af) in &[(14_000u32, 10u32), (37_500u32, 38u32)] {
+            let mut agg_bal = SampleOrientationAggregator::new();
+            for _ in 0..1_000 {
+                agg_bal.observe_snv(b'G', b'A', rf, rf, af, af, false);
+            }
+            let pr = agg_bal.fit();
+            let ga = pr.get(channel_index(b'G', b'A').unwrap()).unwrap();
+            assert_eq!((ga.pi_f1, ga.pi_f2), (0.0, 0.0));
+        }
+    }
+
+    /// Real-data provenance:
+    /// - Verbatim orientation count tuples from ultra-deep ctDNA CRAMs evaluated with `--preset ctdna`:
+    ///   1) `C07-D2_ROC1_SampleAC5_ST16_SRR13386675.cram` (`SEQC2_ROC_hg38.bed`, `p50=67,715x`, `max=292,915x`):
+    ///      `chr4:1801426 G>A (83708,76853;75,115)` TRUTH, `chr9:136496514 G>A (104107,99121;113,174)` balanced,
+    ///      `chr7:140776918 C>T (4455,2581;7,0)`, `chr17:31261845 A>G (5555,4837;11,0)`, `chr17:31265229 G>A (2583,2503;0,6)`.
+    ///   2) `C07-D1_HD780_0p1_SRR12656953.cram` & `C07-D1_HD780_0p0_WT_SRR12656962.cram`:
+    ///      `chr1:11213513 C>T (5883,5796;0,13)`, `chr7:55165343 C>T (7457,6573;0,13)`,
+    ///      `chr7:55192743 G>T (8788,8490;33,9)` 8-oxoG FP, `chr3:179218303 G>A (13774,13587;14,38)` PIK3CA E545K TP,
+    ///      `chr4:1801445 G>A (3768,3478;8,0)` WT FP.
+    #[test]
+    fn b1_real_ctdna_roc1_and_hd780_high_depth_em_and_posterior_parity() {
+        let mut agg_roc = SampleOrientationAggregator::new();
+        for _ in 0..40 {
+            agg_roc.observe_snv(b'C', b'T', 4_455, 2_581, 7, 0, false);
+            agg_roc.observe_snv(b'A', b'G', 5_555, 4_837, 11, 0, false);
+            agg_roc.observe_snv(b'G', b'A', 2_583, 2_503, 0, 6, false);
+        }
+        agg_roc.observe_snv(b'G', b'A', 83_708, 76_853, 75, 115, false);
+        agg_roc.observe_snv(b'G', b'A', 104_107, 99_121, 113, 174, false);
+        let pr_roc = agg_roc.fit();
+
+        assert!(
+            evaluate_learned_obp(&pr_roc, "C", "T", 4_455, 2_581, 7, 0, false, 0.05, true).1,
+            "ROC1 chr7:140776918 C>T (7,0) must fire OrientationBias"
+        );
+        assert!(
+            evaluate_learned_obp(&pr_roc, "A", "G", 5_555, 4_837, 11, 0, false, 0.05, true).1,
+            "ROC1 chr17:31261845 A>G (11,0) must fire OrientationBias"
+        );
+        assert!(
+            evaluate_learned_obp(&pr_roc, "G", "A", 2_583, 2_503, 0, 6, false, 0.05, true).1,
+            "ROC1 chr17:31265229 G>A (0,6) must fire OrientationBias"
+        );
+        assert!(
+            !evaluate_learned_obp(&pr_roc, "G", "A", 83_708, 76_853, 75, 115, false, 0.05, true).1,
+            "ROC1 truth chr4:1801426 G>A (75,115) must NOT fire OrientationBias"
+        );
+        assert!(
+            !evaluate_learned_obp(&pr_roc, "G", "A", 104_107, 99_121, 113, 174, false, 0.05, true)
+                .1,
+            "ROC1 balanced chr9:136496514 G>A (113,174) must NOT fire OrientationBias"
+        );
+
+        let mut agg_hd = SampleOrientationAggregator::new();
+        for _ in 0..40 {
+            agg_hd.observe_snv(b'C', b'T', 5_883, 5_796, 0, 13, false);
+            agg_hd.observe_snv(b'G', b'T', 8_788, 8_490, 33, 9, false);
+            agg_hd.observe_snv(b'G', b'A', 3_768, 3_478, 8, 0, false);
+        }
+        let pr_hd = agg_hd.fit();
+        assert!(
+            evaluate_learned_obp(&pr_hd, "C", "T", 5_883, 5_796, 0, 13, false, 0.05, true).1
+                && evaluate_learned_obp(&pr_hd, "C", "T", 7_457, 6_573, 0, 13, false, 0.05, true).1
+                && evaluate_learned_obp(&pr_hd, "G", "T", 8_788, 8_490, 33, 9, false, 0.05, true).1
+                && evaluate_learned_obp(&pr_hd, "G", "A", 3_768, 3_478, 8, 0, false, 0.05, true).1
+        );
+        assert!(
+            !evaluate_learned_obp(&pr_hd, "G", "A", 13_774, 13_587, 14, 38, false, 0.05, true).1,
+            "HD780 PIK3CA E545K TP (14,38) must remain PASS under F1R2-skewed G>A prior"
+        );
+
+        let mut agg_75k = SampleOrientationAggregator::new();
+        for _ in 0..20 {
+            agg_75k.observe_snv(b'G', b'T', 37_500, 37_500, 38, 38, false);
+        }
+        for _ in 0..40 {
+            agg_75k.observe_snv(b'G', b'T', 37_500, 37_500, 30, 0, false);
+        }
+        let pr_75k = agg_75k.fit();
+        let gt = pr_75k.get(channel_index(b'G', b'T').unwrap()).unwrap();
+        assert!(
+            gt.pi_f1 > 0.40 && gt.pi_f2 == 0.0,
+            "expected strong directional F1R2 prior at 75,000x, got {gt:?}"
+        );
+        assert!(
+            evaluate_learned_obp(&pr_75k, "G", "T", 37_500, 37_500, 30, 0, false, 0.05, true).1
+        );
+        assert!(
+            !evaluate_learned_obp(&pr_75k, "G", "T", 37_500, 37_500, 38, 38, false, 0.05, true).1
         );
     }
 }
