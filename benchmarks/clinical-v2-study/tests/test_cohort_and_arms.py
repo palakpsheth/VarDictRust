@@ -2226,13 +2226,13 @@ def test_tn_pairing_matches_patient_and_mass_across_manifest():
     manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
     cohorts = {c.dataset_id: c for c in load_claims_matrix(STUDY_DIR / "config" / "claims_72_matrix.tsv")}
 
-    # Verify all 7 C04-D4 pairs match patient ID (MPM659..MPM716)
+    # Verify all 8 C04-D4 pairs match patient ID (MPM659..MPM716, including MPM693)
     c04d4_items = [
         it for it in manifest["items"]
         if it.get("dataset_id") == "C04-D4" and str(it.get("dest", "")).endswith(".cram")
     ]
     c04d4_units = _pair_or_singleton_units(cohorts["C04-D4"], c04d4_items, pathlib.Path("/tmp/fake_prestage"))
-    assert len(c04d4_units) == 7
+    assert len(c04d4_units) == 8
     for u in c04d4_units:
         t_id, n_id = u["item_id"].split("_vs_", 1)
         assert _extract_tn_pair_key(t_id) == _extract_tn_pair_key(n_id), u["item_id"]
@@ -2261,7 +2261,7 @@ def test_tn_pairing_matches_patient_and_mass_across_manifest():
     fake_ps = pathlib.Path("/mnt/media_backups/vardictrust-clinical-v2-study-cache/nonexistent_fake_stager_p1")
     rep_p1 = assess_pod_cohort_readiness("P1", fake_ps, manifest, claims_matrix_path=STUDY_DIR / "config" / "claims_72_matrix.tsv")
     c04d4_uids = [u for u in rep_p1["missing_unit_ids"] if "C04D4" in u and "_vs_" in u]
-    assert len(c04d4_uids) == 7
+    assert len(c04d4_uids) == 8
     for uid in c04d4_uids:
         t_id, n_id = uid.split("_vs_", 1)
         assert _extract_tn_pair_key(t_id) == _extract_tn_pair_key(n_id), uid

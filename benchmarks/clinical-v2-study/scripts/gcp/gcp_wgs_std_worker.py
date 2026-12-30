@@ -84,8 +84,10 @@ TIER2_CONVEYOR_P1_P2_COHORTS: dict[str, dict[str, str]] = {
     "C07-D2": {"pod_id": "P1", "claim_id": "C07", "ref_id": "GRCh38.d1.vd1", "ref_file": "GRCh38.d1.vd1.fa"},
 }
 # Tier 3 (small, uploaded from home -> GCS): C04-D4 prefers prestage_markdup/a1_cram/ with skip_markdup=True.
+# C17-D4 is single-end RNA-seq (PE=0.00): skip_markdup=True, staged via HISAT2 conveyor for new MPM693 + MPM673_TC runs.
 TIER3_GCS_P1_P2_COHORTS: dict[str, dict[str, str]] = {
     "C04-D4": {"pod_id": "P1", "claim_id": "C04", "ref_id": "GRCh38.d1.vd1", "ref_file": "GRCh38.d1.vd1.fa"},
+    "C17-D4": {"pod_id": "P2", "claim_id": "C17", "ref_id": "GRCh38.d1.vd1", "ref_file": "GRCh38.d1.vd1.fa"},
     "C18-D4": {"pod_id": "P1", "claim_id": "C18", "ref_id": "GRCh38.d1.vd1", "ref_file": "GRCh38.d1.vd1.fa"},
     "C07-D3": {"pod_id": "P1", "claim_id": "C07", "ref_id": "GRCh38.d1.vd1", "ref_file": "GRCh38.d1.vd1.fa"},
     "C10-D3": {"pod_id": "P1", "claim_id": "C10", "ref_id": "GRCh38.d1.vd1", "ref_file": "GRCh38.d1.vd1.fa"},
@@ -570,6 +572,31 @@ def ensure_bwa_indexes(ref_file: str) -> None:
     subprocess.run(cmd, check=True)
 
 
+def ensure_hisat2_index() -> None:
+    """Ensure HISAT2 GRCh38 snp_tran index exists in REF_DIR, staging via conveyor if absent."""
+    sentinel = REF_DIR / "hisat2" / "grch38_snp_tran" / "genome_snp_tran.1.ht2"
+    if sentinel.is_file():
+        return
+    conveyor_py = STUDY_DIR / "scripts" / "plane0_conveyor.py"
+    manifest_p = STUDY_DIR / "config" / "plane0_pods_manifest.json"
+    py_bin = "/scratch/conda/bin/python" if pathlib.Path("/scratch/conda/bin/python").is_file() else sys.executable
+    conv_env = dict(os.environ)
+    conv_env["PYTHONPATH"] = str(STUDY_DIR)
+    conv_env["STUDY_CACHE_DIR"] = str(CACHE_DIR)
+    conv_env["VARDICTRUST_CLOUD_BURST"] = "1"
+    conv_env["PATH"] = f"/scratch/conda/bin:/scratch/vt_bin:/scratch/conda-soc/bin:{conv_env.get('PATH', '')}"
+    conv_cmd = [
+        py_bin, str(conveyor_py), "run-worker",
+        "--only-id", "P0_hisat2_grch38_snptran",
+        "--ignore-blackout",
+        "--threads", str(MD_THREADS),
+        "--cache-dir", str(CACHE_DIR),
+        "--manifest", str(manifest_p),
+    ]
+    log(f"STAGE_HISAT2_INDEX: {' '.join(conv_cmd)}")
+    subprocess.run(conv_cmd, cwd=str(STUDY_DIR), env=conv_env, check=True)
+
+
 def download_and_markdup_item(
     ds: str,
     item: dict[str, Any],
@@ -658,6 +685,8 @@ def download_and_markdup_item(
         manifest_p = STUDY_DIR / "config" / "plane0_pods_manifest.json"
         if item.get("needs_bwa_index"):
             ensure_bwa_indexes(ref_fa.name)
+        if item.get("needs_hisat2_index"):
+            ensure_hisat2_index()
         py_bin = "/scratch/conda/bin/python" if pathlib.Path("/scratch/conda/bin/python").is_file() else sys.executable
         conv_env = dict(os.environ)
         conv_env["PYTHONPATH"] = str(STUDY_DIR)
@@ -877,6 +906,9 @@ def build_manifest_p1_p2_cohorts(
         }
         if rec in ("SRA_FGUMI_DUPLEX_CRAM", "SRA_FGUMI_SIMPLEX_CRAM", "SRA_TECH_FGUMI_SIMPLEX_CRAM"):
             entry["skip_markdup"] = True
+        if rec == "SRA_HISAT2_CRAM" and ds == "C17-D4":
+            entry["skip_markdup"] = True
+            entry["needs_hisat2_index"] = True
         if ds == "C04-D4":
             entry["gcs_prefer"] = f"prestage_markdup/a1_cram/{bn}"
         if grp in ("P1_P2_TIER2_CONVEYOR", "P1_P2_TIER3_GCS", "P1_P2_TIER3_SRA_CLOUD"):
@@ -889,7 +921,7 @@ def build_manifest_p1_p2_cohorts(
     for ds, meta in active_meta.items():
         if by_ds[ds]:
             grp = meta["group"]
-            out.append({
+            cohort_entry: dict[str, Any] = {
                 "dataset_id": ds,
                 "pod_id": meta["pod_id"],
                 "claim_id": meta["claim_id"],
@@ -899,7 +931,11 @@ def build_manifest_p1_p2_cohorts(
                 "wait_for_gdrive": grp in ("P1_P2_HYBRID", "P1_P2_TIER1_DRIVE"),
                 "allow_conveyor": grp in ("P1_P2_TIER2_CONVEYOR", "P1_P2_TIER3_GCS", "P1_P2_TIER3_SRA_CLOUD"),
                 "items": by_ds[ds],
-            })
+            }
+            if ds == "C17-D4":
+                cohort_entry["skip_markdup"] = True
+                cohort_entry["upload_unmarked_to_prestage"] = True
+            out.append(cohort_entry)
     return out
 
 
@@ -1039,6 +1075,73 @@ def upload_markdup_crams_to_gcs(
         log(f"UPLOAD_MARKDUP_GCS_OK {ds} {p.name} -> {rem_rel} ({local_sz} B)")
 
 
+def upload_unmarked_crams_to_prestage(
+    ds: str,
+    staged_files: list[pathlib.Path],
+) -> None:
+    """Upload unmarked SE RNA-Seq CRAMs+CRAIs to GCS `prestage/` so relay mirrors to Drive."""
+    if not staged_files:
+        return
+    if not gcs_stage_configured():
+        log(f"UPLOAD_PRESTAGE_GCS_SKIP {ds}: [gcs_stage] not configured in {RCLONE_CONF}")
+        return
+    rclone = resolve_tool("rclone")
+
+    def _remote_exact_size(target: str) -> int:
+        chk_r = subprocess.run(
+            [rclone, "--config", RCLONE_CONF, "lsjson", target],
+            capture_output=True, text=True, check=False,
+        )
+        if chk_r.returncode == 0 and chk_r.stdout.strip():
+            try:
+                arr = json.loads(chk_r.stdout)
+                if isinstance(arr, list) and len(arr) == 1:
+                    return int(arr[0].get("Size", -1))
+            except ValueError:
+                pass
+        return -1
+
+    for p in staged_files:
+        if not p.is_file() or p.stat().st_size <= 0:
+            continue
+        try:
+            rel = p.relative_to(PRESTAGE_DIR).as_posix()
+        except ValueError:
+            rel = f"a1_cram/{p.name}"
+        rem_rel = f"prestage/{rel}"
+        rem = f"{GCS_STAGE_REMOTE}/{rem_rel}"
+        drive_rem = f"{GDRIVE_ROOT}/{rem_rel}"
+        local_sz = p.stat().st_size
+        if _remote_exact_size(drive_rem) == local_sz:
+            log(f"UPLOAD_PRESTAGE_ALREADY_ON_DRIVE {ds} {p.name} -> {rem_rel} ({local_sz} B)")
+            continue
+        need_upload = (_remote_exact_size(rem) != local_sz)
+        if need_upload:
+            log(f"UPLOAD_PRESTAGE_GCS {ds} {p.name} ({local_sz/1e9:.2f} GB) -> {rem_rel}")
+            subprocess.run([rclone, "--config", RCLONE_CONF, "copyto", str(p), rem], check=True)
+        rem_sz = _remote_exact_size(rem)
+        if rem_sz != local_sz:
+            raise RuntimeError(f"GCS_SIZE_MISMATCH {rem_rel}: local={local_sz} remote={rem_sz}")
+        crai = pathlib.Path(f"{p}.crai")
+        if crai.is_file() and crai.stat().st_size > 0:
+            crai_sz = crai.stat().st_size
+            if need_upload or (
+                _remote_exact_size(f"{rem}.crai") != crai_sz
+                and _remote_exact_size(f"{drive_rem}.crai") != crai_sz
+            ):
+                subprocess.run([rclone, "--config", RCLONE_CONF, "copyto", str(crai), f"{rem}.crai"], check=True)
+        append_ledger({
+            "status": "UPLOAD_PRESTAGE_GCS_OK",
+            "dataset_id": ds,
+            "file": p.name,
+            "gcs_rel": rem_rel,
+            "bytes": local_sz,
+            "reused_existing": not need_upload,
+            "host": HOST_LABEL,
+        })
+        log(f"UPLOAD_PRESTAGE_GCS_OK {ds} {p.name} -> {rem_rel} ({local_sz} B)")
+
+
 def upload_high_dup_crams(ds: str, staged_files: list[pathlib.Path]) -> None:
     """Upload markdup'd CRAMs+CRAIs only for high-dup (>5%) Hybrid P1/P2 cohorts."""
     if ds not in HIGH_DUP_RETURN_COHORTS:
@@ -1154,7 +1257,10 @@ def run_cohort(
 
     upload_small_outputs(ds, claim)
     if do_upload_markdup_gcs:
-        upload_markdup_crams_to_gcs(ds, staged_files, skip_markdup=bool(c.get("skip_markdup")))
+        if c.get("upload_unmarked_to_prestage"):
+            upload_unmarked_crams_to_prestage(ds, staged_files)
+        else:
+            upload_markdup_crams_to_gcs(ds, staged_files, skip_markdup=bool(c.get("skip_markdup")))
     if do_upload_high_dup_crams:
         upload_high_dup_crams(ds, staged_files)
     # Clean CRAMs from scratch to keep headroom generous (preserving partner CRAMs still needed later)

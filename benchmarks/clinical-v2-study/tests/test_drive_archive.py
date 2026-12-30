@@ -231,7 +231,7 @@ def test_constants_match_plan_contract() -> None:
 def test_classify_item_prep_tier_matches_exact_live_manifest_counts() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     items = manifest["items"]
-    assert len(items) == 1394
+    assert len(items) == 1398
 
     counts = {0: 0, 1: 0, 2: 0}
     prep_count = 0
@@ -244,9 +244,9 @@ def test_classify_item_prep_tier_matches_exact_live_manifest_counts() -> None:
             prep_count += 1
 
     assert counts[0] == 374, f"Expected 374 Tier-0 items, got {counts[0]}"
-    assert counts[1] == 972, f"Expected 972 Tier-1 items, got {counts[1]}"
+    assert counts[1] == 976, f"Expected 976 Tier-1 items, got {counts[1]}"
     assert counts[2] == 48, f"Expected 48 Tier-2 items, got {counts[2]}"
-    assert prep_count == 1020
+    assert prep_count == 1024
 
     # Edge-case classification rules
     assert classify_item_prep_tier({"transform_recipe": "INPLACE_G4"}) == 0
@@ -1049,11 +1049,11 @@ def test_bootstrap_config_0600_and_standalone_cli_status_without_pythonpath(
     assert payload["folder_id"] == DEFAULT_DRIVE_FOLDER_ID
     assert payload["remote_configured"] is True
     assert payload["manifest_prep_counts"] == {
-        "total": 1394,
+        "total": 1398,
         "tier0": 374,
-        "tier1": 972,
+        "tier1": 976,
         "tier2": 48,
-        "requires_any_prep": 1020,
+        "requires_any_prep": 1024,
     }
     assert "token" not in res.stdout.lower()
 

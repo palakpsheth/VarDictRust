@@ -1531,7 +1531,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(data.get("schema_version"), 2)
         self.assertEqual(data.get("prebake_pods"), ["P0", "P1"])
         items = data.get("items", [])
-        self.assertEqual(len(items), 1394)
+        self.assertEqual(len(items), 1398)
         item_ids = {it["id"] for it in items}
         self.assertFalse(
             any("/genome-stratifications/v3.5/" in u for it in items for u in (it.get("urls") or [])),
@@ -1570,7 +1570,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             ("C05-D2", 5),
             ("C09-D2", 4),
             ("C10-D4", 3),
-            ("C17-D4", 7),
+            ("C17-D4", 9),
             ("HPC-7", 30),
         ):
             se_items = [it for it in items if it.get("dataset_id") == se_ds]
@@ -1617,7 +1617,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["primary_datasets_covered"], 72)
-        self.assertEqual(v_rep["total_items"], 1394)
+        self.assertEqual(v_rep["total_items"], 1398)
 
     def test_12_plane0_v130_recipe_hardening_mm2_hisat2_demux_fgumi_and_per_contig_cram(self):
         sandbox = self.mod.StudySandboxEnv(self.td_path / "v130_hardening_cache")

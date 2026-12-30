@@ -64,6 +64,16 @@ def test_sample_fingerprint_qc_schema_and_contents() -> None:
         "ERR11242655",
     }
 
+    adopted = mpm673["adopted_recovery_plan"]
+    assert adopted["decision"] == "ADD_BOTH_MPM693_PRIMARY_TRIO_AND_MPM673_TC_SECONDARY"
+    assert adopted["primary_tumor_recovery"]["item_ids"] == [
+        "P1_C04D4_MPM693_N_ERR11478646",
+        "P1_C04D4_MPM693_T_ERR11478647",
+        "P1_C17D4_MPM693_RNA_ERR11242647",
+    ]
+    assert adopted["secondary_sensitivity_pairing"]["item_id"] == "P1_C17D4_MPM673_TC_RNA_ERR11242655"
+    assert adopted["secondary_sensitivity_pairing"]["already_somalier_verified"] is True
+
     flagged = {entry["item_id"]: entry for entry in qc["qc_flagged_samples"]}
     contam_id = "P2_C14D4_PRJEB44073_ERR5644725"
     assert contam_id in flagged
@@ -95,6 +105,16 @@ def test_sample_fingerprint_qc_manifest_item_ids_exist() -> None:
 
     collect_item_ids(qc["quarantined_samples"])
     collect_item_ids(qc["qc_flagged_samples"])
+    for entry in qc["quarantined_samples"]:
+        adopted = entry.get("adopted_recovery_plan") or {}
+        referenced.update(adopted.get("primary_tumor_recovery", {}).get("item_ids", []))
     assert referenced, "Expected at least one referenced item_id"
+    for new_id in (
+        "P1_C04D4_MPM693_N_ERR11478646",
+        "P1_C04D4_MPM693_T_ERR11478647",
+        "P1_C17D4_MPM693_RNA_ERR11242647",
+        "P1_C17D4_MPM673_TC_RNA_ERR11242655",
+    ):
+        assert new_id in referenced, f"Expected new recovery item_id {new_id} to be validated"
     missing = sorted(referenced - manifest_ids)
     assert not missing, f"Referenced item_ids missing from manifest: {missing}"

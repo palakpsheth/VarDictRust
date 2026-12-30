@@ -12661,9 +12661,9 @@
     },
     {
       "id": "P1_C17D4_MPM673_RNA_ERR11242644",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM673_RNA_ERR11242644.cram",
       "urls": [
@@ -12710,9 +12710,9 @@
     },
     {
       "id": "P1_C17D4_MPM659_RNA_ERR11242643",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM659_RNA_ERR11242643.cram",
       "urls": [
@@ -12722,6 +12722,40 @@
       "est_tmp_bytes": 584389365,
       "est_duration_sec": 173,
       "sra_accession": "ERR11242643",
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
+    },
+    {
+      "id": "P1_C17D4_MPM693_RNA_ERR11242647",
+      "pod_id": "P2",
+      "dataset_id": "C17-D4",
+      "retain_until_pod": "P2",
+      "transform_recipe": "SRA_HISAT2_CRAM",
+      "dest": "a1_cram/C17-D4_MPM693_RNA_ERR11242647.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR11242647/ERR11242647"
+      ],
+      "est_dest_bytes": 271580000,
+      "est_tmp_bytes": 651792000,
+      "est_duration_sec": 190,
+      "sra_accession": "ERR11242647",
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
+    },
+    {
+      "id": "P1_C17D4_MPM673_TC_RNA_ERR11242655",
+      "pod_id": "P2",
+      "dataset_id": "C17-D4",
+      "retain_until_pod": "P2",
+      "transform_recipe": "SRA_HISAT2_CRAM",
+      "dest": "a1_cram/C17-D4_MPM673_TC_RNA_ERR11242655.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR11242655/ERR11242655"
+      ],
+      "est_dest_bytes": 381050000,
+      "est_tmp_bytes": 914520000,
+      "est_duration_sec": 260,
+      "sra_accession": "ERR11242655",
       "ref_fasta_id": "GRCh38.d1.vd1",
       "paired": false
     },
@@ -13360,9 +13394,9 @@
     },
     {
       "id": "P1_C17D4_MPM716_RNA_ERR11242650",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM716_RNA_ERR11242650.cram",
       "urls": [
@@ -13683,9 +13717,9 @@
     },
     {
       "id": "P1_C17D4_MPM671_RNA_ERR11242623",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM671_RNA_ERR11242623.cram",
       "urls": [
@@ -13748,9 +13782,9 @@
     },
     {
       "id": "P1_C17D4_MPM686_RNA_ERR11242625",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM686_RNA_ERR11242625.cram",
       "urls": [
@@ -16870,9 +16904,9 @@
     },
     {
       "id": "P1_C17D4_MPM680_RNA_ERR11242624",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM680_RNA_ERR11242624.cram",
       "urls": [
@@ -16935,9 +16969,9 @@
     },
     {
       "id": "P1_C17D4_MPM690_RNA_ERR11242627",
-      "pod_id": "P1",
+      "pod_id": "P2",
       "dataset_id": "C17-D4",
-      "retain_until_pod": "P1",
+      "retain_until_pod": "P2",
       "transform_recipe": "SRA_HISAT2_CRAM",
       "dest": "a1_cram/C17-D4_MPM690_RNA_ERR11242627.cram",
       "urls": [
@@ -18466,6 +18500,38 @@
       "est_tmp_bytes": 6482411839,
       "est_duration_sec": 817,
       "sra_accession": "ERR11478656",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C04D4_MPM693_N_ERR11478646",
+      "pod_id": "P1",
+      "dataset_id": "C04-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C04-D4_MPM693_N_ERR11478646.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR11478646/ERR11478646"
+      ],
+      "est_dest_bytes": 2250000000,
+      "est_tmp_bytes": 6750000000,
+      "est_duration_sec": 850,
+      "sra_accession": "ERR11478646",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C04D4_MPM693_T_ERR11478647",
+      "pod_id": "P1",
+      "dataset_id": "C04-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C04-D4_MPM693_T_ERR11478647.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR11478647/ERR11478647"
+      ],
+      "est_dest_bytes": 3110000000,
+      "est_tmp_bytes": 9330000000,
+      "est_duration_sec": 1175,
+      "sra_accession": "ERR11478647",
       "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {

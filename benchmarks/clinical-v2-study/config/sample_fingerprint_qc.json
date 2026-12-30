@@ -211,7 +211,37 @@
           "accessions": ["ERR11478646", "ERR11478647", "ERR11242647"],
           "description": "Optional fresh 7th primary-tumor MPM DNA+RNA trio (WES N ERR11478646 + WES T ERR11478647 + primary RNA ERR11242647, all present in PRJEB61319). Requires verifying MPM693 RNA vs WES with somalier after staging."
         }
-      ]
+      ],
+      "adopted_recovery_plan": {
+        "date_utc": "2026-12-30",
+        "decision": "ADD_BOTH_MPM693_PRIMARY_TRIO_AND_MPM673_TC_SECONDARY",
+        "quarantined_err11242644_retained_for_provenance": true,
+        "primary_tumor_recovery": {
+          "patient": "MPM693",
+          "item_ids": [
+            "P1_C04D4_MPM693_N_ERR11478646",
+            "P1_C04D4_MPM693_T_ERR11478647",
+            "P1_C17D4_MPM693_RNA_ERR11242647"
+          ],
+          "n_primary_tumor_dnarna_pairs_after_verification": 7,
+          "post_staging_gate": "Mandatory somalier check verifying MPM693 RNA (ERR11242647) vs MPM693 WES (ERR11478646/ERR11478647) on GCP Spot before inclusion."
+        },
+        "secondary_sensitivity_pairing": {
+          "patient": "MPM673",
+          "item_id": "P1_C17D4_MPM673_TC_RNA_ERR11242655",
+          "accession": "ERR11242655",
+          "tag": "early_passage_cell_line_rna",
+          "already_somalier_verified": true,
+          "verification_summary": "vs MPM673_T: n=1565, rel=0.550, ibs0=0, hom_conc=0.721; vs MPM673_N: n=1614, rel=0.539, ibs0=0, hom_conc=0.710; clonal LOH n_het=213/1672.",
+          "reporting_policy": "Report separately from primary-tumor tissue pairs due to clonal LOH and cell-line passage drift."
+        },
+        "execution_venue": "GCP Spot (c2d-standard-32) immediately after WGS_WAVE1",
+        "destination_routing": {
+          "C04-D4_wes_markdup": "prestage_markdup/a1_cram/",
+          "C17-D4_se_rna_unmarked": "prestage/a1_cram/",
+          "calls": "runs/v1.3.x-baseline-markdup/"
+        }
+      }
     }
   ],
   "qc_flagged_samples": [
