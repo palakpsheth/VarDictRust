@@ -1079,7 +1079,7 @@ mod tests {
     /// with `ML:B:C` of `472` values).
     ///
     /// SAMtags §1.7 allows arbitrarily many modification series per read; the engine tracks at
-    /// most `MAX_ACTIVE_MOD_SERIES` (`8`) cursors. A 9th target series must not discard the 8
+    /// most `MAX_ACTIVE_MOD_SERIES` (`16`) cursors. A 17th target series must not discard the 16
     /// already-parsed series (the `ML` cursor has already advanced past it).
     #[test]
     fn ninth_series_does_not_discard_first_eight() {

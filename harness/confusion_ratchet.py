@@ -44,6 +44,11 @@ import threading
 import time
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 SCHEMA_VERSION = 1
 FROZEN_TIERS = frozenset({"vardictjava", "v1.1", "v1.2", "v1.3"})
 ACTIVE_TIERS = frozenset({"off"})
@@ -157,76 +162,85 @@ EVIDENCE_TRUTH_CELLS: dict[str, tuple[str, str]] = {
 }
 
 
-_SHA_MEMO: dict[Path, str] = {}
+_SHA_MEMO: dict[str, str] = {}
 _SHACACHE_DISK: dict[Path, dict[str, str]] = {}
 _SHA_LOCK = threading.Lock()
-_SHA_INFLIGHT: dict[Path, threading.Event] = {}
+_SHA_INFLIGHT: dict[tuple[str, Path | None], threading.Event] = {}
 _SHACACHE_LOCK_STALE_S = 30.0
 
 
+def _merge_and_write_shacache(cp: Path, cache_key: str, digest: str) -> None:
+    """Merge one entry into `cp` and replace atomically (caller holds lock)."""
+    disk_data: dict[str, str] = {}
+    if cp.is_file():
+        try:
+            loaded = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                disk_data = {
+                    str(k): str(v)
+                    for k, v in loaded.items()
+                    if isinstance(v, str) and SHA256_RE.match(v)
+                }
+        except (OSError, ValueError):
+            disk_data = {}
+    disk_data[cache_key] = digest
+    if len(disk_data) > 5000:
+        disk_data = {
+            kk: v
+            for kk, v in disk_data.items()
+            if os.path.exists(kk.rsplit("|", 3)[0])
+        }
+    fd, tmp_name = tempfile.mkstemp(prefix=".shacache.", suffix=".tmp", dir=cp.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(disk_data, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, cp)
+    except OSError:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
 def _persist_shacache_entry(cp: Path, cache_key: str, digest: str) -> None:
-    """Atomically merge one SHA-256 entry into `cp` under sibling `.shacache.lock`."""
+    """Atomically merge one SHA-256 entry into `cp` under per-cache `flock` (POSIX)."""
     try:
         cp.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         return
-    lock = cp.parent / ".shacache.lock"
-    deadline = time.time() + _SHACACHE_LOCK_STALE_S
+    if fcntl is not None:
+        lock_file = cp.with_name(f".{cp.name}.lock")
+        try:
+            with open(lock_file, "a+b") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    _merge_and_write_shacache(cp, cache_key, digest)
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            return
+        return
+    # Non-POSIX fallback with monotonic deadline and bounded retries (no stale-lock delete race).
+    lock = cp.with_name(f".{cp.name}.lockdir")
+    deadline = time.monotonic() + _SHACACHE_LOCK_STALE_S
     acquired = False
-    while True:
+    while time.monotonic() < deadline:
         try:
             os.mkdir(lock)
             acquired = True
             break
         except FileExistsError:
-            if lock.is_symlink():
-                return
-            try:
-                if time.time() - lock.stat().st_mtime > _SHACACHE_LOCK_STALE_S:
-                    shutil.rmtree(lock, ignore_errors=True)
-                    continue
-            except OSError:
-                continue
-            if time.time() > deadline:
-                return
             time.sleep(0.01)
         except OSError:
             return
+    if not acquired:
+        return
     try:
-        disk_data: dict[str, str] = {}
-        if cp.is_file():
-            try:
-                loaded = json.loads(cp.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    disk_data = {
-                        str(k): str(v)
-                        for k, v in loaded.items()
-                        if isinstance(v, str) and SHA256_RE.match(v)
-                    }
-            except (OSError, ValueError):
-                disk_data = {}
-        disk_data[cache_key] = digest
-        if len(disk_data) > 5000:
-            disk_data = {
-                kk: v
-                for kk, v in disk_data.items()
-                if os.path.exists(kk.split("|", 1)[0])
-            }
-        fd, tmp_name = tempfile.mkstemp(prefix=".shacache.", suffix=".tmp", dir=cp.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(disk_data, fh, sort_keys=True)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, cp)
-        except OSError:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+        _merge_and_write_shacache(cp, cache_key, digest)
     finally:
-        if acquired:
-            shutil.rmtree(lock, ignore_errors=True)
+        shutil.rmtree(lock, ignore_errors=True)
 
 
 def sha256_file(path: str | Path) -> str:
@@ -239,17 +253,20 @@ def sha256_file(path: str | Path) -> str:
 
 
 def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> str:
-    """Hash actual file content with thread-safe singleflight and atomic disk persistence."""
+    """Hash actual file content with stat-keyed singleflight and atomic disk persistence."""
     rp = Path(path).resolve()
     st = rp.stat()
     cache_key = f"{rp}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
     cp = shacache_path.resolve() if shacache_path is not None else None
+    inflight_key = (cache_key, cp)
     while True:
         wait_ev: threading.Event | None = None
         is_owner = False
         with _SHA_LOCK:
-            memo_hit = _SHA_MEMO.get(rp)
+            memo_hit = _SHA_MEMO.get(cache_key)
             if memo_hit is not None:
+                if cp is not None:
+                    _SHACACHE_DISK.setdefault(cp, {})[cache_key] = memo_hit
                 return memo_hit
             if cp is not None:
                 if cp not in _SHACACHE_DISK:
@@ -263,14 +280,14 @@ def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> s
                         _SHACACHE_DISK[cp] = {}
                 hit = _SHACACHE_DISK[cp].get(cache_key)
                 if isinstance(hit, str) and SHA256_RE.match(hit):
-                    _SHA_MEMO[rp] = hit
+                    _SHA_MEMO[cache_key] = hit
                     return hit
-            existing_ev = _SHA_INFLIGHT.get(rp)
+            existing_ev = _SHA_INFLIGHT.get(inflight_key)
             if existing_ev is not None:
                 wait_ev = existing_ev
             else:
                 ev = threading.Event()
-                _SHA_INFLIGHT[rp] = ev
+                _SHA_INFLIGHT[inflight_key] = ev
                 is_owner = True
         if wait_ev is not None:
             wait_ev.wait()
@@ -280,7 +297,7 @@ def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> s
     try:
         digest = sha256_file(rp)
         with _SHA_LOCK:
-            _SHA_MEMO[rp] = digest
+            _SHA_MEMO[cache_key] = digest
             if cp is not None:
                 _SHACACHE_DISK.setdefault(cp, {})[cache_key] = digest
         if cp is not None:
@@ -288,7 +305,7 @@ def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> s
         return digest
     finally:
         with _SHA_LOCK:
-            ev = _SHA_INFLIGHT.pop(rp, None)
+            ev = _SHA_INFLIGHT.pop(inflight_key, None)
             if ev is not None:
                 ev.set()
 

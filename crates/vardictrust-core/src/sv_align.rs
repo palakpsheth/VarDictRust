@@ -1153,6 +1153,8 @@ fn align_window_with_full_ref(
             .zip(alt_mid.iter())
             .all(|(&a, &b)| a.eq_ignore_ascii_case(&b));
         if !is_self_palindrome {
+            // Note: `sv_caps` records `SvAlignScoreCapped` if this inversion probe hits DP limits
+            // even when the forward alignment fallback succeeds.
             if let Some(rc_core) = banded_convex_affine_dp(ref_mid, &rc_alt, config, sv_caps, locus)
             {
                 let max_core_len = ref_mid.len().max(alt_mid.len());

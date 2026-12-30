@@ -189,6 +189,7 @@ pub struct AssembledContig {
 
 /// Resource-cap flags observed during a single window's local De Bruijn graph assembly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AsmWindowCaps {
     /// `true` if any `k` order reached `config.max_graph_kmers` (`<= MAX_GRAPH_KMERS = 65,536`).
     pub graph_kmers_capped: bool,
@@ -2202,7 +2203,7 @@ fn should_prune_child_before_push(
     let new_isize = isize::try_from(new_len).unwrap_or(isize::MAX);
     let child_delta = new_isize.saturating_sub(ctx.ref_span_isize);
     if target_exhausted {
-        if child_delta == 0 {
+        if target == ctx.graph.sink_node && child_delta == 0 {
             caps.snp_bubble_dedup_capped = true;
         } else {
             caps.search_truncated = true;

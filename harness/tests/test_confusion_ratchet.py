@@ -564,12 +564,27 @@ class TestConfusionRatchet(unittest.TestCase):
             self.assertEqual(res["quadrants"]["tn_bases"], 1268)
             self.assertEqual(res["quadrants"]["tn_sites"], 1277)
 
-            # Verify sha256_file_cached persists digests to disk atomically
+            # Verify sha256_file_cached persists digests to disk atomically and invalidates
+            # in-memory memo on in-place rewrite
             shacache_p = td / ".shacache.json"
             digest = cr.sha256_file_cached(truth_vcf, shacache_path=shacache_p)
             self.assertTrue(shacache_p.is_file())
             persisted = json.loads(shacache_p.read_text(encoding="utf-8"))
             self.assertIn(digest, persisted.values())
+            truth_vcf.write_text(
+                truth_vcf.read_text(encoding="utf-8") + "# appended comment for rehash\n",
+                encoding="utf-8",
+            )
+            digest2 = cr.sha256_file_cached(truth_vcf, shacache_path=shacache_p)
+            self.assertNotEqual(digest, digest2)
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(cr.sha256_file_cached, truth_vcf, shacache_p)
+                    for _ in range(8)
+                ]
+                self.assertEqual({f.result() for f in futs}, {digest2})
 
             # Schema + --require-group live_rtg vs live_sv vs all
             fake_repo = td / "repo"

@@ -6451,11 +6451,12 @@ impl SaVoteFilterSet {
 const MAX_SA_VOTE_FILTER_ENTRIES: usize = 4_096;
 
 /// Maximum supplementary segments parsed per chimeric molecule (`O(1)` per-read work ceiling).
-/// Unified dynamic `SA:Z` supplementary-segment limit scaled by read length (`32..=512`).
+/// Unified dynamic `SA:Z` supplementary-segment limit scaled by read length (`64..=512`),
+/// preserving the historical 64-segment floor for short reads.
 #[inline]
 #[must_use]
 pub(crate) fn max_sa_segments_for_read(seq_len: usize) -> usize {
-    (seq_len / 250).clamp(32, 512)
+    (seq_len / 250).clamp(64, 512)
 }
 
 /// Minimum segment `MAPQ` (`20`, `M-DOCUMENTED-MAGIC`) required on both arms of an `SA:Z` transition.
@@ -7059,6 +7060,7 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             continue;
         }
         if seg_buf.len() >= max_segs {
+            // Counts one truncation event per read whose SA:Z list exceeds `max_segs`.
             bump_drop(&mut sa_cap_drops);
             break;
         }
@@ -7177,21 +7179,23 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             None
         };
 
+        let mut noted_self_record = false;
         if let Some(c_idx) = existing_idx {
             if let Some(cand) = candidates.get_mut(c_idx) {
                 if cand.ins_seq.is_none() {
                     cand.ins_seq = captured_ins.take();
                 }
-                if enters_pileup
-                    && cand.note_self_record(
+                if enters_pileup {
+                    noted_self_record = true;
+                    if cand.note_self_record(
                         self_seg.r_start,
                         self_seg.r_end,
                         qname_hash,
                         rec_is_rev,
                         rec_hp,
-                    )
-                {
-                    bump_drop(&mut sa_cap_drops);
+                    ) {
+                        bump_drop(&mut sa_cap_drops);
+                    }
                 }
                 if cand.qname_hashes.binary_search(&qname_hash).is_ok() {
                     continue;
@@ -7235,6 +7239,7 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
                     }
                 }
                 if enters_pileup
+                    && !noted_self_record
                     && cand.note_self_record(
                         self_seg.r_start,
                         self_seg.r_end,
@@ -15527,6 +15532,69 @@ mod tests {
         assert_eq!(
             vote_drops, 1,
             "17th distinct bp_vote triple must report drop"
+        );
+    }
+
+    #[test]
+    fn sa_segment_floor_is_64_and_note_self_record_counts_once_at_cap() {
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        assert_eq!(max_sa_segments_for_read(150), 64);
+        assert_eq!(max_sa_segments_for_read(16_000), 64);
+        assert_eq!(max_sa_segments_for_read(25_000), 100);
+        assert_eq!(max_sa_segments_for_read(200_000), 512);
+
+        let cfg = Config::default();
+        let rec_seq = b"ACGTACGTAC".repeat(10);
+        let rec = crate::bam::SamRecord {
+            name: b"sa_existing_cand".to_vec(),
+            flags: 0,
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(Pos1(100)),
+            alignment_end: Some(Pos1(149)),
+            mapping_quality: Some(60),
+            cigar: vec![(50, CigarKind::Match), (50, CigarKind::SoftClip)],
+            sequence: rec_seq,
+            quality_scores: vec![b'F'; 100],
+            sa: Some("chr1,600,+,50S50M,60,0;".to_string()),
+            ..crate::bam::SamRecord::default()
+        };
+        let mut seen = SaVoteFilterSet::new();
+        let mut cands = Vec::new();
+        let mut drops = 0u64;
+        // Seed existing candidate via first read, then fill self_records to 4096 cap.
+        collect_sa_split_candidates_with_caps(
+            &rec,
+            "chr1",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen,
+            &mut cands,
+            &cfg,
+            Some(&mut drops),
+        );
+        assert_eq!(cands.len(), 1);
+        assert_eq!(drops, 0);
+        cands[0].self_records = (0..4096i32)
+            .map(|i| (1000 + i, 1050 + i, i as u64, false, 0u8))
+            .collect();
+        let mut rec2 = rec;
+        rec2.name = b"sa_existing_cand_2".to_vec();
+        rec2.alignment_start = Some(Pos1(101));
+        rec2.alignment_end = Some(Pos1(150));
+        collect_sa_split_candidates_with_caps(
+            &rec2,
+            "chr1",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen,
+            &mut cands,
+            &cfg,
+            Some(&mut drops),
+        );
+        assert_eq!(
+            drops, 1,
+            "existing-candidate note_self_record at 4096 cap must count once, not twice"
         );
     }
 }

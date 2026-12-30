@@ -15,25 +15,35 @@ const GIB: u64 = 1024 * MIB;
 /// Fallback effective memory (`8 GiB`) when neither cgroup limits nor `/proc/meminfo` are readable.
 pub const FALLBACK_AVAIL_MEMORY_BYTES: u64 = 8 * GIB;
 
-/// Minimum/maximum bounds for the shared CRAM FASTA sequence cache (`128 MiB ..= 4 GiB`).
+/// Minimum/maximum bounds for the shared CRAM FASTA sequence cache (`128 MiB ..= 512 MiB`).
 pub const FASTA_CACHE_MIN_BYTES: usize = 128 * 1024 * 1024;
-pub const FASTA_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
+pub const FASTA_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 
-/// Minimum/maximum bounds for the decoded CRAM container cache (`64 MiB ..= 1 GiB`).
+/// Minimum/maximum bounds for the decoded CRAM container cache (`64 MiB ..= 160 MiB`).
 pub const CRAM_CACHE_MIN_BYTES: usize = 64 * 1024 * 1024;
-pub const CRAM_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
+pub const CRAM_CACHE_MAX_BYTES: usize = 160 * 1024 * 1024;
+
+/// Minimum per-shard CRAM container cache budget (`16 MiB`, matching `bam.rs::MAX_CACHED_CRAM_CONTAINER_BYTES`)
+/// so standard Illumina CRAM containers remain cacheable on high-core / low-RAM containers.
+pub const CRAM_MIN_SHARD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum per-thread cached FASTA readers (`2 ..= 8`, divided across `threads` from a
+/// `64`-FD global ceiling so multi-FASTA runs never scale as `O(threads * host_cores)`).
+pub const FASTA_READERS_GLOBAL_FD_BUDGET: usize = 64;
+pub const FASTA_READERS_MIN_PER_THREAD: usize = 2;
+pub const FASTA_READERS_MAX_PER_THREAD: usize = 8;
 
 /// Minimum/maximum power-of-two shard counts for the decoded CRAM container cache (`4 ..= 64`).
 pub const CRAM_CACHE_SHARDS_MIN: usize = 4;
 pub const CRAM_CACHE_SHARDS_MAX: usize = 64;
 
-/// Minimum/maximum bounds for the external VCF spill threshold (`8 MiB ..= 512 MiB`).
+/// Minimum/maximum bounds for the external VCF spill threshold (`8 MiB ..= 128 MiB`).
 pub const VCF_SPILL_MIN_BYTES: usize = 8 * 1024 * 1024;
-pub const VCF_SPILL_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const VCF_SPILL_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-/// Minimum/maximum bounds for out-of-order runner backpressure bytes (`32 MiB ..= 512 MiB`).
+/// Minimum/maximum bounds for out-of-order runner backpressure bytes (`32 MiB ..= 256 MiB`).
 pub const MAX_PENDING_MIN_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_PENDING_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_PENDING_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Clamped, host-aware cache and I/O budgets computed from `(avail_bytes, threads)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,19 +72,31 @@ impl SysBudget {
         let to_usize_sat = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
 
         let fasta_cache_bytes =
-            to_usize_sat(eff_avail / 16).clamp(FASTA_CACHE_MIN_BYTES, FASTA_CACHE_MAX_BYTES);
+            to_usize_sat(eff_avail / 32).clamp(FASTA_CACHE_MIN_BYTES, FASTA_CACHE_MAX_BYTES);
         let cram_cache_bytes =
-            to_usize_sat(eff_avail / 32).clamp(CRAM_CACHE_MIN_BYTES, CRAM_CACHE_MAX_BYTES);
+            to_usize_sat(eff_avail / 64).clamp(CRAM_CACHE_MIN_BYTES, CRAM_CACHE_MAX_BYTES);
+        let max_shards_for_mem = {
+            let raw = (cram_cache_bytes / CRAM_MIN_SHARD_BYTES).max(1);
+            1usize
+                << (usize::BITS
+                    .saturating_sub(1)
+                    .saturating_sub(raw.leading_zeros()))
+        };
+        let min_shards = CRAM_CACHE_SHARDS_MIN.min(max_shards_for_mem);
+        let max_shards = CRAM_CACHE_SHARDS_MAX
+            .min(max_shards_for_mem)
+            .max(min_shards);
         let cram_cache_shards = eff_threads
             .checked_next_power_of_two()
-            .unwrap_or(CRAM_CACHE_SHARDS_MAX)
-            .clamp(CRAM_CACHE_SHARDS_MIN, CRAM_CACHE_SHARDS_MAX);
+            .unwrap_or(max_shards)
+            .clamp(min_shards, max_shards);
         let cram_shard_max_bytes = (cram_cache_bytes / cram_cache_shards).max(1);
         let vcf_spill_bytes =
             to_usize_sat(eff_avail / 64).clamp(VCF_SPILL_MIN_BYTES, VCF_SPILL_MAX_BYTES);
         let max_pending_bytes =
             to_usize_sat(eff_avail / 32).clamp(MAX_PENDING_MIN_BYTES, MAX_PENDING_MAX_BYTES);
-        let fasta_readers = eff_threads.max(8);
+        let fasta_readers = (FASTA_READERS_GLOBAL_FD_BUDGET / eff_threads)
+            .clamp(FASTA_READERS_MIN_PER_THREAD, FASTA_READERS_MAX_PER_THREAD);
 
         Self {
             avail_memory_bytes: eff_avail,
@@ -160,7 +182,9 @@ fn compute_effective_available_memory(
         let cur = cg_v2_cur
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        max.saturating_sub(cur)
+        // Keep finite cgroup v2 ceilings active even under pressure (`cur >= max`):
+        // returning `1` clamps budgets to safe minimums instead of falling back to host RAM.
+        max.saturating_sub(cur).max(1)
     });
     let cg_v1_avail = cg_v1_limit.and_then(parse_cgroup_limit_bytes);
     let proc_avail = meminfo.and_then(parse_meminfo_available_bytes);
@@ -203,38 +227,53 @@ mod tests {
     fn budget_scaling_container_vs_hpc_and_thread_edges() {
         // 8 GiB, 16 vCPU container
         let c = SysBudget::from_available(8 * GIB, 16);
-        assert_eq!(c.fasta_cache_bytes, 512 * 1024 * 1024);
-        assert_eq!(c.cram_cache_bytes, 256 * 1024 * 1024);
-        assert_eq!(c.cram_cache_shards, 16);
+        assert_eq!(c.fasta_cache_bytes, 256 * 1024 * 1024);
+        assert_eq!(c.cram_cache_bytes, 128 * 1024 * 1024);
+        assert_eq!(c.cram_cache_shards, 8);
         assert_eq!(c.cram_shard_max_bytes, 16 * 1024 * 1024);
         assert_eq!(c.vcf_spill_bytes, 128 * 1024 * 1024);
         assert_eq!(c.max_pending_bytes, 256 * 1024 * 1024);
-        assert_eq!(c.fasta_readers, 16);
+        assert_eq!(c.fasta_readers, 4);
 
-        // 256 GiB, 64 core HPC
+        // High-vCPU / low-RAM containers keep shard budget >= 16 MiB (CRAM_MIN_SHARD_BYTES)
+        let c2 = SysBudget::from_available(2 * GIB, 32);
+        assert_eq!(c2.cram_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(c2.cram_cache_shards, 4);
+        assert_eq!(c2.cram_shard_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(c2.fasta_readers, 2);
+
+        let c8 = SysBudget::from_available(8 * GIB, 64);
+        assert_eq!(c8.cram_cache_bytes, 128 * 1024 * 1024);
+        assert_eq!(c8.cram_cache_shards, 8);
+        assert_eq!(c8.cram_shard_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(c8.fasta_readers, 2);
+
+        // 256 GiB, 64 core HPC (bounded at origin/main 512 MiB FASTA + 160 MiB CRAM envelope)
         let h = SysBudget::from_available(256 * GIB, 64);
         assert_eq!(h.fasta_cache_bytes, FASTA_CACHE_MAX_BYTES);
         assert_eq!(h.cram_cache_bytes, CRAM_CACHE_MAX_BYTES);
-        assert_eq!(h.cram_cache_shards, 64);
-        assert_eq!(h.cram_shard_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(h.cram_cache_shards, 8);
+        assert_eq!(h.cram_shard_max_bytes, 20 * 1024 * 1024);
         assert_eq!(h.vcf_spill_bytes, VCF_SPILL_MAX_BYTES);
         assert_eq!(h.max_pending_bytes, MAX_PENDING_MAX_BYTES);
-        assert_eq!(h.fasta_readers, 64);
+        assert_eq!(h.fasta_readers, 2);
 
-        // Tiny memory clamps to safe minimums
+        // Tiny memory clamps to safe minimums (`64 MiB / 16 MiB = 4` shards)
         let tiny = SysBudget::from_available(64 * MIB, 0);
         assert_eq!(tiny.threads, 1);
         assert_eq!(tiny.fasta_cache_bytes, FASTA_CACHE_MIN_BYTES);
         assert_eq!(tiny.cram_cache_bytes, CRAM_CACHE_MIN_BYTES);
-        assert_eq!(tiny.cram_cache_shards, CRAM_CACHE_SHARDS_MIN);
+        assert_eq!(tiny.cram_cache_shards, 4);
+        assert_eq!(tiny.cram_shard_max_bytes, 16 * 1024 * 1024);
         assert_eq!(tiny.vcf_spill_bytes, VCF_SPILL_MIN_BYTES);
         assert_eq!(tiny.max_pending_bytes, MAX_PENDING_MIN_BYTES);
         assert_eq!(tiny.fasta_readers, 8);
 
-        // Huge thread count clamps shards to 64
+        // Huge thread count caps shards to 8 (160 MiB / 16 MiB) and per-thread readers to 2
         let many = SysBudget::from_available(64 * GIB, 128);
-        assert_eq!(many.cram_cache_shards, 64);
-        assert_eq!(many.fasta_readers, 128);
+        assert_eq!(many.cram_cache_shards, 8);
+        assert_eq!(many.cram_shard_max_bytes, 20 * 1024 * 1024);
+        assert_eq!(many.fasta_readers, 2);
 
         // Dynamic batch tiles
         assert_eq!(SysBudget::max_batch_tiles(0, 8), 1);
@@ -262,6 +301,18 @@ mod tests {
             Some("MemAvailable:   67108864 kB\n"), // 64 GiB
         );
         assert_eq!(v2, 6 * GIB);
+
+        // cgroup v2 finite limit under pressure (current >= max) must clamp to 1, never fall back to host RAM
+        let v2_full = compute_effective_available_memory(
+            Some("4294967296\n"), // 4 GiB
+            Some("4500000000\n"), // >= max (reclaimable page cache)
+            None,
+            Some("MemAvailable:   67108864 kB\n"), // 64 GiB host
+        );
+        assert_eq!(v2_full, 1);
+        let pressured = SysBudget::from_available(v2_full, 8);
+        assert_eq!(pressured.fasta_cache_bytes, FASTA_CACHE_MIN_BYTES);
+        assert_eq!(pressured.cram_cache_bytes, CRAM_CACHE_MIN_BYTES);
 
         // cgroup v1 sentinel unlimited ignored
         let v1_unlim = compute_effective_available_memory(

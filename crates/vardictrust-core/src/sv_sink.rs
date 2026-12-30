@@ -391,7 +391,7 @@ struct ActiveBinSlot {
     counters: BinCounters,
 }
 
-/// Bounded `O(1)` sliding genomic bin density tracker (`<= 256` active bins, `< 16 KiB` RAM).
+/// Bounded `O(1)` sliding genomic bin density tracker (`<= 512` active bins, `< 32 KiB` RAM).
 ///
 /// Combines a compact `BTreeMap<u32, u16>` coordinate index (`<= 12.0 KiB` worst-case B-tree heap)
 /// with a fixed-capacity `<= 512`-slot table (`<= 16.0 KiB`) storing [`BinCounters`], a monotonic

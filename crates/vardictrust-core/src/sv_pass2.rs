@@ -1313,8 +1313,9 @@ fn match_record_sa_to_cluster(
     let segments = active_segs.get(..dedup_len)?;
 
     // Suppress internal transduced-MEI 3-hop `chrA -> chrSrc(<= 2 kbp) -> chrA` transitions.
-    let mut suppressed_internal_hop = vec![false; segments.len()];
+    let mut suppressed_internal_hop = Vec::new();
     if segments.len() >= 3 {
+        suppressed_internal_hop.resize(segments.len(), false);
         for mid_idx in 1..segments.len().saturating_sub(1) {
             let (Some(&s_left), Some(&s_mid), Some(&s_right)) = (
                 segments.get(mid_idx.saturating_sub(1)),
@@ -1772,20 +1773,20 @@ fn stream_window_records_with_fallback(
         )?;
         let mut rec_buf = SamRecord::new();
         while feed.next_into(&mut rec_buf)? {
-            if feed.last_sa_tag_dropped() {
-                sa_tag_drops = sa_tag_drops.saturating_add(1);
-            }
+            let rec_sa_dropped = feed.last_sa_tag_dropped();
             let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
             else {
                 continue;
             };
             if sub_scanned >= sub_cap {
+                any_scan_truncated = true;
                 if sub_last_aln_start < anchor_reach && fb_lo <= fb_hi {
                     sub_need_fallback = true;
-                } else {
-                    any_scan_truncated = true;
                 }
                 break;
+            }
+            if rec_sa_dropped {
+                sa_tag_drops = sa_tag_drops.saturating_add(1);
             }
             sub_scanned = sub_scanned.saturating_add(1);
             sub_last_aln_start = sub_last_aln_start.max(aln_start.0);
@@ -1808,9 +1809,7 @@ fn stream_window_records_with_fallback(
                 prefilter,
             )?;
             while fb_feed.next_into(&mut rec_buf)? {
-                if fb_feed.last_sa_tag_dropped() {
-                    sa_tag_drops = sa_tag_drops.saturating_add(1);
-                }
+                let rec_sa_dropped = fb_feed.last_sa_tag_dropped();
                 let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
                 else {
                     continue;
@@ -1822,6 +1821,9 @@ fn stream_window_records_with_fallback(
                 let qh = qname_hash(&rec_buf.name);
                 if !seen_records.insert((qh, rec_buf.flags, aln_start.0)) {
                     continue;
+                }
+                if rec_sa_dropped {
+                    sa_tag_drops = sa_tag_drops.saturating_add(1);
                 }
                 fb_scanned = fb_scanned.saturating_add(1);
                 on_record(std::mem::take(&mut rec_buf), aln_start, qh);

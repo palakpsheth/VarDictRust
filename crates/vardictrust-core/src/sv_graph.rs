@@ -1379,14 +1379,16 @@ impl TileSvSketch {
                 || record.mate_alignment_start.is_none_or(|p| p.0 == 0);
             if mate_is_unplaced {
                 let qh = get_qh();
-                if self.unplaced_seen.len() < self.max_oea_anchors {
-                    if self.unplaced_seen.insert(qh) {
-                        self.unplaced_qname_hashes.push(qh);
-                    }
-                } else {
-                    self.oea_overflowed = true;
-                    if !oea_dropped_this_rec {
-                        self.dropped_oea_anchors = self.dropped_oea_anchors.saturating_add(1);
+                if !self.unplaced_seen.contains(&qh) {
+                    if self.unplaced_seen.len() < self.max_oea_anchors {
+                        if self.unplaced_seen.insert(qh) {
+                            self.unplaced_qname_hashes.push(qh);
+                        }
+                    } else {
+                        self.oea_overflowed = true;
+                        if !oea_dropped_this_rec {
+                            self.dropped_oea_anchors = self.dropped_oea_anchors.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -1650,8 +1652,9 @@ impl TileSvSketch {
         // Suppress internal transduced-MEI 3-hop `chrA -> chrSrc(<= 2 kbp) -> chrA` `SA:Z:`
         // transitions returning within `±50 bp` of the same recipient insertion site (`SV_80/100`),
         // while preserving true multi-hop chromothripsis chains (`SV_140/141/187`).
-        let mut suppressed_internal_hop = vec![false; segments.len()];
+        let mut suppressed_internal_hop = Vec::new();
         if segments.len() >= 3 {
+            suppressed_internal_hop.resize(segments.len(), false);
             for mid_idx in 1..segments.len().saturating_sub(1) {
                 let (Some(&s_left), Some(&s_mid), Some(&s_right)) = (
                     segments.get(mid_idx.saturating_sub(1)),
@@ -6839,5 +6842,48 @@ mod tests {
         let sk = TileSvSketch::new(0, Pos1(1), Pos1(500_000)).with_tile_scale(5);
         assert_eq!(sk.max_edges, MAX_TILE_EDGES * 5);
         assert_eq!(sk.max_oea_anchors, MAX_TILE_OEA_ANCHORS * 5);
+    }
+
+    #[test]
+    fn repeated_unplaced_qname_at_capacity_does_not_false_count_drop() {
+        const SEQ_151: &[u8] = b"ACGTACGTACGTTGCATGCATGCAACGTACGTACGTTGCATGCATGCAACGTACGTACGTTGCATGCATGCAACGTACGTACGTTGCATGCATGCAACGTACGTACGTTGCATGCATGCAACGTACGTACGTTGCATGCATGCAACGTA";
+        const QUAL_151: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let mut sk = TileSvSketch::new(0, Pos1(1), Pos1(10_000));
+        sk.max_oea_anchors = 2;
+        let tid_lookup = |_: &str| Some(0u32);
+        let mk = |name: &str, pos: u32| {
+            make_verbatim_sam_record(
+                name,
+                0x49, // paired, mate unmapped, read1
+                "chr1",
+                pos,
+                pos + 150,
+                60,
+                "151M",
+                Some("*"),
+                Some(0),
+                0,
+                SEQ_151,
+                QUAL_151,
+                None,
+                None,
+                None,
+            )
+        };
+        sk.observe_record(&mk("r1", 100), true, true, false, tid_lookup);
+        sk.observe_record(&mk("r2", 120), true, true, false, tid_lookup);
+        assert_eq!(sk.unplaced_seen.len(), 2);
+        assert_eq!(sk.dropped_oea_anchors, 0);
+        assert!(!sk.oea_overflowed);
+
+        // Same qname "r1" at capacity must NOT count as a dropped OEA anchor.
+        sk.observe_record(&mk("r1", 100), true, true, false, tid_lookup);
+        assert_eq!(sk.dropped_oea_anchors, 0);
+        assert!(!sk.oea_overflowed);
+
+        // Distinct qname "r3" at capacity MUST count as dropped.
+        sk.observe_record(&mk("r3", 140), true, true, false, tid_lookup);
+        assert_eq!(sk.dropped_oea_anchors, 1);
+        assert!(sk.oea_overflowed);
     }
 }

@@ -1995,7 +1995,7 @@ fn run_pipeline_on_records_ext_with_sa(
         parser.splice = seed_splice;
     }
     let mut step_cursor = 0usize;
-    let track_sa_aux_drops = local_sv_active || config.is_long_read_preset();
+    let track_sa_aux_drops = (local_sv_active || config.is_long_read_preset()) && !config.no_sv;
     let track_mm_ml_aux_drops = config.methylation;
     let mut feed_aux_cap_drops = 0u64;
     for (idx, mut feed) in feeds
@@ -2132,14 +2132,15 @@ fn run_pipeline_on_records_ext_with_sa(
                                  any_passed: &mut bool,
                                  owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
                                  ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
-         -> Result<(), VardictError> {
+         -> Result<bool, VardictError> {
             if local_sv_active && (r.flags & 0x0004) != 0 {
                 if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
                     if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                         crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
                     }
+                    return Ok(true);
                 }
-                return Ok(());
+                return Ok(false);
             }
             let passes_min_mapq = config
                 .map_qual
@@ -2206,12 +2207,15 @@ fn run_pipeline_on_records_ext_with_sa(
                     }
                 }
                 parser.parse_cigar(r)?;
+                Ok(true)
             } else if local_sv_active && in_main_sv_domain {
                 if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                     observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
                 }
+                Ok(false)
+            } else {
+                Ok(false)
             }
-            Ok(())
         };
 
         if config.is_long_read_preset() && !config.no_sv {
@@ -2254,40 +2258,18 @@ fn run_pipeline_on_records_ext_with_sa(
             // groups crossing `pileup_region.start > orig_start` are replayed identically.
             let mut dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
             loop {
-                if feed_sv_caps.is_some()
-                    && ((track_sa_aux_drops && feed.last_sa_tag_dropped())
-                        || (track_mm_ml_aux_drops && feed.last_mm_ml_tag_dropped()))
-                {
-                    let in_owned_span = match owned_sketch_spans {
-                        Some(spans) => spans.iter().any(|&(prev_end, lo, hi)| {
-                            crate::sv_graph::record_in_owned_span(&r, prev_end, lo, hi)
-                        }),
-                        None => {
-                            let prev_end = parent_original_start
-                                .filter(|orig_s| pileup_region.start > *orig_s)
-                                .map_or(0, |_| pileup_region.start.0.saturating_sub(1));
-                            crate::sv_graph::record_in_owned_span(
-                                &r,
-                                prev_end,
-                                pileup_region.start,
-                                pileup_region.end,
-                            )
-                        }
-                    };
-                    if in_owned_span {
-                        if track_sa_aux_drops && feed.last_sa_tag_dropped() {
-                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
-                        }
-                        if track_mm_ml_aux_drops && feed.last_mm_ml_tag_dropped() {
-                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
-                        }
-                    }
-                }
+                let rec_sa_dropped =
+                    feed_sv_caps.is_some() && track_sa_aux_drops && feed.last_sa_tag_dropped();
+                let rec_mm_ml_dropped = feed_sv_caps.is_some()
+                    && track_mm_ml_aux_drops
+                    && feed.last_mm_ml_tag_dropped();
+                let mut cur_rec_accepted = false;
                 // When local SV is active, placed OEA (`0x0004`) short-circuits directly into
                 // `sv_local` BEFORE `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`,
                 // and `parse_cigar`, leaving mapped pileup, depth, and duplicate statistics untouched.
                 if local_sv_active && (r.flags & 0x0004) != 0 {
                     if record_passes_amplicon_sv_gate(&r, pileup_region, amp_sv_params, config) {
+                        cur_rec_accepted = true;
                         if let Some(sv_ctx) =
                             active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
                         {
@@ -2309,18 +2291,26 @@ fn run_pipeline_on_records_ext_with_sa(
                         config,
                         hydrator_prefilter,
                         |ext_rec| {
-                            handle_record(
+                            let ok = handle_record(
                                 ext_rec,
                                 &mut preprocessor,
                                 &mut parser,
                                 &mut any_passed,
                                 &mut owned_local_sv_ctx,
                                 &mut ext_local_sv_ctx,
-                            )
+                            )?;
+                            if (rec_sa_dropped || rec_mm_ml_dropped)
+                                && ext_rec.alignment_start == r.alignment_start
+                                && ext_rec.flags == r.flags
+                                && ext_rec.name == r.name
+                            {
+                                cur_rec_accepted = ok;
+                            }
+                            Ok(())
                         },
                     )?;
                     if !handled_via_ext {
-                        handle_record(
+                        cur_rec_accepted = handle_record(
                             &r,
                             &mut preprocessor,
                             &mut parser,
@@ -2328,6 +2318,34 @@ fn run_pipeline_on_records_ext_with_sa(
                             &mut owned_local_sv_ctx,
                             &mut ext_local_sv_ctx,
                         )?;
+                    }
+                }
+                // Count auxiliary-tag cap drops only on accepted, owned records so filtered
+                // secondary/QC-fail/duplicate reads never emit false warnings.
+                if cur_rec_accepted && (rec_sa_dropped || rec_mm_ml_dropped) {
+                    let in_owned_span = match owned_sketch_spans {
+                        Some(spans) => spans.iter().any(|&(prev_end, lo, hi)| {
+                            crate::sv_graph::record_in_owned_span(&r, prev_end, lo, hi)
+                        }),
+                        None => {
+                            let prev_end = parent_original_start
+                                .filter(|orig_s| pileup_region.start > *orig_s)
+                                .map_or(0, |_| pileup_region.start.0.saturating_sub(1));
+                            crate::sv_graph::record_in_owned_span(
+                                &r,
+                                prev_end,
+                                pileup_region.start,
+                                pileup_region.end,
+                            )
+                        }
+                    };
+                    if in_owned_span {
+                        if rec_sa_dropped {
+                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
+                        }
+                        if rec_mm_ml_dropped {
+                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
+                        }
                     }
                 }
                 if !feed.next_into(&mut r)? {
@@ -9771,8 +9789,8 @@ fn run_with_writer_inner<W: EngineWriter>(
     let sv_caps_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
-    let feed_sv_caps_worker = ((config.sv_mode.is_new_engine() && !config.no_sv)
-        || config.is_long_read_preset()
+    let feed_sv_caps_worker = (((config.sv_mode.is_new_engine() || config.is_long_read_preset())
+        && !config.no_sv)
         || config.methylation)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
@@ -11134,11 +11152,11 @@ fn run_amplicon<W: EngineWriter>(
     let sv_caps_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
-    let feed_sv_caps_amp_worker = ((config.sv_mode.is_new_engine() && !config.no_sv)
-        || config.is_long_read_preset()
-        || config.methylation)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let feed_sv_caps_amp_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
 
     // H5: Process independent amplicon segments in parallel via `run_parallel_for_bam_weighted`,
     // streaming results into the consumer in exact BED segment order.
@@ -11568,11 +11586,11 @@ fn run_somatic<W: EngineWriter>(
     let sv_caps_som_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
-    let feed_sv_caps_som_worker = ((config.sv_mode.is_new_engine() && !config.no_sv)
-        || config.is_long_read_preset()
-        || config.methylation)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let feed_sv_caps_som_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
 
     enum SomaticTileOutput {
         UnSplitVarBlock(String),
@@ -14059,11 +14077,11 @@ fn run_somatic_amplicon<W: EngineWriter>(
     let sv_caps_som_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
-    let feed_sv_caps_som_amp_worker = ((config.sv_mode.is_new_engine() && !config.no_sv)
-        || config.is_long_read_preset()
-        || config.methylation)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let feed_sv_caps_som_amp_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     #[cfg(test)]
     let cram_probe_slot = TEST_CRAM_TH1_PROBE_SLOT.with(|s| s.borrow().clone());
 
@@ -25769,5 +25787,24 @@ mod shared_helper_tests {
             counts.push(text.contains("\"bam_aux_tag_or_oea_capped\": 1"));
         }
         assert_eq!(counts, vec![true, true, true]);
+
+        // 3. `--preset hifi --sv=off` must stay silent on unused oversized SA:Z tags.
+        let hifi_off_stats = dir.path().join("hifi_off_stats.json");
+        let hifi_off_out = dir.path().join("hifi_off.vcf");
+        let mut hifi_off_cfg = config::Config::from_preset(config::WorkflowPreset::Hifi);
+        hifi_off_cfg.bam = bam_path.to_string_lossy().into_owned();
+        hifi_off_cfg.reference = ref_fa.to_string_lossy().into_owned();
+        hifi_off_cfg.region = Some(target_region);
+        hifi_off_cfg.output_path = Some(hifi_off_out.to_string_lossy().into_owned());
+        hifi_off_cfg.stats_json_path = Some(hifi_off_stats.to_string_lossy().into_owned());
+        hifi_off_cfg.no_sv = true;
+        hifi_off_cfg.sv_mode = config::SvMode::Legacy;
+        hifi_off_cfg.threads = 1;
+        run(&hifi_off_cfg).unwrap();
+        let hifi_off_json = std::fs::read_to_string(&hifi_off_stats).unwrap();
+        assert!(
+            !hifi_off_json.contains("\"sv_caps\""),
+            "--preset hifi --sv=off must omit sv_caps when SA:Z is unused: {hifi_off_json}"
+        );
     }
 }

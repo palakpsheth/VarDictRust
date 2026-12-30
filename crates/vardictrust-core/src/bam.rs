@@ -4375,6 +4375,7 @@ fn bgzf_cache_shards() -> &'static [std::sync::Mutex<BgzfCacheShard>; BGZF_CACHE
 
 #[inline]
 fn cache_shard_index_dynamic(num_shards: usize, meta_id: u64, offset: u64) -> usize {
+    debug_assert!(num_shards.is_power_of_two());
     let h = offset
         .wrapping_mul(GOLDEN_RATIO_64)
         .wrapping_add(meta_id.wrapping_mul(PCG_MULT_64));
@@ -10186,7 +10187,11 @@ fn scan_bam_unplaced_unmapped(
 
         let mut seq = Vec::with_capacity(seq_len);
         decode_bam_sequence_into(record.sequence(), &mut seq);
-        if seq.is_empty() || seq.as_slice() == b"*" || seq.len() > budget.max_read_len {
+        if seq.is_empty() || seq.as_slice() == b"*" {
+            continue;
+        }
+        if seq.len() > budget.max_read_len {
+            *oversized_reads_skipped = oversized_reads_skipped.saturating_add(1);
             continue;
         }
         if seq.capacity() > seq.len() {
@@ -10396,6 +10401,7 @@ fn scan_cram_unplaced_unmapped(
                             continue;
                         }
                         if seq.len() > budget.max_read_len {
+                            // Guard in case CRAM iterator yields more bases than advertised `seq_len`.
                             cur_oversized = cur_oversized.saturating_add(1);
                             continue;
                         }

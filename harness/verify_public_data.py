@@ -78,6 +78,29 @@ TVAF_RE = re.compile(r"(?:^|;)TVAF=([0-9.eE+-]+)")
 DNA_RE = re.compile(r"^[ACGTN]+$")
 
 
+def resolve_truvari_bin() -> str | None:
+    """Resolve Truvari executable from `TRUVARI_BIN` (file or dir), `PATH`, or `truvari-env`."""
+    explicit = os.environ.get("TRUVARI_BIN")
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        if os.path.isdir(explicit):
+            cand = os.path.join(explicit, "truvari")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return None
+    on_path = shutil.which("truvari")
+    if on_path:
+        return on_path
+    conda_root = os.environ.get("CONDA_ROOT") or os.path.join(
+        os.path.expanduser("~"), "miniconda3"
+    )
+    fallback = os.path.join(conda_root, "envs", "truvari-env", "bin", "truvari")
+    if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        return fallback
+    return None
+
+
 def ensure_tool_paths() -> None:
     conda_root = os.environ.get("CONDA_ROOT") or os.path.join(
         os.path.expanduser("~"), "miniconda3"
@@ -86,12 +109,16 @@ def ensure_tool_paths() -> None:
         conda_root, "envs", "g4-tools", "bin"
     )
     oracle_bin = os.path.join(conda_root, "envs", "vardict-oracle", "bin")
-    truvari_bin = os.environ.get("TRUVARI_BIN") or os.path.join(
-        conda_root, "envs", "truvari-env", "bin"
-    )
+    truvari_env = os.environ.get("TRUVARI_BIN")
+    if truvari_env and os.path.isfile(truvari_env):
+        truvari_dir = os.path.dirname(os.path.abspath(truvari_env))
+    elif truvari_env and os.path.isdir(truvari_env):
+        truvari_dir = truvari_env
+    else:
+        truvari_dir = os.path.join(conda_root, "envs", "truvari-env", "bin")
     cur_parts = os.environ.get("PATH", "").split(os.pathsep)
     prepend = []
-    for cand in (g4_bin, oracle_bin, truvari_bin):
+    for cand in (g4_bin, oracle_bin, truvari_dir):
         if os.path.isdir(cand) and cand not in cur_parts:
             prepend.append(cand)
     if prepend:
@@ -13599,40 +13626,48 @@ def _filter_pass_sv_vcf(
     tmp_filt = out_vcf_gz + ".unsorted.vcf"
     tmp_sorted = out_vcf_gz + ".sorted.vcf"
     opener = gzip.open if raw_vcf_path.endswith(".gz") else open
-    with opener(raw_vcf_path, "rt", encoding="utf-8") as fin, open(
-        tmp_filt, "w", encoding="utf-8"
-    ) as fout:
-        for line in fin:
-            if line.startswith("#"):
-                fout.write(line)
-                continue
-            cols = line.split("\t", 8)
-            if len(cols) < 8:
-                continue
-            if cols[6] != "PASS":
-                continue
-            if somatic_only:
-                info_toks = cols[7].split(";")
-                status = ""
-                for tok in info_toks:
-                    if tok.startswith("STATUS="):
-                        status = tok.split("=", 1)[1].strip()
-                        break
-                if status not in ("StrongSomatic", "LikelySomatic"):
+    try:
+        with opener(raw_vcf_path, "rt", encoding="utf-8") as fin, open(
+            tmp_filt, "w", encoding="utf-8"
+        ) as fout:
+            for line in fin:
+                if line.startswith("#"):
+                    fout.write(line)
                     continue
-            fout.write(line)
-    subprocess.run(
-        ["bcftools", "sort", "-O", "v", "-o", tmp_sorted, tmp_filt],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    with open(out_vcf_gz, "wb") as gz_out:
-        subprocess.run(["bgzip", "-c", tmp_sorted], check=True, stdout=gz_out)
-    subprocess.run(["tabix", "-p", "vcf", "-f", out_vcf_gz], check=True)
-    for tmp_p in (tmp_filt, tmp_sorted):
-        if os.path.exists(tmp_p):
-            os.remove(tmp_p)
+                cols = line.split("\t", 8)
+                if len(cols) < 8:
+                    continue
+                if cols[6] != "PASS":
+                    continue
+                if somatic_only:
+                    info_toks = cols[7].split(";")
+                    status = ""
+                    for tok in info_toks:
+                        if tok.startswith("STATUS="):
+                            status = tok.split("=", 1)[1].strip()
+                            break
+                    if status not in ("StrongSomatic", "LikelySomatic"):
+                        continue
+                fout.write(line)
+        try:
+            subprocess.run(
+                ["bcftools", "sort", "-O", "v", "-o", tmp_sorted, tmp_filt],
+                check=True,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"bcftools sort failed on {tmp_filt} (rc={exc.returncode}): {exc.stderr or ''}"
+            ) from exc
+        with open(out_vcf_gz, "wb") as gz_out:
+            subprocess.run(["bgzip", "-c", tmp_sorted], check=True, stdout=gz_out)
+        subprocess.run(["tabix", "-p", "vcf", "-f", out_vcf_gz], check=True)
+    finally:
+        for tmp_p in (tmp_filt, tmp_sorted):
+            if os.path.exists(tmp_p):
+                os.remove(tmp_p)
 
 
 def run_suite_sv_ratchet(
@@ -13643,10 +13678,10 @@ def run_suite_sv_ratchet(
     ratchet_cells: dict[str, dict[str, object]] | None = None,
 ) -> None:
     """Suite 6: Multi-chrom Truvari SV 4-quadrant ratchets across HG002 v5.0q_stvar and HG008 V0.6."""
-    truvari_bin = shutil.which("truvari")
+    truvari_bin = resolve_truvari_bin()
     if not truvari_bin:
         raise RuntimeError(
-            "truvari not found on PATH (set TRUVARI_BIN or install truvari-env)"
+            "truvari not found (set TRUVARI_BIN to executable or bin dir, or install truvari-env)"
         )
     g4 = str(p.g4_dir)
     hg002_bam = os.path.join(g4, "hg002", "HG002.GRCh38.2x250.bam")
@@ -13822,7 +13857,18 @@ def run_suite_sv_ratchet(
             "-o",
             tr_out,
         ]
-        subprocess.run(tr_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            subprocess.run(
+                tr_cmd,
+                check=True,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"truvari bench failed for {cell_id} (rc={exc.returncode}): {exc.stderr or ''}"
+            ) from exc
         quad_data = confusion_ratchet.compute_truvari_quadrants(
             tr_out, truth_vcf, inter_ivs
         )
@@ -14126,9 +14172,13 @@ def main() -> int:
         )
 
         suite = args.suite
-        truvari_available = shutil.which("truvari") is not None
-        ran_sv_ratchet = False
         if suite == "all":
+            if resolve_truvari_bin() is None:
+                raise RuntimeError(
+                    "--suite all requires truvari for the 9 rwd_sv_* Truvari SV ratchets "
+                    "(set TRUVARI_BIN to executable or bin dir, or install truvari-env; "
+                    "refusing to silently downgrade --require-group all)"
+                )
             # Execute independent DAG branches concurrently while RunCache + Semaphores bound CPU/RAM!
             tasks: list[Callable[[], None]] = [
                 lambda: run_suite_wave4(paths, cache, metrics, metrics_lock),
@@ -14153,18 +14203,10 @@ def main() -> int:
                 ),
                 lambda: run_suite_tiling(paths, cache, metrics, metrics_lock),
                 lambda: run_suite_ablation(paths, cache, metrics, metrics_lock),
+                lambda: run_suite_sv_ratchet(
+                    paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
+                ),
             ]
-            if truvari_available:
-                ran_sv_ratchet = True
-                tasks.append(
-                    lambda: run_suite_sv_ratchet(
-                        paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
-                    )
-                )
-            else:
-                print(
-                    "  [Notice] truvari not found on PATH; skipping sv_ratchet in --suite all (enforcing --require-group live_rtg)"
-                )
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as dag_pool:
                 futs = [dag_pool.submit(fn) for fn in tasks]
                 for fut in futs:
@@ -14226,7 +14268,6 @@ def main() -> int:
         elif suite == "ablation":
             run_suite_ablation(paths, cache, metrics, metrics_lock)
         elif suite == "sv_ratchet":
-            ran_sv_ratchet = True
             run_suite_sv_ratchet(
                 paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
             )
@@ -14265,13 +14306,7 @@ def main() -> int:
                 obs_path,
             ]
             if suite == "all":
-                rc_cmd.extend(
-                    [
-                        "--from-evidence",
-                        "--require-group",
-                        "all" if ran_sv_ratchet else "live_rtg",
-                    ]
-                )
+                rc_cmd.extend(["--from-evidence", "--require-group", "all"])
             elif suite == "sv_ratchet":
                 rc_cmd.extend(["--require-group", "live_sv"])
             else:

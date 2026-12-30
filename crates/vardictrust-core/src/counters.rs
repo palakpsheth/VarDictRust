@@ -385,6 +385,7 @@ pub const NUM_SV_EVIDENCE_CAPS: usize = 20;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 #[repr(usize)]
 pub enum SvCapCategory {
     /// Local SV windows or long-read clusters skipped by the 3-tier collapsed-repeat sink guard.
@@ -510,16 +511,16 @@ impl SvCapCategory {
             Self::LocalWindowSpanClampedWindows => "MAX_ASM_WINDOW_REF_SPAN_BP=3072",
             Self::PoaReadsCappedByNodes => "MAX_POA_DAG_NODES=12000",
             Self::PoaTileCapEvictions => {
-                "MAX_LONG_READ_TILE_BYTES=16MiB/MAX_LONG_READ_CLUSTERS=1024/MAX_LONG_READ_TILE_SPANS=8192"
+                "MAX_LONG_READ_TILE_BYTES=16MiB/MAX_LONG_READ_CLUSTERS=1024..65536/MAX_LONG_READ_TILE_SPANS=8192"
             }
-            Self::GraphDroppedEdges => "MAX_TILE_EDGES=32768/MAX_GLOBAL_GRAPH_BYTES=128MiB",
+            Self::GraphDroppedEdges => "MAX_TILE_EDGES=32768..2097152/MAX_GLOBAL_GRAPH_BYTES=128MiB",
             Self::GraphDroppedOeaAnchors => {
-                "MAX_TILE_OEA_ANCHORS=16384/MAX_GLOBAL_GRAPH_BYTES=128MiB"
+                "MAX_TILE_OEA_ANCHORS=16384..1048576/MAX_GLOBAL_GRAPH_BYTES=128MiB"
             }
             Self::Pass2ClustersCapped => "MAX_PASS2_CLUSTERS=8192",
             Self::Pass2ScanTruncatedWindows => "MAX_PASS2_SCAN_READS=16384",
             Self::Pass2WindowReadsCappedWindows => {
-                "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096"
+                "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096/MAX_OEA_SPAN=dynamic"
             }
             Self::Pass2OffFastaPartnersSkipped => "fasta_fai_missing_contig=skip",
             Self::SvAlignScoreCapped => {
@@ -529,7 +530,7 @@ impl SvCapCategory {
                 "SA_TAG_BYTES=dynamic/MM_ML_TAG_BYTES=dynamic/OEA_READ_LEN=dynamic/SA_SEGMENTS=dynamic"
             }
             Self::SvCollectorOrSinkEvicted => {
-                "SINK_TRIPPED_BIN_EVICTED=512/MAX_SPAN_WINDOWS=68/SV_COLLECT_OVERSIZED=4096"
+                "SINK_TRIPPED_BIN_EVICTED=dynamic/MAX_SPAN_WINDOWS=68/SV_COLLECT_OVERSIZED=4096"
             }
         }
     }

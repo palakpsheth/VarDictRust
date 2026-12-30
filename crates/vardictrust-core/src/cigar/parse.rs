@@ -876,7 +876,9 @@ impl<'a> CigarParser<'a> {
             &mut self.sa_seen_votes,
             &mut self.sa_candidates,
             self.config,
-            Some(&mut self.sa_cap_drops),
+            // Pre-seam left-halo reads are owned by the preceding tile, which already
+            // accounts for any SA:Z cap drops during its main pass; avoid double-counting.
+            None,
         );
     }
 

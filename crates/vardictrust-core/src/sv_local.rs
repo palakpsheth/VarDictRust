@@ -589,7 +589,7 @@ pub(crate) fn observe_record_for_local_sv(
                 }
             }
         }
-        if record.sequence.len() > MAX_READ_LEN_BP {
+        if config.is_long_read_preset() && record.sequence.len() > MAX_READ_LEN_BP {
             // Short-read `ctx.collector` rejects `seq.len() > MAX_READ_LEN_BP` unconditionally
             // and would falsely bump `rejected_empty_or_oversized` (`SvCollectorOrSinkEvicted`)
             // on clean primary or supplementary (`0x800`) HiFi/ONT reads without an SV event.

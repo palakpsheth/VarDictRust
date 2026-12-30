@@ -22,11 +22,6 @@ const BGZF_XLEN_SUBFIELD: [u8; 6] = [0x06, 0x00, b'B', b'C', 0x02, 0x00];
 /// Maximum number of distinct reference FASTA paths retained in [`SHARED_FASTA_META_CACHE`].
 const MAX_SHARED_FASTA_META_ENTRIES: usize = 64;
 
-/// Maximum number of distinct reference FASTA paths retained in the thread-local
-/// [`FASTA_READER_CACHE`]; each entry holds one open file descriptor.
-#[cfg(test)]
-const MAX_FASTA_READER_CACHE_ENTRIES: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SingleFileStamp {
     len: u64,
@@ -3266,7 +3261,9 @@ mod tests {
     fn fasta_reader_cache_is_bounded() {
         clear_fasta_reader_cache();
         let cap = crate::sys_budget::default_budget().fasta_readers;
-        assert!(cap >= MAX_FASTA_READER_CACHE_ENTRIES);
+        assert!((crate::sys_budget::FASTA_READERS_MIN_PER_THREAD
+            ..=crate::sys_budget::FASTA_READERS_MAX_PER_THREAD)
+            .contains(&cap));
         let dir = tempfile::tempdir().unwrap();
         let expected = &REAL_REF_SEQ.as_bytes()[9..20];
         let total = cap.saturating_mul(4);
