@@ -45,8 +45,8 @@ use crate::reference::{
 };
 use crate::stats::FisherExact;
 use crate::sv_align::{
-    acgt_upper_or_zero, align_anchored_contig_to_ref, align_contig_to_ref, AlignedSvEvent,
-    SvAlignConfig, SvEventKind, DEFAULT_SV_ALIGN_CONFIG, MIN_BAND_WIDTH,
+    acgt_upper_or_zero, align_anchored_contig_to_ref_with_caps, align_contig_to_ref_with_caps,
+    AlignedSvEvent, SvAlignConfig, SvEventKind, DEFAULT_SV_ALIGN_CONFIG, MIN_BAND_WIDTH,
 };
 use crate::sv_asm::{
     assemble_local_contigs_at_k_with_caps, assemble_local_contigs_with_caps, AsmRead,
@@ -59,10 +59,12 @@ use crate::sv_graph::{
     MIN_SA_CLIP_BP,
 };
 use crate::sv_kmer::QualSlice;
+#[cfg(test)]
+use crate::sv_score::score_single_read;
 use crate::sv_score::{
-    build_haplotype_pair, score_reads_against_haplotypes_detailed, score_single_read,
-    HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_HAPLOTYPE_FLANK_BP,
-    DEFAULT_SV_SCORE_CONFIG,
+    build_haplotype_pair, score_reads_against_haplotypes_detailed_with_caps,
+    score_single_read_with_caps, HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig,
+    DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{should_hard_skip_sv_rescan, SinkGuardConfig};
 use crate::types::{round_half_even_compat, Pos0, Pos1, StackBuf, VardictError};
@@ -1698,6 +1700,7 @@ fn stream_window_records_with_fallback(
     include_placed_oea: bool,
     scan_cap: usize,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
     mut on_record: impl FnMut(SamRecord, Pos1, u64),
 ) -> Result<bool, VardictError> {
     if bam_spec.is_empty() || chr.is_empty() || win_end < win_start || scan_cap == 0 {
@@ -1720,6 +1723,7 @@ fn stream_window_records_with_fallback(
     let rem_sub_cap = scan_cap % num_subs;
     let mut sub_keys: Vec<(u64, u16, u32)> = Vec::new();
     let mut any_scan_truncated = false;
+    let mut sa_tag_drops = 0u64;
 
     for (sub_idx, raw_sub) in sub_paths.into_iter().enumerate() {
         let sub_cap = base_sub_cap
@@ -1738,23 +1742,28 @@ fn stream_window_records_with_fallback(
             config,
             prefilter,
         )?;
-        for item in &mut feed {
-            let rec = item?;
-            let Some(aln_start) = validate_pass2_streamed_record(&rec, include_placed_oea) else {
+        let mut rec_buf = SamRecord::new();
+        while feed.next_into(&mut rec_buf)? {
+            if feed.last_sa_tag_dropped() {
+                sa_tag_drops = sa_tag_drops.saturating_add(1);
+            }
+            let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
+            else {
                 continue;
             };
             if sub_scanned >= sub_cap {
-                any_scan_truncated = true;
-                if sub_last_aln_start < anchor_reach {
+                if sub_last_aln_start < anchor_reach && fb_lo <= fb_hi {
                     sub_need_fallback = true;
+                } else {
+                    any_scan_truncated = true;
                 }
                 break;
             }
             sub_scanned = sub_scanned.saturating_add(1);
             sub_last_aln_start = sub_last_aln_start.max(aln_start.0);
-            let qh = qname_hash(&rec.name);
-            sub_keys.push((qh, rec.flags, aln_start.0));
-            on_record(rec, aln_start, qh);
+            let qh = qname_hash(&rec_buf.name);
+            sub_keys.push((qh, rec_buf.flags, aln_start.0));
+            on_record(std::mem::take(&mut rec_buf), aln_start, qh);
         }
 
         if sub_need_fallback && fb_lo <= fb_hi {
@@ -1770,9 +1779,11 @@ fn stream_window_records_with_fallback(
                 config,
                 prefilter,
             )?;
-            for item in &mut fb_feed {
-                let rec = item?;
-                let Some(aln_start) = validate_pass2_streamed_record(&rec, include_placed_oea)
+            while fb_feed.next_into(&mut rec_buf)? {
+                if fb_feed.last_sa_tag_dropped() {
+                    sa_tag_drops = sa_tag_drops.saturating_add(1);
+                }
+                let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
                 else {
                     continue;
                 };
@@ -1780,13 +1791,24 @@ fn stream_window_records_with_fallback(
                     any_scan_truncated = true;
                     break;
                 }
-                let qh = qname_hash(&rec.name);
-                if !seen_records.insert((qh, rec.flags, aln_start.0)) {
+                let qh = qname_hash(&rec_buf.name);
+                if !seen_records.insert((qh, rec_buf.flags, aln_start.0)) {
                     continue;
                 }
                 fb_scanned = fb_scanned.saturating_add(1);
-                on_record(rec, aln_start, qh);
+                on_record(std::mem::take(&mut rec_buf), aln_start, qh);
             }
+        }
+    }
+
+    if sa_tag_drops > 0 {
+        if let Some(tel) = sv_caps {
+            let loc = format!("{chr}:{}-{}", win_start.0, win_end.0);
+            tel.record(
+                SvCapCategory::BamAuxTagOrOeaCapped,
+                sa_tag_drops,
+                Some(&loc),
+            );
         }
     }
 
@@ -2148,6 +2170,7 @@ fn stream_bnd_side_sample(
     max_normal_tlen: u32,
     scan_cap: usize,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<StreamedBndSampleSide, VardictError> {
     let self_tid = if is_side1 { cand.tid1 } else { cand.tid2 };
     let bp_est = if is_side1 { cand.bp1_est } else { cand.bp2_est };
@@ -2184,6 +2207,7 @@ fn stream_bnd_side_sample(
         false,
         scan_cap,
         config,
+        sv_caps,
         |rec, aln_start, qh| {
             let Some(geom) = parse_cigar_ops_geom(&rec.cigar) else {
                 return;
@@ -2328,21 +2352,21 @@ fn stream_bnd_side_sample(
                 }
             }
 
-            if !is_supp
-                && aln_end_u32 >= pileup_lo
-                && aln_start.0 <= pileup_hi
-                && pileup_obs.len() < pileup_obs_cap
-            {
-                pileup_obs.push(CompactPileupObs {
-                    qname_hash: qh,
-                    aln_start: aln_start.0,
-                    aln_end: aln_end_u32,
-                    lead_total: u16::try_from(geom.lead_total).unwrap_or(u16::MAX),
-                    trail_total: u16::try_from(geom.trail_total).unwrap_or(u16::MAX),
-                    mean_qual: rec_q,
-                    mapq: mq,
-                    is_rev: rec_is_rev,
-                });
+            if !is_supp && aln_end_u32 >= pileup_lo && aln_start.0 <= pileup_hi {
+                if pileup_obs.len() < pileup_obs_cap {
+                    pileup_obs.push(CompactPileupObs {
+                        qname_hash: qh,
+                        aln_start: aln_start.0,
+                        aln_end: aln_end_u32,
+                        lead_total: u16::try_from(geom.lead_total).unwrap_or(u16::MAX),
+                        trail_total: u16::try_from(geom.trail_total).unwrap_or(u16::MAX),
+                        mean_qual: rec_q,
+                        mapq: mq,
+                        is_rev: rec_is_rev,
+                    });
+                } else {
+                    window_reads_capped = true;
+                }
             }
 
             let (clip_pos, expected_soft) = if clip_is_right {
@@ -2419,37 +2443,41 @@ fn stream_bnd_side_sample(
                         u32::MAX.saturating_sub(mid.abs_diff(bp_est.0)),
                         mq,
                     );
-                    if let Some(slot_opt) =
-                        slot_for_bounded_priority(&tier2, MAX_PASS2_TIER2_READS, &rank)
-                    {
-                        let (sliced_seq, sliced_qual, _) = slice_retained_junction_read_window(
-                            rec.sequence,
-                            rec.quality_scores,
-                            &rec.cigar,
-                            aln_start,
-                            bp_est,
-                            clip_is_right,
-                            0,
-                            false,
-                        );
-                        let retained = RetainedJunctionRead {
-                            qname_hash: qh,
-                            seq: sliced_seq,
-                            qual_ascii: sliced_qual,
-                            is_tumor,
-                            is_rev: rec_is_rev,
-                            is_supplementary: false,
-                            mapq: mq,
-                            aln_start,
-                            aln_end,
-                            clip_on_expected_side: 0,
-                            sa_matched: false,
-                        };
-                        match slot_opt {
-                            None => tier2.push((cur_seq, rank, retained)),
-                            Some(idx) => {
-                                if let Some(dst) = tier2.get_mut(idx) {
-                                    *dst = (cur_seq, rank, retained);
+                    match slot_for_bounded_priority(&tier2, MAX_PASS2_TIER2_READS, &rank) {
+                        None => {
+                            window_reads_capped = true;
+                        }
+                        Some(slot_opt) => {
+                            let (sliced_seq, sliced_qual, _) = slice_retained_junction_read_window(
+                                rec.sequence,
+                                rec.quality_scores,
+                                &rec.cigar,
+                                aln_start,
+                                bp_est,
+                                clip_is_right,
+                                0,
+                                false,
+                            );
+                            let retained = RetainedJunctionRead {
+                                qname_hash: qh,
+                                seq: sliced_seq,
+                                qual_ascii: sliced_qual,
+                                is_tumor,
+                                is_rev: rec_is_rev,
+                                is_supplementary: false,
+                                mapq: mq,
+                                aln_start,
+                                aln_end,
+                                clip_on_expected_side: 0,
+                                sa_matched: false,
+                            };
+                            match slot_opt {
+                                None => tier2.push((cur_seq, rank, retained)),
+                                Some(idx) => {
+                                    window_reads_capped = true;
+                                    if let Some(dst) = tier2.get_mut(idx) {
+                                        *dst = (cur_seq, rank, retained);
+                                    }
                                 }
                             }
                         }
@@ -2621,6 +2649,7 @@ fn stream_and_analyze_side_window_with_caps(
         max_normal_tlen,
         scan_cap,
         config,
+        sv_caps,
     )?;
 
     let pick_mode = |hist: &BTreeMap<u32, u32>, min_votes: u32| -> Option<Pos1> {
@@ -2722,6 +2751,7 @@ fn stream_and_analyze_side_window_with_caps(
                 max_normal_tlen,
                 scan_cap,
                 config,
+                sv_caps,
             )?;
             any_scan_truncated |= normal_scan.scan_truncated;
             any_window_reads_capped |= normal_scan.window_reads_capped;
@@ -2827,6 +2857,8 @@ fn stream_and_analyze_side_window_with_caps(
         if window_bytes.saturating_add(rb) <= max_window_bytes {
             window_bytes = window_bytes.saturating_add(rb);
             retained_reads.push(r);
+        } else {
+            any_window_reads_capped = true;
         }
     }
     for (_, _, r) in normal_t1 {
@@ -2843,6 +2875,8 @@ fn stream_and_analyze_side_window_with_caps(
         if window_bytes.saturating_add(rb) <= max_window_bytes {
             window_bytes = window_bytes.saturating_add(rb);
             retained_reads.push(r);
+        } else {
+            any_window_reads_capped = true;
         }
     }
     retained_reads.shrink_to_fit();
@@ -3417,6 +3451,8 @@ fn read_crosses_both_bnd_arms(
     full_alt_score: i32,
     score_cfg: &SvScoreConfig,
     scratch: &mut BndCrossScratch,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> bool {
     let right_start = left_arm_len.saturating_add(ins_len);
     if left_arm_len < MIN_TWO_ARM_ALIGNED_BP
@@ -3432,7 +3468,8 @@ fn read_crosses_both_bnd_arms(
     else {
         return false;
     };
-    let Some(arm_res) = score_single_read(li_hap, ir_hap, sr, score_cfg) else {
+    let Some(arm_res) = score_single_read_with_caps(li_hap, ir_hap, sr, score_cfg, sv_caps, locus)
+    else {
         return false;
     };
     if full_alt_score.saturating_sub(arm_res.ref_score) < PASS2_MIN_SCORE_MARGIN
@@ -4418,6 +4455,7 @@ fn evaluate_and_build_bnd_event(
         is_somatic,
         config,
         &mut dummy_marks,
+        None,
     )
 }
 
@@ -4432,6 +4470,7 @@ fn evaluate_and_build_bnd_event_with_marks(
     is_somatic: bool,
     config: &Config,
     polya_marks: &mut BTreeSet<SomaticPolyATsdMark>,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Option<PendingBndEvent> {
     let c1_right = cand.orient.bp1_clip_is_right();
     let c2_right = cand.orient.bp2_clip_is_right();
@@ -4583,20 +4622,26 @@ fn evaluate_and_build_bnd_event_with_marks(
             let mut base_sup2 = HaplotypeSupport::default();
             let mut detailed1 = Vec::new();
             let mut detailed2 = Vec::new();
-            if let Some((s1, d1)) = score_reads_against_haplotypes_detailed(
+            let loc1 = sv_caps.map(|_| format!("{chrom1}:{}", bp1.0));
+            let loc2 = sv_caps.map(|_| format!("{chrom2}:{}", bp2.0));
+            if let Some((s1, d1)) = score_reads_against_haplotypes_detailed_with_caps(
                 &haps.ref1_hap,
                 &haps.alt_hap_side1,
                 &score_reads1,
                 &score_cfg,
+                sv_caps,
+                loc1.as_deref(),
             ) {
                 base_sup1 = s1;
                 detailed1 = d1;
             }
-            if let Some((s2, d2)) = score_reads_against_haplotypes_detailed(
+            if let Some((s2, d2)) = score_reads_against_haplotypes_detailed_with_caps(
                 &haps.ref2_hap,
                 &haps.alt_hap_side2,
                 &score_reads2,
                 &score_cfg,
+                sv_caps,
+                loc2.as_deref(),
             ) {
                 base_sup2 = s2;
                 detailed2 = d2;
@@ -4631,6 +4676,8 @@ fn evaluate_and_build_bnd_event_with_marks(
                         sc.alt_score,
                         &score_cfg,
                         &mut bnd_cross_scratch,
+                        sv_caps,
+                        loc1.as_deref(),
                     )
                 {
                     let q_val = mean_read_phred(&r.qual_ascii);
@@ -4712,6 +4759,8 @@ fn evaluate_and_build_bnd_event_with_marks(
                         sc.alt_score,
                         &score_cfg,
                         &mut bnd_cross_scratch,
+                        sv_caps,
+                        loc2.as_deref(),
                     )
                 {
                     let q_val = mean_read_phred(&r.qual_ascii);
@@ -5585,16 +5634,29 @@ fn align_assembled_contig_to_insertion(
     ref_seq: &[u8],
     ref_start: Pos1,
     contig: &AssembledContig,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Option<AlignedSvEvent> {
-    let ev = align_anchored_contig_to_ref(
+    let ev = align_anchored_contig_to_ref_with_caps(
         ref_seq,
         ref_start,
         &contig.seq,
         contig.ref_anchor_left,
         contig.ref_anchor_right,
         &PASS2_ALIGN_CONFIG,
+        sv_caps,
+        locus,
     )
-    .or_else(|| align_contig_to_ref(ref_seq, ref_start, &contig.seq, &PASS2_ALIGN_CONFIG))?;
+    .or_else(|| {
+        align_contig_to_ref_with_caps(
+            ref_seq,
+            ref_start,
+            &contig.seq,
+            &PASS2_ALIGN_CONFIG,
+            sv_caps,
+            locus,
+        )
+    })?;
 
     let is_ins_like = match ev.kind {
         SvEventKind::Insertion | SvEventKind::TandemDuplication => ev.sv_len >= 30,
@@ -5631,9 +5693,17 @@ fn build_rescued_ins_from_scored_haplotypes(
     score_cfg: &SvScoreConfig,
     is_somatic: bool,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Option<Pass2RescuedIns> {
-    let (support, detailed_scores) =
-        score_reads_against_haplotypes_detailed(ref_hap, alt_hap, score_reads, score_cfg)?;
+    let loc = sv_caps.map(|_| format!("{chrom}:{}", pos.0));
+    let (support, detailed_scores) = score_reads_against_haplotypes_detailed_with_caps(
+        ref_hap,
+        alt_hap,
+        score_reads,
+        score_cfg,
+        sv_caps,
+        loc.as_deref(),
+    )?;
     if !support.passes_margin_gate {
         return None;
     }
@@ -5864,6 +5934,7 @@ fn stream_oea_window_sample(
     unplaced_map: &BTreeMap<u64, Vec<UnplacedOeaRead>>,
     scan_cap: usize,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<StreamedOeaSampleWindow, VardictError> {
     let span_lo = pos_est.0.saturating_sub(16).max(win_start.0);
     let span_hi = pos_est.0.saturating_add(16).min(win_end.0);
@@ -5886,6 +5957,7 @@ fn stream_oea_window_sample(
         true,
         scan_cap,
         config,
+        sv_caps,
         |rec, aln_start, qh| {
             arrival_seq = arrival_seq.saturating_add(1);
             let cur_seq = arrival_seq;
@@ -5933,19 +6005,19 @@ fn stream_oea_window_sample(
                 .min(i32::MAX as u32);
             let mq = sanitize_mapq(rec.mapping_quality);
 
-            if !is_supp
-                && aln_end_u32 >= ref_lo
-                && aln_start.0 <= ref_hi
-                && pileup_obs.len() < pileup_obs_cap
-            {
-                pileup_obs.push(CompactOeaPileupObs {
-                    qname_hash: qh,
-                    aln_start: aln_start.0,
-                    aln_end: aln_end_u32,
-                    lead_total: u16::try_from(geom.lead_total).unwrap_or(u16::MAX),
-                    trail_total: u16::try_from(geom.trail_total).unwrap_or(u16::MAX),
-                    is_rev,
-                });
+            if !is_supp && aln_end_u32 >= ref_lo && aln_start.0 <= ref_hi {
+                if pileup_obs.len() < pileup_obs_cap {
+                    pileup_obs.push(CompactOeaPileupObs {
+                        qname_hash: qh,
+                        aln_start: aln_start.0,
+                        aln_end: aln_end_u32,
+                        lead_total: u16::try_from(geom.lead_total).unwrap_or(u16::MAX),
+                        trail_total: u16::try_from(geom.trail_total).unwrap_or(u16::MAX),
+                        is_rev,
+                    });
+                } else {
+                    window_reads_capped = true;
+                }
             }
 
             let is_oea_anchor =
@@ -6114,6 +6186,8 @@ fn is_verified_novel_oea_seq(
     is_tumor: bool,
     ref_seq: &[u8],
     score_cfg: &SvScoreConfig,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> bool {
     let active_bases = count_active_acgt_bases(seq, qual, score_cfg.min_base_q);
     if active_bases < 30 {
@@ -6127,7 +6201,9 @@ fn is_verified_novel_oea_seq(
     }
     let probe_sr = ScoreRead::new(seq, QualSlice::Phred33(qual), is_tumor, is_rev, 0)
         .with_placed_oea(true, Some(anchor_mq));
-    let Some(scored) = score_single_read(ref_seq, ref_seq, &probe_sr, score_cfg) else {
+    let Some(scored) =
+        score_single_read_with_caps(ref_seq, ref_seq, &probe_sr, score_cfg, sv_caps, locus)
+    else {
         return false;
     };
     i64::from(scored.ref_score).saturating_mul(2) < max_possible
@@ -6139,6 +6215,8 @@ fn is_verified_novel_unplaced_mate(
     is_tumor: bool,
     ref_seq: &[u8],
     score_cfg: &SvScoreConfig,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> bool {
     is_verified_novel_oea_seq(
         &u.seq,
@@ -6148,6 +6226,8 @@ fn is_verified_novel_unplaced_mate(
         is_tumor,
         ref_seq,
         score_cfg,
+        sv_caps,
+        locus,
     )
 }
 
@@ -6338,6 +6418,10 @@ fn rescue_eof_unplaced_oea_insertions(
                 unclamped_hi.max(win_lo)
             };
             if win_hi.saturating_sub(win_lo) > MAX_OEA_WINDOW_SPAN_BP {
+                if let Some(tel) = sv_caps {
+                    let loc = format!("{chrom}:{win_lo}-{win_hi}");
+                    tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
+                }
                 let half = MAX_OEA_WINDOW_SPAN_BP / 2;
                 win_lo = locus.pos_est.0.saturating_sub(half).max(1);
                 win_hi = win_lo.saturating_add(MAX_OEA_WINDOW_SPAN_BP);
@@ -6387,6 +6471,7 @@ fn rescue_eof_unplaced_oea_insertions(
                 &tumor_unplaced_map,
                 MAX_PASS2_SCAN_READS,
                 config,
+                sv_caps,
             )?;
             let normal_scan = if is_somatic && !normal_bam_spec.is_empty() {
                 stream_oea_window_sample(
@@ -6400,6 +6485,7 @@ fn rescue_eof_unplaced_oea_insertions(
                     &normal_unplaced_map,
                     MAX_PASS2_SCAN_READS,
                     config,
+                    sv_caps,
                 )?
             } else {
                 StreamedOeaSampleWindow {
@@ -6643,9 +6729,15 @@ fn rescue_eof_unplaced_oea_insertions(
             }
 
             let mut best_rescued: Option<(u32, i32, Pass2RescuedIns)> = None;
+            let oea_loc = sv_caps.map(|_| format!("{chrom}:{}-{}", win_start.0, win_end.0));
             for contig in &contigs_out {
-                let Some(ev) = align_assembled_contig_to_insertion(&ref_seq, ref_start, contig)
-                else {
+                let Some(ev) = align_assembled_contig_to_insertion(
+                    &ref_seq,
+                    ref_start,
+                    contig,
+                    sv_caps,
+                    oea_loc.as_deref(),
+                ) else {
                     continue;
                 };
                 if !unrestricted_bed
@@ -6696,6 +6788,7 @@ fn rescue_eof_unplaced_oea_insertions(
                     &score_cfg,
                     is_somatic,
                     config,
+                    sv_caps,
                 ) else {
                     continue;
                 };
@@ -6742,7 +6835,13 @@ fn rescue_eof_unplaced_oea_insertions(
                     if anchor_mq < 20
                         || !seen_t_novel.insert((u.qname_hash, u.flags & 0x00C0))
                         || !is_verified_novel_unplaced_mate(
-                            u, anchor_mq, true, &ref_seq, &score_cfg,
+                            u,
+                            anchor_mq,
+                            true,
+                            &ref_seq,
+                            &score_cfg,
+                            sv_caps,
+                            oea_loc.as_deref(),
                         )
                     {
                         continue;
@@ -6778,6 +6877,8 @@ fn rescue_eof_unplaced_oea_insertions(
                             true,
                             &ref_seq,
                             &score_cfg,
+                            sv_caps,
+                            oea_loc.as_deref(),
                         )
                     {
                         continue;
@@ -6802,7 +6903,13 @@ fn rescue_eof_unplaced_oea_insertions(
                     for &(u, anchor_mq) in &paired_normal_unplaced {
                         if !seen_n_novel.insert((u.qname_hash, u.flags & 0x00C0))
                             || !is_verified_novel_unplaced_mate(
-                                u, anchor_mq, false, &ref_seq, &score_cfg,
+                                u,
+                                anchor_mq,
+                                false,
+                                &ref_seq,
+                                &score_cfg,
+                                sv_caps,
+                                oea_loc.as_deref(),
                             )
                         {
                             continue;
@@ -6839,6 +6946,8 @@ fn rescue_eof_unplaced_oea_insertions(
                             false,
                             &ref_seq,
                             &score_cfg,
+                            sv_caps,
+                            oea_loc.as_deref(),
                         ) {
                             continue;
                         }
@@ -7885,6 +7994,7 @@ fn flush_wave_b_batch(
                 ctx.is_somatic,
                 ctx.config,
                 polya_marks,
+                sv_caps,
             ) {
                 if is_suppressed_by_local_sv(
                     &pending,
@@ -11810,6 +11920,7 @@ mod tests {
             &BTreeMap::new(),
             300,
             &full_cfg,
+            None,
         )
         .unwrap();
         assert!(oea_fb.retained_records.len() <= MAX_PASS2_WINDOW_READS);
@@ -12733,6 +12844,7 @@ mod tests {
             1_000,
             120,
             &cfg,
+            None,
         )
         .unwrap();
         let (b1_dp, b1_rf, b1_rr, _, _) = summarize_pileup_at_pos(
@@ -12822,6 +12934,7 @@ mod tests {
             1_000,
             500,
             &cfg,
+            None,
         )
         .unwrap();
         assert!(
@@ -12940,6 +13053,7 @@ mod tests {
             &score_cfg,
             true,
             &cfg,
+            None,
         )
         .expect("rescued large symbolic <INS>");
         assert!(promoted_sym.imprecise);
@@ -15222,6 +15336,8 @@ mod tests {
                 sc_true.alt_score,
                 &score_cfg,
                 &mut cross_scratch,
+                None,
+                None,
             ),
             "genuine 2-arm junction read must pass read_crosses_both_bnd_arms"
         );
@@ -15244,6 +15360,8 @@ mod tests {
                 sc_polya.alt_score,
                 &score_cfg,
                 &mut cross_scratch,
+                None,
+                None,
             ),
             "SV_79 1-arm + ins_side1 + poly-A germline Normal read must NOT count as 2-arm SR"
         );
@@ -15265,6 +15383,8 @@ mod tests {
                 sc_adp.alt_score,
                 &score_cfg,
                 &mut cross_scratch,
+                None,
+                None,
             ),
             "1-arm + adapter soft-clip read must fail read_crosses_both_bnd_arms"
         );

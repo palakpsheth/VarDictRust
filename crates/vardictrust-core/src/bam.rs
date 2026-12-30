@@ -2299,7 +2299,7 @@ impl SamRecord {
         mm_buf: &mut Vec<u8>,
         ml_buf: &mut Vec<u8>,
         pg_consensus_orientation: PgConsensusOrientation,
-    ) {
+    ) -> (bool, bool) {
         #[cfg(test)]
         BAM_FEED_DECODE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
 
@@ -2357,7 +2357,7 @@ impl SamRecord {
             mm_buf,
             ml_buf,
             pg_consensus_orientation,
-        );
+        )
     }
 
     #[expect(
@@ -2374,7 +2374,8 @@ impl SamRecord {
         mm_stash: &mut Vec<u8>,
         ml_stash: &mut Vec<u8>,
         pg_consensus_orientation: PgConsensusOrientation,
-    ) where
+    ) -> (bool, bool)
+    where
         I: Iterator<
             Item = Result<
                 (
@@ -2404,6 +2405,9 @@ impl SamRecord {
         let mut dup_tags = DupAuxTagTracker::default();
         let mut seen_nm_lower = false;
         let mut seen_sa = false;
+        let mut sa_dropped = false;
+        let mut mm_dropped = false;
+        let mut ml_dropped = false;
         let mut seen_mc = false;
         let mut seen_ml = false;
         let mut seen_consensus_base_tag = false;
@@ -2430,12 +2434,20 @@ impl SamRecord {
                 seen_sa = true;
                 match val {
                     Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                        sa_dropped = false;
                         let bytes: &[u8] = s.as_ref();
                         let buf = self.sa.get_or_insert_with(|| std::mem::take(sa_stash));
                         buf.clear();
                         buf.push_str(&String::from_utf8_lossy(bytes));
                     }
+                    Value::String(_) => {
+                        sa_dropped = true;
+                        if let Some(buf) = self.sa.take() {
+                            stash_capped_string(sa_stash, buf);
+                        }
+                    }
                     _ => {
+                        sa_dropped = false;
                         if let Some(buf) = self.sa.take() {
                             stash_capped_string(sa_stash, buf);
                         }
@@ -2459,14 +2471,21 @@ impl SamRecord {
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
                 if let Value::String(s) = val {
                     if s.len() <= MAX_MM_ML_TAG_BYTES {
+                        mm_dropped = false;
                         let buf = self.mm.get_or_insert_with(|| std::mem::take(mm_stash));
                         buf.clear();
                         buf.extend_from_slice(s.as_ref());
-                    } else if let Some(buf) = self.mm.take() {
+                    } else {
+                        mm_dropped = true;
+                        if let Some(buf) = self.mm.take() {
+                            stash_capped_bytes(mm_stash, buf);
+                        }
+                    }
+                } else {
+                    mm_dropped = false;
+                    if let Some(buf) = self.mm.take() {
                         stash_capped_bytes(mm_stash, buf);
                     }
-                } else if let Some(buf) = self.mm.take() {
-                    stash_capped_bytes(mm_stash, buf);
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
                 seen_ml = true;
@@ -2474,6 +2493,7 @@ impl SamRecord {
                     if let Value::Array(Array::UInt8(v)) = val {
                         let n = v.len();
                         if n <= MAX_MM_ML_TAG_BYTES {
+                            ml_dropped = false;
                             let mut buf =
                                 self.ml.take().unwrap_or_else(|| std::mem::take(ml_stash));
                             buf.clear();
@@ -2493,11 +2513,17 @@ impl SamRecord {
                             } else {
                                 stash_capped_bytes(ml_stash, buf);
                             }
-                        } else if let Some(buf) = self.ml.take() {
+                        } else {
+                            ml_dropped = true;
+                            if let Some(buf) = self.ml.take() {
+                                stash_capped_bytes(ml_stash, buf);
+                            }
+                        }
+                    } else {
+                        ml_dropped = false;
+                        if let Some(buf) = self.ml.take() {
                             stash_capped_bytes(ml_stash, buf);
                         }
-                    } else if let Some(buf) = self.ml.take() {
-                        stash_capped_bytes(ml_stash, buf);
                     }
                 }
             } else if !hap_aux.observe(tag, &val) && !consensus_aux.observe(tag, &val) {
@@ -2528,10 +2554,13 @@ impl SamRecord {
             if let Some(raw_aux) = raw_bam_aux {
                 if let Some(ml_slice) = extract_bam_raw_ml_slice(raw_aux) {
                     if ml_slice.len() <= MAX_MM_ML_TAG_BYTES {
+                        ml_dropped = false;
                         let mut buf = std::mem::take(ml_stash);
                         buf.clear();
                         buf.extend_from_slice(ml_slice);
                         self.ml = Some(buf);
+                    } else {
+                        ml_dropped = true;
                     }
                 }
             }
@@ -2566,6 +2595,7 @@ impl SamRecord {
         if dup_tags.report(&self.name) {
             self.invalidate_consensus_state();
         }
+        (sa_dropped, mm_dropped || ml_dropped)
     }
 
     /// Clears all UMI/duplex consensus state (`SAMv1 §1.5` duplicate consensus tag, Issue #204).
@@ -3136,6 +3166,8 @@ impl IndexedSamReader {
                         container_offsets: container_offsets.into_iter(),
                         current_block: None,
                         decode_methylation: false,
+                        last_sa_tag_dropped: false,
+                        last_mm_ml_tag_dropped: false,
                     },
                     sam: SamRecord::new(),
                 };
@@ -5208,6 +5240,8 @@ struct BamFeedInner {
     decode_methylation: bool,
     mm_buf: Vec<u8>,
     ml_buf: Vec<u8>,
+    last_sa_tag_dropped: bool,
+    last_mm_ml_tag_dropped: bool,
 }
 
 impl Drop for BamFeedInner {
@@ -5419,7 +5453,7 @@ impl BamFeedInner {
                             &mut self.cigar_scratch,
                         ) {
                             Ok(Some((alignment_start, alignment_end))) => {
-                                out.fill_from_bam_feed_record(
+                                let (sa_dropped, mm_ml_dropped) = out.fill_from_bam_feed_record(
                                     &self.record,
                                     &self.meta.contig_names,
                                     self.reference_sequence_id,
@@ -5434,6 +5468,8 @@ impl BamFeedInner {
                                     &mut self.ml_buf,
                                     self.meta.pg_consensus_orientation,
                                 );
+                                self.last_sa_tag_dropped = sa_dropped;
+                                self.last_mm_ml_tag_dropped = mm_ml_dropped;
                                 return Ok(true);
                             }
                             Ok(None) => continue,
@@ -5457,6 +5493,16 @@ impl BamFeed {
     #[must_use]
     pub const fn allow_placed_oea(&self) -> bool {
         self.inner.prefilter.allow_placed_oea()
+    }
+
+    #[inline]
+    pub(crate) const fn last_sa_tag_dropped(&self) -> bool {
+        self.inner.last_sa_tag_dropped
+    }
+
+    #[inline]
+    pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
+        self.inner.last_mm_ml_tag_dropped
     }
 
     /// Streaming hot path: refill `out` with the next record (`Ok(false)` at
@@ -7066,6 +7112,8 @@ struct CachedCramRecord {
     alignment_end: Option<noodles::core::Position>,
     reference_name: Option<std::sync::Arc<str>>,
     mate_reference_name: Option<std::sync::Arc<str>>,
+    sa_tag_dropped: bool,
+    mm_ml_tag_dropped: bool,
     sam: SamRecord,
 }
 
@@ -7677,6 +7725,8 @@ fn cram_record_to_cached(
             alignment_end: None,
             reference_name: None,
             mate_reference_name: None,
+            sa_tag_dropped: false,
+            mm_ml_tag_dropped: false,
             sam: SamRecord::new(),
         });
     }
@@ -7806,6 +7856,9 @@ fn cram_record_to_cached(
     let mut nm_lower_val: Option<i32> = None;
     let mut nm_upper_val: Option<i32> = None;
     let mut sa: Option<String> = None;
+    let mut sa_tag_dropped = false;
+    let mut mm_dropped = false;
+    let mut ml_dropped = false;
     let mut mc: Option<String> = None;
     let mut mq: Option<u8> = None;
     let mut mm: Option<Vec<u8>> = None;
@@ -7839,9 +7892,15 @@ fn cram_record_to_cached(
             } else if tag == TAG_SA {
                 match val {
                     Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                        sa_tag_dropped = false;
                         sa = Some(String::from_utf8_lossy(s.as_ref()).into_owned());
                     }
+                    Value::String(_) => {
+                        sa_tag_dropped = true;
+                        sa = None;
+                    }
                     _ => {
+                        sa_tag_dropped = false;
                         sa = None;
                     }
                 }
@@ -7862,27 +7921,33 @@ fn cram_record_to_cached(
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
                 if let Value::String(s) = val {
                     if s.len() <= MAX_MM_ML_TAG_BYTES {
+                        mm_dropped = false;
                         let bytes: &[u8] = s.as_ref();
                         mm = Some(bytes.to_vec());
                     } else {
+                        mm_dropped = true;
                         mm = None;
                     }
                 } else {
+                    mm_dropped = false;
                     mm = None;
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
                 if let Value::Array(Array::UInt8(v)) = val {
                     let n = v.len();
                     if n <= MAX_MM_ML_TAG_BYTES {
+                        ml_dropped = false;
                         let mut buf = Vec::with_capacity(n);
                         for b_res in v.iter() {
                             buf.push(b_res?);
                         }
                         ml = Some(buf);
                     } else {
+                        ml_dropped = true;
                         ml = None;
                     }
                 } else {
+                    ml_dropped = false;
                     ml = None;
                 }
             } else if !hap_aux.observe(tag, &val) && !consensus_aux.observe(tag, &val) {
@@ -8011,6 +8076,8 @@ fn cram_record_to_cached(
         alignment_end,
         reference_name,
         mate_reference_name,
+        sa_tag_dropped,
+        mm_ml_tag_dropped: mm_dropped || ml_dropped,
         sam,
     })
 }
@@ -9555,6 +9622,8 @@ struct CramFeedInner {
     container_offsets: std::vec::IntoIter<u64>,
     current_block: Option<(CachedCramBlock, usize, Option<usize>)>,
     decode_methylation: bool,
+    last_sa_tag_dropped: bool,
+    last_mm_ml_tag_dropped: bool,
 }
 
 impl Drop for CramFeedInner {
@@ -9587,6 +9656,8 @@ impl CramFeedInner {
                         out.mate_reference_name = prev_mate_ref_name;
                         copy_opt_arc_str(&mut out.reference_name, &rec.reference_name);
                         copy_opt_arc_str(&mut out.mate_reference_name, &rec.mate_reference_name);
+                        self.last_sa_tag_dropped = rec.sa_tag_dropped;
+                        self.last_mm_ml_tag_dropped = rec.mm_ml_tag_dropped;
                         return Ok(true);
                     }
                 }
@@ -9631,6 +9702,8 @@ impl CramFeed {
                 container_offsets: Vec::new().into_iter(),
                 current_block: None,
                 decode_methylation: false,
+                last_sa_tag_dropped: false,
+                last_mm_ml_tag_dropped: false,
             },
             sam: SamRecord::new(),
         }
@@ -9641,6 +9714,16 @@ impl CramFeed {
     #[must_use]
     pub const fn allow_placed_oea(&self) -> bool {
         self.inner.prefilter.allow_placed_oea()
+    }
+
+    #[inline]
+    pub(crate) const fn last_sa_tag_dropped(&self) -> bool {
+        self.inner.last_sa_tag_dropped
+    }
+
+    #[inline]
+    pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
+        self.inner.last_mm_ml_tag_dropped
     }
 
     pub fn next_into(&mut self, out: &mut SamRecord) -> Result<bool, crate::types::VardictError> {
@@ -9686,6 +9769,22 @@ impl RecordFeed {
         match self {
             RecordFeed::Bam(feed) => feed.allow_placed_oea(),
             RecordFeed::Cram(feed) => feed.allow_placed_oea(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn last_sa_tag_dropped(&self) -> bool {
+        match self {
+            RecordFeed::Bam(feed) => feed.last_sa_tag_dropped(),
+            RecordFeed::Cram(feed) => feed.last_sa_tag_dropped(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
+        match self {
+            RecordFeed::Bam(feed) => feed.last_mm_ml_tag_dropped(),
+            RecordFeed::Cram(feed) => feed.last_mm_ml_tag_dropped(),
         }
     }
 
@@ -9813,6 +9912,8 @@ pub fn query_region_iter_with_prefilter(
                 container_offsets: container_offsets.into_iter(),
                 current_block: None,
                 decode_methylation: config.methylation,
+                last_sa_tag_dropped: false,
+                last_mm_ml_tag_dropped: false,
             },
             sam: SamRecord::new(),
         })))
@@ -9847,6 +9948,8 @@ pub fn query_region_iter_with_prefilter(
                     decode_methylation: config.methylation,
                     mm_buf: Vec::new(),
                     ml_buf: Vec::new(),
+                    last_sa_tag_dropped: false,
+                    last_mm_ml_tag_dropped: false,
                 },
                 sam: SamRecord::new(),
             })));
@@ -9902,6 +10005,8 @@ pub fn query_region_iter_with_prefilter(
                 decode_methylation: config.methylation,
                 mm_buf: Vec::new(),
                 ml_buf: Vec::new(),
+                last_sa_tag_dropped: false,
+                last_mm_ml_tag_dropped: false,
             },
             sam: SamRecord::new(),
         })))
@@ -16200,6 +16305,8 @@ pub(crate) mod tests {
                     alignment_end: Position::new(100 + read_len - 1),
                     reference_name: Some(std::sync::Arc::clone(&chr1_arc)),
                     mate_reference_name: None,
+                    sa_tag_dropped: false,
+                    mm_ml_tag_dropped: false,
                     sam,
                 });
             }
@@ -18005,6 +18112,8 @@ pub(crate) mod tests {
                     alignment_end: Position::new(10 + read_len - 1),
                     reference_name: None,
                     mate_reference_name: None,
+                    sa_tag_dropped: false,
+                    mm_ml_tag_dropped: false,
                     sam,
                 });
             }
@@ -18081,6 +18190,8 @@ pub(crate) mod tests {
                     alignment_end: Position::new(10 + read_len - 1),
                     reference_name: Some(std::sync::Arc::clone(&chr1_arc)),
                     mate_reference_name: None,
+                    sa_tag_dropped: false,
+                    mm_ml_tag_dropped: false,
                     sam,
                 });
             }
@@ -19447,6 +19558,87 @@ pub(crate) mod tests {
             assert_eq!(recs[1].sa, None);
             assert_eq!(recs[2].sa.as_ref().map(String::len), Some(MAX_SA_TAG_BYTES));
             assert_eq!(recs[3].sa, None);
+
+            let mut feed = query_region_iter(p, "chr10", Pos0(50), Pos0(200), &cfg).unwrap();
+            let mut buf = SamRecord::new();
+            let mut flags = Vec::new();
+            while feed.next_into(&mut buf).unwrap() {
+                flags.push(feed.last_sa_tag_dropped());
+            }
+            assert_eq!(
+                flags,
+                vec![false, false, false, true],
+                "only oversized SA:Z (not int/dup/exact-limit) must set last_sa_tag_dropped for {}",
+                p.display()
+            );
+        }
+
+        // Verify `last_mm_ml_tag_dropped` on BAM and CRAM when `config.methylation` is enabled:
+        let exact_mm = "C+m,".to_string() + &"0,".repeat(524_286);
+        let over_mm = "C+m,".to_string() + &"0,".repeat(524_290);
+        assert!(exact_mm.len() <= MAX_MM_ML_TAG_BYTES);
+        assert!(over_mm.len() > MAX_MM_ML_TAG_BYTES);
+        let mm_sam = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr10\tLN:{ref_len}\n{}\n{}\n",
+            mk_line("r_mm_ok", 65, &[&format!("MM:Z:{exact_mm}")]),
+            mk_line("r_mm_over", 66, &[&format!("MM:Z:{over_mm}")]),
+        );
+        let mut mm_reader = noodles::sam::io::Reader::new(std::io::Cursor::new(mm_sam.as_bytes()));
+        let mm_header = mm_reader.read_header().unwrap();
+        let mm_recs: Vec<_> = mm_reader.records().map(|r| r.unwrap()).collect();
+        let mm_bam = dir.path().join("pten_mm.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&mm_bam).unwrap());
+            bw.write_header(&mm_header).unwrap();
+            for r in &mm_recs {
+                bw.write_alignment_record(&mm_header, r).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&mm_bam).unwrap() else {
+                panic!("expected BAI index");
+            };
+            noodles::bam::bai::fs::write(mm_bam.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let mm_cram = dir.path().join("pten_mm.cram");
+        {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&mm_cram)
+                .unwrap();
+            cw.write_alignment_header(&mm_header).unwrap();
+            for r in &mm_recs {
+                cw.write_alignment_record(&mm_header, r).unwrap();
+            }
+            cw.try_finish(&mm_header).unwrap();
+            let crai = noodles::cram::fs::index(&mm_cram).unwrap();
+            noodles::cram::crai::fs::write(mm_cram.with_extension("cram.crai"), &crai).unwrap();
+        }
+        for p in [&mm_bam, &mm_cram] {
+            let cfg_m = Config {
+                bam: p.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                methylation: true,
+                ..Default::default()
+            };
+            let mut feed = query_region_iter(p, "chr10", Pos0(50), Pos0(200), &cfg_m).unwrap();
+            let mut buf = SamRecord::new();
+            let mut mm_flags = Vec::new();
+            while feed.next_into(&mut buf).unwrap() {
+                mm_flags.push(feed.last_mm_ml_tag_dropped());
+            }
+            assert_eq!(
+                mm_flags,
+                vec![false, true],
+                "oversized MM:Z must set last_mm_ml_tag_dropped for {}",
+                p.display()
+            );
         }
     }
 
@@ -20775,6 +20967,8 @@ pub(crate) mod tests {
             alignment_end: r.alignment_end.and_then(|p| Position::new(p.0 as usize)),
             reference_name: r.reference_name.as_deref().map(std::sync::Arc::from),
             mate_reference_name: r.mate_reference_name.as_deref().map(std::sync::Arc::from),
+            sa_tag_dropped: false,
+            mm_ml_tag_dropped: false,
             sam: r.clone(),
         };
         for r in &bam_oea {

@@ -380,8 +380,8 @@ macro_rules! count {
 /// example loci retained per evidence-limiting `--sv` cap category in [`SvCapTelemetry`].
 pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
 
-/// Total number of evidence-limiting `--sv` resource cap categories.
-pub const NUM_SV_EVIDENCE_CAPS: usize = 17;
+/// Total number of evidence-limiting `--sv` / auxiliary-tag resource cap categories.
+pub const NUM_SV_EVIDENCE_CAPS: usize = 20;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -428,10 +428,19 @@ pub enum SvCapCategory {
     /// Pass 1/Pass 2 SV partner contigs present in BAM/CRAM headers (`SA:Z:`/`RNEXT`) but absent
     /// from the `-G` reference FASTA `.fai` index.
     Pass2OffFastaPartnersSkipped = 16,
+    /// SV contig alignment or haplotype scoring drops caused by `max_seq_len`, `max_dp_cells`,
+    /// `max_haplotype_len`, or `max_read_len` caps (`sv_align` / `sv_score`).
+    SvAlignScoreCapped = 17,
+    /// BAM/CRAM auxiliary tag (`SA:Z:`/`MM`/`ML`), placed-OEA read-length, `UnplacedScanBudget`,
+    /// or `SA:Z` vote-filter cap drops (recorded only when the corresponding consumer is active).
+    BamAuxTagOrOeaCapped = 18,
+    /// Tripped collapsed-repeat sink-bin evictions, `MAX_SPAN_WINDOWS` trailing-window drops,
+    /// or `sv_collect` oversized/empty read rejections.
+    SvCollectorOrSinkEvicted = 19,
 }
 
 impl SvCapCategory {
-    /// All 17 evidence-limiting `--sv` cap categories in canonical index order.
+    /// All 20 evidence-limiting resource cap categories in canonical index order.
     pub const ALL: [Self; NUM_SV_EVIDENCE_CAPS] = [
         Self::SinkGuardLocalWindows,
         Self::SinkGuardPass2Windows,
@@ -450,6 +459,9 @@ impl SvCapCategory {
         Self::Pass2ScanTruncatedWindows,
         Self::Pass2WindowReadsCappedWindows,
         Self::Pass2OffFastaPartnersSkipped,
+        Self::SvAlignScoreCapped,
+        Self::BamAuxTagOrOeaCapped,
+        Self::SvCollectorOrSinkEvicted,
     ];
 
     /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
@@ -474,6 +486,9 @@ impl SvCapCategory {
             Self::Pass2ScanTruncatedWindows => "pass2_scan_truncated_windows",
             Self::Pass2WindowReadsCappedWindows => "pass2_window_reads_capped_windows",
             Self::Pass2OffFastaPartnersSkipped => "pass2_off_fasta_partners_skipped",
+            Self::SvAlignScoreCapped => "sv_align_score_capped",
+            Self::BamAuxTagOrOeaCapped => "bam_aux_tag_or_oea_capped",
+            Self::SvCollectorOrSinkEvicted => "sv_collector_or_sink_evicted",
         }
     }
 
@@ -507,10 +522,19 @@ impl SvCapCategory {
                 "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096"
             }
             Self::Pass2OffFastaPartnersSkipped => "fasta_fai_missing_contig=skip",
+            Self::SvAlignScoreCapped => {
+                "MAX_SEQ_LEN=32768/MAX_DP_CELLS=4194304/MAX_HAP_LEN=16384/MAX_SCORE_READ=8192"
+            }
+            Self::BamAuxTagOrOeaCapped => {
+                "SA_TAG_BYTES=dynamic/MM_ML_TAG_BYTES=dynamic/OEA_READ_LEN=dynamic/SA_SEGMENTS=dynamic"
+            }
+            Self::SvCollectorOrSinkEvicted => {
+                "SINK_TRIPPED_BIN_EVICTED=512/MAX_SPAN_WINDOWS=68/SV_COLLECT_OVERSIZED=4096"
+            }
         }
     }
 
-    /// Numeric index into the 17-element [`SvCapTelemetry`] counter array.
+    /// Numeric index into the 20-element [`SvCapTelemetry`] counter array.
     #[inline(always)]
     #[must_use]
     pub const fn index(self) -> usize {
@@ -586,17 +610,19 @@ fn push_json_escaped_str(out: &mut String, s: &str) {
 
 /// Thread-safe, deterministic resource-cap telemetry for `--sv=local|graph|full`.
 ///
-/// Tracks all 17 evidence-limiting `--sv` caps via lock-free [`AtomicU64`] counters alongside
-/// up to [`MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest `chrom:start-end` (or
-/// missing partner contig) example loci per category (guaranteeing arrival-order and `-th`
-/// thread-count invariance), plus 2
-/// informational subsampling counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`)
+/// Tracks all 20 evidence-limiting `--sv` / auxiliary-tag caps via lock-free [`AtomicU64`] counters
+/// alongside up to [`MAX_SV_CAP_EXAMPLE_LOCI`] (`3`) lexicographically-smallest `chrom:start-end`
+/// (or missing partner contig) example loci per category (guaranteeing arrival-order and `-th`
+/// thread-count invariance), plus 4 informational counters (`local_wt_reads_downsampled`,
+/// `poa_clusters_subsampled`, `sink_untripped_bins_evicted`, `asm_snp_bubble_dedup_capped_windows`)
 /// reported exclusively in `--stats-json`.
 #[derive(Debug)]
 pub struct SvCapTelemetry {
     counts: [AtomicU64; NUM_SV_EVIDENCE_CAPS],
     local_wt_reads_downsampled: AtomicU64,
     poa_clusters_subsampled: AtomicU64,
+    sink_untripped_bins_evicted: AtomicU64,
+    asm_snp_bubble_dedup_capped_windows: AtomicU64,
     example_loci: Mutex<BTreeMap<&'static str, BTreeSet<String>>>,
 }
 
@@ -615,6 +641,8 @@ impl SvCapTelemetry {
             counts: [const { AtomicU64::new(0) }; NUM_SV_EVIDENCE_CAPS],
             local_wt_reads_downsampled: AtomicU64::new(0),
             poa_clusters_subsampled: AtomicU64::new(0),
+            sink_untripped_bins_evicted: AtomicU64::new(0),
+            asm_snp_bubble_dedup_capped_windows: AtomicU64::new(0),
             example_loci: Mutex::new(BTreeMap::new()),
         }
     }
@@ -673,6 +701,18 @@ impl SvCapTelemetry {
         atomic_saturating_add(&self.poa_clusters_subsampled, delta);
     }
 
+    /// Increments the informational `sink_untripped_bins_evicted` counter (`--stats-json` only).
+    #[inline]
+    pub fn record_sink_untripped_bins_evicted(&self, delta: u64) {
+        atomic_saturating_add(&self.sink_untripped_bins_evicted, delta);
+    }
+
+    /// Increments the informational `asm_snp_bubble_dedup_capped_windows` counter (`--stats-json` only).
+    #[inline]
+    pub fn record_asm_snp_bubble_dedup_capped_windows(&self, delta: u64) {
+        atomic_saturating_add(&self.asm_snp_bubble_dedup_capped_windows, delta);
+    }
+
     /// Returns the accumulated count for `category`.
     #[inline]
     #[must_use]
@@ -696,10 +736,25 @@ impl SvCapTelemetry {
         self.poa_clusters_subsampled.load(Ordering::Relaxed)
     }
 
-    /// Returns `true` iff any of the 17 evidence-limiting cap categories has count `> 0`.
+    /// Returns the informational `sink_untripped_bins_evicted` count.
+    #[inline]
+    #[must_use]
+    pub fn sink_untripped_bins_evicted(&self) -> u64 {
+        self.sink_untripped_bins_evicted.load(Ordering::Relaxed)
+    }
+
+    /// Returns the informational `asm_snp_bubble_dedup_capped_windows` count.
+    #[inline]
+    #[must_use]
+    pub fn asm_snp_bubble_dedup_capped_windows(&self) -> u64 {
+        self.asm_snp_bubble_dedup_capped_windows
+            .load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` iff any of the 20 evidence-limiting cap categories has count `> 0`.
     ///
-    /// Informational subsampling counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`)
-    /// never set `any_triggered`.
+    /// Informational counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`,
+    /// `sink_untripped_bins_evicted`, `asm_snp_bubble_dedup_capped_windows`) never set `any_triggered`.
     #[inline]
     #[must_use]
     pub fn any_triggered(&self) -> bool {
@@ -786,6 +841,16 @@ impl SvCapTelemetry {
             out,
             "{field_indent}\"poa_clusters_subsampled\": {},",
             self.poa_clusters_subsampled()
+        );
+        let _ = writeln!(
+            out,
+            "{field_indent}\"sink_untripped_bins_evicted\": {},",
+            self.sink_untripped_bins_evicted()
+        );
+        let _ = writeln!(
+            out,
+            "{field_indent}\"asm_snp_bubble_dedup_capped_windows\": {},",
+            self.asm_snp_bubble_dedup_capped_windows()
         );
 
         let active_loci: Vec<(&'static str, &BTreeSet<String>)> = map
@@ -892,12 +957,15 @@ mod tests {
 
     #[test]
     fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
-        assert_eq!(NUM_SV_EVIDENCE_CAPS, 17);
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 20);
         assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
         assert_eq!(
             SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
             "pass2_off_fasta_partners_skipped"
         );
+        assert_eq!(SvCapCategory::SvAlignScoreCapped.index(), 17);
+        assert_eq!(SvCapCategory::BamAuxTagOrOeaCapped.index(), 18);
+        assert_eq!(SvCapCategory::SvCollectorOrSinkEvicted.index(), 19);
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);
             assert!(!cat.name().is_empty());
@@ -909,15 +977,19 @@ mod tests {
         assert!(!tel.any_triggered());
         assert_eq!(tel.format_stderr_warning(), None);
 
-        // Informational subsampling counters MUST NOT trigger `any_triggered` or stderr warning.
+        // Informational counters MUST NOT trigger `any_triggered` or stderr warning.
         tel.record_local_wt_reads_downsampled(120);
         tel.record_poa_clusters_subsampled(3);
+        tel.record_sink_untripped_bins_evicted(7);
+        tel.record_asm_snp_bubble_dedup_capped_windows(2);
         assert!(!tel.any_triggered());
         assert_eq!(tel.format_stderr_warning(), None);
         let clean_json = tel.to_json_indented("  ");
         assert!(clean_json.contains("\"any_triggered\": false"));
         assert!(clean_json.contains("\"local_wt_reads_downsampled\": 120"));
         assert!(clean_json.contains("\"poa_clusters_subsampled\": 3"));
+        assert!(clean_json.contains("\"sink_untripped_bins_evicted\": 7"));
+        assert!(clean_json.contains("\"asm_snp_bubble_dedup_capped_windows\": 2"));
         assert!(clean_json.contains("\"example_loci\": {}"));
 
         // Out-of-order multi-threaded locus recording retains the exact 3 lexicographically-smallest loci.

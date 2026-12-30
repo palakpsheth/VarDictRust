@@ -1305,6 +1305,7 @@ impl TileSvSketch {
                 }
             });
             let key = (rec_tid, bin_idx, rec_is_rev);
+            let mut oea_dropped_this_rec = false;
             if let Some(bucket) = self.oea_anchors.get_mut(&key) {
                 if is_tumor {
                     let had_tumor = bucket.tumor_count > 0;
@@ -1342,6 +1343,7 @@ impl TileSvSketch {
             } else {
                 self.oea_overflowed = true;
                 self.dropped_oea_anchors = self.dropped_oea_anchors.saturating_add(1);
+                oea_dropped_this_rec = true;
             }
 
             let mate_is_unplaced = record
@@ -1351,9 +1353,15 @@ impl TileSvSketch {
                 || record.mate_alignment_start.is_none_or(|p| p.0 == 0);
             if mate_is_unplaced {
                 let qh = get_qh();
-                if self.unplaced_seen.len() < MAX_TILE_OEA_ANCHORS && self.unplaced_seen.insert(qh)
-                {
-                    self.unplaced_qname_hashes.push(qh);
+                if self.unplaced_seen.len() < MAX_TILE_OEA_ANCHORS {
+                    if self.unplaced_seen.insert(qh) {
+                        self.unplaced_qname_hashes.push(qh);
+                    }
+                } else {
+                    self.oea_overflowed = true;
+                    if !oea_dropped_this_rec {
+                        self.dropped_oea_anchors = self.dropped_oea_anchors.saturating_add(1);
+                    }
                 }
             }
         }
