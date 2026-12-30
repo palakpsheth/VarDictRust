@@ -58,6 +58,7 @@ VALID_SUITES = (
     "rnaseq",
     "ablation",
     "tiling",
+    "sv_ratchet",
     "all",
 )
 
@@ -85,9 +86,12 @@ def ensure_tool_paths() -> None:
         conda_root, "envs", "g4-tools", "bin"
     )
     oracle_bin = os.path.join(conda_root, "envs", "vardict-oracle", "bin")
+    truvari_bin = os.environ.get("TRUVARI_BIN") or os.path.join(
+        conda_root, "envs", "truvari-env", "bin"
+    )
     cur_parts = os.environ.get("PATH", "").split(os.pathsep)
     prepend = []
-    for cand in (g4_bin, oracle_bin):
+    for cand in (g4_bin, oracle_bin, truvari_bin):
         if os.path.isdir(cand) and cand not in cur_parts:
             prepend.append(cand)
     if prepend:
@@ -1369,6 +1373,7 @@ class RunCache:
         self.cache_dir = os.path.join(work_tmp, "run_cache")
         os.makedirs(self.cache_dir, exist_ok=True)
         self.threads_per_job = threads_per_job
+        self.max_engine_jobs = max_engine_jobs
         self.sem = threading.Semaphore(max_engine_jobs)
         self.audit_stats = audit_stats
         self._lock = threading.Lock()
@@ -13584,13 +13589,299 @@ fn main() {
     )
 
 
+def _filter_pass_sv_vcf(
+    raw_vcf_path: str,
+    out_vcf_gz: str,
+    *,
+    somatic_only: bool,
+) -> None:
+    """Filter VarDictRust VCF strictly to PASS (and somatic STATUS when paired), sort, bgzip, tabix."""
+    tmp_filt = out_vcf_gz + ".unsorted.vcf"
+    tmp_sorted = out_vcf_gz + ".sorted.vcf"
+    opener = gzip.open if raw_vcf_path.endswith(".gz") else open
+    with opener(raw_vcf_path, "rt", encoding="utf-8") as fin, open(
+        tmp_filt, "w", encoding="utf-8"
+    ) as fout:
+        for line in fin:
+            if line.startswith("#"):
+                fout.write(line)
+                continue
+            cols = line.split("\t", 8)
+            if len(cols) < 8:
+                continue
+            if cols[6] != "PASS":
+                continue
+            if somatic_only:
+                info_toks = cols[7].split(";")
+                status = ""
+                for tok in info_toks:
+                    if tok.startswith("STATUS="):
+                        status = tok.split("=", 1)[1].strip()
+                        break
+                if status not in ("StrongSomatic", "LikelySomatic"):
+                    continue
+            fout.write(line)
+    subprocess.run(
+        ["bcftools", "sort", "-O", "v", "-o", tmp_sorted, tmp_filt],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    with open(out_vcf_gz, "wb") as gz_out:
+        subprocess.run(["bgzip", "-c", tmp_sorted], check=True, stdout=gz_out)
+    subprocess.run(["tabix", "-p", "vcf", "-f", out_vcf_gz], check=True)
+    for tmp_p in (tmp_filt, tmp_sorted):
+        if os.path.exists(tmp_p):
+            os.remove(tmp_p)
+
+
+def run_suite_sv_ratchet(
+    p: Paths,
+    cache: RunCache,
+    metrics: dict[str, object],
+    metrics_lock: threading.Lock,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
+) -> None:
+    """Suite 6: Multi-chrom Truvari SV 4-quadrant ratchets across HG002 v5.0q_stvar and HG008 V0.6."""
+    truvari_bin = shutil.which("truvari")
+    if not truvari_bin:
+        raise RuntimeError(
+            "truvari not found on PATH (set TRUVARI_BIN or install truvari-env)"
+        )
+    g4 = str(p.g4_dir)
+    hg002_bam = os.path.join(g4, "hg002", "HG002.GRCh38.2x250.bam")
+    hg002_truth = os.path.join(g4, "hg002", "truth", "HG002_GRCh38_v5.0q_stvar.vcf.gz")
+    hg002_bench_bed = os.path.join(
+        g4, "hg002", "truth", "HG002_GRCh38_v5.0q_stvar.benchmark.bed"
+    )
+    hg002_c21_bed = str(p.root_dir / "harness" / "ratchets" / "hg002_chr21_15m_25m_sv.bed")
+    hg002_mc_bed = str(p.root_dir / "harness" / "ratchets" / "hg002_multichrom_sv.bed")
+
+    hg008_t = os.path.join(g4, "hg008", "HG008-T.slice.bam")
+    hg008_n = os.path.join(g4, "hg008", "HG008-N.slice.bam")
+    hg008_slices = os.path.join(g4, "hg008", "slices.bed")
+    hg008_truth = os.path.join(
+        g4,
+        "hg008",
+        "truth",
+        "GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz",
+    )
+    hg008_bench_bed = os.path.join(
+        g4,
+        "hg008",
+        "truth",
+        "GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed",
+    )
+
+    sv_specs = [
+        (
+            "hg002_chr21_15m_25m",
+            "GIAB_HG002_chr21_15m_25m_sv",
+            p.grch38_ref,
+            hg002_bam,
+            "HG002",
+            "HG002",
+            False,
+            hg002_c21_bed,
+            hg002_truth,
+            hg002_bench_bed,
+            [hg002_bam, hg002_c21_bed, hg002_truth, hg002_bench_bed],
+        ),
+        (
+            "hg002_multichrom",
+            "GIAB_HG002_multichrom_sv",
+            p.grch38_ref,
+            hg002_bam,
+            "HG002",
+            "HG002",
+            False,
+            hg002_mc_bed,
+            hg002_truth,
+            hg002_bench_bed,
+            [hg002_bam, hg002_mc_bed, hg002_truth, hg002_bench_bed],
+        ),
+        (
+            "hg008_slices_v06",
+            "GIAB_HG008_slices_v06_sv",
+            p.giab_ref,
+            f"{hg008_t}|{hg008_n}",
+            "HG008T|HG008N",
+            "HG008T",
+            True,
+            hg008_slices,
+            hg008_truth,
+            hg008_bench_bed,
+            [hg008_t, hg008_n, hg008_slices, hg008_truth, hg008_bench_bed],
+        ),
+    ]
+
+    sv_root = os.path.join(p.work_tmp, "sv_ratchet")
+    os.makedirs(sv_root, exist_ok=True)
+    sv_summary: dict[str, object] = {}
+    pinned_shas_by_slug: dict[str, dict[str, str]] = {}
+    for spec in sv_specs:
+        pinned_shas_by_slug[spec[0]] = _pin_input_shas(p, spec[10])
+
+    def _run_one_cell(spec: tuple, sv_mode: str) -> None:
+        (
+            slug,
+            cohort,
+            ref_fa,
+            bam_spec,
+            sample_arg,
+            comp_sample,
+            somatic_only,
+            slice_bed,
+            truth_vcf,
+            bench_bed,
+            _input_files,
+        ) = spec
+        cell_id = f"rwd_sv_{slug}_{sv_mode}"
+        cell_dir = os.path.join(sv_root, cell_id)
+        os.makedirs(cell_dir, exist_ok=True)
+        raw_vcf = os.path.join(cell_dir, "raw.vcf")
+        pass_vcf_gz = os.path.join(cell_dir, "pass.vcf.gz")
+        stats_json = os.path.join(cell_dir, "stats.json")
+        inter_bed = os.path.join(cell_dir, "inter.bed")
+        tr_out = os.path.join(cell_dir, "truvari")
+        if os.path.exists(tr_out):
+            shutil.rmtree(tr_out)
+
+        cmd = [
+            p.vdr_bin,
+            "-G",
+            ref_fa,
+            "-b",
+            bam_spec,
+            "-N",
+            sample_arg,
+            "--preset",
+            "wgs",
+            "--compat=off",
+            f"--sv={sv_mode}",
+            "--stats-json",
+            stats_json,
+            "--output",
+            raw_vcf,
+            "-c",
+            "1",
+            "-S",
+            "2",
+            "-E",
+            "3",
+            "-z",
+            "-th",
+            str(cache.threads_per_job),
+            slice_bed,
+        ]
+        if somatic_only:
+            cmd.append("--fisher")
+        t_start = time.monotonic()
+        with cache.sem:
+            with cache._lock:
+                cache.logical_requests += 1
+                cache.unique_spawns += 1
+            subprocess.run(cmd, check=True)
+        elapsed_s = round(time.monotonic() - t_start, 2)
+
+        _filter_pass_sv_vcf(raw_vcf, pass_vcf_gz, somatic_only=somatic_only)
+
+        slice_ivs = confusion_ratchet.parse_bed_intervals(slice_bed)
+        bench_ivs = confusion_ratchet.parse_bed_intervals(bench_bed)
+        inter_ivs = confusion_ratchet.intersect_intervals_with_bed(slice_ivs, bench_ivs)
+        with open(inter_bed, "w", encoding="utf-8") as bfh:
+            for chrom in sorted(inter_ivs):
+                for s0, e0 in inter_ivs[chrom]:
+                    bfh.write(f"{chrom}\t{s0}\t{e0}\n")
+
+        # Do NOT pass --passonly: HG002_GRCh38_v5.0q_stvar.vcf.gz uses FILTER='.' while
+        # pass_vcf_gz is already strictly filtered to PASS (and somatic STATUS when paired).
+        tr_cmd = [
+            truvari_bin,
+            "bench",
+            "-b",
+            truth_vcf,
+            "-c",
+            pass_vcf_gz,
+            "-f",
+            ref_fa,
+            "--includebed",
+            inter_bed,
+            "--cSample",
+            comp_sample,
+            "--sizemin",
+            "50",
+            "--sizefilt",
+            "50",
+            "--refdist",
+            "500",
+            "--pctsize",
+            "0.7",
+            "--pctseq",
+            "0",
+            "-o",
+            tr_out,
+        ]
+        subprocess.run(tr_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        quad_data = confusion_ratchet.compute_truvari_quadrants(
+            tr_out, truth_vcf, inter_ivs
+        )
+        qs = quad_data["quadrants"]
+        if qs["tp_baseline"] + qs["fn"] <= 0:
+            raise AssertionError(
+                f"{cell_id}: degenerate truth count TP+FN=0 (check FILTER/BED intersection)"
+            )
+        sv_caps_payload: dict[str, object] = {}
+        if os.path.isfile(stats_json):
+            st = json.loads(Path(stats_json).read_text(encoding="utf-8"))
+            sv_caps_payload = st.get("sv_caps") or {}
+        if ratchet_cells is not None:
+            entry: dict[str, object] = {
+                "cohort": cohort,
+                "mode": f"{'somatic' if somatic_only else 'simple'}_sv_{sv_mode}",
+                "compat_tier": "off",
+                "lock_policy": "monotonic",
+                "cell_kind": "truth_sv",
+                "input_sha256": dict(pinned_shas_by_slug[slug]),
+                **quad_data,
+            }
+            with metrics_lock:
+                ratchet_cells[cell_id] = entry
+        with metrics_lock:
+            sv_summary[cell_id] = {
+                "elapsed_s": elapsed_s,
+                **qs,
+                "sv_caps_nonzero": {
+                    k: v
+                    for k, v in sv_caps_payload.items()
+                    if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                },
+            }
+        print(
+            f"  [PASS SV Ratchet] {cell_id}: TP={qs['tp_baseline']}/{qs['tp_call']} "
+            f"FP={qs['fp']} FN={qs['fn']} TN={qs['tn_bases']} ({elapsed_s}s)",
+            flush=True,
+        )
+
+    jobs = [(spec, mode) for spec in sv_specs for mode in ("local", "graph", "full")]
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, min(len(jobs), cache.max_engine_jobs))
+    ) as pool:
+        futs = [pool.submit(_run_one_cell, spec, mode) for spec, mode in jobs]
+        for fut in futs:
+            fut.result()
+
+    with metrics_lock:
+        metrics["sv_ratchet"] = sv_summary
+
+
 def ratchet_required(
     skip_ratchet_check: bool, ratchet_cells: Mapping[str, object], suite: str
 ) -> bool:
-    """Fail-closed: --suite all always verifies the RWD ratchet, even with zero live cells."""
+    """Fail-closed: --suite all and sv_ratchet always verify the RWD ratchet."""
     if skip_ratchet_check:
         return False
-    return bool(ratchet_cells) or suite == "all"
+    return bool(ratchet_cells) or suite in ("all", "sv_ratchet")
 
 
 def _validate_output_file_arg(
@@ -13835,6 +14126,8 @@ def main() -> int:
         )
 
         suite = args.suite
+        truvari_available = shutil.which("truvari") is not None
+        ran_sv_ratchet = False
         if suite == "all":
             # Execute independent DAG branches concurrently while RunCache + Semaphores bound CPU/RAM!
             tasks: list[Callable[[], None]] = [
@@ -13861,6 +14154,17 @@ def main() -> int:
                 lambda: run_suite_tiling(paths, cache, metrics, metrics_lock),
                 lambda: run_suite_ablation(paths, cache, metrics, metrics_lock),
             ]
+            if truvari_available:
+                ran_sv_ratchet = True
+                tasks.append(
+                    lambda: run_suite_sv_ratchet(
+                        paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
+                    )
+                )
+            else:
+                print(
+                    "  [Notice] truvari not found on PATH; skipping sv_ratchet in --suite all (enforcing --require-group live_rtg)"
+                )
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as dag_pool:
                 futs = [dag_pool.submit(fn) for fn in tasks]
                 for fut in futs:
@@ -13921,6 +14225,11 @@ def main() -> int:
             run_suite_tiling(paths, cache, metrics, metrics_lock)
         elif suite == "ablation":
             run_suite_ablation(paths, cache, metrics, metrics_lock)
+        elif suite == "sv_ratchet":
+            ran_sv_ratchet = True
+            run_suite_sv_ratchet(
+                paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
+            )
 
         # Pillar B: Emit or hard-enforce the RWD clinical 4-quadrant confusion-matrix ratchet
         if emit_rwd_ratchet_path is not None:
@@ -13956,7 +14265,15 @@ def main() -> int:
                 obs_path,
             ]
             if suite == "all":
-                rc_cmd.extend(["--from-evidence", "--require-group", "all"])
+                rc_cmd.extend(
+                    [
+                        "--from-evidence",
+                        "--require-group",
+                        "all" if ran_sv_ratchet else "live_rtg",
+                    ]
+                )
+            elif suite == "sv_ratchet":
+                rc_cmd.extend(["--require-group", "live_sv"])
             else:
                 rc_cmd.append("--allow-subset")
             subprocess.run(rc_cmd, check=True)

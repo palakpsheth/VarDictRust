@@ -40,13 +40,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any
 
 SCHEMA_VERSION = 1
 FROZEN_TIERS = frozenset({"vardictjava", "v1.1", "v1.2", "v1.3"})
 ACTIVE_TIERS = frozenset({"off"})
 ALL_TIERS = FROZEN_TIERS | ACTIVE_TIERS
-VALID_CELL_KINDS = frozenset({"truth", "wt_negative_control"})
+VALID_CELL_KINDS = frozenset({"truth", "truth_sv", "wt_negative_control"})
 VALID_LOCK_POLICIES = frozenset({"exact", "monotonic"})
 
 HIGHER_IS_BETTER = (
@@ -157,6 +159,74 @@ EVIDENCE_TRUTH_CELLS: dict[str, tuple[str, str]] = {
 
 _SHA_MEMO: dict[Path, str] = {}
 _SHACACHE_DISK: dict[Path, dict[str, str]] = {}
+_SHA_LOCK = threading.Lock()
+_SHA_INFLIGHT: dict[Path, threading.Event] = {}
+_SHACACHE_LOCK_STALE_S = 30.0
+
+
+def _persist_shacache_entry(cp: Path, cache_key: str, digest: str) -> None:
+    """Atomically merge one SHA-256 entry into `cp` under sibling `.shacache.lock`."""
+    try:
+        cp.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    lock = cp.parent / ".shacache.lock"
+    deadline = time.time() + _SHACACHE_LOCK_STALE_S
+    acquired = False
+    while True:
+        try:
+            os.mkdir(lock)
+            acquired = True
+            break
+        except FileExistsError:
+            if lock.is_symlink():
+                return
+            try:
+                if time.time() - lock.stat().st_mtime > _SHACACHE_LOCK_STALE_S:
+                    shutil.rmtree(lock, ignore_errors=True)
+                    continue
+            except OSError:
+                continue
+            if time.time() > deadline:
+                return
+            time.sleep(0.01)
+        except OSError:
+            return
+    try:
+        disk_data: dict[str, str] = {}
+        if cp.is_file():
+            try:
+                loaded = json.loads(cp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    disk_data = {
+                        str(k): str(v)
+                        for k, v in loaded.items()
+                        if isinstance(v, str) and SHA256_RE.match(v)
+                    }
+            except (OSError, ValueError):
+                disk_data = {}
+        disk_data[cache_key] = digest
+        if len(disk_data) > 5000:
+            disk_data = {
+                kk: v
+                for kk, v in disk_data.items()
+                if os.path.exists(kk.split("|", 1)[0])
+            }
+        fd, tmp_name = tempfile.mkstemp(prefix=".shacache.", suffix=".tmp", dir=cp.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(disk_data, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, cp)
+        except OSError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    finally:
+        if acquired:
+            shutil.rmtree(lock, ignore_errors=True)
 
 
 def sha256_file(path: str | Path) -> str:
@@ -169,33 +239,58 @@ def sha256_file(path: str | Path) -> str:
 
 
 def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> str:
-    """Hash actual file content using an in-memory memo and optional stat-keyed disk cache."""
+    """Hash actual file content with thread-safe singleflight and atomic disk persistence."""
     rp = Path(path).resolve()
-    if rp in _SHA_MEMO:
-        return _SHA_MEMO[rp]
     st = rp.stat()
     cache_key = f"{rp}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
-    if shacache_path is not None:
-        cp = shacache_path.resolve()
-        if cp not in _SHACACHE_DISK:
-            if cp.is_file():
-                try:
-                    loaded = json.loads(cp.read_text(encoding="utf-8"))
-                    _SHACACHE_DISK[cp] = loaded if isinstance(loaded, dict) else {}
-                except Exception:
-                    _SHACACHE_DISK[cp] = {}
+    cp = shacache_path.resolve() if shacache_path is not None else None
+    while True:
+        wait_ev: threading.Event | None = None
+        is_owner = False
+        with _SHA_LOCK:
+            memo_hit = _SHA_MEMO.get(rp)
+            if memo_hit is not None:
+                return memo_hit
+            if cp is not None:
+                if cp not in _SHACACHE_DISK:
+                    if cp.is_file():
+                        try:
+                            loaded = json.loads(cp.read_text(encoding="utf-8"))
+                            _SHACACHE_DISK[cp] = loaded if isinstance(loaded, dict) else {}
+                        except Exception:
+                            _SHACACHE_DISK[cp] = {}
+                    else:
+                        _SHACACHE_DISK[cp] = {}
+                hit = _SHACACHE_DISK[cp].get(cache_key)
+                if isinstance(hit, str) and SHA256_RE.match(hit):
+                    _SHA_MEMO[rp] = hit
+                    return hit
+            existing_ev = _SHA_INFLIGHT.get(rp)
+            if existing_ev is not None:
+                wait_ev = existing_ev
             else:
-                _SHACACHE_DISK[cp] = {}
-        hit = _SHACACHE_DISK[cp].get(cache_key)
-        if isinstance(hit, str) and SHA256_RE.match(hit):
-            _SHA_MEMO[rp] = hit
-            return hit
-    digest = sha256_file(rp)
-    _SHA_MEMO[rp] = digest
-    if shacache_path is not None:
-        cp = shacache_path.resolve()
-        _SHACACHE_DISK.setdefault(cp, {})[cache_key] = digest
-    return digest
+                ev = threading.Event()
+                _SHA_INFLIGHT[rp] = ev
+                is_owner = True
+        if wait_ev is not None:
+            wait_ev.wait()
+            continue
+        if is_owner:
+            break
+    try:
+        digest = sha256_file(rp)
+        with _SHA_LOCK:
+            _SHA_MEMO[rp] = digest
+            if cp is not None:
+                _SHACACHE_DISK.setdefault(cp, {})[cache_key] = digest
+        if cp is not None:
+            _persist_shacache_entry(cp, cache_key, digest)
+        return digest
+    finally:
+        with _SHA_LOCK:
+            ev = _SHA_INFLIGHT.pop(rp, None)
+            if ev is not None:
+                ev.set()
 
 
 def union_interval_maps(
@@ -339,6 +434,133 @@ def parse_rtg_summary_full(summary_path: str | Path) -> dict[str, dict[str, Any]
     if none_row is None:
         raise ValueError(f"Missing 'None' row in RTG summary: {summary_path}")
     return {"none": none_row, "optimal": best_row or none_row}
+
+
+def _parse_first_int(raw: str | None) -> int | None:
+    if not raw or raw == ".":
+        return None
+    head = raw.split(",", 1)[0].strip()
+    if not head or head == ".":
+        return None
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def sv_vcf_ref_intervals(
+    vcf_path: str | Path,
+    bed_intervals: dict[str, list[tuple[int, int]]] | None = None,
+    *,
+    max_span_bp: int = 10_000_000,
+) -> dict[str, list[tuple[int, int]]]:
+    """Extract reference intervals for explicit, symbolic (`<DEL>/<DUP>/<INV>/<INS>`), and `BND` SV VCF records.
+
+    Safely ignores hostile or malformed INFO tags (`SVLEN=-120,-80`, `SVLEN=.`, `END < POS`, missing `END`),
+    clamping symbolic spans to `[1, max_span_bp]`.
+    """
+    raw: dict[str, list[tuple[int, int]]] = {}
+    if not os.path.isfile(vcf_path):
+        return raw
+    opener = gzip.open if str(vcf_path).endswith(".gz") else open
+    with opener(vcf_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if not line or line.startswith("#"):
+                continue
+            cols = line.split("\t", 8)
+            if len(cols) < 5:
+                continue
+            chrom = cols[0]
+            try:
+                pos1 = int(cols[1])
+            except ValueError:
+                continue
+            if pos1 < 1:
+                continue
+            ref = cols[3]
+            alt = cols[4]
+            if alt == ".":
+                continue
+            info_raw = cols[7].strip() if len(cols) >= 8 else ""
+            info_map: dict[str, str] = {}
+            if info_raw and info_raw != ".":
+                for tok in info_raw.split(";"):
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        info_map[k] = v
+            pos0 = pos1 - 1
+            ref_len = max(1, len(ref))
+            end_val = _parse_first_int(info_map.get("END"))
+            alt_first = alt.split(",", 1)[0].upper()
+            if end_val is not None and end_val >= pos1:
+                end0 = min(end_val, pos0 + max_span_bp)
+            elif alt_first.startswith(("<DEL", "<DUP", "<INV", "<CNV")):
+                svlen_val = _parse_first_int(info_map.get("SVLEN"))
+                if svlen_val is not None and svlen_val != 0:
+                    span = max(1, min(abs(svlen_val), max_span_bp))
+                    end0 = pos0 + span
+                else:
+                    end0 = pos0 + ref_len
+            else:
+                end0 = pos0 + ref_len
+            end0 = max(pos0 + 1, end0)
+            raw.setdefault(chrom, []).append((pos0, end0))
+    merged = {c: merge_intervals(ivs) for c, ivs in raw.items()}
+    if bed_intervals is not None:
+        return intersect_intervals_with_bed(merged, bed_intervals)
+    return merged
+
+
+def compute_truvari_quadrants(
+    truvari_out_dir: str | Path,
+    truth_vcf: str | Path,
+    bed_intervals: str | Path | dict[str, list[tuple[int, int]]],
+) -> dict[str, Any]:
+    """Compute exact 4-quadrant SV confusion-matrix counts from a Truvari output directory."""
+    truvari_dir = Path(truvari_out_dir)
+    summary = json.loads((truvari_dir / "summary.json").read_text(encoding="utf-8"))
+    if isinstance(bed_intervals, dict):
+        bed_ivs = {c: merge_intervals(ivs) for c, ivs in bed_intervals.items()}
+    else:
+        bed_ivs = parse_bed_intervals(bed_intervals)
+    eval_bed_bases = interval_union_bases(bed_ivs)
+    tp_base_vcf = truvari_dir / "tp-base.vcf.gz"
+    fn_vcf = truvari_dir / "fn.vcf.gz"
+    if tp_base_vcf.is_file() and fn_vcf.is_file():
+        truth_ivs = union_interval_maps(
+            sv_vcf_ref_intervals(tp_base_vcf, bed_ivs),
+            sv_vcf_ref_intervals(fn_vcf, bed_ivs),
+        )
+    else:
+        truth_ivs = sv_vcf_ref_intervals(truth_vcf, bed_ivs)
+    truth_ref_bases = interval_union_bases(truth_ivs)
+    fp_count = int(summary["FP"])
+    fn_count = int(summary["FN"])
+    tp_base = int(summary["TP-base"])
+    tp_comp = int(summary["TP-comp"])
+    fp_vcf = truvari_dir / "fp.vcf.gz"
+    if fp_vcf.is_file():
+        fp_ivs = sv_vcf_ref_intervals(fp_vcf, bed_ivs)
+        fp_ref_span = interval_union_bases(fp_ivs)
+        non_tn_bases = interval_union_bases(union_interval_maps(truth_ivs, fp_ivs))
+    else:
+        fp_ref_span = fp_count
+        non_tn_bases = truth_ref_bases + fp_ref_span
+    tn_bases = max(0, eval_bed_bases - non_tn_bases)
+    tn_sites = max(0, (eval_bed_bases - truth_ref_bases) - fp_count)
+    return {
+        "quadrants": {
+            "tp_baseline": tp_base,
+            "tp_call": tp_comp,
+            "fp": fp_count,
+            "fn": fn_count,
+            "tn_bases": int(tn_bases),
+            "tn_sites": int(tn_sites),
+        },
+        "eval_bed_bases": eval_bed_bases,
+        "truth_ref_bases": truth_ref_bases,
+        "fp_ref_span": fp_ref_span,
+    }
 
 
 def compute_rtg_quadrants(
@@ -1278,7 +1500,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from-evidence", action="store_true", help="With --check-rwd, verify benchmarks/evidence/*-truth.json cells.")
     parser.add_argument("--observed", type=Path, default=None, help="Observed cells JSON file for --check-rwd or --tighten.")
     parser.add_argument("--allow-subset", action="store_true", help="Allow observed JSON to cover a subset of ratchet cells.")
-    parser.add_argument("--require-group", choices=("all", "live", "evidence"), default="all", help="Which RWD cell group is mandatory.")
+    parser.add_argument(
+        "--require-group",
+        choices=("all", "live", "live_rtg", "live_sv", "evidence"),
+        default="all",
+        help="Which RWD cell group is mandatory.",
+    )
     parser.add_argument("--tighten", type=Path, default=None, help="One-way tighten the specified ratchet JSON from --observed.")
     parser.add_argument("--verify-git-monotonic", metavar="BASE_REF", default=None, help="Anti-tamper git guard comparing HEAD ratchets against BASE_REF.")
     args = parser.parse_args(argv)
@@ -1359,10 +1586,13 @@ def main(argv: list[str] | None = None) -> int:
         checked = 0
         for cid, exp_cell in sorted(ratchet["cells"].items()):
             is_ev = cid in EVIDENCE_TRUTH_CELLS
+            is_sv = exp_cell.get("cell_kind") == "truth_sv"
             in_group = (
                 args.require_group == "all"
                 or (args.require_group == "evidence" and is_ev)
                 or (args.require_group == "live" and not is_ev)
+                or (args.require_group == "live_rtg" and not is_ev and not is_sv)
+                or (args.require_group == "live_sv" and is_sv)
             )
             if cid not in obs_cells:
                 if in_group and not args.allow_subset:

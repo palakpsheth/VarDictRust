@@ -491,6 +491,146 @@ class TestConfusionRatchet(unittest.TestCase):
         for wc in wt_cells:
             self.assertEqual(wc["quadrants"]["fp_hotspot_wt"], 0)
 
+    def test_sv_vcf_ref_intervals_truvari_quadrants_and_require_groups(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = pathlib.Path(tmpdir)
+            bed_ivs = {"chr1": [(0, 1000)], "chr2": [(0, 500)]}
+
+            truth_vcf = td / "truth_sv.vcf"
+            truth_vcf.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                # Symbolic DEL using valid END (1-based 101..=200 => 0-based [100, 200), 100 bp)
+                "chr1\t101\tsv1\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=200;SVLEN=-100\n"
+                # Hostile multi-valued SVLEN=-120,-80 with missing END => falls back to abs(-120)=120 bp [300, 420)
+                "chr1\t301\tsv2\tA\t<DUP:TANDEM>\t.\tPASS\tSVTYPE=DUP;SVLEN=-120,-80\n"
+                # Hostile END < POS and SVLEN=. => clamped to [500, 501) (1 bp)
+                "chr1\t501\tsv3\tG\t<INV>\t.\tPASS\tEND=400;SVLEN=.\n"
+                # BND => 1 bp [10, 11)
+                "chr2\t11\tbnd1\tC\tC[chr1:900[\t.\tPASS\tSVTYPE=BND\n",
+                encoding="utf-8",
+            )
+            # Unrelated <50 bp SNV VCF passed as a separate file must NOT pollute Truvari SV quadrants
+            snv_noise_vcf = td / "snv_noise.vcf"
+            snv_noise_vcf.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "chr1\t800\tsnv1\tA\tG\t.\tPASS\t.\n"
+                "chr1\t801\tsnv2\tC\tT\t.\tPASS\t.\n",
+                encoding="utf-8",
+            )
+            tr_dir = td / "truvari"
+            tr_dir.mkdir()
+            (tr_dir / "summary.json").write_text(
+                json.dumps({"TP-base": 1, "TP-comp": 1, "FP": 1, "FN": 3}),
+                encoding="utf-8",
+            )
+            with gzip.open(tr_dir / "tp-base.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    "chr1\t101\tsv1\tN\t<DEL>\t.\t.\tSVTYPE=DEL;END=200;SVLEN=-100\n"
+                )
+            with gzip.open(tr_dir / "fn.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    "chr1\t301\tsv2\tA\t<DUP:TANDEM>\t.\tPASS\tSVTYPE=DUP;SVLEN=-120,-80\n"
+                    "chr1\t501\tsv3\tG\t<INV>\t.\tPASS\tEND=400;SVLEN=.\n"
+                    "chr2\t11\tbnd1\tC\tC[chr1:900[\t.\tPASS\tSVTYPE=BND\n"
+                )
+            with gzip.open(tr_dir / "fp.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "##fileformat=VCFv4.2\n"
+                    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                    # 10 bp FP DEL inside BED => fp_ref_span=10, tn_bases=1500-(222+10)=1268
+                    "chr1\t701\tc2\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=710\n"
+                    # Outside BED (must be clipped away)
+                    "chr1\t2000\tc3\tT\t<DEL>\t.\tPASS\tEND=2500\n"
+                )
+
+            ivs = cr.sv_vcf_ref_intervals(truth_vcf, bed_ivs)
+            self.assertEqual(ivs["chr1"], [(100, 200), (300, 420), (500, 501)])
+            self.assertEqual(ivs["chr2"], [(10, 11)])
+
+            res = cr.compute_truvari_quadrants(tr_dir, truth_vcf, bed_ivs)
+            self.assertEqual(res["eval_bed_bases"], 1500)
+            self.assertEqual(res["truth_ref_bases"], 222)
+            self.assertEqual(res["fp_ref_span"], 10)
+            self.assertEqual(res["quadrants"]["tp_baseline"], 1)
+            self.assertEqual(res["quadrants"]["tp_call"], 1)
+            self.assertEqual(res["quadrants"]["fp"], 1)
+            self.assertEqual(res["quadrants"]["fn"], 3)
+            self.assertEqual(res["quadrants"]["tn_bases"], 1268)
+            self.assertEqual(res["quadrants"]["tn_sites"], 1277)
+
+            # Verify sha256_file_cached persists digests to disk atomically
+            shacache_p = td / ".shacache.json"
+            digest = cr.sha256_file_cached(truth_vcf, shacache_path=shacache_p)
+            self.assertTrue(shacache_p.is_file())
+            persisted = json.loads(shacache_p.read_text(encoding="utf-8"))
+            self.assertIn(digest, persisted.values())
+
+            # Schema + --require-group live_rtg vs live_sv vs all
+            fake_repo = td / "repo"
+            rdir = fake_repo / "harness" / "ratchets"
+            rdir.mkdir(parents=True)
+            sha_a = "a" * 64
+            ratchet_data = {
+                "schema_version": cr.SCHEMA_VERSION,
+                "tier": "rwd_clinical",
+                "cells": {
+                    "rwd_rtg_cell": {
+                        "cohort": "c1",
+                        "mode": "simple",
+                        "compat_tier": "off",
+                        "lock_policy": "monotonic",
+                        "cell_kind": "truth",
+                        "input_sha256": {"in.bam": sha_a},
+                        "quadrants": {"tp_baseline": 10, "tp_call": 10, "fp": 1, "fn": 0, "tn_bases": 90, "tn_sites": 90},
+                    },
+                    "rwd_sv_cell": {
+                        "cohort": "c1_sv",
+                        "mode": "simple_sv_full",
+                        "compat_tier": "off",
+                        "lock_policy": "monotonic",
+                        "cell_kind": "truth_sv",
+                        "input_sha256": {"in.bam": sha_a},
+                        "quadrants": dict(res["quadrants"]),
+                    },
+                },
+            }
+            self.assertEqual(cr.validate_ratchet_schema(ratchet_data, "sv"), [])
+            (rdir / "rwd_clinical_confusion_ratchet.json").write_text(
+                json.dumps(ratchet_data), encoding="utf-8"
+            )
+            obs_only_rtg = td / "obs_rtg.json"
+            obs_only_rtg.write_text(
+                json.dumps({"cells": {"rwd_rtg_cell": ratchet_data["cells"]["rwd_rtg_cell"]}}),
+                encoding="utf-8",
+            )
+            obs_only_sv = td / "obs_sv.json"
+            obs_only_sv.write_text(
+                json.dumps({"cells": {"rwd_sv_cell": ratchet_data["cells"]["rwd_sv_cell"]}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_rtg), "--require-group", "live_rtg"]),
+                0,
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_sv), "--require-group", "live_sv"]),
+                0,
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_rtg), "--require-group", "all"]),
+                1,
+            )
+            self.assertEqual(
+                cr.main(["--repo-root", str(fake_repo), "--check-rwd", "--observed", str(obs_only_rtg), "--require-group", "live_sv"]),
+                1,
+            )
+
     def test_security_hardening_vdr_bin_and_path_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             td = pathlib.Path(tmpdir)
