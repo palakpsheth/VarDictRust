@@ -14,8 +14,8 @@ use crate::types::{Pos1, VardictError};
 use std::collections::BTreeMap;
 
 /// Maximum number of active `256 bp` genomic bins retained simultaneously in [`BinDensityTracker`]
-/// (`256 * 256 bp = 65,536 bp` sliding frontier, `< 16 KiB` RAM).
-pub const MAX_ACTIVE_BINS: usize = 256;
+/// (`512 * 256 bp = 131,072 bp > 100 kbp` default tile, `< 32 KiB` RAM).
+pub const MAX_ACTIVE_BINS: usize = 512;
 
 /// Empirically calibrated (`M0`) three-tier `O(1)` composite collapsed-repeat sink guard configuration.
 ///
@@ -391,23 +391,24 @@ struct ActiveBinSlot {
     counters: BinCounters,
 }
 
-/// Bounded `O(1)` sliding genomic bin density tracker (`<= 256` active bins, `< 16 KiB` RAM).
+/// Bounded `O(1)` sliding genomic bin density tracker (`<= 512` active bins, `< 32 KiB` RAM).
 ///
-/// Combines a compact `BTreeMap<u32, u8>` coordinate index (`<= 5.4 KiB` worst-case B-tree heap)
-/// with a fixed-capacity `<= 256`-slot table (`<= 8.0 KiB`) storing [`BinCounters`], a monotonic
-/// `u64` `last_touch_tick`, and `tripped: bool` (`< 14 KiB < 16 KiB` total RAM).
+/// Combines a compact `BTreeMap<u32, u16>` coordinate index (`<= 12.0 KiB` worst-case B-tree heap)
+/// with a fixed-capacity `<= 512`-slot table (`<= 16.0 KiB`) storing [`BinCounters`], a monotonic
+/// `u64` `last_touch_tick`, and `tripped: bool` (`< 32 KiB` total RAM).
 ///
-/// When a newly encountered bin arrives at capacity (`256` active bins), the tracker evicts the
+/// When a newly encountered bin arrives at capacity (`512` active bins), the tracker evicts the
 /// least-recently-updated **untripped** bin first, evicting the oldest tripped bin only if all
-/// `256` active bins have tripped — preventing both out-of-order ping-pong thrashing and
-/// post-65.5 kbp sink amnesia across large tiles.
+/// `512` active bins have tripped — preventing both out-of-order ping-pong thrashing and
+/// post-131 kbp sink amnesia across large tiles.
 #[derive(Clone, Debug)]
 pub struct BinDensityTracker {
     config: SinkGuardConfig,
-    index: BTreeMap<u32, u8>,
+    index: BTreeMap<u32, u16>,
     slots: Vec<ActiveBinSlot>,
     next_tick: u64,
     evicted_bins: u64,
+    tripped_evicted_bins: u64,
     tripped_bin_events: u64,
 }
 
@@ -422,6 +423,7 @@ impl BinDensityTracker {
             slots: Vec::new(),
             next_tick: 0,
             evicted_bins: 0,
+            tripped_evicted_bins: 0,
             tripped_bin_events: 0,
         }
     }
@@ -471,6 +473,20 @@ impl BinDensityTracker {
         self.evicted_bins
     }
 
+    /// Tripped sink bins evicted (warning-tier; indicates potential sink amnesia).
+    #[inline]
+    #[must_use]
+    pub const fn tripped_evicted_bins(&self) -> u64 {
+        self.tripped_evicted_bins
+    }
+
+    /// Routine untripped bins evicted (informational `--stats-json`-only counter).
+    #[inline]
+    #[must_use]
+    pub const fn untripped_evicted_bins(&self) -> u64 {
+        self.evicted_bins.saturating_sub(self.tripped_evicted_bins)
+    }
+
     /// Number of distinct bin transitions into a tripped state observed so far.
     #[inline]
     #[must_use]
@@ -488,15 +504,15 @@ impl BinDensityTracker {
         })
     }
 
-    /// Upper-bound estimate of total stack + `Vec` + `BTreeMap` heap memory in bytes (guaranteed `< 16 KiB`).
+    /// Upper-bound estimate of total stack + `Vec` + `BTreeMap` heap memory in bytes (guaranteed `< 32 KiB`).
     ///
-    /// Accounts for `size_of::<Self>()`, `slots.capacity() * size_of::<ActiveBinSlot>()` (`<= 8,192 B`),
-    /// and worst-case 50% `std::collections::BTreeMap<u32, u8>` (`B = 6`) node occupancy (`<= 52`
-    /// `72 B` leaves + `<= 10` `168 B` internal nodes = `<= 22 B/entry`, `<= 5,632 B` at `256` bins).
+    /// Accounts for `size_of::<Self>()`, `slots.capacity() * size_of::<ActiveBinSlot>()` (`<= 16,384 B`),
+    /// and worst-case 50% `std::collections::BTreeMap<u32, u16>` (`B = 6`) node occupancy (`<= 24 B/entry`,
+    /// `<= 12,288 B` at `512` bins).
     #[inline]
     #[must_use]
     pub fn approx_ram_bytes(&self) -> usize {
-        const WORST_CASE_BTREE_U32_U8_BYTES_PER_ENTRY: usize = 22;
+        const WORST_CASE_BTREE_U32_U16_BYTES_PER_ENTRY: usize = 24;
         let slots_bytes = self
             .slots
             .capacity()
@@ -504,7 +520,7 @@ impl BinDensityTracker {
         let btree_bytes = self
             .index
             .len()
-            .saturating_mul(WORST_CASE_BTREE_U32_U8_BYTES_PER_ENTRY);
+            .saturating_mul(WORST_CASE_BTREE_U32_U16_BYTES_PER_ENTRY);
         std::mem::size_of::<Self>()
             .saturating_add(slots_bytes)
             .saturating_add(btree_bytes)
@@ -517,6 +533,7 @@ impl BinDensityTracker {
         self.slots.clear();
         self.next_tick = 0;
         self.evicted_bins = 0;
+        self.tripped_evicted_bins = 0;
         self.tripped_bin_events = 0;
     }
 
@@ -616,7 +633,7 @@ impl BinDensityTracker {
                 self.slots
                     .reserve_exact(MAX_ACTIVE_BINS.saturating_sub(self.slots.len()));
             }
-            let slot_idx = u8::try_from(self.slots.len()).ok()?;
+            let slot_idx = u16::try_from(self.slots.len()).ok()?;
             self.slots.push(ActiveBinSlot {
                 bin_id,
                 tripped: is_tripped,
@@ -625,13 +642,13 @@ impl BinDensityTracker {
             });
             self.index.insert(bin_id, slot_idx);
         } else {
-            let (victim_usize, victim_old_bin_id) = self
+            let (victim_usize, victim_old_bin_id, victim_was_tripped) = self
                 .slots
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, s)| (s.tripped, s.last_touch_tick, s.bin_id))
-                .map(|(idx, s)| (idx, s.bin_id))?;
-            let victim_u8 = u8::try_from(victim_usize).ok()?;
+                .map(|(idx, s)| (idx, s.bin_id, s.tripped))?;
+            let victim_u16 = u16::try_from(victim_usize).ok()?;
             let _ = self.index.remove(&victim_old_bin_id);
             let slot = self.slots.get_mut(victim_usize)?;
             *slot = ActiveBinSlot {
@@ -640,8 +657,11 @@ impl BinDensityTracker {
                 last_touch_tick: tick,
                 counters,
             };
-            self.index.insert(bin_id, victim_u8);
+            self.index.insert(bin_id, victim_u16);
             self.evicted_bins = self.evicted_bins.saturating_add(1);
+            if victim_was_tripped {
+                self.tripped_evicted_bins = self.tripped_evicted_bins.saturating_add(1);
+            }
         }
 
         let tier = tripped_tier?;
@@ -1128,18 +1148,25 @@ mod tests {
             assert!(tracker.observe_read(pos, 60).is_none());
             assert!(tracker.active_bin_count() <= MAX_ACTIVE_BINS);
             assert!(
-                tracker.approx_ram_bytes() < 16 * 1024,
-                "RAM {} exceeded 16 KiB budget at bin {bin_idx}",
+                tracker.approx_ram_bytes() < 32 * 1024,
+                "RAM {} exceeded 32 KiB budget at bin {bin_idx}",
                 tracker.approx_ram_bytes()
             );
         }
         assert_eq!(tracker.active_bin_count(), MAX_ACTIVE_BINS);
         assert_eq!(tracker.evicted_bins(), 1024 - (MAX_ACTIVE_BINS as u64));
-
-        // Bins 0..768 were evicted; bins 768..1024 remain active with count == 1 in sorted order.
-        assert!(tracker.counters_at(Pos1(767 * 256 + 1)).is_none());
+        assert_eq!(tracker.tripped_evicted_bins(), 0);
         assert_eq!(
-            tracker.counters_at(Pos1(768 * 256 + 1)),
+            tracker.untripped_evicted_bins(),
+            1024 - (MAX_ACTIVE_BINS as u64)
+        );
+
+        let first_surviving = (1024 - MAX_ACTIVE_BINS) as u32;
+        assert!(tracker
+            .counters_at(Pos1((first_surviving - 1) * 256 + 1))
+            .is_none());
+        assert_eq!(
+            tracker.counters_at(Pos1(first_surviving * 256 + 1)),
             Some(BinCounters::new(1, 0))
         );
         assert_eq!(
@@ -1148,7 +1175,7 @@ mod tests {
         );
         let active_ids: Vec<u32> = tracker.iter_bins().map(|(id, _)| id).collect();
         assert_eq!(active_ids.len(), MAX_ACTIVE_BINS);
-        assert_eq!(active_ids.first().copied(), Some(768));
+        assert_eq!(active_ids.first().copied(), Some(first_surviving));
         assert_eq!(active_ids.last().copied(), Some(1023));
 
         tracker.clear();
@@ -1256,7 +1283,7 @@ mod tests {
         // 1. `observe_batch(pos, 0, 0)` on a full 256-bin tracker must NOT evict any live bin,
         // and on a tripped bin returns `self.check_pos(pos)`.
         let mut full_tracker = BinDensityTracker::default();
-        for idx in 0u32..256 {
+        for idx in 0u32..(MAX_ACTIVE_BINS as u32) {
             let _ = full_tracker.observe_read(Pos1(32_916_224 + idx * 256), 60);
         }
         assert_eq!(full_tracker.active_bin_count(), MAX_ACTIVE_BINS);
@@ -1265,10 +1292,10 @@ mod tests {
         assert_eq!(full_tracker.evicted_bins(), 0);
         assert!(full_tracker.counters_at(Pos1(33_900_000)).is_none());
 
-        // 2. Out-of-order ping-pong across 257 bins: pre-fill 255 downstream single-read bins, then
-        // alternate low-MQ reads between two `#229`-adjacent bins (`32_915_968` and `32_916_224`).
+        // 2. Out-of-order ping-pong across MAX_ACTIVE_BINS + 1 bins: pre-fill MAX_ACTIVE_BINS - 1
+        // downstream single-read bins, then alternate low-MQ reads between two `#229`-adjacent bins.
         let mut ping_pong = BinDensityTracker::default();
-        for idx in 2u32..=256 {
+        for idx in 2u32..=(MAX_ACTIVE_BINS as u32) {
             let _ = ping_pong.observe_read(Pos1(32_915_968 + idx * 256), 60);
         }
         let mut tripped_a = false;
@@ -1293,31 +1320,34 @@ mod tests {
             .is_some());
         assert!(tile_tracker.observe_batch(Pos1(32_916_253), 0, 0).is_some());
         assert_eq!(tile_tracker.tripped_bin_events(), 1);
-        for idx in 1u32..=512 {
+        for idx in 1u32..=(MAX_ACTIVE_BINS as u32 + 128) {
             assert!(tile_tracker
                 .observe_read(Pos1(32_916_253 + idx * 256), 60)
                 .is_none());
-            assert!(tile_tracker.approx_ram_bytes() < 16 * 1024);
+            assert!(tile_tracker.approx_ram_bytes() < 32 * 1024);
         }
         assert!(
             tile_tracker.check_pos(Pos1(32_916_253)).is_some(),
-            "tripped sink bin must not suffer amnesia across >256 untripped downstream bins"
+            "tripped sink bin must not suffer amnesia across >MAX_ACTIVE_BINS untripped downstream bins"
         );
+        assert_eq!(tile_tracker.tripped_evicted_bins(), 0);
         let _ = tile_tracker.observe_read(Pos1(32_916_253), 0);
         assert_eq!(tile_tracker.tripped_bin_events(), 1);
 
-        // Now trip 256 additional distinct bins: once all 256 slots are tripped, the oldest tripped
-        // bin is evicted cleanly while keeping active_bin_count() == 256 and approx_ram_bytes() < 16 KiB.
-        for idx in 1u32..=256 {
+        // Now trip MAX_ACTIVE_BINS additional distinct bins: once all slots are tripped, the oldest
+        // tripped bin is evicted cleanly while keeping active_bin_count() == MAX_ACTIVE_BINS and
+        // tripped_evicted_bins() == 1.
+        for idx in 1u32..=(MAX_ACTIVE_BINS as u32) {
             assert!(tile_tracker
                 .observe_batch(Pos1(40_000_000 + idx * 256), 30_000, 10_000)
                 .is_some());
             assert_eq!(tile_tracker.active_bin_count(), MAX_ACTIVE_BINS);
-            assert!(tile_tracker.approx_ram_bytes() < 16 * 1024);
+            assert!(tile_tracker.approx_ram_bytes() < 32 * 1024);
         }
         assert!(tile_tracker.check_pos(Pos1(32_916_253)).is_none());
+        assert_eq!(tile_tracker.tripped_evicted_bins(), 1);
         assert!(tile_tracker
-            .check_pos(Pos1(40_000_000 + 256 * 256))
+            .check_pos(Pos1(40_000_000 + (MAX_ACTIVE_BINS as u32) * 256))
             .is_some());
 
         // 4. `u64` BinCounters prevent `u32::MAX` saturation skew (`6B` MAPQ=60 + `250M` MAPQ=0 = 4.0% < 5.0%!).

@@ -19,8 +19,10 @@ use crate::javamap::JavaHashMap;
 use crate::reference::{ensure_overhang_reference_loaded, Reference};
 use crate::regions::Region;
 use crate::sv::MAX_EXPLICIT_SV_SEQ_BP;
+#[cfg(test)]
+use crate::sv_align::align_contig_to_ref;
 use crate::sv_align::{
-    align_anchored_contig_to_ref, align_contig_to_ref, AlignedSvEvent, SvAlignConfig, SvEventKind,
+    align_anchored_contig_to_ref_with_caps, AlignedSvEvent, SvAlignConfig, SvEventKind,
     DEFAULT_SV_ALIGN_CONFIG, MIN_BAND_WIDTH,
 };
 use crate::sv_asm::{
@@ -41,9 +43,9 @@ use crate::sv_poa::{
     DEFAULT_POA_CONFIG, DEFAULT_POA_FLANK_BP,
 };
 use crate::sv_score::{
-    aggregate_haplotype_support, score_event_reads_detailed_cached, HaplotypeSupport,
-    ReadHaplotypeScore, ReadSupportClass, ScoreRead, SvScoreConfig, WindowHapScoreCache,
-    DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_MIN_MEAN_MAPQ, DEFAULT_SV_SCORE_CONFIG,
+    aggregate_haplotype_support, HaplotypeSupport, ReadHaplotypeScore, ReadSupportClass, ScoreRead,
+    SvScoreConfig, WindowHapScoreCache, DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_MIN_MEAN_MAPQ,
+    DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{BinDensityTracker, DEFAULT_SINK_GUARD_CONFIG};
 use crate::tovars::{CompactRefSite, RefSiteMode, ToVarsBuilder};
@@ -76,8 +78,8 @@ const MAX_INLINE_DEDUP_SCAN_BP: i32 = 256;
 /// Extra repeat-anchor margin (`32 bp`) added onto [`MAX_INLINE_DEDUP_SCAN_BP`].
 const INLINE_DEDUP_SCAN_PAD_BP: i32 = 32;
 
-/// Fallback Phred base quality (`30.0`, matching `sv.rs::mean_record_phred`) when `QUAL = *`.
-const MISSING_QUAL_DEFAULT_PHRED: f64 = 30.0;
+/// Fallback Phred base quality (`30.0`, shared [`crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64`]) when `QUAL = *`.
+const MISSING_QUAL_DEFAULT_PHRED: f64 = crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
 
 /// Extra Phred quality cushion (`+5.0`) above `config.base_qual` for fallback synthetic reference counts.
 const DEFAULT_SYNTHETIC_REF_QUAL_PAD: f64 = 5.0;
@@ -191,7 +193,7 @@ const POA_INNER_PROBE_MAX_MM: usize = 2;
 
 /// Minimum contiguous exact-match run (`15 bp`, matching `sv_align::CLUSTER_SEPARATOR_MATCH_BP`)
 /// separating independent mismatch clusters on an equal-length contig.
-const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+const CLUSTER_SEPARATOR_MATCH_BP: usize = crate::sv::CLUSTER_SEPARATOR_MATCH_BP;
 
 /// Minimum exact-match separation minus one (`14 bp = CLUSTER_SEPARATOR_MATCH_BP - 1`) below which events conflict.
 const MIN_CIS_EVENT_GAP_BP: u32 = 14;
@@ -263,6 +265,23 @@ fn record_collector_caps_once(ctx: &LocalSvContext) {
         return;
     };
     let col_stats = ctx.collector.stats();
+    let sink_tripped_ev = ctx.sink_tracker.tripped_evicted_bins();
+    let sink_untripped_ev = ctx.sink_tracker.untripped_evicted_bins();
+    if sink_untripped_ev > 0 {
+        tel.record_sink_untripped_bins_evicted(sink_untripped_ev);
+    }
+    let col_ev = sink_tripped_ev
+        .saturating_add(col_stats.rejected_empty_or_oversized)
+        .saturating_add(col_stats.span_windows_truncated);
+    if col_ev > 0 {
+        let loc = format!(
+            "{}:{}-{}",
+            ctx.collector.chr(),
+            ctx.collector.tile_start().0,
+            ctx.collector.tile_end().0
+        );
+        tel.record(SvCapCategory::SvCollectorOrSinkEvicted, col_ev, Some(&loc));
+    }
     if col_stats.sv_evicted_or_skipped > 0 {
         let loci = ctx.collector.sv_evicted_example_loci();
         tel.record_loci(
@@ -325,10 +344,15 @@ fn build_long_read_collector(
     } else {
         DEFAULT_LONG_READ_COLLECTOR_CONFIG.high_qual_threshold
     };
+    let tile_span_bp = tile_end.0.saturating_sub(tile_start.0).saturating_add(1);
+    let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span_bp);
     let lr_cfg = LongReadCollectorConfig {
         min_mapq,
         high_qual_threshold,
         allow_supplementary_cigar: false,
+        max_clusters: DEFAULT_LONG_READ_COLLECTOR_CONFIG
+            .max_clusters
+            .saturating_mul(tile_scale),
         ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
     };
     LongReadSvCollector::new(chr, tile_start, tile_end, lr_cfg)
@@ -564,6 +588,12 @@ pub(crate) fn observe_record_for_local_sv(
                     }
                 }
             }
+        }
+        if config.is_long_read_preset() && record.sequence.len() > MAX_READ_LEN_BP {
+            // Short-read `ctx.collector` rejects `seq.len() > MAX_READ_LEN_BP` unconditionally
+            // and would falsely bump `rejected_empty_or_oversized` (`SvCollectorOrSinkEvicted`)
+            // on clean primary or supplementary (`0x800`) HiFi/ONT reads without an SV event.
+            return;
         }
     }
 
@@ -3647,17 +3677,24 @@ fn discover_candidates_with_poa(
             clipped_sv_reads >= min_reads_usize,
             &asm_cfg,
         )?;
-        if asm_caps.any() {
-            if let Some(ref tel) = ctx.sv_caps {
-                let loc = format!("{chr}:{}-{}", win.core_start().0, win.core_end().0);
+        let win_loc = ctx
+            .sv_caps
+            .as_ref()
+            .map(|_| format!("{chr}:{}-{}", win.core_start().0, win.core_end().0));
+        if let Some(ref tel) = ctx.sv_caps {
+            if asm_caps.snp_bubble_dedup_capped {
+                tel.record_asm_snp_bubble_dedup_capped_windows(1);
+            }
+            if asm_caps.any() {
+                let loc = win_loc.as_deref();
                 if asm_caps.graph_kmers_capped {
-                    tel.record(SvCapCategory::AsmGraphKmersCappedWindows, 1, Some(&loc));
+                    tel.record(SvCapCategory::AsmGraphKmersCappedWindows, 1, loc);
                 }
                 if asm_caps.search_truncated {
-                    tel.record(SvCapCategory::AsmSearchTruncatedWindows, 1, Some(&loc));
+                    tel.record(SvCapCategory::AsmSearchTruncatedWindows, 1, loc);
                 }
                 if asm_caps.candidate_paths_capped {
-                    tel.record(SvCapCategory::AsmCandidatePathsCappedWindows, 1, Some(&loc));
+                    tel.record(SvCapCategory::AsmCandidatePathsCappedWindows, 1, loc);
                 }
             }
         }
@@ -3795,13 +3832,15 @@ fn discover_candidates_with_poa(
                     }
                 }
             }
-            if let Some(ev) = align_anchored_contig_to_ref(
+            if let Some(ev) = crate::sv_align::align_anchored_contig_to_ref_with_caps(
                 &asm_ref_seq,
                 asm_ref_start,
                 grp.best_sub.sub_alt,
                 grp.best_sub.anchor_left,
                 grp.best_sub.anchor_right_incl,
                 &SV_LOCAL_ALIGN_CONFIG,
+                ctx.sv_caps.as_deref(),
+                win_loc.as_deref(),
             ) {
                 let recorded_sv = record_aligned_event(
                     &mut window_events,
@@ -3820,11 +3859,13 @@ fn discover_candidates_with_poa(
             }
         }
         for (contig, contig_ref) in ungrouped_contigs {
-            if let Some(ev) = align_contig_to_ref(
+            if let Some(ev) = crate::sv_align::align_contig_to_ref_with_caps(
                 contig_ref,
                 contig.ref_anchor_left,
                 &contig.seq,
                 &SV_LOCAL_ALIGN_CONFIG,
+                ctx.sv_caps.as_deref(),
+                win_loc.as_deref(),
             ) {
                 let _ = record_aligned_event(
                     &mut window_events,
@@ -3873,6 +3914,15 @@ fn discover_candidates_with_poa(
                         })
                         .collect();
                 conflicting.sort_by(compare_ranked_window_events);
+                if conflicting.len() > MAX_SMALL_COMPETITORS_PER_WINDOW {
+                    if let Some(ref tel) = ctx.sv_caps {
+                        tel.record(
+                            SvCapCategory::LocalScoredEventsCappedWindows,
+                            1,
+                            win_loc.as_deref(),
+                        );
+                    }
+                }
                 conflicting.truncate(MAX_SMALL_COMPETITORS_PER_WINDOW);
                 conflicting
             };
@@ -3962,14 +4012,18 @@ fn discover_candidates_with_poa(
                 continue;
             };
 
-            let Some((support, read_scores)) = score_event_reads_detailed_cached(
-                &score_ref_seq,
-                score_ref_start,
-                &event,
-                &score_reads,
-                active_score_cfg,
-                Some(&mut win_hap_cache),
-            ) else {
+            let Some((support, read_scores)) =
+                crate::sv_score::score_event_reads_detailed_cached_with_caps(
+                    &score_ref_seq,
+                    score_ref_start,
+                    &event,
+                    &score_reads,
+                    active_score_cfg,
+                    Some(&mut win_hap_cache),
+                    ctx.sv_caps.as_deref(),
+                    win_loc.as_deref(),
+                )
+            else {
                 continue;
             };
             if !is_small_competitor {
@@ -7010,6 +7064,8 @@ fn try_refine_inner_poa_alignment(
     outer_q_right_excl: usize,
     outer_anchor_right_incl: Pos1,
     cluster: &LongReadCluster,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Option<AlignedSvEvent> {
     let ref_len_u32 = u32::try_from(ref_seq.len()).ok()?;
     let ref_end_incl = ref_start.0.saturating_add(ref_len_u32.saturating_sub(1));
@@ -7099,13 +7155,15 @@ fn try_refine_inner_poa_alignment(
     let (_, _, locked_qr_excl) = best_q_r?;
     let inner_cons = cons_seq.get(locked_ql..locked_qr_excl)?;
 
-    align_anchored_contig_to_ref(
+    align_anchored_contig_to_ref_with_caps(
         ref_seq,
         ref_start,
         inner_cons,
         Pos1(inner_left_ref),
         Pos1(inner_right_ref),
         &POA_SV_ALIGN_CONFIG,
+        sv_caps,
+        locus,
     )
 }
 
@@ -7117,6 +7175,8 @@ fn align_direct_poa_consensus(
     chr: &str,
     chr_len: u32,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Result<Option<AlignedSvEvent>, VardictError> {
     let flank_u32 = u32::try_from(DEFAULT_POA_FLANK_BP).unwrap_or(250);
     let req_lo = cluster
@@ -7185,13 +7245,15 @@ fn align_direct_poa_consensus(
     let Some(trimmed_cons) = cons_seq.get(q_l..q_r_excl) else {
         return Ok(None);
     };
-    let Some(mut ev) = align_anchored_contig_to_ref(
+    let Some(mut ev) = align_anchored_contig_to_ref_with_caps(
         &ref_seq,
         ref_start,
         trimmed_cons,
         anchor_left,
         anchor_right_incl,
         &POA_SV_ALIGN_CONFIG,
+        sv_caps,
+        locus,
     ) else {
         return Ok(None);
     };
@@ -7206,6 +7268,8 @@ fn align_direct_poa_consensus(
             q_r_excl,
             anchor_right_incl,
             cluster,
+            sv_caps,
+            locus,
         ) {
             let pure_one_bp = inner_ev.ref_allele.len() == 1 || inner_ev.alt_allele.len() == 1;
             if pure_one_bp
@@ -7237,12 +7301,16 @@ fn align_large_del_poa_consensus(
     chr: &str,
     chr_len: u32,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Result<Option<AlignedSvEvent>, VardictError> {
     let bp_left = cluster.anchor_pos.0;
     let bp_right = cluster.anchor_end_pos.0;
     let span = bp_right.saturating_sub(bp_left);
     if span <= POA_SPLIT_DEL_MIN_SPAN_BP {
-        return align_direct_poa_consensus(cons_seq, cluster, reference, chr, chr_len, config);
+        return align_direct_poa_consensus(
+            cons_seq, cluster, reference, chr, chr_len, config, sv_caps, locus,
+        );
     }
 
     let cut_left = bp_left.saturating_add(POA_SPLIT_DEL_INNER_CUT_BP);
@@ -7342,13 +7410,15 @@ fn align_large_del_poa_consensus(
         return Ok(None);
     };
 
-    let Some(stitched_ev) = align_anchored_contig_to_ref(
+    let Some(stitched_ev) = align_anchored_contig_to_ref_with_caps(
         &stitched_ref,
         left_start,
         trimmed_cons,
         v_anchor_left,
         v_anchor_right_incl,
         &POA_SV_ALIGN_CONFIG,
+        sv_caps,
+        locus,
     ) else {
         return Ok(None);
     };
@@ -7546,6 +7616,8 @@ fn align_split_junction_poa_consensus(
     chr: &str,
     chr_len: u32,
     config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Result<Option<AlignedSvEvent>, VardictError> {
     if sj.consensus_ins_len < MIN_LOCAL_SV_INDEL_BP {
         return Ok(None);
@@ -7623,13 +7695,15 @@ fn align_split_junction_poa_consensus(
     joined.extend_from_slice(right_slice);
 
     let mut ins_pos = cluster.anchor_pos;
-    if let Some(mut ev) = align_anchored_contig_to_ref(
+    if let Some(mut ev) = align_anchored_contig_to_ref_with_caps(
         &ref_seq,
         ref_start,
         &joined,
         left_anchor,
         right_anchor_incl,
         &POA_SV_ALIGN_CONFIG,
+        sv_caps,
+        locus,
     ) {
         if ev.ref_allele.len() > 1 && ev.alt_allele.len() > 1 {
             if let Some(inner_ev) = try_refine_inner_poa_alignment(
@@ -7641,6 +7715,8 @@ fn align_split_junction_poa_consensus(
                 joined.len(),
                 right_anchor_incl,
                 cluster,
+                sv_caps,
+                locus,
             ) {
                 if inner_ev.ref_allele.len() == 1 && inner_ev.sv_len > 0 {
                     ev = inner_ev;
@@ -7858,21 +7934,51 @@ fn discover_long_read_poa_candidates(
                 );
             }
         }
+        let poa_loc = ctx.sv_caps.as_ref().map(|_| {
+            format!(
+                "{chr}:{}-{}",
+                cluster.anchor_pos.0,
+                cluster.anchor_end_pos.0.max(cluster.anchor_pos.0)
+            )
+        });
         let aligned_opt = match consensus {
             ClusterConsensus::Explicit(ref cons) => {
                 if cluster.kind == LongReadSvKind::Deletion
                     && cluster.mean_sv_len > MAX_POA_DIRECT_DEL_BP
                 {
                     align_large_del_poa_consensus(
-                        &cons.seq, cluster, reference, chr, chr_len, config,
+                        &cons.seq,
+                        cluster,
+                        reference,
+                        chr,
+                        chr_len,
+                        config,
+                        ctx.sv_caps.as_deref(),
+                        poa_loc.as_deref(),
                     )?
                 } else {
-                    align_direct_poa_consensus(&cons.seq, cluster, reference, chr, chr_len, config)?
+                    align_direct_poa_consensus(
+                        &cons.seq,
+                        cluster,
+                        reference,
+                        chr,
+                        chr_len,
+                        config,
+                        ctx.sv_caps.as_deref(),
+                        poa_loc.as_deref(),
+                    )?
                 }
             }
-            ClusterConsensus::SplitJunction(ref sj) => {
-                align_split_junction_poa_consensus(sj, cluster, reference, chr, chr_len, config)?
-            }
+            ClusterConsensus::SplitJunction(ref sj) => align_split_junction_poa_consensus(
+                sj,
+                cluster,
+                reference,
+                chr,
+                chr_len,
+                config,
+                ctx.sv_caps.as_deref(),
+                poa_loc.as_deref(),
+            )?,
         };
         let Some(event) = aligned_opt else {
             continue;
@@ -15162,5 +15268,69 @@ mod tests {
                 "shared molecules across nearby POA clusters must be deduplicated so ref_rd stays 6 (not 0)"
             );
         }
+    }
+
+    #[test]
+    fn clean_long_reads_do_not_false_trigger_collector_eviction_while_real_evictions_do() {
+        let mut lr_cfg = Config::from_preset(crate::config::WorkflowPreset::Hifi);
+        lr_cfg.sv_mode = crate::config::SvMode::Local;
+        let tel_clean = std::sync::Arc::new(SvCapTelemetry::default());
+        let mut clean_ctx =
+            new_local_sv_context("chr21", Pos1(45_500_000), Pos1(45_510_000), &lr_cfg)
+                .unwrap()
+                .with_sv_caps(Some(std::sync::Arc::clone(&tel_clean)));
+        let mut lr_seq = Vec::with_capacity(MAX_READ_LEN_BP + CALR_REF_SEQ.len());
+        while lr_seq.len() <= MAX_READ_LEN_BP {
+            lr_seq.extend_from_slice(CALR_REF_SEQ);
+        }
+        let lr_len = lr_seq.len() as u32;
+        for flags in [0u16, 0x0800u16] {
+            let rec = SamRecord {
+                name: format!("clean_lr_{flags}").into_bytes(),
+                flags,
+                reference_name: Some("chr21".to_string()),
+                alignment_start: Some(Pos1(45_500_100)),
+                alignment_end: Some(Pos1(45_500_100 + lr_len - 1)),
+                mapping_quality: Some(60),
+                cigar: vec![(lr_len, CigarKind::Match)],
+                sequence: lr_seq.clone(),
+                quality_scores: vec![b'F'; lr_seq.len()],
+                ..SamRecord::default()
+            };
+            observe_record_for_local_sv(&mut clean_ctx, &rec, SampleColor::Tumor, &lr_cfg);
+        }
+        record_collector_caps_once(&clean_ctx);
+        assert_eq!(
+            tel_clean.count(SvCapCategory::SvCollectorOrSinkEvicted),
+            0,
+            "clean primary and supplementary long reads must never trigger SvCollectorOrSinkEvicted"
+        );
+
+        let tel_bad = std::sync::Arc::new(SvCapTelemetry::default());
+        let mut bad_ctx =
+            new_local_sv_context("chr21", Pos1(45_500_000), Pos1(45_510_000), &lr_cfg)
+                .unwrap()
+                .with_sv_caps(Some(std::sync::Arc::clone(&tel_bad)));
+        let empty_rec = SamRecord {
+            name: b"empty_seq_rec".to_vec(),
+            flags: 0,
+            reference_name: Some("chr21".to_string()),
+            alignment_start: Some(Pos1(45_500_100)),
+            alignment_end: Some(Pos1(45_500_199)),
+            mapping_quality: Some(60),
+            cigar: vec![(100, CigarKind::Match)],
+            sequence: b"*".to_vec(),
+            quality_scores: Vec::new(),
+            ..SamRecord::default()
+        };
+        let _ = bad_ctx
+            .collector
+            .observe_sam_record(&empty_rec, SampleColor::Tumor);
+        record_collector_caps_once(&bad_ctx);
+        assert_eq!(
+            tel_bad.count(SvCapCategory::SvCollectorOrSinkEvicted),
+            1,
+            "genuine empty SEQ=* rejection must trigger SvCollectorOrSinkEvicted"
+        );
     }
 }

@@ -2299,7 +2299,7 @@ impl SamRecord {
         mm_buf: &mut Vec<u8>,
         ml_buf: &mut Vec<u8>,
         pg_consensus_orientation: PgConsensusOrientation,
-    ) {
+    ) -> (bool, bool) {
         #[cfg(test)]
         BAM_FEED_DECODE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
 
@@ -2357,7 +2357,7 @@ impl SamRecord {
             mm_buf,
             ml_buf,
             pg_consensus_orientation,
-        );
+        )
     }
 
     #[expect(
@@ -2374,7 +2374,8 @@ impl SamRecord {
         mm_stash: &mut Vec<u8>,
         ml_stash: &mut Vec<u8>,
         pg_consensus_orientation: PgConsensusOrientation,
-    ) where
+    ) -> (bool, bool)
+    where
         I: Iterator<
             Item = Result<
                 (
@@ -2404,6 +2405,9 @@ impl SamRecord {
         let mut dup_tags = DupAuxTagTracker::default();
         let mut seen_nm_lower = false;
         let mut seen_sa = false;
+        let mut sa_dropped = false;
+        let mut mm_dropped = false;
+        let mut ml_dropped = false;
         let mut seen_mc = false;
         let mut seen_ml = false;
         let mut seen_consensus_base_tag = false;
@@ -2428,14 +2432,23 @@ impl SamRecord {
                     .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_SA {
                 seen_sa = true;
+                let sa_cap = max_sa_tag_bytes(seq_len);
                 match val {
-                    Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                    Value::String(s) if s.len() <= sa_cap => {
+                        sa_dropped = false;
                         let bytes: &[u8] = s.as_ref();
                         let buf = self.sa.get_or_insert_with(|| std::mem::take(sa_stash));
                         buf.clear();
                         buf.push_str(&String::from_utf8_lossy(bytes));
                     }
+                    Value::String(_) => {
+                        sa_dropped = true;
+                        if let Some(buf) = self.sa.take() {
+                            stash_capped_string(sa_stash, buf);
+                        }
+                    }
                     _ => {
+                        sa_dropped = false;
                         if let Some(buf) = self.sa.take() {
                             stash_capped_string(sa_stash, buf);
                         }
@@ -2457,23 +2470,33 @@ impl SamRecord {
             } else if tag == TAG_MQ {
                 self.mq = val.as_int().and_then(|x| u8::try_from(x).ok());
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
+                let mm_cap = max_mm_tag_bytes(seq_len);
                 if let Value::String(s) = val {
-                    if s.len() <= MAX_MM_ML_TAG_BYTES {
+                    if s.len() <= mm_cap {
+                        mm_dropped = false;
                         let buf = self.mm.get_or_insert_with(|| std::mem::take(mm_stash));
                         buf.clear();
                         buf.extend_from_slice(s.as_ref());
-                    } else if let Some(buf) = self.mm.take() {
+                    } else {
+                        mm_dropped = true;
+                        if let Some(buf) = self.mm.take() {
+                            stash_capped_bytes(mm_stash, buf);
+                        }
+                    }
+                } else {
+                    mm_dropped = false;
+                    if let Some(buf) = self.mm.take() {
                         stash_capped_bytes(mm_stash, buf);
                     }
-                } else if let Some(buf) = self.mm.take() {
-                    stash_capped_bytes(mm_stash, buf);
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
                 seen_ml = true;
                 if raw_bam_aux.is_none() {
+                    let ml_cap = max_ml_tag_bytes(seq_len);
                     if let Value::Array(Array::UInt8(v)) = val {
                         let n = v.len();
-                        if n <= MAX_MM_ML_TAG_BYTES {
+                        if n <= ml_cap {
+                            ml_dropped = false;
                             let mut buf =
                                 self.ml.take().unwrap_or_else(|| std::mem::take(ml_stash));
                             buf.clear();
@@ -2493,11 +2516,17 @@ impl SamRecord {
                             } else {
                                 stash_capped_bytes(ml_stash, buf);
                             }
-                        } else if let Some(buf) = self.ml.take() {
+                        } else {
+                            ml_dropped = true;
+                            if let Some(buf) = self.ml.take() {
+                                stash_capped_bytes(ml_stash, buf);
+                            }
+                        }
+                    } else {
+                        ml_dropped = false;
+                        if let Some(buf) = self.ml.take() {
                             stash_capped_bytes(ml_stash, buf);
                         }
-                    } else if let Some(buf) = self.ml.take() {
-                        stash_capped_bytes(ml_stash, buf);
                     }
                 }
             } else if !hap_aux.observe(tag, &val) && !consensus_aux.observe(tag, &val) {
@@ -2527,11 +2556,14 @@ impl SamRecord {
         if decode_methylation && seen_ml {
             if let Some(raw_aux) = raw_bam_aux {
                 if let Some(ml_slice) = extract_bam_raw_ml_slice(raw_aux) {
-                    if ml_slice.len() <= MAX_MM_ML_TAG_BYTES {
+                    if ml_slice.len() <= max_ml_tag_bytes(seq_len) {
+                        ml_dropped = false;
                         let mut buf = std::mem::take(ml_stash);
                         buf.clear();
                         buf.extend_from_slice(ml_slice);
                         self.ml = Some(buf);
+                    } else {
+                        ml_dropped = true;
                     }
                 }
             }
@@ -2566,6 +2598,7 @@ impl SamRecord {
         if dup_tags.report(&self.name) {
             self.invalidate_consensus_state();
         }
+        (sa_dropped, mm_dropped || ml_dropped)
     }
 
     /// Clears all UMI/duplex consensus state (`SAMv1 §1.5` duplicate consensus tag, Issue #204).
@@ -2606,11 +2639,44 @@ impl SamRecord {
     }
 }
 
-/// Maximum byte length (`64 KiB`, `M-DOCUMENTED-MAGIC`) accepted for `SA:Z` supplementary alignment tags.
-const MAX_SA_TAG_BYTES: usize = 65_536;
+/// Floor (`256 KiB`) for read-length-scaled `SA:Z` supplementary alignment tag byte limits.
+const SA_TAG_BYTES_FLOOR: usize = 262_144;
+/// Ceiling (`16 MiB`) for read-length-scaled `SA:Z` supplementary alignment tag byte limits.
+const SA_TAG_BYTES_CEIL: usize = 16 * 1024 * 1024;
+/// Floor (`1 MiB`) for read-length-scaled `MM:Z` and `ML:B:C` tag byte limits.
+const MM_ML_TAG_BYTES_FLOOR: usize = 1_048_576;
+/// Ceiling (`24 MiB`) for read-length-scaled `ML:B:C` byte limits (ultra-long ONT reads).
+const ML_TAG_BYTES_CEIL: usize = 24 * 1024 * 1024;
+/// Ceiling (`32 MiB`) for read-length-scaled `MM:Z` byte limits (ultra-long ONT reads).
+const MM_TAG_BYTES_CEIL: usize = 32 * 1024 * 1024;
 
-/// Maximum byte/element length (`1 MiB`, `M-DOCUMENTED-MAGIC`) accepted for `MM:Z` and `ML:B:C` tags.
-const MAX_MM_ML_TAG_BYTES: usize = 1_048_576;
+#[cfg(test)]
+const MAX_MM_ML_TAG_BYTES: usize = MM_ML_TAG_BYTES_FLOOR;
+
+/// Dynamic `SA:Z` byte limit scaled to `seq_len` (`256 KiB ..= 16 MiB`).
+#[inline]
+pub(crate) fn max_sa_tag_bytes(seq_len: usize) -> usize {
+    seq_len
+        .saturating_mul(2)
+        .clamp(SA_TAG_BYTES_FLOOR, SA_TAG_BYTES_CEIL)
+}
+
+/// Dynamic `ML:B:C` byte limit scaled to `seq_len` (`1 MiB ..= 24 MiB`).
+#[inline]
+pub(crate) fn max_ml_tag_bytes(seq_len: usize) -> usize {
+    seq_len
+        .saturating_mul(4)
+        .clamp(MM_ML_TAG_BYTES_FLOOR, ML_TAG_BYTES_CEIL)
+}
+
+/// Dynamic `MM:Z` byte limit scaled to `seq_len` (`1 MiB ..= 32 MiB`).
+#[inline]
+pub(crate) fn max_mm_tag_bytes(seq_len: usize) -> usize {
+    seq_len
+        .saturating_mul(6)
+        .saturating_add(1_024)
+        .clamp(MM_ML_TAG_BYTES_FLOOR, MM_TAG_BYTES_CEIL)
+}
 
 /// Extracts the last `ML` (or legacy `Ml`) `B:C` byte slice directly from raw BAM auxiliary data
 /// in `O(number of aux tags)` (`memcpy`, zero `Box<dyn Iterator>` allocation, `last-seen-wins`).
@@ -3136,6 +3202,8 @@ impl IndexedSamReader {
                         container_offsets: container_offsets.into_iter(),
                         current_block: None,
                         decode_methylation: false,
+                        last_sa_tag_dropped: false,
+                        last_mm_ml_tag_dropped: false,
                     },
                     sam: SamRecord::new(),
                 };
@@ -4306,12 +4374,19 @@ fn bgzf_cache_shards() -> &'static [std::sync::Mutex<BgzfCacheShard>; BGZF_CACHE
 }
 
 #[inline]
-fn cache_shard_index<const SHARDS: usize>(meta_id: u64, offset: u64) -> usize {
-    const { assert!(SHARDS.is_power_of_two()) };
+fn cache_shard_index_dynamic(num_shards: usize, meta_id: u64, offset: u64) -> usize {
+    debug_assert!(num_shards.is_power_of_two());
     let h = offset
         .wrapping_mul(GOLDEN_RATIO_64)
         .wrapping_add(meta_id.wrapping_mul(PCG_MULT_64));
-    ((h ^ (h >> 32)) as usize) & (SHARDS - 1)
+    let mask = num_shards.max(1).wrapping_sub(1);
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+#[inline]
+fn cache_shard_index<const SHARDS: usize>(meta_id: u64, offset: u64) -> usize {
+    const { assert!(SHARDS.is_power_of_two()) };
+    cache_shard_index_dynamic(SHARDS, meta_id, offset)
 }
 
 /// BGZF reader wrapper with a 1-block thread-local cursor for $O(1)$ same-block
@@ -5202,6 +5277,8 @@ struct BamFeedInner {
     decode_methylation: bool,
     mm_buf: Vec<u8>,
     ml_buf: Vec<u8>,
+    last_sa_tag_dropped: bool,
+    last_mm_ml_tag_dropped: bool,
 }
 
 impl Drop for BamFeedInner {
@@ -5413,7 +5490,7 @@ impl BamFeedInner {
                             &mut self.cigar_scratch,
                         ) {
                             Ok(Some((alignment_start, alignment_end))) => {
-                                out.fill_from_bam_feed_record(
+                                let (sa_dropped, mm_ml_dropped) = out.fill_from_bam_feed_record(
                                     &self.record,
                                     &self.meta.contig_names,
                                     self.reference_sequence_id,
@@ -5428,6 +5505,8 @@ impl BamFeedInner {
                                     &mut self.ml_buf,
                                     self.meta.pg_consensus_orientation,
                                 );
+                                self.last_sa_tag_dropped = sa_dropped;
+                                self.last_mm_ml_tag_dropped = mm_ml_dropped;
                                 return Ok(true);
                             }
                             Ok(None) => continue,
@@ -5451,6 +5530,16 @@ impl BamFeed {
     #[must_use]
     pub const fn allow_placed_oea(&self) -> bool {
         self.inner.prefilter.allow_placed_oea()
+    }
+
+    #[inline]
+    pub(crate) const fn last_sa_tag_dropped(&self) -> bool {
+        self.inner.last_sa_tag_dropped
+    }
+
+    #[inline]
+    pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
+        self.inner.last_mm_ml_tag_dropped
     }
 
     /// Streaming hot path: refill `out` with the next record (`Ok(false)` at
@@ -5488,6 +5577,7 @@ impl Iterator for BamFeed {
 }
 
 const FASTA_BUF_CAPACITY: usize = 1024 * 1024;
+#[cfg(test)]
 const DEFAULT_FASTA_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_POOLED_FASTA_ADAPTERS: usize = 4;
 /// Trailing `b'N'` padding appended to every CRAM reference contig loaded into
@@ -5581,7 +5671,8 @@ impl noodles::fasta::repository::Adapter for PreallocatedFastaAdapter {
         let prealloc_bases = match self.raw_file_len {
             Some(fl) => {
                 let rem_file = usize::try_from(fl.saturating_sub(pos)).unwrap_or(usize::MAX);
-                cap.min(rem_file).min(DEFAULT_FASTA_CACHE_BUDGET_BYTES)
+                cap.min(rem_file)
+                    .min(crate::sys_budget::default_budget().fasta_cache_bytes)
             }
             None => cap.min(MAX_PREALLOC_CAP),
         };
@@ -6253,7 +6344,7 @@ fn acquire_fasta_repo(
     let repo = SharedFastaRepo::new(
         fasta_path.to_path_buf(),
         adapter,
-        DEFAULT_FASTA_CACHE_BUDGET_BYTES,
+        crate::sys_budget::default_budget().fasta_cache_bytes,
     );
     map.insert(fasta_path.to_path_buf(), std::sync::Arc::clone(&repo));
     Ok(repo)
@@ -6923,9 +7014,11 @@ fn validate_cram_span(
     Ok(())
 }
 
+#[cfg(test)]
 const CRAM_CONTAINER_CACHE_SHARDS: usize = 4;
 const CRAM_CONTAINER_SLOTS_PER_SHARD: usize = 4;
 /// Per-shard decoded CRAM container byte budget (`40 MiB`; `160 MiB` ceiling across `4` shards).
+#[cfg(test)]
 const MAX_SHARD_CACHED_CRAM_BYTES: usize = 40 * 1024 * 1024;
 
 /// RAII guard pinning a chromosome's [`ContigSlot`] in [`SharedFastaRepo`] across
@@ -7056,6 +7149,8 @@ struct CachedCramRecord {
     alignment_end: Option<noodles::core::Position>,
     reference_name: Option<std::sync::Arc<str>>,
     mate_reference_name: Option<std::sync::Arc<str>>,
+    sa_tag_dropped: bool,
+    mm_ml_tag_dropped: bool,
     sam: SamRecord,
 }
 
@@ -7255,13 +7350,14 @@ impl InflightCramGuard<'_> {
     fn complete(
         mut self,
         result: Option<CachedCramBlock>,
-        max_cached_bytes: usize,
+        max_container_bytes: usize,
+        max_shard_bytes: usize,
         start_epoch: Option<u64>,
     ) {
         self.completed = true;
-        let cache_candidate_bytes = result
-            .as_ref()
-            .and_then(|arc_records| cacheable_cram_container_bytes(arc_records, max_cached_bytes));
+        let cache_candidate_bytes = result.as_ref().and_then(|arc_records| {
+            cacheable_cram_container_bytes(arc_records, max_container_bytes)
+        });
         {
             let mut shard = self.shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
             shard
@@ -7275,10 +7371,10 @@ impl InflightCramGuard<'_> {
                         self.key,
                         std::sync::Arc::clone(arc_records),
                         block_bytes,
-                        MAX_SHARD_CACHED_CRAM_BYTES,
+                        max_shard_bytes,
                     );
                     if let Some(ep) = start_epoch {
-                        if block_bytes <= MAX_SHARD_CACHED_CRAM_BYTES {
+                        if block_bytes <= max_shard_bytes {
                             store_cram_container_tls(
                                 ep,
                                 self.key,
@@ -7405,14 +7501,15 @@ fn cram_retained_tls_bytes() -> usize {
     })
 }
 
-static CRAM_CONTAINER_CACHE: std::sync::OnceLock<
-    [std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
-> = std::sync::OnceLock::new();
+static CRAM_CONTAINER_CACHE: std::sync::OnceLock<Vec<std::sync::Mutex<CramContainerCacheShard>>> =
+    std::sync::OnceLock::new();
 
-fn cram_container_cache_shards(
-) -> &'static [std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS] {
+fn cram_container_cache_shards() -> &'static [std::sync::Mutex<CramContainerCacheShard>] {
     CRAM_CONTAINER_CACHE.get_or_init(|| {
-        std::array::from_fn(|_| std::sync::Mutex::new(CramContainerCacheShard::default()))
+        let n = crate::sys_budget::default_budget().cram_cache_shards;
+        (0..n)
+            .map(|_| std::sync::Mutex::new(CramContainerCacheShard::default()))
+            .collect()
     })
 }
 
@@ -7665,6 +7762,8 @@ fn cram_record_to_cached(
             alignment_end: None,
             reference_name: None,
             mate_reference_name: None,
+            sa_tag_dropped: false,
+            mm_ml_tag_dropped: false,
             sam: SamRecord::new(),
         });
     }
@@ -7794,6 +7893,9 @@ fn cram_record_to_cached(
     let mut nm_lower_val: Option<i32> = None;
     let mut nm_upper_val: Option<i32> = None;
     let mut sa: Option<String> = None;
+    let mut sa_tag_dropped = false;
+    let mut mm_dropped = false;
+    let mut ml_dropped = false;
     let mut mc: Option<String> = None;
     let mut mq: Option<u8> = None;
     let mut mm: Option<Vec<u8>> = None;
@@ -7825,11 +7927,18 @@ fn cram_record_to_cached(
                     .as_int()
                     .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_SA {
+                let sa_cap = max_sa_tag_bytes(seq_len);
                 match val {
-                    Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                    Value::String(s) if s.len() <= sa_cap => {
+                        sa_tag_dropped = false;
                         sa = Some(String::from_utf8_lossy(s.as_ref()).into_owned());
                     }
+                    Value::String(_) => {
+                        sa_tag_dropped = true;
+                        sa = None;
+                    }
                     _ => {
+                        sa_tag_dropped = false;
                         sa = None;
                     }
                 }
@@ -7848,29 +7957,37 @@ fn cram_record_to_cached(
             } else if tag == TAG_MQ {
                 mq = val.as_int().and_then(|x| u8::try_from(x).ok());
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
+                let mm_cap = max_mm_tag_bytes(seq_len);
                 if let Value::String(s) = val {
-                    if s.len() <= MAX_MM_ML_TAG_BYTES {
+                    if s.len() <= mm_cap {
+                        mm_dropped = false;
                         let bytes: &[u8] = s.as_ref();
                         mm = Some(bytes.to_vec());
                     } else {
+                        mm_dropped = true;
                         mm = None;
                     }
                 } else {
+                    mm_dropped = false;
                     mm = None;
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
+                let ml_cap = max_ml_tag_bytes(seq_len);
                 if let Value::Array(Array::UInt8(v)) = val {
                     let n = v.len();
-                    if n <= MAX_MM_ML_TAG_BYTES {
+                    if n <= ml_cap {
+                        ml_dropped = false;
                         let mut buf = Vec::with_capacity(n);
                         for b_res in v.iter() {
                             buf.push(b_res?);
                         }
                         ml = Some(buf);
                     } else {
+                        ml_dropped = true;
                         ml = None;
                     }
                 } else {
+                    ml_dropped = false;
                     ml = None;
                 }
             } else if !hap_aux.observe(tag, &val) && !consensus_aux.observe(tag, &val) {
@@ -7938,20 +8055,22 @@ fn cram_record_to_cached(
             decode_methylation,
         )?;
         if decode_methylation {
+            let mm_cap = max_mm_tag_bytes(seq_len);
+            let ml_cap = max_ml_tag_bytes(seq_len);
             let mut exp_mm = None;
             let mut exp_ml = None;
             for item in record.data().iter() {
                 let (t, v) = item?;
                 if t == TAG_MM || t == TAG_MM_LEGACY {
                     exp_mm = match v {
-                        Value::String(s) if s.len() <= MAX_MM_ML_TAG_BYTES => {
+                        Value::String(s) if s.len() <= mm_cap => {
                             Some(AsRef::<[u8]>::as_ref(s).to_vec())
                         }
                         _ => None,
                     };
                 } else if t == TAG_ML || t == TAG_ML_LEGACY {
                     exp_ml = match v {
-                        Value::Array(Array::UInt8(arr)) if arr.len() <= MAX_MM_ML_TAG_BYTES => {
+                        Value::Array(Array::UInt8(arr)) if arr.len() <= ml_cap => {
                             let mut b = Vec::with_capacity(arr.len());
                             for elem in arr.iter() {
                                 b.push(elem?);
@@ -7999,6 +8118,8 @@ fn cram_record_to_cached(
         alignment_end,
         reference_name,
         mate_reference_name,
+        sa_tag_dropped,
+        mm_ml_tag_dropped: mm_dropped || ml_dropped,
         sam,
     })
 }
@@ -9067,14 +9188,18 @@ fn fetch_cram_container_with_opts(
     pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
     decode_methylation: bool,
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
+    let global_shards = cram_container_cache_shards();
+    let shard_budget = crate::sys_budget::default_budget().cram_shard_max_bytes;
+    let container_cap = MAX_CACHED_CRAM_CONTAINER_BYTES.min(shard_budget);
     fetch_cram_container_in_opts(
         path,
         meta,
         container_offset,
         hint_contig,
         pinned_slot,
-        cram_container_cache_shards(),
-        MAX_CACHED_CRAM_CONTAINER_BYTES,
+        global_shards,
+        container_cap,
+        shard_budget,
         decode_methylation,
     )
 }
@@ -9097,6 +9222,7 @@ fn fetch_cram_container_in(
         pinned_slot,
         cache,
         max_cached_bytes,
+        MAX_SHARD_CACHED_CRAM_BYTES,
         false,
     )
 }
@@ -9271,8 +9397,9 @@ fn fetch_cram_container_in_opts(
     container_offset: u64,
     hint_contig: &[u8],
     pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
-    cache: &[std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
-    max_cached_bytes: usize,
+    cache: &[std::sync::Mutex<CramContainerCacheShard>],
+    max_container_bytes: usize,
+    max_shard_bytes: usize,
     decode_methylation: bool,
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
     // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX == 0x7FFF_FFFF_FFFF_FFFF`),
@@ -9282,10 +9409,10 @@ fn fetch_cram_container_in_opts(
         meta.id,
         container_offset | (u64::from(decode_methylation) << 63),
     );
-    let shard_idx = cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta.id, container_offset);
+    let shard_idx = cache_shard_index_dynamic(cache.len(), meta.id, container_offset);
     let is_global_cache = CRAM_CONTAINER_CACHE
         .get()
-        .is_some_and(|global| std::ptr::eq(cache, global));
+        .is_some_and(|global| std::ptr::eq(cache, global.as_slice()));
     let start_epoch =
         is_global_cache.then(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
     if let Some(ep) = start_epoch {
@@ -9358,7 +9485,7 @@ fn fetch_cram_container_in_opts(
     )?
     else {
         if let Some(g) = inflight_guard {
-            g.complete(None, max_cached_bytes, start_epoch);
+            g.complete(None, max_container_bytes, max_shard_bytes, start_epoch);
         }
         return Ok(None);
     };
@@ -9499,7 +9626,8 @@ fn fetch_cram_container_in_opts(
     if let Some(g) = inflight_guard {
         g.complete(
             Some(std::sync::Arc::clone(&arc_records)),
-            max_cached_bytes,
+            max_container_bytes,
+            max_shard_bytes,
             start_epoch,
         );
     }
@@ -9536,6 +9664,8 @@ struct CramFeedInner {
     container_offsets: std::vec::IntoIter<u64>,
     current_block: Option<(CachedCramBlock, usize, Option<usize>)>,
     decode_methylation: bool,
+    last_sa_tag_dropped: bool,
+    last_mm_ml_tag_dropped: bool,
 }
 
 impl Drop for CramFeedInner {
@@ -9568,6 +9698,8 @@ impl CramFeedInner {
                         out.mate_reference_name = prev_mate_ref_name;
                         copy_opt_arc_str(&mut out.reference_name, &rec.reference_name);
                         copy_opt_arc_str(&mut out.mate_reference_name, &rec.mate_reference_name);
+                        self.last_sa_tag_dropped = rec.sa_tag_dropped;
+                        self.last_mm_ml_tag_dropped = rec.mm_ml_tag_dropped;
                         return Ok(true);
                     }
                 }
@@ -9612,6 +9744,8 @@ impl CramFeed {
                 container_offsets: Vec::new().into_iter(),
                 current_block: None,
                 decode_methylation: false,
+                last_sa_tag_dropped: false,
+                last_mm_ml_tag_dropped: false,
             },
             sam: SamRecord::new(),
         }
@@ -9622,6 +9756,16 @@ impl CramFeed {
     #[must_use]
     pub const fn allow_placed_oea(&self) -> bool {
         self.inner.prefilter.allow_placed_oea()
+    }
+
+    #[inline]
+    pub(crate) const fn last_sa_tag_dropped(&self) -> bool {
+        self.inner.last_sa_tag_dropped
+    }
+
+    #[inline]
+    pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
+        self.inner.last_mm_ml_tag_dropped
     }
 
     pub fn next_into(&mut self, out: &mut SamRecord) -> Result<bool, crate::types::VardictError> {
@@ -9667,6 +9811,22 @@ impl RecordFeed {
         match self {
             RecordFeed::Bam(feed) => feed.allow_placed_oea(),
             RecordFeed::Cram(feed) => feed.allow_placed_oea(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn last_sa_tag_dropped(&self) -> bool {
+        match self {
+            RecordFeed::Bam(feed) => feed.last_sa_tag_dropped(),
+            RecordFeed::Cram(feed) => feed.last_sa_tag_dropped(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
+        match self {
+            RecordFeed::Bam(feed) => feed.last_mm_ml_tag_dropped(),
+            RecordFeed::Cram(feed) => feed.last_mm_ml_tag_dropped(),
         }
     }
 
@@ -9794,6 +9954,8 @@ pub fn query_region_iter_with_prefilter(
                 container_offsets: container_offsets.into_iter(),
                 current_block: None,
                 decode_methylation: config.methylation,
+                last_sa_tag_dropped: false,
+                last_mm_ml_tag_dropped: false,
             },
             sam: SamRecord::new(),
         })))
@@ -9828,6 +9990,8 @@ pub fn query_region_iter_with_prefilter(
                     decode_methylation: config.methylation,
                     mm_buf: Vec::new(),
                     ml_buf: Vec::new(),
+                    last_sa_tag_dropped: false,
+                    last_mm_ml_tag_dropped: false,
                 },
                 sam: SamRecord::new(),
             })));
@@ -9883,6 +10047,8 @@ pub fn query_region_iter_with_prefilter(
                 decode_methylation: config.methylation,
                 mm_buf: Vec::new(),
                 ml_buf: Vec::new(),
+                last_sa_tag_dropped: false,
+                last_mm_ml_tag_dropped: false,
             },
             sam: SamRecord::new(),
         })))
@@ -9922,6 +10088,19 @@ impl Default for UnplacedScanBudget {
     }
 }
 
+impl UnplacedScanBudget {
+    /// Returns a budget whose `max_read_len` scales dynamically with the library's observed
+    /// maximum read length, clamped to `2_048..=65_536 bp`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_max_read_len(max_read_len: usize) -> Self {
+        Self {
+            max_read_len: max_read_len.clamp(2_048, 65_536),
+            ..Self::default()
+        }
+    }
+}
+
 #[inline]
 fn unplaced_oea_read_bytes(seq_len: usize, qual_len: usize) -> usize {
     std::mem::size_of::<UnplacedOeaRead>()
@@ -9936,6 +10115,7 @@ fn scan_bam_unplaced_unmapped(
     budget: &UnplacedScanBudget,
     records_visited: &mut usize,
     retained_bytes: &mut usize,
+    oversized_reads_skipped: &mut u64,
     dedup_seen: &mut rustc_hash::FxHashSet<(u64, u16)>,
     retained: &mut Vec<UnplacedOeaRead>,
 ) -> Result<bool, crate::types::VardictError> {
@@ -9982,7 +10162,7 @@ fn scan_bam_unplaced_unmapped(
             continue;
         }
         let seq_len = record.sequence().len();
-        if seq_len == 0 || seq_len > budget.max_read_len {
+        if seq_len == 0 {
             continue;
         }
         let Some(raw_name) = record.name() else {
@@ -10000,10 +10180,18 @@ fn scan_bam_unplaced_unmapped(
         if dedup_seen.contains(&dedup_key) {
             continue;
         }
+        if seq_len > budget.max_read_len {
+            *oversized_reads_skipped = oversized_reads_skipped.saturating_add(1);
+            continue;
+        }
 
         let mut seq = Vec::with_capacity(seq_len);
         decode_bam_sequence_into(record.sequence(), &mut seq);
-        if seq.is_empty() || seq.as_slice() == b"*" || seq.len() > budget.max_read_len {
+        if seq.is_empty() || seq.as_slice() == b"*" {
+            continue;
+        }
+        if seq.len() > budget.max_read_len {
+            *oversized_reads_skipped = oversized_reads_skipped.saturating_add(1);
             continue;
         }
         if seq.capacity() > seq.len() {
@@ -10052,6 +10240,7 @@ fn scan_cram_unplaced_unmapped(
     config: &crate::config::Config,
     records_visited: &mut usize,
     retained_bytes: &mut usize,
+    oversized_reads_skipped: &mut u64,
     dedup_seen: &mut rustc_hash::FxHashSet<(u64, u16)>,
     retained: &mut Vec<UnplacedOeaRead>,
 ) -> Result<bool, crate::types::VardictError> {
@@ -10098,6 +10287,7 @@ fn scan_cram_unplaced_unmapped(
 
         let mut cur_visited = *records_visited;
         let mut cur_bytes = *retained_bytes;
+        let mut cur_oversized = *oversized_reads_skipped;
         let mut cur_retained_len = retained.len();
         let mut container_candidates: Vec<(u64, u16, UnplacedOeaRead)> = Vec::new();
         let mut container_seen: rustc_hash::FxHashSet<(u64, u16)> =
@@ -10170,7 +10360,7 @@ fn scan_cram_unplaced_unmapped(
                         }
                         let raw_seq = record.sequence();
                         let seq_len = raw_seq.len();
-                        if seq_len == 0 || seq_len > budget.max_read_len {
+                        if seq_len == 0 {
                             continue;
                         }
                         let Some(raw_name) = record.name() else {
@@ -10189,6 +10379,10 @@ fn scan_cram_unplaced_unmapped(
                         if dedup_seen.contains(&dedup_key) || container_seen.contains(&dedup_key) {
                             continue;
                         }
+                        if seq_len > budget.max_read_len {
+                            cur_oversized = cur_oversized.saturating_add(1);
+                            continue;
+                        }
 
                         let mut seq = Vec::with_capacity(seq_len);
                         for (idx, b) in raw_seq.iter().enumerate() {
@@ -10203,10 +10397,12 @@ fn scan_cram_unplaced_unmapped(
                             };
                             seq.push(norm);
                         }
-                        if seq.is_empty()
-                            || seq.as_slice() == b"*"
-                            || seq.len() > budget.max_read_len
-                        {
+                        if seq.is_empty() || seq.as_slice() == b"*" {
+                            continue;
+                        }
+                        if seq.len() > budget.max_read_len {
+                            // Guard in case CRAM iterator yields more bases than advertised `seq_len`.
+                            cur_oversized = cur_oversized.saturating_add(1);
                             continue;
                         }
                         if seq.capacity() > seq.len() {
@@ -10267,6 +10463,7 @@ fn scan_cram_unplaced_unmapped(
 
         *records_visited = cur_visited;
         *retained_bytes = cur_bytes;
+        *oversized_reads_skipped = cur_oversized;
         retained.reserve(container_candidates.len());
         for (qname_hash, flag_mate_bits, read) in container_candidates {
             dedup_seen.insert((qname_hash, flag_mate_bits));
@@ -10302,19 +10499,38 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_status(
     budget: &UnplacedScanBudget,
     config: &crate::config::Config,
 ) -> Result<(Vec<UnplacedOeaRead>, bool), crate::types::VardictError> {
+    let (retained, exhausted, _) = query_unplaced_unmapped_bounded_with_telemetry(
+        bam_spec,
+        needed_qname_hashes,
+        budget,
+        config,
+    )?;
+    Ok((retained, exhausted))
+}
+
+/// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
+/// across all `:`-separated sub-BAMs/CRAMs in `bam_spec`, returning
+/// `(retained_reads, budget_exhausted, oversized_reads_skipped)`.
+pub(crate) fn query_unplaced_unmapped_bounded_with_telemetry(
+    bam_spec: &str,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
+) -> Result<(Vec<UnplacedOeaRead>, bool, u64), crate::types::VardictError> {
     if needed_qname_hashes.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, 0));
     }
     if budget.max_records_visited == 0
         || budget.max_retained_reads == 0
         || budget.max_retained_bytes == 0
         || budget.max_read_len == 0
     {
-        return Ok((Vec::new(), true));
+        return Ok((Vec::new(), true, 0));
     }
 
     let mut records_visited = 0usize;
     let mut retained_bytes = 0usize;
+    let mut oversized_reads_skipped = 0u64;
     let mut dedup_seen: rustc_hash::FxHashSet<(u64, u16)> = rustc_hash::FxHashSet::default();
     let mut retained: Vec<UnplacedOeaRead> = Vec::new();
     let mut any_budget_exhausted = false;
@@ -10335,6 +10551,7 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_status(
                 config,
                 &mut records_visited,
                 &mut retained_bytes,
+                &mut oversized_reads_skipped,
                 &mut dedup_seen,
                 &mut retained,
             )?
@@ -10345,6 +10562,7 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_status(
                 budget,
                 &mut records_visited,
                 &mut retained_bytes,
+                &mut oversized_reads_skipped,
                 &mut dedup_seen,
                 &mut retained,
             )?
@@ -10355,7 +10573,7 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_status(
         }
     }
 
-    Ok((retained, any_budget_exhausted))
+    Ok((retained, any_budget_exhausted, oversized_reads_skipped))
 }
 
 // Helper to reproduce getMateReferenceName(record) from VarDict
@@ -16181,6 +16399,8 @@ pub(crate) mod tests {
                     alignment_end: Position::new(100 + read_len - 1),
                     reference_name: Some(std::sync::Arc::clone(&chr1_arc)),
                     mate_reference_name: None,
+                    sa_tag_dropped: false,
+                    mm_ml_tag_dropped: false,
                     sam,
                 });
             }
@@ -16379,8 +16599,11 @@ pub(crate) mod tests {
             let meta_global = acquire_cram_meta(&global_cram, &config).unwrap();
             assert!(meta_global.id >= TEST_META_ID_BASE);
             let global_key = (meta_global.id, container_offset);
-            let global_shard_idx =
-                cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta_global.id, container_offset);
+            let global_shard_idx = cache_shard_index_dynamic(
+                cram_container_cache_shards().len(),
+                meta_global.id,
+                container_offset,
+            );
 
             TEST_MID_CRAM_DECODE_HOOK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(|| {
@@ -17983,6 +18206,8 @@ pub(crate) mod tests {
                     alignment_end: Position::new(10 + read_len - 1),
                     reference_name: None,
                     mate_reference_name: None,
+                    sa_tag_dropped: false,
+                    mm_ml_tag_dropped: false,
                     sam,
                 });
             }
@@ -18059,6 +18284,8 @@ pub(crate) mod tests {
                     alignment_end: Position::new(10 + read_len - 1),
                     reference_name: Some(std::sync::Arc::clone(&chr1_arc)),
                     mate_reference_name: None,
+                    sa_tag_dropped: false,
+                    mm_ml_tag_dropped: false,
                     sam,
                 });
             }
@@ -19326,8 +19553,9 @@ pub(crate) mod tests {
         base_cols[7] = "0".to_string();
         base_cols[8] = "0".to_string();
 
-        let exact_64k = "A".repeat(MAX_SA_TAG_BYTES);
-        let over_64k = "A".repeat(MAX_SA_TAG_BYTES + 1);
+        let sa_floor = SA_TAG_BYTES_FLOOR;
+        let exact_sa = "A".repeat(sa_floor);
+        let over_sa = "A".repeat(sa_floor + 1);
 
         let mk_line = |qname: &str, pos: usize, aux: &[&str]| -> String {
             let mut c = base_cols.clone();
@@ -19345,8 +19573,8 @@ pub(crate) mod tests {
             &["SA:Z:chr10,120,+,50M,60,0;", "SA:Z:chr10,200,-,50M,60,0;"],
         );
         let r_int = mk_line("r_int_sa", 62, &["SA:i:42"]);
-        let r_64k = mk_line("r_exact_64k", 63, &[&format!("SA:Z:{exact_64k}")]);
-        let r_64k1 = mk_line("r_over_64k", 64, &[&format!("SA:Z:{over_64k}")]);
+        let r_64k = mk_line("r_exact_64k", 63, &[&format!("SA:Z:{exact_sa}")]);
+        let r_64k1 = mk_line("r_over_64k", 64, &[&format!("SA:Z:{over_sa}")]);
 
         let sam_txt = format!(
             "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr10\tLN:{ref_len}\n{r_dup}\n{r_int}\n{r_64k}\n{r_64k1}\n"
@@ -19371,7 +19599,7 @@ pub(crate) mod tests {
             assert_eq!(sr.sa, None);
             sr.fill_from_alignment_record(&raw_recs[2], &header)
                 .unwrap();
-            assert_eq!(sr.sa.as_ref().map(String::len), Some(MAX_SA_TAG_BYTES));
+            assert_eq!(sr.sa.as_ref().map(String::len), Some(sa_floor));
             sr.fill_from_alignment_record(&raw_recs[3], &header)
                 .unwrap();
             assert_eq!(sr.sa, None);
@@ -19423,8 +19651,89 @@ pub(crate) mod tests {
             assert_eq!(recs.len(), 4);
             assert_eq!(recs[0].sa.as_deref(), Some("chr10,200,-,50M,60,0;"));
             assert_eq!(recs[1].sa, None);
-            assert_eq!(recs[2].sa.as_ref().map(String::len), Some(MAX_SA_TAG_BYTES));
+            assert_eq!(recs[2].sa.as_ref().map(String::len), Some(sa_floor));
             assert_eq!(recs[3].sa, None);
+
+            let mut feed = query_region_iter(p, "chr10", Pos0(50), Pos0(200), &cfg).unwrap();
+            let mut buf = SamRecord::new();
+            let mut flags = Vec::new();
+            while feed.next_into(&mut buf).unwrap() {
+                flags.push(feed.last_sa_tag_dropped());
+            }
+            assert_eq!(
+                flags,
+                vec![false, false, false, true],
+                "only oversized SA:Z (not int/dup/exact-limit) must set last_sa_tag_dropped for {}",
+                p.display()
+            );
+        }
+
+        // Verify `last_mm_ml_tag_dropped` on BAM and CRAM when `config.methylation` is enabled:
+        let exact_mm = "C+m,".to_string() + &"0,".repeat(524_286);
+        let over_mm = "C+m,".to_string() + &"0,".repeat(524_290);
+        assert!(exact_mm.len() <= MAX_MM_ML_TAG_BYTES);
+        assert!(over_mm.len() > MAX_MM_ML_TAG_BYTES);
+        let mm_sam = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr10\tLN:{ref_len}\n{}\n{}\n",
+            mk_line("r_mm_ok", 65, &[&format!("MM:Z:{exact_mm}")]),
+            mk_line("r_mm_over", 66, &[&format!("MM:Z:{over_mm}")]),
+        );
+        let mut mm_reader = noodles::sam::io::Reader::new(std::io::Cursor::new(mm_sam.as_bytes()));
+        let mm_header = mm_reader.read_header().unwrap();
+        let mm_recs: Vec<_> = mm_reader.records().map(|r| r.unwrap()).collect();
+        let mm_bam = dir.path().join("pten_mm.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&mm_bam).unwrap());
+            bw.write_header(&mm_header).unwrap();
+            for r in &mm_recs {
+                bw.write_alignment_record(&mm_header, r).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&mm_bam).unwrap() else {
+                panic!("expected BAI index");
+            };
+            noodles::bam::bai::fs::write(mm_bam.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let mm_cram = dir.path().join("pten_mm.cram");
+        {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&mm_cram)
+                .unwrap();
+            cw.write_alignment_header(&mm_header).unwrap();
+            for r in &mm_recs {
+                cw.write_alignment_record(&mm_header, r).unwrap();
+            }
+            cw.try_finish(&mm_header).unwrap();
+            let crai = noodles::cram::fs::index(&mm_cram).unwrap();
+            noodles::cram::crai::fs::write(mm_cram.with_extension("cram.crai"), &crai).unwrap();
+        }
+        for p in [&mm_bam, &mm_cram] {
+            let cfg_m = Config {
+                bam: p.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                methylation: true,
+                ..Default::default()
+            };
+            let mut feed = query_region_iter(p, "chr10", Pos0(50), Pos0(200), &cfg_m).unwrap();
+            let mut buf = SamRecord::new();
+            let mut mm_flags = Vec::new();
+            while feed.next_into(&mut buf).unwrap() {
+                mm_flags.push(feed.last_mm_ml_tag_dropped());
+            }
+            assert_eq!(
+                mm_flags,
+                vec![false, true],
+                "oversized MM:Z must set last_mm_ml_tag_dropped for {}",
+                p.display()
+            );
         }
     }
 
@@ -19483,8 +19792,8 @@ pub(crate) mod tests {
         // r3: invalid HP:i:0, PS:i:-5, non-string SA:i:9
         // r4: invalid HP:Z:1, valid PS:i:42
         let unit_sa = "chr20,100,+,50M,60,0;";
-        let sa_under_64k = unit_sa.repeat(3_000); // 63,000 B <= 65,536 B (allocates > 4 KiB String!)
-        let sa_over_64k = unit_sa.repeat(3_200); // 67,200 B > 65,536 B
+        let sa_under_64k = unit_sa.repeat(3_000); // 63,000 B <= 262,144 B (allocates > 4 KiB String!)
+        let sa_over_64k = unit_sa.repeat(13_000); // 273,000 B > 262,144 B (SA_TAG_BYTES_FLOOR)
 
         let mk = |qname: &str, p_add: usize, extra_tags: &[&str], keep_mm_ml: bool| -> String {
             let mut c: Vec<String> = base_cols
@@ -20753,6 +21062,8 @@ pub(crate) mod tests {
             alignment_end: r.alignment_end.and_then(|p| Position::new(p.0 as usize)),
             reference_name: r.reference_name.as_deref().map(std::sync::Arc::from),
             mate_reference_name: r.mate_reference_name.as_deref().map(std::sync::Arc::from),
+            sa_tag_dropped: false,
+            mm_ml_tag_dropped: false,
             sam: r.clone(),
         };
         for r in &bam_oea {
@@ -22413,6 +22724,34 @@ pub(crate) mod tests {
         assert!(
             cram_skip_trunc,
             "CRAM scan exceeding MAX_UNPLACED_TAIL_PLACED_SKIP_RECORDS must report truncated == true"
+        );
+    }
+
+    #[test]
+    fn dynamic_aux_tag_and_unplaced_read_len_budgets_scale_for_ont_ul() {
+        assert_eq!(max_sa_tag_bytes(150), 262_144);
+        assert_eq!(max_sa_tag_bytes(500_000), 1_000_000);
+        assert_eq!(max_sa_tag_bytes(20_000_000), 16 * 1024 * 1024);
+
+        assert_eq!(max_ml_tag_bytes(150), 1_048_576);
+        assert_eq!(max_ml_tag_bytes(500_000), 2_000_000);
+        assert_eq!(max_ml_tag_bytes(10_000_000), 24 * 1024 * 1024);
+
+        assert_eq!(max_mm_tag_bytes(150), 1_048_576);
+        assert_eq!(max_mm_tag_bytes(500_000), 3_001_024);
+        assert_eq!(max_mm_tag_bytes(10_000_000), 32 * 1024 * 1024);
+
+        assert_eq!(
+            UnplacedScanBudget::for_max_read_len(150).max_read_len,
+            2_048
+        );
+        assert_eq!(
+            UnplacedScanBudget::for_max_read_len(25_000).max_read_len,
+            25_000
+        );
+        assert_eq!(
+            UnplacedScanBudget::for_max_read_len(200_000).max_read_len,
+            65_536
         );
     }
 }

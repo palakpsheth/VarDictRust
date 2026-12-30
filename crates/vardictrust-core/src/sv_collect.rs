@@ -98,7 +98,7 @@ const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const DOMAIN_PRIORITY: u64 = 0x9e37_79b9_7f4a_7c15;
 const DOMAIN_TIE: u64 = 0x517c_c1b7_2722_0a95;
 const REJECT_NON_PRIMARY_DUP_QC_MASK: u16 = 0x0100 | 0x0200 | 0x0400;
-const BTREE_ENTRY_OVERHEAD_BYTES: usize = 64;
+const BTREE_ENTRY_OVERHEAD_BYTES: usize = crate::sv::SV_BTREE_NODE_OVERHEAD_BYTES;
 const WINDOW_CUTOFF_ENTRY_BYTES: usize = 64;
 const OEA_DEDUP_ENTRY_BYTES: usize = 32;
 const MAX_OEA_DEDUP_BUDGET_BYTES: usize = 512 * 1024;
@@ -1041,6 +1041,7 @@ pub struct CollectorStats {
     pub wt_evicted_or_skipped: u64,
     /// Reads rejected due to empty/`*` `SEQ` or exceeding [`MAX_READ_LEN_BP`] / [`MAX_PLACED_OEA_SEQ_LEN`].
     pub rejected_empty_or_oversized: u64,
+    pub span_windows_truncated: u64,
     /// Reads rejected due to SAM flags, low `MAPQ`, invalid coordinates/CIGAR, or outside tile.
     pub rejected_filtered_or_outside: u64,
 }
@@ -1615,8 +1616,11 @@ impl LocalSvCollector {
 
         let eff_cigar = if is_placed_oea { &[] } else { read.cigar };
         let clip_summary = extract_cigar_soft_clip_summary(eff_cigar);
-        let (target_windows, target_len) =
-            self.overlapping_windows_for_span(read.pos, end_pos, eff_cigar);
+        let (target_windows, target_len, span_trunc) =
+            self.overlapping_windows_for_span_with_trunc(read.pos, end_pos, eff_cigar);
+        if span_trunc {
+            self.stats.span_windows_truncated = self.stats.span_windows_truncated.saturating_add(1);
+        }
 
         if is_placed_oea
             && target_windows
@@ -1853,17 +1857,30 @@ impl LocalSvCollector {
     /// Computes overlapping window indices on the stack without per-read heap allocation,
     /// splitting ONLY across `CigarKind::Skip` (`N`) or deletions `> window_size_bp`.
     #[inline]
+    #[cfg(test)]
     fn overlapping_windows_for_span(
         &self,
         start: Pos1,
         end: Pos1,
         cigar: &[(u32, CigarKind)],
     ) -> ([u32; MAX_SPAN_WINDOWS], usize) {
+        let (out, len, _) = self.overlapping_windows_for_span_with_trunc(start, end, cigar);
+        (out, len)
+    }
+
+    #[inline]
+    fn overlapping_windows_for_span_with_trunc(
+        &self,
+        start: Pos1,
+        end: Pos1,
+        cigar: &[(u32, CigarKind)],
+    ) -> ([u32; MAX_SPAN_WINDOWS], usize, bool) {
         let halo = self.config.window_halo_bp;
         let ws = self.config.window_size_bp;
         let max_w = self.num_windows.saturating_sub(1);
         let mut out = [0u32; MAX_SPAN_WINDOWS];
         let mut len = 0usize;
+        let mut truncated = false;
         let mut last_w: Option<u32> = None;
 
         let mut emit_segment = |seg_s: u32, seg_e: u32| {
@@ -1887,6 +1904,7 @@ impl LocalSvCollector {
                         len = len.saturating_add(1);
                         last_w = Some(w);
                     } else {
+                        truncated = true;
                         return;
                     }
                 }
@@ -1895,7 +1913,7 @@ impl LocalSvCollector {
 
         if cigar.is_empty() {
             emit_segment(start.0, end.0);
-            return (out, len);
+            return (out, len, truncated);
         }
 
         let mut cur_ref = start.0;
@@ -1947,7 +1965,7 @@ impl LocalSvCollector {
         } else if !any_emitted {
             emit_segment(start.0, end.0);
         }
-        (out, len)
+        (out, len, truncated)
     }
 
     #[expect(

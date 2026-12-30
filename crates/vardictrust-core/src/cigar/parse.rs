@@ -43,7 +43,7 @@ const LONG_DEL_COV_SWEEP_MIN_BP: i64 = 64;
 const MAX_PENDING_COV_SPANS: usize = 8_192;
 /// Maximum in-flight pending overlapping mate entries buffered before evicting stale
 /// `expected_mate_pos < cur_read_start` entries whose counterpart mate was filtered out.
-const MAX_PENDING_OVERLAP_MATES: usize = 512;
+const MAX_PENDING_OVERLAP_MATES: usize = crate::sv::MAX_PENDING_OVERLAP_MATES;
 
 #[derive(Clone, Copy, Default)]
 struct PosPileSlot {
@@ -423,6 +423,7 @@ pub struct CigarParser<'a> {
     /// never iterated into output) and clustered intra-contig `SA:Z` SV candidates (`Task 2.2`).
     sa_seen_votes: crate::sv::SaVoteFilterSet,
     sa_candidates: Vec<crate::sv::SaSvCandidate>,
+    sa_cap_drops: u64,
     /// Current read's `HP:i` haplotype (`1`, `2`, or `0` when absent/inactive; `Task 2.3`).
     cur_read_hp: u8,
     /// Current read's `PS:i` phase set (`> 0`, or `0` when absent/inactive; `Task 2.3`).
@@ -728,6 +729,7 @@ impl<'a> CigarParser<'a> {
             scratch_unanchored_n: Vec::new(),
             sa_seen_votes: crate::sv::SaVoteFilterSet::default(),
             sa_candidates: Vec::new(),
+            sa_cap_drops: 0,
             cur_read_hp: 0,
             cur_read_ps: 0,
             cur_read_cpgs: config
@@ -773,6 +775,11 @@ impl<'a> CigarParser<'a> {
             std::mem::take(&mut self.sa_candidates),
             std::mem::take(&mut self.sa_seen_votes),
         )
+    }
+
+    #[inline]
+    pub(crate) fn take_sa_cap_drops(&mut self) -> u64 {
+        std::mem::take(&mut self.sa_cap_drops)
     }
 
     /// Pre-scan a split-tile left-seam `[ts - 64 .. ts)` record (`read_end <= region.start`,
@@ -861,7 +868,7 @@ impl<'a> CigarParser<'a> {
             return;
         }
         let sa_orient = classify_read_orientation(record, self.config);
-        crate::sv::collect_sa_split_candidates(
+        crate::sv::collect_sa_split_candidates_with_caps(
             record,
             &self.region.chr,
             sa_orient,
@@ -869,6 +876,9 @@ impl<'a> CigarParser<'a> {
             &mut self.sa_seen_votes,
             &mut self.sa_candidates,
             self.config,
+            // Pre-seam left-halo reads are owned by the preceding tile, which already
+            // accounts for any SA:Z cap drops during its main pass; avoid double-counting.
+            None,
         );
     }
 
@@ -1377,7 +1387,7 @@ impl<'a> CigarParser<'a> {
             && record.sa.is_some()
         {
             let sa_orient = classify_read_orientation(record, self.config);
-            crate::sv::collect_sa_split_candidates(
+            crate::sv::collect_sa_split_candidates_with_caps(
                 record,
                 &self.region.chr,
                 sa_orient,
@@ -1385,6 +1395,7 @@ impl<'a> CigarParser<'a> {
                 &mut self.sa_seen_votes,
                 &mut self.sa_candidates,
                 self.config,
+                Some(&mut self.sa_cap_drops),
             );
         }
 

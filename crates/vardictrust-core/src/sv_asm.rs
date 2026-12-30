@@ -189,15 +189,22 @@ pub struct AssembledContig {
 
 /// Resource-cap flags observed during a single window's local De Bruijn graph assembly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AsmWindowCaps {
     /// `true` if any `k` order reached `config.max_graph_kmers` (`<= MAX_GRAPH_KMERS = 65,536`).
     pub graph_kmers_capped: bool,
-    /// `true` if best-first search stopped early at `MAX_SEARCH_EXPANSIONS` (`32,768`) or
-    /// `MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION` (`2,048`) while unexpanded states remained.
+    /// `true` if best-first search stopped early at `MAX_SEARCH_EXPANSIONS` (`32,768`),
+    /// `MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION` (`2,048`), `MAX_CONTIG_LEN`,
+    /// `MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP`, `MAX_EDGE_VISITS` (non-ref), or non-zero `len_delta`
+    /// node-expansion caps while unexpanded states remained.
     pub search_truncated: bool,
     /// `true` if single-`k` search or multi-`k` merge truncated candidate haplotypes at
-    /// `config.max_candidate_paths` (`<= MAX_CANDIDATE_PATHS = 32`).
+    /// `config.max_candidate_paths` (`<= MAX_CANDIDATE_PATHS = 32`) or non-zero `len_delta`
+    /// `MAX_PATHS_PER_LEN_DELTA`.
     pub candidate_paths_capped: bool,
+    /// Informational-only: `true` if diploid `len_delta == 0` SNP-bubble dedup reached
+    /// `MAX_PATHS_PER_LEN_DELTA`. Never sets [`Self::any`] or triggers `stderr` warnings.
+    pub snp_bubble_dedup_capped: bool,
 }
 
 impl AsmWindowCaps {
@@ -207,9 +214,10 @@ impl AsmWindowCaps {
         self.graph_kmers_capped |= other.graph_kmers_capped;
         self.search_truncated |= other.search_truncated;
         self.candidate_paths_capped |= other.candidate_paths_capped;
+        self.snp_bubble_dedup_capped |= other.snp_bubble_dedup_capped;
     }
 
-    /// Returns `true` if any of the three assembly window caps triggered.
+    /// Returns `true` if any of the three warning-tier assembly window caps triggered.
     #[inline]
     #[must_use]
     pub const fn any(self) -> bool {
@@ -2178,6 +2186,7 @@ fn should_prune_child_before_push(
     node_len_pushes: &FxHashMap<(usize, usize), u32>,
     len_delta_emitted: &FxHashMap<isize, u32>,
     sink_saturated: &mut bool,
+    caps: &mut AsmWindowCaps,
 ) -> bool {
     let target_exhausted = next_n_nr > 0
         && (node_total_expansions.get(target).copied().unwrap_or(0) >= MAX_EXPANSIONS_PER_NODE
@@ -2191,12 +2200,24 @@ fn should_prune_child_before_push(
                 .copied()
                 .unwrap_or(0)
                 >= MAX_PUSHES_PER_NODE_LEN);
+    let new_isize = isize::try_from(new_len).unwrap_or(isize::MAX);
+    let child_delta = new_isize.saturating_sub(ctx.ref_span_isize);
+    if target_exhausted {
+        if target == ctx.graph.sink_node && child_delta == 0 {
+            caps.snp_bubble_dedup_capped = true;
+        } else {
+            caps.search_truncated = true;
+        }
+    }
     if target == ctx.graph.sink_node && next_n_nr > 0 {
-        let new_isize = isize::try_from(new_len).unwrap_or(isize::MAX);
-        let child_delta = new_isize.saturating_sub(ctx.ref_span_isize);
         let emitted_for_delta = len_delta_emitted.get(&child_delta).copied().unwrap_or(0);
         if emitted_for_delta >= MAX_PATHS_PER_LEN_DELTA {
             *sink_saturated = true;
+            if child_delta == 0 {
+                caps.snp_bubble_dedup_capped = true;
+            } else {
+                caps.candidate_paths_capped = true;
+            }
             let sink_has_out = ctx
                 .compacted
                 .branch_unitigs
@@ -2262,6 +2283,7 @@ fn try_expand_unitig(
     node_len_pushes: &mut FxHashMap<(usize, usize), u32>,
     len_delta_emitted: &FxHashMap<isize, u32>,
     sink_saturated: &mut bool,
+    caps: &mut AsmWindowCaps,
     path_arena: &mut Vec<PathStep>,
     next_push_seq: &mut u64,
     heap: &mut BinaryHeap<SearchState>,
@@ -2331,13 +2353,16 @@ fn try_expand_unitig(
             let bit = 1u8.checked_shl(u32::from(b_code)).unwrap_or(0);
             if bit != 0 && (state.unspanned_hp_mask & bit) == 0 {
                 next_unspanned_hp_mask |= bit;
-                let max_run = ctx
+                let raw_run = ctx
                     .links
                     .max_homopolymer_runs
                     .get(usize::from(b_code))
                     .copied()
-                    .unwrap_or(0)
-                    .min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP);
+                    .unwrap_or(0);
+                if raw_run > MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP {
+                    caps.search_truncated = true;
+                }
+                let max_run = raw_run.min(MAX_HOMOPOLYMER_SELF_LOOP_RUN_BP);
                 max_run.saturating_sub(ctx.node_k).max(1)
             } else {
                 1usize
@@ -2360,6 +2385,9 @@ fn try_expand_unitig(
             }
         };
         if cur_visits >= eff_max_visits {
+            if unitig.has_nonref {
+                caps.search_truncated = true;
+            }
             return;
         }
         (
@@ -2372,6 +2400,7 @@ fn try_expand_unitig(
     let added_len = unitig.suffix.len().saturating_mul(repeat_count);
     let new_len = state.seq_len.saturating_add(added_len);
     if new_len > ctx.max_contig_len {
+        caps.search_truncated = true;
         return;
     }
 
@@ -2490,6 +2519,7 @@ fn try_expand_unitig(
         node_len_pushes,
         len_delta_emitted,
         sink_saturated,
+        caps,
     ) {
         return;
     }
@@ -2712,6 +2742,7 @@ fn try_emit_sink_candidate(
     seen_contigs: &mut FxHashSet<Vec<u8>>,
     len_delta_emitted: &mut FxHashMap<isize, u32>,
     sink_saturated: &mut bool,
+    caps: &mut AsmWindowCaps,
     out_candidates: &mut Vec<SingleKCandidate>,
 ) -> bool {
     let seq_isize = isize::try_from(state.seq_len).unwrap_or(isize::MAX);
@@ -2719,6 +2750,11 @@ fn try_emit_sink_candidate(
     let delta_count = len_delta_emitted.get(&len_delta).copied().unwrap_or(0);
     if delta_count >= MAX_PATHS_PER_LEN_DELTA {
         *sink_saturated = true;
+        if len_delta == 0 {
+            caps.snp_bubble_dedup_capped = true;
+        } else {
+            caps.candidate_paths_capped = true;
+        }
         return false;
     }
     let Some(seq) = reconstruct_contig_bytes(
@@ -2830,6 +2866,7 @@ fn search_candidate_paths(
                 &mut seen_contigs,
                 &mut len_delta_emitted,
                 &mut sink_saturated,
+                &mut caps,
                 &mut out_candidates,
             );
             if emitted {
@@ -2917,6 +2954,7 @@ fn search_candidate_paths(
                 &mut node_len_pushes,
                 &len_delta_emitted,
                 &mut sink_saturated,
+                &mut caps,
                 &mut path_arena,
                 &mut next_push_seq,
                 &mut heap,

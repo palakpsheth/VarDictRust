@@ -3163,16 +3163,34 @@ pub fn score_single_read(
     read: &ScoreRead<'_>,
     config: &SvScoreConfig,
 ) -> Option<ReadHaplotypeScore> {
-    if config.validate().is_err()
-        || ref_hap.is_empty()
-        || alt_hap.is_empty()
-        || ref_hap.len() > config.max_haplotype_len
-        || alt_hap.len() > config.max_haplotype_len
-    {
+    score_single_read_with_caps(ref_hap, alt_hap, read, config, None, None)
+}
+
+#[must_use]
+pub(crate) fn score_single_read_with_caps(
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    read: &ScoreRead<'_>,
+    config: &SvScoreConfig,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
+) -> Option<ReadHaplotypeScore> {
+    if config.validate().is_err() || ref_hap.is_empty() || alt_hap.is_empty() {
+        return None;
+    }
+    if ref_hap.len() > config.max_haplotype_len || alt_hap.len() > config.max_haplotype_len {
+        if let Some(tel) = sv_caps {
+            tel.record(crate::counters::SvCapCategory::SvAlignScoreCapped, 1, locus);
+        }
         return None;
     }
     let max_hap = ref_hap.len().max(alt_hap.len());
     if !read_fits_score_caps(read.seq.len(), max_hap, config) {
+        if !read.seq.is_empty() {
+            if let Some(tel) = sv_caps {
+                tel.record(crate::counters::SvCapCategory::SvAlignScoreCapped, 1, locus);
+            }
+        }
         return None;
     }
     let ref_upper: Vec<u8> = ref_hap.iter().copied().map(acgt_upper_or_zero).collect();
@@ -3916,13 +3934,16 @@ fn score_reads_with_optional_window_and_bp(
     hap_window: Option<(Pos1, Pos1)>,
     breakpoint_mode: Option<AltBreakpointMode>,
     mut hap_cache: Option<&mut WindowHapScoreCache>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
-    if config.validate().is_err()
-        || ref_hap.is_empty()
-        || alt_hap.is_empty()
-        || ref_hap.len() > config.max_haplotype_len
-        || alt_hap.len() > config.max_haplotype_len
-    {
+    if config.validate().is_err() || ref_hap.is_empty() || alt_hap.is_empty() {
+        return None;
+    }
+    if ref_hap.len() > config.max_haplotype_len || alt_hap.len() > config.max_haplotype_len {
+        if let Some(tel) = sv_caps {
+            tel.record(crate::counters::SvCapCategory::SvAlignScoreCapped, 1, locus);
+        }
         return None;
     }
     if reads.is_empty() {
@@ -3933,15 +3954,33 @@ fn score_reads_with_optional_window_and_bp(
     let alt_upper: Vec<u8> = alt_hap.iter().copied().map(acgt_upper_or_zero).collect();
     let max_hap = ref_upper.len().max(alt_upper.len());
 
+    let mut capped_reads = 0u64;
     let max_seen_read_len = reads
         .iter()
         .filter(|r| {
-            mapped_read_contained_in_window(r, hap_window)
-                && read_fits_score_caps(r.seq.len(), max_hap, config)
+            if !mapped_read_contained_in_window(r, hap_window) {
+                return false;
+            }
+            if !read_fits_score_caps(r.seq.len(), max_hap, config) {
+                if !r.seq.is_empty() {
+                    capped_reads = capped_reads.saturating_add(1);
+                }
+                return false;
+            }
+            true
         })
         .map(|r| r.seq.len())
         .max()
         .unwrap_or(0);
+    if capped_reads > 0 {
+        if let Some(tel) = sv_caps {
+            tel.record(
+                crate::counters::SvCapCategory::SvAlignScoreCapped,
+                capped_reads,
+                locus,
+            );
+        }
+    }
     if max_seen_read_len == 0 {
         return Some((HaplotypeSupport::default(), vec![None; reads.len()]));
     }
@@ -4086,6 +4125,7 @@ fn score_reads_with_optional_window_and_bp(
     Some((support, scores))
 }
 
+#[cfg(test)]
 fn score_reads_with_optional_window(
     ref_hap: &[u8],
     alt_hap: &[u8],
@@ -4095,7 +4135,7 @@ fn score_reads_with_optional_window(
     hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
     score_reads_with_optional_window_and_bp(
-        ref_hap, alt_hap, reads, config, hap_window, None, hap_cache,
+        ref_hap, alt_hap, reads, config, hap_window, None, hap_cache, None, None,
     )
 }
 
@@ -4109,7 +4149,21 @@ pub(crate) fn score_reads_against_haplotypes_detailed(
     reads: &[ScoreRead<'_>],
     config: &SvScoreConfig,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
-    score_reads_with_optional_window(ref_hap, alt_hap, reads, config, None, None)
+    score_reads_against_haplotypes_detailed_with_caps(ref_hap, alt_hap, reads, config, None, None)
+}
+
+#[must_use]
+pub(crate) fn score_reads_against_haplotypes_detailed_with_caps(
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    reads: &[ScoreRead<'_>],
+    config: &SvScoreConfig,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
+) -> Option<(HaplotypeSupport, DetailedReadScores)> {
+    score_reads_with_optional_window_and_bp(
+        ref_hap, alt_hap, reads, config, None, None, None, sv_caps, locus,
+    )
 }
 
 /// Scores `reads` against `ref_hap` and `alt_hap` into an aggregated [`HaplotypeSupport`].
@@ -4140,6 +4194,22 @@ pub(crate) fn score_event_reads_detailed_cached(
     config: &SvScoreConfig,
     hap_cache: Option<&mut WindowHapScoreCache>,
 ) -> Option<(HaplotypeSupport, DetailedReadScores)> {
+    score_event_reads_detailed_cached_with_caps(
+        ref_seq, ref_start, event, reads, config, hap_cache, None, None,
+    )
+}
+
+#[must_use]
+pub(crate) fn score_event_reads_detailed_cached_with_caps(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    event: &AlignedSvEvent,
+    reads: &[ScoreRead<'_>],
+    config: &SvScoreConfig,
+    hap_cache: Option<&mut WindowHapScoreCache>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
+) -> Option<(HaplotypeSupport, DetailedReadScores)> {
     if config.validate().is_err() {
         return None;
     }
@@ -4162,6 +4232,8 @@ pub(crate) fn score_event_reads_detailed_cached(
         Some((win_start, win_end)),
         bp_mode,
         hap_cache,
+        sv_caps,
+        locus,
     )
 }
 
@@ -7111,6 +7183,51 @@ mod tests {
             det_flank_m4[1].unwrap().0.class,
             ReadSupportClass::Alt,
             "6bp (>=6bp) flank across FLT3-ITD junction must pass ReadSupportClass::Alt"
+        );
+    }
+
+    #[test]
+    fn sv_score_with_caps_records_read_and_haplotype_limits_on_flt3_itd() {
+        let flt3_alt_57 = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
+        let read_slice = &flt3_alt_57[..120];
+        let sr = ScoreRead::tumor(read_slice, QualSlice::Raw(&[]), false, 60);
+
+        let tel_hap = crate::counters::SvCapTelemetry::default();
+        let tight_hap = SvScoreConfig {
+            max_haplotype_len: 32,
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        assert!(score_single_read_with_caps(
+            FLT3_REF_SEQ,
+            &flt3_alt_57,
+            &sr,
+            &tight_hap,
+            Some(&tel_hap),
+            Some("chr13:28034126"),
+        )
+        .is_none());
+        assert_eq!(
+            tel_hap.count(crate::counters::SvCapCategory::SvAlignScoreCapped),
+            1
+        );
+
+        let tel_read = crate::counters::SvCapTelemetry::default();
+        let tight_read = SvScoreConfig {
+            max_read_len: 64,
+            ..DEFAULT_SV_SCORE_CONFIG
+        };
+        assert!(score_single_read_with_caps(
+            FLT3_REF_SEQ,
+            &flt3_alt_57,
+            &sr,
+            &tight_read,
+            Some(&tel_read),
+            Some("chr13:28034126"),
+        )
+        .is_none());
+        assert_eq!(
+            tel_read.count(crate::counters::SvCapCategory::SvAlignScoreCapped),
+            1
         );
     }
 }

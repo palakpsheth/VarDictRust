@@ -59,7 +59,7 @@ const COALESCE_WINDOW_GAP_BP: i32 = 4_096;
 const EXT_FEED_REUSE_MAX_GAP_BP: u32 = 16_384;
 
 /// Maximum in-flight pending overlapping mate entries under `-u` + `Switch 34`.
-const MAX_PENDING_OVERLAP_MATES: usize = 512;
+const MAX_PENDING_OVERLAP_MATES: usize = crate::sv::MAX_PENDING_OVERLAP_MATES;
 
 /// Reference FASTA halo (`512 bp >= CIS_CPG_WINDOW_BP * 2 + 64`, `M-DOCUMENTED-MAGIC`)
 /// ensured around each coalesced Complex sweep window.

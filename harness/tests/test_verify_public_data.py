@@ -24,11 +24,34 @@ import verify_public_data as vpd  # noqa: E402
 
 class TestRatchetGate(unittest.TestCase):
     def test_empty_ratchet_cells_still_checked(self):
-        """--suite all must not skip the RWD ratchet just because zero live cells were recorded."""
+        """--suite all and sv_ratchet must not skip the RWD ratchet with zero live cells."""
         self.assertTrue(vpd.ratchet_required(False, {}, "all"))
+        self.assertTrue(vpd.ratchet_required(False, {}, "sv_ratchet"))
         self.assertFalse(vpd.ratchet_required(True, {}, "all"))
         self.assertFalse(vpd.ratchet_required(False, {}, "wave4"))
         self.assertTrue(vpd.ratchet_required(False, {"cell": {}}, "wave4"))
+
+    def test_resolve_truvari_bin_accepts_file_or_dir(self):
+        import os
+
+        saved = os.environ.get("TRUVARI_BIN")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tdir = pathlib.Path(td)
+                exe = tdir / "truvari"
+                exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                exe.chmod(0o755)
+                os.environ["TRUVARI_BIN"] = str(exe)
+                self.assertEqual(vpd.resolve_truvari_bin(), str(exe))
+                os.environ["TRUVARI_BIN"] = str(tdir)
+                self.assertEqual(vpd.resolve_truvari_bin(), str(exe))
+                os.environ["TRUVARI_BIN"] = str(tdir / "missing_truvari")
+                self.assertIsNone(vpd.resolve_truvari_bin())
+        finally:
+            if saved is None:
+                os.environ.pop("TRUVARI_BIN", None)
+            else:
+                os.environ["TRUVARI_BIN"] = saved
 
 
 class TestBamCramParity(unittest.TestCase):

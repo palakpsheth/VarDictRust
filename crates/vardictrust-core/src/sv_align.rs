@@ -67,7 +67,7 @@ pub const NEG_INF: i32 = i32::MIN / 2;
 ///
 /// Chosen above typical intra-complex micro-indel spacing (`<= 12 bp`, e.g., `HG002` `1D+9=+1I`)
 /// so genuine compound `delins` remain one cluster while distant `> 15 bp` edits separate cleanly.
-const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+const CLUSTER_SEPARATOR_MATCH_BP: usize = crate::sv::CLUSTER_SEPARATOR_MATCH_BP;
 
 /// Maximum intervening match span (`100 bp`) across which a single non-transitive opposite-sign
 /// compound indel pair (each `>= MIN_OPPOSITE_CLUSTER_MERGE_BP`) is merged.
@@ -85,13 +85,13 @@ const MIN_OPPOSITE_CLUSTER_MERGE_BP: usize = 6;
 
 /// Minimum net deletion size (`200 bp`) required on both components when bridging an internal
 /// compound-deletion scar across `> 15 bp` (`gap <= (prev_del / 8).min(64)`, matching `sv_poa`).
-const LARGE_DEL_MERGE_MIN_BP: usize = 200;
+const LARGE_DEL_MERGE_MIN_BP: usize = crate::sv::LARGE_DEL_COALESCE_MIN_BP;
 
 /// Proportional divisor (`8`, i.e., `prev_del / 8`) for `>= 200 bp` same-kind deletion scar bridging.
-const LARGE_DEL_MERGE_GAP_DIV: usize = 8;
+const LARGE_DEL_MERGE_GAP_DIV: usize = crate::sv::LARGE_DEL_COALESCE_GAP_DIV;
 
 /// Hard upper bound (`64 bp`) on intervening match span when coalescing two `>= 200 bp` deletions.
-const MAX_LARGE_DEL_MERGE_GAP_BP: usize = 64;
+const MAX_LARGE_DEL_MERGE_GAP_BP: usize = crate::sv::MAX_LARGE_DEL_COALESCE_GAP_BP;
 
 /// Maximum total internal ALT span (`100 bp`, matching `sv_poa::MAX_COALESCED_DEL_INTERNAL_QSPAN_BP`)
 /// permitted across a coalesced `>= 200 bp` deletion pair.
@@ -395,6 +395,8 @@ fn banded_convex_affine_dp(
     ref_mid: &[u8],
     alt_mid: &[u8],
     config: &SvAlignConfig,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Option<CoreAlignment> {
     let n = ref_mid.len();
     let m = alt_mid.len();
@@ -441,6 +443,9 @@ fn banded_convex_affine_dp(
     let total_cells = rows.checked_mul(band_span)?;
     let effective_cap = config.max_dp_cells.min(HARD_MAX_DP_CELLS);
     if total_cells > effective_cap {
+        if let Some(tel) = sv_caps {
+            tel.record(crate::counters::SvCapCategory::SvAlignScoreCapped, 1, locus);
+        }
         return None;
     }
 
@@ -1082,6 +1087,8 @@ fn align_window_with_full_ref(
     window_ref_seq: &[u8],
     contig: &[u8],
     config: &SvAlignConfig,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Option<AlignedSvEvent> {
     if config.validate().is_err() {
         return None;
@@ -1090,10 +1097,16 @@ fn align_window_with_full_ref(
         || full_ref_seq.is_empty()
         || window_ref_seq.is_empty()
         || contig.is_empty()
-        || full_ref_seq.len() > config.max_seq_len
+    {
+        return None;
+    }
+    if full_ref_seq.len() > config.max_seq_len
         || window_ref_seq.len() > config.max_seq_len
         || contig.len() > config.max_seq_len
     {
+        if let Some(tel) = sv_caps {
+            tel.record(crate::counters::SvCapCategory::SvAlignScoreCapped, 1, locus);
+        }
         return None;
     }
     // Guard 1-based coordinate arithmetic across the full reference slice.
@@ -1120,7 +1133,7 @@ fn align_window_with_full_ref(
     let flank_matches_i32 = i32::try_from(acgt_flank_matches).ok()?;
     let flank_score = flank_matches_i32.checked_mul(config.scoring.match_score)?;
 
-    let fwd_core = banded_convex_affine_dp(ref_mid, alt_mid, config)?;
+    let fwd_core = banded_convex_affine_dp(ref_mid, alt_mid, config, sv_caps, locus)?;
     let total_fwd_score = flank_score.saturating_add(fwd_core.score);
 
     // Check for a local sequence inversion on non-trivial dual-sided residual cores using
@@ -1140,7 +1153,10 @@ fn align_window_with_full_ref(
             .zip(alt_mid.iter())
             .all(|(&a, &b)| a.eq_ignore_ascii_case(&b));
         if !is_self_palindrome {
-            if let Some(rc_core) = banded_convex_affine_dp(ref_mid, &rc_alt, config) {
+            // Note: `sv_caps` records `SvAlignScoreCapped` if this inversion probe hits DP limits
+            // even when the forward alignment fallback succeeds.
+            if let Some(rc_core) = banded_convex_affine_dp(ref_mid, &rc_alt, config, sv_caps, locus)
+            {
                 let max_core_len = ref_mid.len().max(alt_mid.len());
                 let net_rc_score = rc_core.score.saturating_sub(config.scoring.gap_open2);
                 if (rc_core.edit_distance as usize).saturating_mul(MAX_INVERSION_DIVERGENCE_DENOM)
@@ -1206,7 +1222,21 @@ pub fn align_contig_to_ref(
     contig: &[u8],
     config: &SvAlignConfig,
 ) -> Option<AlignedSvEvent> {
-    align_window_with_full_ref(ref_seq, ref_start, 0, ref_seq, contig, config)
+    align_contig_to_ref_with_caps(ref_seq, ref_start, contig, config, None, None)
+}
+
+#[must_use]
+pub(crate) fn align_contig_to_ref_with_caps(
+    ref_seq: &[u8],
+    ref_start: Pos1,
+    contig: &[u8],
+    config: &SvAlignConfig,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
+) -> Option<AlignedSvEvent> {
+    align_window_with_full_ref(
+        ref_seq, ref_start, 0, ref_seq, contig, config, sv_caps, locus,
+    )
 }
 
 /// Aligns an anchored sub-window `contig` while left-aligning across `full_ref_seq`.
@@ -1222,6 +1252,29 @@ pub fn align_anchored_contig_to_ref(
     anchor_left: Pos1,
     anchor_right_end: Pos1,
     config: &SvAlignConfig,
+) -> Option<AlignedSvEvent> {
+    align_anchored_contig_to_ref_with_caps(
+        full_ref_seq,
+        full_ref_start,
+        contig,
+        anchor_left,
+        anchor_right_end,
+        config,
+        None,
+        None,
+    )
+}
+
+#[must_use]
+pub(crate) fn align_anchored_contig_to_ref_with_caps(
+    full_ref_seq: &[u8],
+    full_ref_start: Pos1,
+    contig: &[u8],
+    anchor_left: Pos1,
+    anchor_right_end: Pos1,
+    config: &SvAlignConfig,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+    locus: Option<&str>,
 ) -> Option<AlignedSvEvent> {
     if full_ref_start.0 == 0
         || anchor_left.0 < full_ref_start.0
@@ -1241,6 +1294,8 @@ pub fn align_anchored_contig_to_ref(
         window_ref,
         contig,
         config,
+        sv_caps,
+        locus,
     )
 }
 
@@ -2235,5 +2290,32 @@ mod tests {
         assert_eq!(ev_non_trans.kind, SvEventKind::Complex);
         assert_eq!(ev_non_trans.sv_len, 57 - 15);
         assert_eq!(ev_non_trans.edit_distance, 57 + 15);
+    }
+
+    #[test]
+    fn sv_align_with_caps_records_dp_limit_on_flt3_itd() {
+        let alt = build_flt3_itd_contig(28_034_126, 28_034_182, b"");
+        let tight_cfg = SvAlignConfig {
+            max_seq_len: 64,
+            ..DEFAULT_SV_ALIGN_CONFIG
+        };
+        let tel = crate::counters::SvCapTelemetry::default();
+        assert!(align_contig_to_ref_with_caps(
+            FLT3_REF_SEQ,
+            FLT3_REF_START1,
+            &alt,
+            &tight_cfg,
+            Some(&tel),
+            Some("chr13:28034000-28034250"),
+        )
+        .is_none());
+        assert_eq!(
+            tel.count(crate::counters::SvCapCategory::SvAlignScoreCapped),
+            1
+        );
+        assert_eq!(
+            tel.example_loci_for(crate::counters::SvCapCategory::SvAlignScoreCapped),
+            vec!["chr13:28034000-28034250".to_string()]
+        );
     }
 }

@@ -6451,7 +6451,13 @@ impl SaVoteFilterSet {
 const MAX_SA_VOTE_FILTER_ENTRIES: usize = 4_096;
 
 /// Maximum supplementary segments parsed per chimeric molecule (`O(1)` per-read work ceiling).
-const MAX_SA_SEGMENTS_PER_READ: usize = 64;
+/// Unified dynamic `SA:Z` supplementary-segment limit scaled by read length (`64..=512`),
+/// preserving the historical 64-segment floor for short reads.
+#[inline]
+#[must_use]
+pub(crate) fn max_sa_segments_for_read(seq_len: usize) -> usize {
+    (seq_len / 250).clamp(64, 512)
+}
 
 /// Minimum segment `MAPQ` (`20`, `M-DOCUMENTED-MAGIC`) required on both arms of an `SA:Z` transition.
 const MIN_SA_SEGMENT_MAPQ: u8 = 20;
@@ -6522,12 +6528,15 @@ pub struct SaSvCandidate {
 }
 
 impl SaSvCandidate {
-    fn record_bp_vote(&mut self, bp_lo: i32, bp_hi: i32, svlen: i32) {
+    fn record_bp_vote(&mut self, bp_lo: i32, bp_hi: i32, svlen: i32) -> bool {
         let triple = (bp_lo, bp_hi, svlen);
+        let mut dropped = false;
         if let Some(entry) = self.bp_votes.iter_mut().find(|(t, _)| *t == triple) {
             entry.1 = entry.1.saturating_add(1);
         } else if self.bp_votes.len() < 16 {
             self.bp_votes.push((triple, 1));
+        } else {
+            dropped = true;
         }
         // Canonical breakpoint election: highest vote count, ties broken by lowest `(bp_lo, bp_hi, svlen)`.
         if let Some(&((best_lo, best_hi, best_len), _)) = self
@@ -6539,6 +6548,7 @@ impl SaSvCandidate {
             self.bp_hi = best_hi;
             self.svlen = best_len;
         }
+        dropped
     }
 
     fn note_self_record(
@@ -6548,7 +6558,7 @@ impl SaSvCandidate {
         qname_hash: u64,
         is_rev: bool,
         hp: u8,
-    ) {
+    ) -> bool {
         if self.self_records.len() < MAX_SA_VOTE_FILTER_ENTRIES {
             let search_key = (rec_r_start, qname_hash, is_rev);
             if let Err(pos) = self
@@ -6558,6 +6568,9 @@ impl SaSvCandidate {
                 self.self_records
                     .insert(pos, (rec_r_start, rec_r_end, qname_hash, is_rev, hp));
             }
+            false
+        } else {
+            true
         }
     }
 
@@ -6927,10 +6940,39 @@ fn extract_sa_ins_query_seq(
     Some(slice.iter().map(u8::to_ascii_uppercase).collect())
 }
 
+/// Canonical Phred base quality (`30`) assumed when a SAM record carries missing `QUAL = *`
+/// (explicit Phred-0 `b"!!!!"` stays `0.0`). Shared across `sv`, `sv_local`, `sv_poa`, and `sv_pass2`.
+pub(crate) const SAM_MISSING_QUAL_FALLBACK_PHRED: u8 = 30;
+pub(crate) const SAM_MISSING_QUAL_FALLBACK_PHRED_F64: f64 = SAM_MISSING_QUAL_FALLBACK_PHRED as f64;
+
+/// Canonical maximum pending overlap mate pool size shared by `cigar::parse` and `complex_ref`.
+pub(crate) const MAX_PENDING_OVERLAP_MATES: usize = 512;
+
+/// Canonical `BTREE_ENTRY_OVERHEAD_BYTES` / `BTREE_NODE_OVERHEAD_BYTES` estimator shared by SV modules.
+pub(crate) const SV_BTREE_NODE_OVERHEAD_BYTES: usize = 64;
+
+/// Canonical MEI donor/transduction geometry thresholds shared by `sv_graph` and `sv_pass2`.
+pub(crate) const MAX_MEI_TRANSDUCTION_HOP_BP: u32 = 2_000;
+pub(crate) const MAX_MEI_TSD_RETURN_SPAN_BP: u32 = 50;
+pub(crate) const MIN_MEI_DONOR_SPAN_BP: u32 = 100;
+pub(crate) const MAX_MEI_DONOR_SPAN_BP: u32 = 10_000;
+pub(crate) const MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP: u32 = 250;
+
+/// Canonical large-deletion scar-bridging thresholds shared by `sv_align` and `sv_poa`.
+pub(crate) const LARGE_DEL_COALESCE_MIN_BP: usize = 200;
+pub(crate) const LARGE_DEL_COALESCE_GAP_DIV: usize = 8;
+pub(crate) const MAX_LARGE_DEL_COALESCE_GAP_BP: usize = 64;
+
+/// Canonical local assembly reference flank (`384 bp`) shared by `sv_local` and `sv_pass2`.
+pub(crate) const ASM_REF_FLANK_BP: u32 = 384;
+
+/// Canonical minimum contiguous exact-match run (`15 bp`) separating edit clusters (`sv_align` / `sv_local`).
+pub(crate) const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+
 #[inline]
 fn mean_record_phred(quality_scores: &[u8]) -> f64 {
     if quality_scores.is_empty() {
-        return 30.0;
+        return SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
     }
     let sum: u64 = quality_scores
         .iter()
@@ -6955,6 +6997,37 @@ pub fn collect_sa_split_candidates(
     candidates: &mut Vec<SaSvCandidate>,
     config: &Config,
 ) {
+    collect_sa_split_candidates_with_caps(
+        record,
+        chr,
+        orient,
+        adjusted_nm,
+        sa_seen_votes,
+        candidates,
+        config,
+        None,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SA:Z collector wrapper threading optional cap-drop counter"
+)]
+pub(crate) fn collect_sa_split_candidates_with_caps(
+    record: &crate::bam::SamRecord,
+    chr: &str,
+    orient: crate::variations::ReadOrientation,
+    adjusted_nm: i32,
+    sa_seen_votes: &mut SaVoteFilterSet,
+    candidates: &mut Vec<SaSvCandidate>,
+    config: &Config,
+    mut sa_cap_drops: Option<&mut u64>,
+) {
+    let bump_drop = |counter: &mut Option<&mut u64>| {
+        if let Some(c) = counter.as_deref_mut() {
+            *c = c.saturating_add(1);
+        }
+    };
     // Guard (1): skip unmapped (`0x4`) and secondary (`0x100`) alignments.
     if (record.flags & 0x104) != 0 {
         return;
@@ -6978,14 +7051,17 @@ pub fn collect_sa_split_candidates(
         return;
     };
 
-    let mut seg_buf = [self_seg; MAX_SA_SEGMENTS_PER_READ];
-    let mut seg_len = 1usize;
+    let max_segs = max_sa_segments_for_read(record.sequence.len());
+    let mut seg_buf = Vec::with_capacity(16);
+    seg_buf.push(self_seg);
 
     for raw_entry in sa_str.split(';') {
         if raw_entry.is_empty() {
             continue;
         }
-        if seg_len >= MAX_SA_SEGMENTS_PER_READ {
+        if seg_buf.len() >= max_segs {
+            // Counts one truncation event per read whose SA:Z list exceeds `max_segs`.
+            bump_drop(&mut sa_cap_drops);
             break;
         }
         let mut fields = raw_entry.splitn(6, ',');
@@ -7015,19 +7091,14 @@ pub fn collect_sa_split_candidates(
             continue;
         };
         if let Some(seg_b) = segment_from_sa_cigar_str(pos_b, is_rev_b, mq_b, cig_s) {
-            if let Some(dst) = seg_buf.get_mut(seg_len) {
-                *dst = seg_b;
-                seg_len += 1;
-            }
+            seg_buf.push(seg_b);
         }
     }
 
-    if seg_len < 2 {
+    if seg_buf.len() < 2 {
         return;
     }
-    let Some(active_segs) = seg_buf.get_mut(..seg_len) else {
-        return;
-    };
+    let active_segs = seg_buf.as_mut_slice();
     active_segs.sort_unstable_by_key(|s| (s.q_start, s.q_end, s.r_start, s.r_end, !s.is_self));
     let mut write_idx = 0usize;
     for read_idx in 1..active_segs.len() {
@@ -7108,19 +7179,23 @@ pub fn collect_sa_split_candidates(
             None
         };
 
+        let mut noted_self_record = false;
         if let Some(c_idx) = existing_idx {
             if let Some(cand) = candidates.get_mut(c_idx) {
                 if cand.ins_seq.is_none() {
                     cand.ins_seq = captured_ins.take();
                 }
                 if enters_pileup {
-                    cand.note_self_record(
+                    noted_self_record = true;
+                    if cand.note_self_record(
                         self_seg.r_start,
                         self_seg.r_end,
                         qname_hash,
                         rec_is_rev,
                         rec_hp,
-                    );
+                    ) {
+                        bump_drop(&mut sa_cap_drops);
+                    }
                 }
                 if cand.qname_hashes.binary_search(&qname_hash).is_ok() {
                     continue;
@@ -7135,6 +7210,8 @@ pub fn collect_sa_split_candidates(
         }
         if sa_seen_votes.len() < MAX_SA_VOTE_FILTER_ENTRIES {
             sa_seen_votes.insert(vote_key);
+        } else {
+            bump_drop(&mut sa_cap_drops);
         }
 
         let min_mq = s1.mapq.min(s2.mapq);
@@ -7147,9 +7224,13 @@ pub fn collect_sa_split_candidates(
                 if let Err(ins_pos) = cand.qname_hashes.binary_search(&qname_hash) {
                     if cand.qname_hashes.len() < MAX_SA_VOTE_FILTER_ENTRIES {
                         cand.qname_hashes.insert(ins_pos, qname_hash);
+                    } else {
+                        bump_drop(&mut sa_cap_drops);
                     }
                 }
-                cand.record_bp_vote(bp_lo, bp_hi, svlen);
+                if cand.record_bp_vote(bp_lo, bp_hi, svlen) {
+                    bump_drop(&mut sa_cap_drops);
+                }
                 if let Some(seq) = captured_ins {
                     if cand.ins_seq.as_ref().is_none_or(|cur| {
                         cur.len() as i32 != cand.svlen && seq.len() as i32 == cand.svlen
@@ -7157,14 +7238,17 @@ pub fn collect_sa_split_candidates(
                         cand.ins_seq = Some(seq);
                     }
                 }
-                if enters_pileup {
-                    cand.note_self_record(
+                if enters_pileup
+                    && !noted_self_record
+                    && cand.note_self_record(
                         self_seg.r_start,
                         self_seg.r_end,
                         qname_hash,
                         rec_is_rev,
                         rec_hp,
-                    );
+                    )
+                {
+                    bump_drop(&mut sa_cap_drops);
                 }
                 crate::variations::util::add_cnt(
                     &mut cand.variation,
@@ -7215,6 +7299,8 @@ pub fn collect_sa_split_candidates(
                 );
             }
             candidates.push(cand);
+        } else {
+            bump_drop(&mut sa_cap_drops);
         }
     }
 }
@@ -15385,6 +15471,130 @@ mod tests {
             extract_sa_ins_query_seq(&rec_rev, self_seg_rev, true, s1_plus, s2_plus),
             None,
             "opposite-strand self_seg must not slice un-complemented bases"
+        );
+    }
+
+    #[test]
+    fn collect_sa_split_candidates_with_caps_records_segment_and_bp_vote_truncation() {
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        let cfg = Config::default();
+        let mut sa_buf = String::new();
+        for i in 0..max_sa_segments_for_read(100) {
+            sa_buf.push_str(&format!("chr1,{},+,50M50S,60,0;", 2_000 + i * 200));
+        }
+        let rec_seq = b"ACGTACGTAC".repeat(10);
+        let rec = crate::bam::SamRecord {
+            name: b"sa_many_segs".to_vec(),
+            flags: 0,
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(Pos1(100)),
+            alignment_end: Some(Pos1(149)),
+            mapping_quality: Some(60),
+            cigar: vec![(50, CigarKind::Match), (50, CigarKind::SoftClip)],
+            sequence: rec_seq,
+            quality_scores: vec![b'F'; 100],
+            sa: Some(sa_buf),
+            ..crate::bam::SamRecord::default()
+        };
+        let mut seen = SaVoteFilterSet::new();
+        let mut cands = Vec::new();
+        let mut drops = 0u64;
+        collect_sa_split_candidates_with_caps(
+            &rec,
+            "chr1",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen,
+            &mut cands,
+            &cfg,
+            Some(&mut drops),
+        );
+        assert!(drops >= 1, "segment truncation must increment sa_cap_drops");
+
+        let mut cand = SaSvCandidate {
+            svtype: SaSvType::Del,
+            bp_lo: 100,
+            bp_hi: 500,
+            svlen: -400,
+            variation: Variation::new(),
+            ins_seq: None,
+            qname_hashes: Vec::new(),
+            bp_votes: Vec::new(),
+            self_records: Vec::new(),
+        };
+        let mut vote_drops = 0u64;
+        for i in 0..17i32 {
+            if cand.record_bp_vote(100 + i, 500 + i, -400) {
+                vote_drops += 1;
+            }
+        }
+        assert_eq!(
+            vote_drops, 1,
+            "17th distinct bp_vote triple must report drop"
+        );
+    }
+
+    #[test]
+    fn sa_segment_floor_is_64_and_note_self_record_counts_once_at_cap() {
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        assert_eq!(max_sa_segments_for_read(150), 64);
+        assert_eq!(max_sa_segments_for_read(16_000), 64);
+        assert_eq!(max_sa_segments_for_read(25_000), 100);
+        assert_eq!(max_sa_segments_for_read(200_000), 512);
+
+        let cfg = Config::default();
+        let rec_seq = b"ACGTACGTAC".repeat(10);
+        let rec = crate::bam::SamRecord {
+            name: b"sa_existing_cand".to_vec(),
+            flags: 0,
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(Pos1(100)),
+            alignment_end: Some(Pos1(149)),
+            mapping_quality: Some(60),
+            cigar: vec![(50, CigarKind::Match), (50, CigarKind::SoftClip)],
+            sequence: rec_seq,
+            quality_scores: vec![b'F'; 100],
+            sa: Some("chr1,600,+,50S50M,60,0;".to_string()),
+            ..crate::bam::SamRecord::default()
+        };
+        let mut seen = SaVoteFilterSet::new();
+        let mut cands = Vec::new();
+        let mut drops = 0u64;
+        // Seed existing candidate via first read, then fill self_records to 4096 cap.
+        collect_sa_split_candidates_with_caps(
+            &rec,
+            "chr1",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen,
+            &mut cands,
+            &cfg,
+            Some(&mut drops),
+        );
+        assert_eq!(cands.len(), 1);
+        assert_eq!(drops, 0);
+        cands[0].self_records = (0..4096i32)
+            .map(|i| (1000 + i, 1050 + i, i as u64, false, 0u8))
+            .collect();
+        let mut rec2 = rec;
+        rec2.name = b"sa_existing_cand_2".to_vec();
+        rec2.alignment_start = Some(Pos1(101));
+        rec2.alignment_end = Some(Pos1(150));
+        collect_sa_split_candidates_with_caps(
+            &rec2,
+            "chr1",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen,
+            &mut cands,
+            &cfg,
+            Some(&mut drops),
+        );
+        assert_eq!(
+            drops, 1,
+            "existing-candidate note_self_record at 4096 cap must count once, not twice"
         );
     }
 }

@@ -91,6 +91,7 @@ pub mod sv_pass2;
 pub mod sv_poa;
 pub mod sv_score;
 pub mod sv_sink;
+pub(crate) mod sys_budget;
 pub mod tovars;
 pub mod types;
 pub mod util;
@@ -1823,6 +1824,7 @@ fn run_pipeline_on_records_ext(
         parent_live_read_counts,
         None,
         LocalSvPipelineMode::AutoSingle { sv_caps: None },
+        None,
     )
 }
 
@@ -1851,6 +1853,7 @@ fn run_pipeline_on_records_ext_with_sa(
     parent_live_read_counts: Option<(u64, u64)>,
     out_sa_candidates: Option<&mut Vec<crate::sv::SaSvCandidate>>,
     local_sv_mode: LocalSvPipelineMode<'_>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
 ) -> Result<crate::variations::VariationData, VardictError> {
     // Task 4 (streaming feed): one lazy pass per BAM, BAM1-then-BAM2, through
     // a single sequential preprocessor into a single CigarParser. Records are
@@ -1992,6 +1995,9 @@ fn run_pipeline_on_records_ext_with_sa(
         parser.splice = seed_splice;
     }
     let mut step_cursor = 0usize;
+    let track_sa_aux_drops = (local_sv_active || config.is_long_read_preset()) && !config.no_sv;
+    let track_mm_ml_aux_drops = config.methylation;
+    let mut feed_aux_cap_drops = 0u64;
     for (idx, mut feed) in feeds
         .into_iter()
         .enumerate()
@@ -2119,20 +2125,22 @@ fn run_pipeline_on_records_ext_with_sa(
             }
         }
 
+        let owned_sketch_spans = sketch_collector.as_ref().map(|sk_col| sk_col.spans);
         let mut handle_record = |r: &crate::bam::SamRecord,
                                  preprocessor: &mut crate::bam::RecordPreprocessor,
                                  parser: &mut crate::cigar::parse::CigarParser<'_>,
                                  any_passed: &mut bool,
                                  owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
                                  ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
-         -> Result<(), VardictError> {
+         -> Result<bool, VardictError> {
             if local_sv_active && (r.flags & 0x0004) != 0 {
                 if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
                     if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                         crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
                     }
+                    return Ok(true);
                 }
-                return Ok(());
+                return Ok(false);
             }
             let passes_min_mapq = config
                 .map_qual
@@ -2199,12 +2207,15 @@ fn run_pipeline_on_records_ext_with_sa(
                     }
                 }
                 parser.parse_cigar(r)?;
+                Ok(true)
             } else if local_sv_active && in_main_sv_domain {
                 if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                     observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
                 }
+                Ok(false)
+            } else {
+                Ok(false)
             }
-            Ok(())
         };
 
         if config.is_long_read_preset() && !config.no_sv {
@@ -2247,11 +2258,18 @@ fn run_pipeline_on_records_ext_with_sa(
             // groups crossing `pileup_region.start > orig_start` are replayed identically.
             let mut dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
             loop {
+                let rec_sa_dropped =
+                    feed_sv_caps.is_some() && track_sa_aux_drops && feed.last_sa_tag_dropped();
+                let rec_mm_ml_dropped = feed_sv_caps.is_some()
+                    && track_mm_ml_aux_drops
+                    && feed.last_mm_ml_tag_dropped();
+                let mut cur_rec_accepted = false;
                 // When local SV is active, placed OEA (`0x0004`) short-circuits directly into
                 // `sv_local` BEFORE `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`,
                 // and `parse_cigar`, leaving mapped pileup, depth, and duplicate statistics untouched.
                 if local_sv_active && (r.flags & 0x0004) != 0 {
                     if record_passes_amplicon_sv_gate(&r, pileup_region, amp_sv_params, config) {
+                        cur_rec_accepted = true;
                         if let Some(sv_ctx) =
                             active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
                         {
@@ -2273,18 +2291,26 @@ fn run_pipeline_on_records_ext_with_sa(
                         config,
                         hydrator_prefilter,
                         |ext_rec| {
-                            handle_record(
+                            let ok = handle_record(
                                 ext_rec,
                                 &mut preprocessor,
                                 &mut parser,
                                 &mut any_passed,
                                 &mut owned_local_sv_ctx,
                                 &mut ext_local_sv_ctx,
-                            )
+                            )?;
+                            if (rec_sa_dropped || rec_mm_ml_dropped)
+                                && ext_rec.alignment_start == r.alignment_start
+                                && ext_rec.flags == r.flags
+                                && ext_rec.name == r.name
+                            {
+                                cur_rec_accepted = ok;
+                            }
+                            Ok(())
                         },
                     )?;
                     if !handled_via_ext {
-                        handle_record(
+                        cur_rec_accepted = handle_record(
                             &r,
                             &mut preprocessor,
                             &mut parser,
@@ -2292,6 +2318,34 @@ fn run_pipeline_on_records_ext_with_sa(
                             &mut owned_local_sv_ctx,
                             &mut ext_local_sv_ctx,
                         )?;
+                    }
+                }
+                // Count auxiliary-tag cap drops only on accepted, owned records so filtered
+                // secondary/QC-fail/duplicate reads never emit false warnings.
+                if cur_rec_accepted && (rec_sa_dropped || rec_mm_ml_dropped) {
+                    let in_owned_span = match owned_sketch_spans {
+                        Some(spans) => spans.iter().any(|&(prev_end, lo, hi)| {
+                            crate::sv_graph::record_in_owned_span(&r, prev_end, lo, hi)
+                        }),
+                        None => {
+                            let prev_end = parent_original_start
+                                .filter(|orig_s| pileup_region.start > *orig_s)
+                                .map_or(0, |_| pileup_region.start.0.saturating_sub(1));
+                            crate::sv_graph::record_in_owned_span(
+                                &r,
+                                prev_end,
+                                pileup_region.start,
+                                pileup_region.end,
+                            )
+                        }
+                    };
+                    if in_owned_span {
+                        if rec_sa_dropped {
+                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
+                        }
+                        if rec_mm_ml_dropped {
+                            feed_aux_cap_drops = feed_aux_cap_drops.saturating_add(1);
+                        }
                     }
                 }
                 if !feed.next_into(&mut r)? {
@@ -2389,6 +2443,18 @@ fn run_pipeline_on_records_ext_with_sa(
         }
     }
     let (mut sa_candidates, _sa_seen_votes) = parser.take_sa_state();
+    let sa_cap_drops = parser.take_sa_cap_drops();
+    let total_aux_cap_drops = feed_aux_cap_drops.saturating_add(sa_cap_drops);
+    if total_aux_cap_drops > 0 {
+        if let Some(tel) = feed_sv_caps {
+            let loc = format!("{chr}:{}-{}", pileup_region.start.0, pileup_region.end.0);
+            tel.record(
+                crate::counters::SvCapCategory::BamAuxTagOrOeaCapped,
+                total_aux_cap_drops,
+                Some(&loc),
+            );
+        }
+    }
     let mut var_data = parser.into_variation_data_unrebalanced();
     var_data.split_parent_end = parent_original_end;
     if let Some(post_max) = post_pileup_max_read_length {
@@ -4388,8 +4454,6 @@ fn scan_multi_tile_max_read_lengths(
     Ok((steps_per_tile, cur_max, active_bam_limit, tot, dup))
 }
 
-const DEFAULT_VCF_SPILL_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
-
 fn write_spill_u8<W: std::io::Write>(w: &mut W, v: u8) -> std::io::Result<()> {
     w.write_all(&[v])
 }
@@ -5412,9 +5476,11 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         #[cfg(test)]
         let max_bytes = TEST_VCF_SPILL_BYTES_OVERRIDE
             .with(std::cell::Cell::get)
-            .unwrap_or(DEFAULT_VCF_SPILL_BYTES);
+            .unwrap_or_else(|| {
+                crate::sys_budget::SysBudget::detect(config.threads).vcf_spill_bytes
+            });
         #[cfg(not(test))]
-        let max_bytes = DEFAULT_VCF_SPILL_BYTES;
+        let max_bytes = crate::sys_budget::SysBudget::detect(config.threads).vcf_spill_bytes;
 
         let mut acc = Self::with_max_bytes(max_bytes);
         acc.max_records = TEST_VCF_MAX_MEM_RECORDS_OVERRIDE.with(std::cell::Cell::get);
@@ -7091,13 +7157,15 @@ fn record_graph_sketch_merge_caps(
     }
     let prev_edges = graph.dropped_edges();
     let prev_oea = graph.dropped_oea_anchors();
+    let prev_sa_segs = graph.dropped_sa_segments();
     let tile_tid = sketch.tile_tid();
     let owned_lo = sketch.owned_start().0;
     let owned_hi = sketch.owned_end().0;
     graph.merge_tile_sketch(sketch);
     let delta_edges = graph.dropped_edges().saturating_sub(prev_edges);
     let delta_oea = graph.dropped_oea_anchors().saturating_sub(prev_oea);
-    if delta_edges > 0 || delta_oea > 0 {
+    let delta_sa_segs = graph.dropped_sa_segments().saturating_sub(prev_sa_segs);
+    if delta_edges > 0 || delta_oea > 0 || delta_sa_segs > 0 {
         if let Some(tel) = telemetry {
             let loc = plan
                 .and_then(|p| p.contigs.get(&tile_tid))
@@ -7113,6 +7181,13 @@ fn record_graph_sketch_merge_caps(
                 tel.sv_caps.record(
                     crate::counters::SvCapCategory::GraphDroppedOeaAnchors,
                     delta_oea,
+                    loc.as_deref(),
+                );
+            }
+            if delta_sa_segs > 0 {
+                tel.sv_caps.record(
+                    crate::counters::SvCapCategory::BamAuxTagOrOeaCapped,
+                    delta_sa_segs,
                     loc.as_deref(),
                 );
             }
@@ -8295,7 +8370,9 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
             let exceptions_caught = effective
                 .exception_counter
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let json = if effective.sv_mode.is_new_engine() && !effective.no_sv {
+            let json = if (effective.sv_mode.is_new_engine() && !effective.no_sv)
+                || telemetry.sv_caps.any_triggered()
+            {
                 format!(
                     "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"sv_caps\": {}\n}}\n",
                     mode.as_str(),
@@ -8374,10 +8451,7 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
                 if let Some(pending) = pending_stats {
                     emit_stats(pending)?;
                 }
-                if effective.sv_mode.is_new_engine()
-                    && !effective.no_sv
-                    && telemetry.sv_caps.any_triggered()
-                {
+                if telemetry.sv_caps.any_triggered() {
                     write_sv_cap_warning_to_stderr(&telemetry.sv_caps);
                 }
                 Ok(())
@@ -9612,7 +9686,7 @@ fn prepare_tiles_and_prescan(
     let tile_batches = crate::regions::batch_tiles(
         tiles,
         tile_size.min(crate::regions::MAX_UNSPLIT_BATCH_BP),
-        crate::regions::DEFAULT_MAX_BATCH_TILES,
+        crate::sys_budget::SysBudget::max_batch_tiles(flat_regions.len(), config.threads),
         config.threads,
     );
     Ok((tile_batches, multi_tile_seeds))
@@ -9713,6 +9787,11 @@ fn run_with_writer_inner<W: EngineWriter>(
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
     let strict_chr_bounds_clone = strict_chr_bounds;
     let sv_caps_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
+        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+        .flatten();
+    let feed_sv_caps_worker = (((config.sv_mode.is_new_engine() || config.is_long_read_preset())
+        && !config.no_sv)
+        || config.methylation)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
 
@@ -10029,8 +10108,11 @@ fn run_with_writer_inner<W: EngineWriter>(
                     (&[] as &[MaxRlStep], None, None, None)
                 };
             let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                let tile_span = p.max_pos.0.saturating_sub(p.min_pos.0).saturating_add(1);
+                let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span);
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
+                    .with_tile_scale(tile_scale)
             });
             let var_data = match (
                 tile_sketch.as_mut(),
@@ -10072,6 +10154,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                             },
                             sv_caps: sv_caps_worker.clone(),
                         },
+                        feed_sv_caps_worker.as_ref(),
                     )?
                 }
                 _ => run_pipeline_on_records_ext_with_sa(
@@ -10101,6 +10184,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                     LocalSvPipelineMode::AutoSingle {
                         sv_caps: sv_caps_worker.clone(),
                     },
+                    feed_sv_caps_worker.as_ref(),
                 )?,
             };
 
@@ -10718,6 +10802,7 @@ fn process_amplicon_region(
         seed_max_read_length,
         seed_splice,
         None,
+        None,
     )
 }
 
@@ -10729,6 +10814,7 @@ fn process_amplicon_region_with_caps(
     seed_max_read_length: i32,
     seed_splice: rustc_hash::FxHashSet<String>,
     sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
 ) -> Result<AmpliconRegionResult, VardictError> {
     let bam_list = parse_colon_bams(bam, "No BAM files specified")?;
     process_amplicon_region_bams_with_caps(
@@ -10739,6 +10825,7 @@ fn process_amplicon_region_with_caps(
         seed_max_read_length,
         seed_splice,
         sv_caps,
+        feed_sv_caps,
     )
 }
 
@@ -10758,6 +10845,7 @@ fn process_amplicon_region_bams(
         seed_max_read_length,
         seed_splice,
         None,
+        None,
     )
 }
 
@@ -10769,6 +10857,7 @@ fn process_amplicon_region_bams_with_caps(
     seed_max_read_length: i32,
     seed_splice: rustc_hash::FxHashSet<String>,
     sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
 ) -> Result<AmpliconRegionResult, VardictError> {
     // Ports AmpliconMode.java:61, 98 + SamView.java:20-21: query exact [region.start, region.end]
     // without a 500 bp halo so multi-BAM reader cutoffs and `-t` dedup match VarDictJava.
@@ -10794,6 +10883,7 @@ fn process_amplicon_region_bams_with_caps(
         None,
         None,
         LocalSvPipelineMode::AutoSingle { sv_caps },
+        feed_sv_caps,
     )?;
 
     // Variant calling over the insert region (amplicon insert bounds)
@@ -11062,6 +11152,11 @@ fn run_amplicon<W: EngineWriter>(
     let sv_caps_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let feed_sv_caps_amp_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
 
     // H5: Process independent amplicon segments in parallel via `run_parallel_for_bam_weighted`,
     // streaming results into the consumer in exact BED segment order.
@@ -11091,6 +11186,7 @@ fn run_amplicon<W: EngineWriter>(
                         0,
                         std::mem::take(&mut splice),
                         sv_caps_amp_worker.clone(),
+                        feed_sv_caps_amp_worker.as_ref(),
                     )?;
                     vars_per_amplicon.push(aligned);
                     splice = next_splice;
@@ -11490,6 +11586,11 @@ fn run_somatic<W: EngineWriter>(
     let sv_caps_som_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let feed_sv_caps_som_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
 
     enum SomaticTileOutput {
         UnSplitVarBlock(String),
@@ -11900,8 +12001,11 @@ fn run_somatic<W: EngineWriter>(
             };
 
             let mut tile_sketch = sketch_plan.as_ref().map(|p| {
+                let tile_span = p.max_pos.0.saturating_sub(p.min_pos.0).saturating_add(1);
+                let tile_scale = crate::sv_graph::tile_scale_for_span(tile_span);
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
+                    .with_tile_scale(tile_scale)
             });
 
             let mut reference = crate::reference::Reference::new();
@@ -11948,6 +12052,7 @@ fn run_somatic<W: EngineWriter>(
                     },
                     None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
                 },
+                feed_sv_caps_som_worker.as_ref(),
             )?;
 
             let max_read_length_bam1 = var_data1.max_read_length;
@@ -12039,6 +12144,7 @@ fn run_somatic<W: EngineWriter>(
                     },
                     None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
                 },
+                feed_sv_caps_som_worker.as_ref(),
             )?;
 
             // Use max of both BAMs' maxReadLength (SomaticPostProcessModule.java:64)
@@ -13189,6 +13295,7 @@ fn compute_somatic_amplicon_segment_variants(
         chromosomes_lengths,
         strict_chr_bounds,
         None,
+        None,
     )
 }
 
@@ -13200,6 +13307,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
     chromosomes_lengths: &HashMap<String, usize>,
     strict_chr_bounds: Option<&[(i32, i32)]>,
     sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
 ) -> Result<
     (
         crate::regions::Region,
@@ -13289,6 +13397,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         color: crate::sv_collect::SampleColor::Tumor,
                         sketch: None,
                     },
+                    feed_sv_caps,
                 )?;
                 let builder_region = if let Some(ref amp) = region.amplicon {
                     crate::regions::Region {
@@ -13351,6 +13460,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         color: crate::sv_collect::SampleColor::Normal,
                         sketch: None,
                     },
+                    feed_sv_caps,
                 )?;
                 let max_rl2 = var_data2.max_read_length;
                 combined_max_rl = combined_max_rl.max(max_rl2);
@@ -13967,6 +14077,11 @@ fn run_somatic_amplicon<W: EngineWriter>(
     let sv_caps_som_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let feed_sv_caps_som_amp_worker =
+        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     #[cfg(test)]
     let cram_probe_slot = TEST_CRAM_TH1_PROBE_SLOT.with(|s| s.borrow().clone());
 
@@ -14005,6 +14120,7 @@ fn run_somatic_amplicon<W: EngineWriter>(
                         &chromosomes_lengths_clone,
                         chr_strict_slice,
                         sv_caps_som_amp_worker.as_ref(),
+                        feed_sv_caps_som_amp_worker.as_ref(),
                     )?;
                 if config_clone.emit_intermediate {
                     let block = format_unsplit_somatic_var_block(
@@ -25544,5 +25660,151 @@ mod shared_helper_tests {
                 "RawVcfCandidate must preserve +42bp, -168bp DEL, and +587bp INS under --sv={sv_mode}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_sv_off_stays_silent_and_sa_drop_cap_is_tiled_and_thread_deterministic() {
+        use noodles::sam::alignment::io::Write as _;
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(fixture_path).unwrap());
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut gz, &mut raw).unwrap();
+        let mut pten_ref = None;
+        let mut pten_sam = None;
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("REF\tsrr13224675_pten\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                pten_ref = Some(cols[3].to_string());
+            } else if let Some(rest) = line.strip_prefix("SAM\tsrr13224675_pten\t") {
+                if pten_sam.is_none() {
+                    pten_sam = Some(rest.to_string());
+                }
+            }
+        }
+        let pten_ref = pten_ref.expect("pten ref");
+        let pten_sam = pten_sam.expect("pten sam");
+        let ref_len = pten_ref.len();
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("pten.fa");
+        let ref_fai = dir.path().join("pten.fa.fai");
+        std::fs::write(&ref_fa, format!(">chr10\n{pten_ref}\n")).unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr10\t{ref_len}\t7\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let mut cols: Vec<String> = pten_sam.split('\t').take(11).map(String::from).collect();
+        cols[1] = "0".to_string();
+        cols[6] = "*".to_string();
+        cols[7] = "0".to_string();
+        cols[8] = "0".to_string();
+        let over_sa = "chr10,120,+,50M,60,0;".repeat(13_000);
+        assert!(over_sa.len() > 262_144);
+        let r_boundary = {
+            let mut c = cols.clone();
+            c[0] = "r_boundary_over_sa".to_string();
+            c[3] = "100".to_string();
+            c.push(format!("SA:Z:{over_sa}"));
+            c.join("\t")
+        };
+        let r_clean = {
+            let mut c = cols;
+            c[0] = "r_clean".to_string();
+            c[3] = "61".to_string();
+            c.join("\t")
+        };
+        let sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr10\tLN:{ref_len}\n{r_clean}\n{r_boundary}\n"
+        );
+        let mut sr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let hdr = sr.read_header().unwrap();
+        let bam_path = dir.path().join("pten_caps.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&hdr).unwrap();
+            for rec in sr.records() {
+                bw.write_alignment_record(&hdr, &rec.unwrap()).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI index");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let target_region = format!("chr10:50-{}", ref_len.min(350));
+
+        // 1. Legacy `--sv=off` without long-read or methylation stays silent (no `"sv_caps"` key).
+        let legacy_stats = dir.path().join("legacy_stats.json");
+        let legacy_out = dir.path().join("legacy.var");
+        let legacy_cfg = config::Config {
+            bam: bam_path.to_string_lossy().into_owned(),
+            reference: ref_fa.to_string_lossy().into_owned(),
+            region: Some(target_region.clone()),
+            output_path: Some(legacy_out.to_string_lossy().into_owned()),
+            stats_json_path: Some(legacy_stats.to_string_lossy().into_owned()),
+            sv_mode: config::SvMode::Legacy,
+            threads: 1,
+            ..Default::default()
+        };
+        run(&legacy_cfg).unwrap();
+        let legacy_json = std::fs::read_to_string(&legacy_stats).unwrap();
+        assert!(
+            !legacy_json.contains("\"sv_caps\""),
+            "SvMode::Legacy must omit sv_caps when no cap triggered: {legacy_json}"
+        );
+
+        // 2. Under `--sv=local`, untiled (-th 1), split-tiled (-th 1), and split-tiled (-th 4)
+        //    must all report identical `bam_aux_tag_or_oea_capped = 1`.
+        let mut counts = Vec::new();
+        for (label, threads, tile_size) in [
+            ("untiled_t1", 1usize, 0u32),
+            ("tiled_t1", 1usize, 100u32),
+            ("tiled_t4", 4usize, 100u32),
+        ] {
+            let stats_p = dir.path().join(format!("{label}.json"));
+            let out_p = dir.path().join(format!("{label}.var"));
+            let cfg = config::Config {
+                bam: bam_path.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                region: Some(target_region.clone()),
+                output_path: Some(out_p.to_string_lossy().into_owned()),
+                stats_json_path: Some(stats_p.to_string_lossy().into_owned()),
+                sv_mode: config::SvMode::Local,
+                compat: config::COMPAT_OFF,
+                threads,
+                tile_size: (tile_size > 0).then_some(tile_size),
+                ..Default::default()
+            };
+            run(&cfg).unwrap();
+            let text = std::fs::read_to_string(&stats_p).unwrap();
+            assert!(
+                text.contains("\"bam_aux_tag_or_oea_capped\": 1"),
+                "{label} expected bam_aux_tag_or_oea_capped == 1, got: {text}"
+            );
+            counts.push(text.contains("\"bam_aux_tag_or_oea_capped\": 1"));
+        }
+        assert_eq!(counts, vec![true, true, true]);
+
+        // 3. `--preset hifi --sv=off` must stay silent on unused oversized SA:Z tags.
+        let hifi_off_stats = dir.path().join("hifi_off_stats.json");
+        let hifi_off_out = dir.path().join("hifi_off.vcf");
+        let mut hifi_off_cfg = config::Config::from_preset(config::WorkflowPreset::Hifi);
+        hifi_off_cfg.bam = bam_path.to_string_lossy().into_owned();
+        hifi_off_cfg.reference = ref_fa.to_string_lossy().into_owned();
+        hifi_off_cfg.region = Some(target_region);
+        hifi_off_cfg.output_path = Some(hifi_off_out.to_string_lossy().into_owned());
+        hifi_off_cfg.stats_json_path = Some(hifi_off_stats.to_string_lossy().into_owned());
+        hifi_off_cfg.no_sv = true;
+        hifi_off_cfg.sv_mode = config::SvMode::Legacy;
+        hifi_off_cfg.threads = 1;
+        run(&hifi_off_cfg).unwrap();
+        let hifi_off_json = std::fs::read_to_string(&hifi_off_stats).unwrap();
+        assert!(
+            !hifi_off_json.contains("\"sv_caps\""),
+            "--preset hifi --sv=off must omit sv_caps when SA:Z is unused: {hifi_off_json}"
+        );
     }
 }
