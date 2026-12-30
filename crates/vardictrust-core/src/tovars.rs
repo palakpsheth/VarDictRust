@@ -425,6 +425,7 @@ struct NonInsBuildCtx {
     position: i32,
     total_pos_coverage: i32,
     hicov: i32,
+    non_sv_hicov: i32,
     duprate: f64,
     only_tile_planted: bool,
 }
@@ -864,7 +865,7 @@ impl<'a> ToVarsBuilder<'a> {
         let var_map: &crate::variations::VariationMap = &norm_var_map;
 
         let ins_at_pos = var_data.insertion_variants.get(&target_pos);
-        let hicov = self.calc_hicov(ins_at_pos, var_map);
+        let (hicov, non_sv_hicov) = self.calc_hicov(ins_at_pos, var_map);
 
         let map_len = var_map.map.len() + usize::from(var_map.sv.is_some());
         let ins_len = ins_at_pos.map_or(0, |m| m.map.len());
@@ -886,6 +887,7 @@ impl<'a> ToVarsBuilder<'a> {
                     position: target_pos,
                     total_pos_coverage: total_cov,
                     hicov,
+                    non_sv_hicov,
                     duprate,
                     only_tile_planted,
                 },
@@ -911,6 +913,7 @@ impl<'a> ToVarsBuilder<'a> {
             &mut var,
             &mut debug_lines,
             hicov,
+            non_sv_hicov,
             only_tile_planted,
         );
 
@@ -1037,7 +1040,7 @@ impl<'a> ToVarsBuilder<'a> {
             let var_map: &crate::variations::VariationMap = &norm_var_map;
 
             let ins_at_pos = var_data.insertion_variants.get(&position);
-            let hicov = self.calc_hicov(ins_at_pos, var_map);
+            let (hicov, non_sv_hicov) = self.calc_hicov(ins_at_pos, var_map);
 
             let map_len = var_map.map.len() + usize::from(var_map.sv.is_some());
             let ins_len = ins_at_pos.map_or(0, |m| m.map.len());
@@ -1064,6 +1067,7 @@ impl<'a> ToVarsBuilder<'a> {
                     &mut debug_lines,
                     sorted_keys.as_slice(),
                     hicov,
+                    non_sv_hicov,
                     only_tile_planted,
                 );
             }
@@ -1080,6 +1084,7 @@ impl<'a> ToVarsBuilder<'a> {
                 &mut var,
                 &mut debug_lines,
                 hicov,
+                non_sv_hicov,
                 only_tile_planted,
             );
 
@@ -1411,15 +1416,29 @@ impl<'a> ToVarsBuilder<'a> {
         false
     }
 
+    #[inline]
+    fn is_planted_orthogonal_sv(
+        &self,
+        is_insertion: bool,
+        key: &str,
+        v: &crate::variations::Variation,
+    ) -> bool {
+        self.config.sv_mode.is_new_engine()
+            && !self.config.no_sv
+            && v.tile_planted
+            && crate::sv_local::plant_desc_has_orthogonal_sv_bucket(is_insertion, key)
+    }
+
     fn calc_hicov(
         &self,
         insertion_variations: Option<&crate::variations::VariationMap>,
         non_insertion_variations: &crate::variations::VariationMap,
-    ) -> i32 {
+    ) -> (i32, i32) {
         let reconcile_strand_hq = self.config.compat.reconcile_strand_and_hq_sums;
         let clamp_nonneg =
             self.config.compat.reconcile_vd_dp || self.config.compat.reconcile_rd_vd_dp;
         let mut hicov: i32 = 0;
+        let mut non_sv_hicov: i32 = 0;
         for (key, val) in &non_insertion_variations.map {
             if key == "SV" || key.starts_with('+') {
                 continue;
@@ -1433,6 +1452,9 @@ impl<'a> ToVarsBuilder<'a> {
                 val.hicnt
             };
             hicov = hicov.saturating_add(h);
+            if !self.is_planted_orthogonal_sv(false, key, val) {
+                non_sv_hicov = non_sv_hicov.saturating_add(h);
+            }
         }
         if self.config.compat.insertion_hicov_and_local_amp_dp {
             if let Some(ins_vars) = insertion_variations {
@@ -1449,10 +1471,13 @@ impl<'a> ToVarsBuilder<'a> {
                         val.hicnt
                     };
                     hicov = hicov.saturating_add(h);
+                    if !self.is_planted_orthogonal_sv(true, key, val) {
+                        non_sv_hicov = non_sv_hicov.saturating_add(h);
+                    }
                 }
             }
         }
-        hicov
+        (hicov, non_sv_hicov)
     }
 
     /// ports VariationUtils.java:163-175
@@ -1757,6 +1782,7 @@ impl<'a> ToVarsBuilder<'a> {
         debug_lines: &mut Vec<String>,
         keys: &[&str],
         hicov: i32,
+        non_sv_hicov: i32,
         only_tile_planted: bool,
     ) {
         self.push_non_insertion_variants(
@@ -1764,6 +1790,7 @@ impl<'a> ToVarsBuilder<'a> {
                 position,
                 total_pos_coverage,
                 hicov,
+                non_sv_hicov,
                 duprate,
                 only_tile_planted,
             },
@@ -1808,11 +1835,16 @@ impl<'a> ToVarsBuilder<'a> {
                 if ctx.only_tile_planted && !is_ref_allele && !cnt.tile_planted {
                     continue;
                 }
+                let var_hicov = if self.is_planted_orthogonal_sv(false, description_string, cnt) {
+                    ctx.hicov.min(ctx.total_pos_coverage.max(cnt.cnt.max(0)))
+                } else {
+                    ctx.non_sv_hicov
+                };
                 let tvref = self.build_variant_from_cnt(
                     description_string,
                     cnt,
                     ctx.total_pos_coverage,
-                    ctx.hicov,
+                    var_hicov,
                     ctx.duprate,
                     is_ref_allele,
                 );
@@ -2008,6 +2040,7 @@ impl<'a> ToVarsBuilder<'a> {
         var: &mut Vec<Variant>,
         debug_lines: &mut Vec<String>,
         mut hicov: i32,
+        mut non_sv_hicov: i32,
         only_tile_planted: bool,
     ) -> i32 {
         if let Some(insertion_variations) = insertion_variants.get(&position) {
@@ -2086,20 +2119,34 @@ impl<'a> ToVarsBuilder<'a> {
                         ttcov,
                     );
 
-                    let var_hicov = if local_ins_hicov {
-                        let mut hc = hicov.max(hicnt);
+                    let is_orth_sv = self.is_planted_orthogonal_sv(true, description_string, cnt);
+                    let var_hicov = if is_orth_sv {
+                        let mut hc = if local_ins_hicov {
+                            hicov.max(hicnt)
+                        } else {
+                            if hicov < hicnt {
+                                hicov = hicnt;
+                            }
+                            hicov
+                        };
+                        if reconcile_dp || reconcile_strand_hq {
+                            hc = hc.max(0);
+                        }
+                        hc.min(ttcov.max(0))
+                    } else if local_ins_hicov {
+                        let mut hc = non_sv_hicov.max(hicnt);
                         if reconcile_dp || reconcile_strand_hq {
                             hc = hc.max(0);
                         }
                         hc
                     } else {
-                        if hicov < hicnt {
-                            hicov = hicnt;
+                        if non_sv_hicov < hicnt {
+                            non_sv_hicov = hicnt;
                         }
                         if reconcile_dp || reconcile_strand_hq {
-                            hicov = hicov.max(0);
+                            non_sv_hicov = non_sv_hicov.max(0);
                         }
-                        hicov
+                        non_sv_hicov
                     };
 
                     let mut tvref = Variant::empty_internal();
@@ -10256,5 +10303,95 @@ mod tests {
         assert_eq!(dst_one.q_m2, 0.0);
         assert_eq!(dst_one.sample_pstd_sd(), 0.0);
         assert_eq!(dst_one.sample_qstd_sd(), 0.0);
+    }
+
+    #[test]
+    fn pr2b_round2_tovars_orthogonal_sv_does_not_inflate_small_snv_hicov() {
+        let mut reference = Reference::new();
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT".to_vec();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr7".to_string(),
+                sequence_start: 1,
+                sequence_end: 32,
+            });
+        reference
+            .reference_sequences
+            .insert("chr7".to_string(), ref_seq.clone());
+        reference.region_sequences.push(ref_seq);
+        let region = Region {
+            chr: "chr7".to_string(),
+            start: crate::types::Pos1(1),
+            end: crate::types::Pos1(32),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let mut chrom_lens = HashMap::new();
+        chrom_lens.insert("chr7".to_string(), 32);
+
+        let mut vd = crate::variations::VariationData::new();
+        vd.ref_coverage.insert(10, 5);
+        let mut ref_v = crate::variations::Variation::new();
+        ref_v.cnt = 3;
+        ref_v.fwd = 1;
+        ref_v.rev = 2;
+        ref_v.hicnt = 3;
+        let mut snv_v = crate::variations::Variation::new();
+        snv_v.cnt = 2;
+        snv_v.fwd = 1;
+        snv_v.rev = 1;
+        snv_v.hicnt = 2;
+        let mut sv_v = crate::variations::Variation::new();
+        sv_v.cnt = 8;
+        sv_v.fwd = 4;
+        sv_v.rev = 4;
+        sv_v.hicnt = 8;
+        sv_v.tile_planted = true;
+        let vm = vd
+            .non_insertion_variants
+            .get_or_put_with(10, crate::variations::VariationMap::new);
+        vm.map.insert("C".to_string(), ref_v);
+        vm.map.insert("A".to_string(), snv_v);
+        vm.map.insert("-189".to_string(), sv_v);
+
+        let mut cfg_local = Config::default();
+        cfg_local.compat = crate::config::COMPAT_OFF;
+        cfg_local.sv_mode = crate::config::SvMode::Local;
+        let builder_local = ToVarsBuilder::new(&reference, &region, &chrom_lens, &cfg_local);
+        let (hicov_l, non_sv_l) = builder_local.calc_hicov(None, vm);
+        assert_eq!(hicov_l, 13);
+        assert_eq!(non_sv_l, 5);
+        let mut vars_l = Vec::new();
+        let mut dbg_l = Vec::new();
+        builder_local.push_non_insertion_variants(
+            NonInsBuildCtx {
+                position: 10,
+                total_pos_coverage: 5,
+                hicov: hicov_l,
+                non_sv_hicov: non_sv_l,
+                duprate: 0.0,
+                only_tile_planted: false,
+            },
+            vm,
+            &mut vars_l,
+            &mut dbg_l,
+            &["-189", "A", "C"],
+            |_| {},
+        );
+        let snv_rec = vars_l.iter().find(|v| v.description == "A").expect("snv");
+        let sv_rec = vars_l.iter().find(|v| v.description == "-189").expect("sv");
+        assert_eq!(snv_rec.hicov, 5);
+        assert!((snv_rec.hi_freq - 0.4).abs() < 1e-12);
+        assert_eq!(sv_rec.hicov, 8);
+        assert!(sv_rec.hicov <= sv_rec.total_pos_cov);
+
+        // Under `--sv=off`, existing `full_hicov` behavior is unchanged for all alleles.
+        let mut cfg_off = cfg_local.clone();
+        cfg_off.sv_mode = crate::config::SvMode::Off;
+        let builder_off = ToVarsBuilder::new(&reference, &region, &chrom_lens, &cfg_off);
+        let (hicov_o, non_sv_o) = builder_off.calc_hicov(None, vm);
+        assert_eq!(hicov_o, 13);
+        assert_eq!(non_sv_o, 13);
     }
 }

@@ -3446,6 +3446,39 @@ pub fn realignins(
     new_ins
 }
 
+/// Computes the net indel length of a `realignlgins30` allele key (`None` for symbolic `<...>`).
+#[inline]
+fn lgins30_net_delta(ins_str: &str) -> Option<usize> {
+    if ins_str.contains('<') {
+        return None;
+    }
+    if let Some(rest) = ins_str.strip_prefix('+') {
+        if let Some((part1, _)) = rest.split_once('&') {
+            return Some(part1.len());
+        }
+        return Some(rest.len());
+    }
+    if let Some(rest) = ins_str.strip_prefix('-') {
+        let n_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let d = rest.get(..n_digits)?.parse::<usize>().ok()?;
+        let tail = rest.get(n_digits..).unwrap_or("");
+        if let Some(seq) = tail.strip_prefix('^') {
+            return Some(d.abs_diff(seq.len()));
+        }
+        if let Some(seq) = tail.strip_prefix('&') {
+            return Some(d.abs_diff(seq.len()));
+        }
+        return Some(d);
+    }
+    if let Some((d_str, seq)) = ins_str.split_once('^') {
+        return d_str
+            .parse::<isize>()
+            .ok()
+            .map(|d| d.unsigned_abs().abs_diff(seq.len()));
+    }
+    None
+}
+
 /// Ports `VariationRealigner.realignlgdel`.
 pub fn realignlgdel(
     bams: Option<&[String]>,
@@ -3483,6 +3516,7 @@ pub fn realignlgdel(
         None,
         None,
         &mut Vec::new(),
+        None,
     );
 }
 
@@ -3506,6 +3540,7 @@ fn realignlgdel_with_split_origin(
     split_parent_start: Option<crate::types::Pos1>,
     split_parent_end: Option<crate::types::Pos1>,
     piled_split_overhang_spans: &mut Vec<(i32, i32)>,
+    max_net_indel_bp: Option<usize>,
 ) {
     let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
@@ -3584,6 +3619,15 @@ fn realignlgdel_with_split_origin(
         let mut extra_str = Vec::new();
         let from_find_match = bp == 0;
 
+        if let Some(max_bp) = max_net_indel_bp {
+            if bp != 0 {
+                let d_est = p.saturating_sub(bp);
+                if d_est <= 0 || usize::try_from(d_est).is_ok_and(|d| d > max_bp) {
+                    continue;
+                }
+            }
+        }
+
         if bp == 0 {
             if crate::variations::util::is_low_complex_seq(&seq) {
                 continue;
@@ -3598,21 +3642,35 @@ fn realignlgdel_with_split_origin(
             }
             bp = bp.saturating_add(1);
 
-            let mut lists = [&mut *svfdel, &mut *svrdel];
-            let sv_mark = crate::sv::mark_sv(bp, p, &mut lists, max_read_length, config.verbose);
-            svcov = sv_mark.0;
-            let clusters = sv_mark.1;
-            let pairs = sv_mark.2;
+            if let Some(max_bp) = max_net_indel_bp {
+                let eff_del = p
+                    .saturating_sub(bp)
+                    .saturating_sub(i32::try_from(extra_str.len()).unwrap_or(i32::MAX));
+                if eff_del < 0 || usize::try_from(eff_del).is_ok_and(|d| d > max_bp) {
+                    continue;
+                }
+                svcov = 0;
+                if cnt <= min_reads {
+                    continue;
+                }
+            } else {
+                let mut lists = [&mut *svfdel, &mut *svrdel];
+                let sv_mark =
+                    crate::sv::mark_sv(bp, p, &mut lists, max_read_length, config.verbose);
+                svcov = sv_mark.0;
+                let clusters = sv_mark.1;
+                let pairs = sv_mark.2;
 
-            if svcov == 0 && cnt <= min_reads {
-                continue;
+                if svcov == 0 && cnt <= min_reads {
+                    continue;
+                }
+
+                let sv = crate::variations::VariationMap::get_sv(non_insertion_variants, bp);
+                sv.r#type = "DEL".to_string();
+                sv.pairs = sv.pairs.saturating_add(pairs);
+                sv.splits = sv.splits.saturating_add(cnt);
+                sv.clusters = sv.clusters.saturating_add(clusters);
             }
-
-            let sv = crate::variations::VariationMap::get_sv(non_insertion_variants, bp);
-            sv.r#type = "DEL".to_string();
-            sv.pairs = sv.pairs.saturating_add(pairs);
-            sv.splits = sv.splits.saturating_add(cnt);
-            sv.clusters = sv.clusters.saturating_add(clusters);
 
             if bp < region_start_i32 {
                 let tts = bp.saturating_sub(max_read_length);
@@ -3692,6 +3750,13 @@ fn realignlgdel_with_split_origin(
                 .into_bytes();
             } else {
                 gt = format!("-{}&{}", dellen, String::from_utf8_lossy(&extra_str)).into_bytes();
+            }
+        }
+        if let Some(max_bp) = max_net_indel_bp {
+            let extra_len = extra.len().max(extra_str.len());
+            let d_abs = dellen.max(0) as usize;
+            if dellen < 0 || d_abs > max_bp || d_abs.abs_diff(extra_len) > max_bp {
+                continue;
             }
         }
 
@@ -4043,6 +4108,15 @@ fn realignlgdel_with_split_origin(
         let mut extra_str = Vec::new();
         let from_find_match = bp == 0;
 
+        if let Some(max_bp) = max_net_indel_bp {
+            if bp != 0 {
+                let d_est = bp.saturating_sub(p);
+                if d_est <= 0 || usize::try_from(d_est).is_ok_and(|d| d > max_bp) {
+                    continue;
+                }
+            }
+        }
+
         if bp == 0 {
             if crate::variations::util::is_low_complex_seq(&seq) {
                 continue;
@@ -4057,21 +4131,35 @@ fn realignlgdel_with_split_origin(
                 continue;
             }
 
-            let mut lists = [&mut *svfdel, &mut *svrdel];
-            let sv_mark = crate::sv::mark_sv(p, bp, &mut lists, max_read_length, config.verbose);
-            svcov = sv_mark.0;
-            let clusters = sv_mark.1;
-            let pairs = sv_mark.2;
+            if let Some(max_bp) = max_net_indel_bp {
+                let eff_del = bp
+                    .saturating_sub(p)
+                    .saturating_sub(i32::try_from(extra_str.len()).unwrap_or(i32::MAX));
+                if eff_del < 0 || usize::try_from(eff_del).is_ok_and(|d| d > max_bp) {
+                    continue;
+                }
+                svcov = 0;
+                if cnt <= min_reads {
+                    continue;
+                }
+            } else {
+                let mut lists = [&mut *svfdel, &mut *svrdel];
+                let sv_mark =
+                    crate::sv::mark_sv(p, bp, &mut lists, max_read_length, config.verbose);
+                svcov = sv_mark.0;
+                let clusters = sv_mark.1;
+                let pairs = sv_mark.2;
 
-            if svcov == 0 && cnt <= min_reads {
-                continue;
+                if svcov == 0 && cnt <= min_reads {
+                    continue;
+                }
+
+                let sv = crate::variations::VariationMap::get_sv(non_insertion_variants, p);
+                sv.r#type = "DEL".to_string();
+                sv.pairs = sv.pairs.saturating_add(pairs);
+                sv.splits = sv.splits.saturating_add(cnt);
+                sv.clusters = sv.clusters.saturating_add(clusters);
             }
-
-            let sv = crate::variations::VariationMap::get_sv(non_insertion_variants, p);
-            sv.r#type = "DEL".to_string();
-            sv.pairs = sv.pairs.saturating_add(pairs);
-            sv.splits = sv.splits.saturating_add(cnt);
-            sv.clusters = sv.clusters.saturating_add(clusters);
 
             if bp > region_end_i32 {
                 let mut tts = bp.saturating_sub(max_read_length);
@@ -4183,6 +4271,14 @@ fn realignlgdel_with_split_origin(
                     dest.map
                         .insert("SV".to_string(), crate::variations::Variation::new());
                 }
+            }
+        }
+
+        if let Some(max_bp) = max_net_indel_bp {
+            let extra_len = extra.len().max(extra_str.len());
+            let d_abs = dellen.max(0) as usize;
+            if dellen < 0 || d_abs > max_bp || d_abs.abs_diff(extra_len) > max_bp {
+                continue;
             }
         }
 
@@ -4356,6 +4452,42 @@ pub fn realignlgins30(
     soft_clips_5_end: &mut BTreeMap<i32, Sclip>,
     soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
     max_read_length: i32,
+) {
+    realignlgins30_with_max_net_indel(
+        bams,
+        reference,
+        chr,
+        chr_len,
+        region,
+        config,
+        non_insertion_variants,
+        insertion_variants,
+        ref_coverage,
+        soft_clips_5_end,
+        soft_clips_3_end,
+        max_read_length,
+        None,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ports VarDictJava realignlgins30 state maps plus optional max_net_indel_bp cap"
+)]
+fn realignlgins30_with_max_net_indel(
+    bams: Option<&[String]>,
+    reference: &mut Reference,
+    chr: &str,
+    chr_len: u32,
+    region: &crate::regions::Region,
+    config: &crate::config::Config,
+    non_insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
+    insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
+    ref_coverage: &mut rustc_hash::FxHashMap<i32, i32>,
+    soft_clips_5_end: &mut BTreeMap<i32, Sclip>,
+    soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
+    max_read_length: i32,
+    max_net_indel_bp: Option<usize>,
 ) {
     let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
@@ -4707,6 +4839,12 @@ pub fn realignlgins30(
                     );
                 }
                 bi = p5.saturating_sub(1);
+            }
+
+            if let Some(max_bp) = max_net_indel_bp {
+                if lgins30_net_delta(&ins_str).is_none_or(|delta| delta > max_bp) {
+                    continue;
+                }
             }
 
             if let Some(sc3v) = soft_clips_3_end.get_mut(&p3) {
@@ -5765,48 +5903,52 @@ pub fn realign_indels(
         var_data.max_read_length,
     );
 
-    // When the new unified SV engine (`--sv=local|graph|full`) is active, skip the
-    // legacy large-indel/SV realignment steps so `sv_local` owns large-event rescue
-    // identically across tiled and untiled runs (`Legacy`/`Off` stay untouched).
+    // When the new unified SV engine (`--sv=local|graph|full`) is active, cap
+    // `realignlgdel` / `realignlgins30` to `< 30 bp` net indels (leaving `>= 30 bp`
+    // and symbolic SVs solely to `sv_local`, while closing the `< 30 bp` complex/indel
+    // soft-clip realignment gap such as `chr21:36879121` and `chr7:158276241`).
+    let lg_max_net_indel_bp = use_new_sv_engine.then_some(29usize);
+    // 3. realignlgdel
+    realignlgdel_with_split_origin(
+        bams,
+        reference,
+        chr,
+        chr_len,
+        region,
+        config,
+        &mut var_data.non_insertion_variants,
+        &mut var_data.insertion_variants,
+        &mut var_data.ref_coverage,
+        &mut var_data.soft_clips_5_end,
+        &mut var_data.soft_clips_3_end,
+        var_data.max_read_length,
+        &mut var_data.sv_structures.svfdel,
+        &mut var_data.sv_structures.svrdel,
+        &mut var_data.splice,
+        var_data.split_parent_start,
+        var_data.split_parent_end,
+        &mut var_data.piled_split_overhang_spans,
+        lg_max_net_indel_bp,
+    );
+
+    // 4. realignlgins30
+    realignlgins30_with_max_net_indel(
+        bams,
+        reference,
+        chr,
+        chr_len,
+        region,
+        config,
+        &mut var_data.non_insertion_variants,
+        &mut var_data.insertion_variants,
+        &mut var_data.ref_coverage,
+        &mut var_data.soft_clips_5_end,
+        &mut var_data.soft_clips_3_end,
+        var_data.max_read_length,
+        lg_max_net_indel_bp,
+    );
+
     if !use_new_sv_engine {
-        // 3. realignlgdel
-        realignlgdel_with_split_origin(
-            bams,
-            reference,
-            chr,
-            chr_len,
-            region,
-            config,
-            &mut var_data.non_insertion_variants,
-            &mut var_data.insertion_variants,
-            &mut var_data.ref_coverage,
-            &mut var_data.soft_clips_5_end,
-            &mut var_data.soft_clips_3_end,
-            var_data.max_read_length,
-            &mut var_data.sv_structures.svfdel,
-            &mut var_data.sv_structures.svrdel,
-            &mut var_data.splice,
-            var_data.split_parent_start,
-            var_data.split_parent_end,
-            &mut var_data.piled_split_overhang_spans,
-        );
-
-        // 4. realignlgins30
-        realignlgins30(
-            bams,
-            reference,
-            chr,
-            chr_len,
-            region,
-            config,
-            &mut var_data.non_insertion_variants,
-            &mut var_data.insertion_variants,
-            &mut var_data.ref_coverage,
-            &mut var_data.soft_clips_5_end,
-            &mut var_data.soft_clips_3_end,
-            var_data.max_read_length,
-        );
-
         // 5. realignlgins
         realignlgins_with_split_origin(
             bams,
@@ -17263,5 +17405,22 @@ mod tests {
             !vd_t_eq.soft_clips_3_end[&170].used,
             "3/15 (20%) tail must reject"
         );
+    }
+
+    #[test]
+    fn pr2b_step1a_lgins30_net_delta_parser_and_cap() {
+        assert_eq!(lgins30_net_delta("+ACGT"), Some(4));
+        assert_eq!(lgins30_net_delta("+AAAA&CCCCGGGG"), Some(4));
+        assert_eq!(
+            lgins30_net_delta("-38^AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            Some(4)
+        );
+        assert_eq!(
+            lgins30_net_delta("38^AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            Some(4)
+        );
+        assert_eq!(lgins30_net_delta("-25"), Some(25));
+        assert_eq!(lgins30_net_delta("-30"), Some(30));
+        assert_eq!(lgins30_net_delta("+<ins50>"), None);
     }
 }

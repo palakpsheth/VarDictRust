@@ -497,6 +497,17 @@ fn banded_convex_affine_dp(
     }
 
     let alt_acgt: Vec<u8> = alt_mid.iter().copied().map(acgt_upper_or_zero).collect();
+    let max_step_pen = i64::from(config.scoring.mismatch_penalty)
+        .max(i64::from(o1).saturating_add(i64::from(e1)))
+        .max(i64::from(o2).saturating_add(i64::from(e2)));
+    let max_neg_drift = i64::try_from(n.saturating_add(m))
+        .unwrap_or(i64::MAX)
+        .saturating_mul(max_step_pen);
+    let max_pos_drift = i64::try_from(n.min(m))
+        .unwrap_or(i64::MAX)
+        .saturating_mul(i64::from(config.scoring.match_score));
+    let safe_unchecked_arith = max_neg_drift < i64::from((NEG_INF / 2).unsigned_abs())
+        && max_pos_drift < i64::from(i32::MAX / 2);
 
     // Rows i = 1..=n
     for i in 1..=n {
@@ -526,111 +537,239 @@ fn banded_convex_affine_dp(
         }
 
         let r_acgt = acgt_upper_or_zero(*ref_mid.get(i.saturating_sub(1))?);
-        run_i1 = NEG_INF;
-        run_i2 = NEG_INF;
-        prev_j_h = NEG_INF;
         let row_offset = i.checked_mul(band_span)?;
+        let col_end = col_hi.checked_add(1)?;
 
-        for j in j_lo..=j_hi {
-            let j_isize = isize::try_from(j).ok()?;
-            let d = j_isize.checked_sub(i_isize)?;
-            let col = usize::try_from(d.checked_sub(d_min)?).ok()?;
-            let mut flags = 0u8;
+        if safe_unchecked_arith {
+            let match_s = config.scoring.match_score;
+            let ph_diag_s = prev_h.get(col_lo..col_end)?;
+            let ch_s = curr_h.get_mut(col_lo..col_end)?;
+            let cd1_s = curr_d1.get_mut(col_lo..col_end)?;
+            let cd2_s = curr_d2.get_mut(col_lo..col_end)?;
+            let tr_s =
+                trace.get_mut(row_offset.checked_add(col_lo)?..row_offset.checked_add(col_end)?)?;
 
-            // Vertical deletion transitions from `(i - 1, j)` at `col_up = col + 1`.
-            let (d1, d2) = if let Some(col_up) = col.checked_add(1).filter(|&c| c < band_span) {
-                let up_h = *prev_h.get(col_up)?;
-                let up_d1 = *prev_d1.get(col_up)?;
-                let up_d2 = *prev_d2.get(col_up)?;
-                let open_d1 = up_h.saturating_sub(o1);
-                let next_d1 = if up_d1 >= open_d1 {
-                    flags |= BIT_EXT_D1;
-                    up_d1.saturating_sub(e1)
-                } else {
-                    open_d1.saturating_sub(e1)
-                };
-                let open_d2 = up_h.saturating_sub(o2);
-                let next_d2 = if up_d2 >= open_d2 {
-                    flags |= BIT_EXT_D2;
-                    up_d2.saturating_sub(e2)
-                } else {
-                    open_d2.saturating_sub(e2)
-                };
-                (next_d1, next_d2)
-            } else {
-                (NEG_INF, NEG_INF)
-            };
+            let up_avail = col_end
+                .min(band_span.saturating_sub(1))
+                .saturating_sub(col_lo);
+            let ph_up_s = prev_h
+                .get(col_lo.saturating_add(1)..col_lo.saturating_add(1).saturating_add(up_avail))?;
+            let pd1_up_s = prev_d1
+                .get(col_lo.saturating_add(1)..col_lo.saturating_add(1).saturating_add(up_avail))?;
+            let pd2_up_s = prev_d2
+                .get(col_lo.saturating_add(1)..col_lo.saturating_add(1).saturating_add(up_avail))?;
 
-            // Horizontal insertion transitions from `(i, j - 1)`.
-            let (i1, i2) = if j > j_lo {
-                let open_i1 = prev_j_h.saturating_sub(o1);
-                let next_i1 = if run_i1 >= open_i1 {
-                    flags |= BIT_EXT_I1;
-                    run_i1.saturating_sub(e1)
-                } else {
-                    open_i1.saturating_sub(e1)
-                };
-                let open_i2 = prev_j_h.saturating_sub(o2);
-                let next_i2 = if run_i2 >= open_i2 {
-                    flags |= BIT_EXT_I2;
-                    run_i2.saturating_sub(e2)
-                } else {
-                    open_i2.saturating_sub(e2)
-                };
-                (next_i1, next_i2)
-            } else {
-                (NEG_INF, NEG_INF)
-            };
-            run_i1 = i1;
-            run_i2 = i2;
+            run_i1 = NEG_INF;
+            run_i2 = NEG_INF;
+            prev_j_h = NEG_INF;
 
-            // Diagonal match/mismatch transition from `(i - 1, j - 1)` at `col` (neutral `0` on `'N'`).
-            let diag = if j >= 1 {
-                let q_acgt = *alt_acgt.get(j.saturating_sub(1))?;
-                let diag_prev = *prev_h.get(col)?;
-                if diag_prev <= NEG_INF / 2 {
-                    NEG_INF
-                } else {
-                    let sub = if r_acgt != 0 && q_acgt != 0 {
-                        if r_acgt == q_acgt {
-                            config.scoring.match_score
-                        } else {
-                            neg_mismatch
-                        }
+            for k in 0..span_len {
+                let mut flags = 0u8;
+                let (d1, d2) = if let (Some(&up_h), Some(&up_d1), Some(&up_d2)) =
+                    (ph_up_s.get(k), pd1_up_s.get(k), pd2_up_s.get(k))
+                {
+                    let open_d1 = up_h - o1;
+                    let next_d1 = if up_d1 >= open_d1 {
+                        flags |= BIT_EXT_D1;
+                        (up_d1 - e1).max(NEG_INF)
                     } else {
-                        0
+                        (open_d1 - e1).max(NEG_INF)
                     };
-                    diag_prev.saturating_add(sub)
+                    let open_d2 = up_h - o2;
+                    let next_d2 = if up_d2 >= open_d2 {
+                        flags |= BIT_EXT_D2;
+                        (up_d2 - e2).max(NEG_INF)
+                    } else {
+                        (open_d2 - e2).max(NEG_INF)
+                    };
+                    (next_d1, next_d2)
+                } else {
+                    (NEG_INF, NEG_INF)
+                };
+
+                let (i1, i2) = if k > 0 {
+                    let open_i1 = prev_j_h - o1;
+                    let next_i1 = if run_i1 >= open_i1 {
+                        flags |= BIT_EXT_I1;
+                        (run_i1 - e1).max(NEG_INF)
+                    } else {
+                        (open_i1 - e1).max(NEG_INF)
+                    };
+                    let open_i2 = prev_j_h - o2;
+                    let next_i2 = if run_i2 >= open_i2 {
+                        flags |= BIT_EXT_I2;
+                        (run_i2 - e2).max(NEG_INF)
+                    } else {
+                        (open_i2 - e2).max(NEG_INF)
+                    };
+                    (next_i1, next_i2)
+                } else {
+                    (NEG_INF, NEG_INF)
+                };
+                run_i1 = i1;
+                run_i2 = i2;
+
+                let j = j_lo + k;
+                let diag = if j >= 1 {
+                    let q_acgt = alt_acgt.get(j - 1).copied().unwrap_or(0);
+                    let diag_prev = ph_diag_s.get(k).copied().unwrap_or(NEG_INF);
+                    if diag_prev <= NEG_INF / 2 {
+                        NEG_INF
+                    } else {
+                        let sub = if r_acgt != 0 && q_acgt != 0 {
+                            if r_acgt == q_acgt {
+                                match_s
+                            } else {
+                                neg_mismatch
+                            }
+                        } else {
+                            0
+                        };
+                        diag_prev + sub
+                    }
+                } else {
+                    NEG_INF
+                };
+
+                let mut best_h = diag;
+                let mut best_state = STATE_DIAG;
+                if d1 > best_h {
+                    best_h = d1;
+                    best_state = STATE_D1;
                 }
-            } else {
-                NEG_INF
-            };
+                if d2 > best_h {
+                    best_h = d2;
+                    best_state = STATE_D2;
+                }
+                if i1 > best_h {
+                    best_h = i1;
+                    best_state = STATE_I1;
+                }
+                if i2 > best_h {
+                    best_h = i2;
+                    best_state = STATE_I2;
+                }
 
-            // Deterministic tie-breaking: Diag >= D1 >= D2 >= I1 >= I2.
-            let mut best_h = diag;
-            let mut best_state = STATE_DIAG;
-            if d1 > best_h {
-                best_h = d1;
-                best_state = STATE_D1;
+                if let Some(slot) = ch_s.get_mut(k) {
+                    *slot = best_h;
+                }
+                if let Some(slot) = cd1_s.get_mut(k) {
+                    *slot = d1;
+                }
+                if let Some(slot) = cd2_s.get_mut(k) {
+                    *slot = d2;
+                }
+                if let Some(slot) = tr_s.get_mut(k) {
+                    *slot = flags | best_state;
+                }
+                prev_j_h = best_h;
             }
-            if d2 > best_h {
-                best_h = d2;
-                best_state = STATE_D2;
-            }
-            if i1 > best_h {
-                best_h = i1;
-                best_state = STATE_I1;
-            }
-            if i2 > best_h {
-                best_h = i2;
-                best_state = STATE_I2;
-            }
+        } else {
+            run_i1 = NEG_INF;
+            run_i2 = NEG_INF;
+            prev_j_h = NEG_INF;
 
-            *curr_h.get_mut(col)? = best_h;
-            *curr_d1.get_mut(col)? = d1;
-            *curr_d2.get_mut(col)? = d2;
-            *trace.get_mut(row_offset.checked_add(col)?)? = flags | best_state;
-            prev_j_h = best_h;
+            for j in j_lo..=j_hi {
+                let j_isize = isize::try_from(j).ok()?;
+                let d = j_isize.checked_sub(i_isize)?;
+                let col = usize::try_from(d.checked_sub(d_min)?).ok()?;
+                let mut flags = 0u8;
+
+                // Vertical deletion transitions from `(i - 1, j)` at `col_up = col + 1`.
+                let (d1, d2) = if let Some(col_up) = col.checked_add(1).filter(|&c| c < band_span) {
+                    let up_h = *prev_h.get(col_up)?;
+                    let up_d1 = *prev_d1.get(col_up)?;
+                    let up_d2 = *prev_d2.get(col_up)?;
+                    let open_d1 = up_h.saturating_sub(o1);
+                    let next_d1 = if up_d1 >= open_d1 {
+                        flags |= BIT_EXT_D1;
+                        up_d1.saturating_sub(e1)
+                    } else {
+                        open_d1.saturating_sub(e1)
+                    };
+                    let open_d2 = up_h.saturating_sub(o2);
+                    let next_d2 = if up_d2 >= open_d2 {
+                        flags |= BIT_EXT_D2;
+                        up_d2.saturating_sub(e2)
+                    } else {
+                        open_d2.saturating_sub(e2)
+                    };
+                    (next_d1, next_d2)
+                } else {
+                    (NEG_INF, NEG_INF)
+                };
+
+                // Horizontal insertion transitions from `(i, j - 1)`.
+                let (i1, i2) = if j > j_lo {
+                    let open_i1 = prev_j_h.saturating_sub(o1);
+                    let next_i1 = if run_i1 >= open_i1 {
+                        flags |= BIT_EXT_I1;
+                        run_i1.saturating_sub(e1)
+                    } else {
+                        open_i1.saturating_sub(e1)
+                    };
+                    let open_i2 = prev_j_h.saturating_sub(o2);
+                    let next_i2 = if run_i2 >= open_i2 {
+                        flags |= BIT_EXT_I2;
+                        run_i2.saturating_sub(e2)
+                    } else {
+                        open_i2.saturating_sub(e2)
+                    };
+                    (next_i1, next_i2)
+                } else {
+                    (NEG_INF, NEG_INF)
+                };
+                run_i1 = i1;
+                run_i2 = i2;
+
+                // Diagonal match/mismatch transition from `(i - 1, j - 1)` at `col` (neutral `0` on `'N'`).
+                let diag = if j >= 1 {
+                    let q_acgt = *alt_acgt.get(j.saturating_sub(1))?;
+                    let diag_prev = *prev_h.get(col)?;
+                    if diag_prev <= NEG_INF / 2 {
+                        NEG_INF
+                    } else {
+                        let sub = if r_acgt != 0 && q_acgt != 0 {
+                            if r_acgt == q_acgt {
+                                config.scoring.match_score
+                            } else {
+                                neg_mismatch
+                            }
+                        } else {
+                            0
+                        };
+                        diag_prev.saturating_add(sub)
+                    }
+                } else {
+                    NEG_INF
+                };
+
+                // Deterministic tie-breaking: Diag >= D1 >= D2 >= I1 >= I2.
+                let mut best_h = diag;
+                let mut best_state = STATE_DIAG;
+                if d1 > best_h {
+                    best_h = d1;
+                    best_state = STATE_D1;
+                }
+                if d2 > best_h {
+                    best_h = d2;
+                    best_state = STATE_D2;
+                }
+                if i1 > best_h {
+                    best_h = i1;
+                    best_state = STATE_I1;
+                }
+                if i2 > best_h {
+                    best_h = i2;
+                    best_state = STATE_I2;
+                }
+
+                *curr_h.get_mut(col)? = best_h;
+                *curr_d1.get_mut(col)? = d1;
+                *curr_d2.get_mut(col)? = d2;
+                *trace.get_mut(row_offset.checked_add(col)?)? = flags | best_state;
+                prev_j_h = best_h;
+            }
         }
 
         std::mem::swap(&mut prev_h, &mut curr_h);

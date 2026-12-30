@@ -489,9 +489,222 @@ impl QueryProfile<i32> {
     }
 }
 
+/// 16-byte aligned 8-lane `i16` value vector for pure-safe-Rust SSE2 auto-vectorization.
+#[repr(align(16))]
+#[derive(Clone, Copy, Default)]
+struct V8([i16; 8]);
+
+#[inline(always)]
+fn v8_add(a: V8, b: V8) -> V8 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.0;
+    V8([
+        a0 + b0,
+        a1 + b1,
+        a2 + b2,
+        a3 + b3,
+        a4 + b4,
+        a5 + b5,
+        a6 + b6,
+        a7 + b7,
+    ])
+}
+
+#[inline(always)]
+fn v8_sub(a: V8, b: V8) -> V8 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.0;
+    V8([
+        a0 - b0,
+        a1 - b1,
+        a2 - b2,
+        a3 - b3,
+        a4 - b4,
+        a5 - b5,
+        a6 - b6,
+        a7 - b7,
+    ])
+}
+
+#[inline(always)]
+fn v8_max(a: V8, b: V8) -> V8 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.0;
+    V8([
+        a0.max(b0),
+        a1.max(b1),
+        a2.max(b2),
+        a3.max(b3),
+        a4.max(b4),
+        a5.max(b5),
+        a6.max(b6),
+        a7.max(b7),
+    ])
+}
+
+#[inline(always)]
+fn v8_splat(x: i16) -> V8 {
+    V8([x; 8])
+}
+
+#[inline(always)]
+fn v8_slli(a: V8) -> V8 {
+    let [a0, a1, a2, a3, a4, a5, a6, _] = a.0;
+    V8([0, a0, a1, a2, a3, a4, a5, a6])
+}
+
+#[inline(always)]
+fn v8_hmax(a: V8) -> i16 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let m0 = a0.max(a4);
+    let m1 = a1.max(a5);
+    let m2 = a2.max(a6);
+    let m3 = a3.max(a7);
+    m0.max(m2).max(m1.max(m3))
+}
+
+#[inline(always)]
+fn v8_any_gt(a: V8, b: V8) -> bool {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.0;
+    let m = u8::from(a0 > b0)
+        | u8::from(a1 > b1)
+        | u8::from(a2 > b2)
+        | u8::from(a3 > b3)
+        | u8::from(a4 > b4)
+        | u8::from(a5 > b5)
+        | u8::from(a6 > b6)
+        | u8::from(a7 > b7);
+    m != 0
+}
+
+#[inline(always)]
+fn v8_mask_gt(a: V8, b: V8, val: V8) -> V8 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a.0;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b.0;
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = val.0;
+    V8([
+        if a0 > b0 { v0 } else { 0 },
+        if a1 > b1 { v1 } else { 0 },
+        if a2 > b2 { v2 } else { 0 },
+        if a3 > b3 { v3 } else { 0 },
+        if a4 > b4 { v4 } else { 0 },
+        if a5 > b5 { v5 } else { 0 },
+        if a6 > b6 { v6 } else { 0 },
+        if a7 > b7 { v7 } else { 0 },
+    ])
+}
+
+/// 8-lane striped `V8` query profile for pure-safe-Rust Farrar convex-affine DP (`e2 == 0`).
+#[derive(Default)]
+struct StripedQueryProfileI16 {
+    a: Vec<V8>,
+    c: Vec<V8>,
+    g: Vec<V8>,
+    t: Vec<V8>,
+    n: Vec<V8>,
+}
+
+impl StripedQueryProfileI16 {
+    fn prepare(&mut self, trimmed: &[u8], seg_len: usize, match_score: i16, neg_mismatch: i16) {
+        let zero = V8([0i16; 8]);
+        if self.a.len() < seg_len {
+            self.a.resize(seg_len, zero);
+        }
+        if self.c.len() < seg_len {
+            self.c.resize(seg_len, zero);
+        }
+        if self.g.len() < seg_len {
+            self.g.resize(seg_len, zero);
+        }
+        if self.t.len() < seg_len {
+            self.t.resize(seg_len, zero);
+        }
+        if self.n.len() < seg_len {
+            self.n.resize(seg_len, zero);
+        }
+        if let (Some(sa), Some(sc), Some(sg), Some(st), Some(sn)) = (
+            self.a.get_mut(..seg_len),
+            self.c.get_mut(..seg_len),
+            self.g.get_mut(..seg_len),
+            self.t.get_mut(..seg_len),
+            self.n.get_mut(..seg_len),
+        ) {
+            sa.fill(zero);
+            sc.fill(zero);
+            sg.fill(zero);
+            st.fill(zero);
+            sn.fill(zero);
+            for (s, ((((oa, oc), og), ot), _)) in sa
+                .iter_mut()
+                .zip(sc.iter_mut())
+                .zip(sg.iter_mut())
+                .zip(st.iter_mut())
+                .zip(sn.iter_mut())
+                .enumerate()
+            {
+                for (lane, (((slot_a, slot_c), slot_g), slot_t)) in
+                    oa.0.iter_mut()
+                        .zip(oc.0.iter_mut())
+                        .zip(og.0.iter_mut())
+                        .zip(ot.0.iter_mut())
+                        .enumerate()
+                {
+                    let j = lane.saturating_mul(seg_len).saturating_add(s);
+                    if let Some(&rb) = trimmed.get(j) {
+                        if rb != 0 {
+                            *slot_a = if rb == b'A' {
+                                match_score
+                            } else {
+                                neg_mismatch
+                            };
+                            *slot_c = if rb == b'C' {
+                                match_score
+                            } else {
+                                neg_mismatch
+                            };
+                            *slot_g = if rb == b'G' {
+                                match_score
+                            } else {
+                                neg_mismatch
+                            };
+                            *slot_t = if rb == b'T' {
+                                match_score
+                            } else {
+                                neg_mismatch
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn row(&self, hb: u8, seg_len: usize) -> Option<&[V8]> {
+        let v = match hb {
+            b'A' => &self.a,
+            b'C' => &self.c,
+            b'G' => &self.g,
+            b'T' => &self.t,
+            _ => &self.n,
+        };
+        v.get(..seg_len)
+    }
+}
+
 /// Reusable SoA query-profile and rolling DP row buffers (`i16` fast path + `i32` large-score path).
 #[derive(Default)]
 struct DpScratch {
+    prof_s8: StripedQueryProfileI16,
+    h_a_s8: Vec<V8>,
+    h_b_s8: Vec<V8>,
+    d1_s8: Vec<V8>,
+    d2_s8: Vec<V8>,
+    alt_h_s8: Vec<V8>,
+    alt_d1_s8: Vec<V8>,
+    alt_d2_s8: Vec<V8>,
+
     prof_i16: QueryProfile<i16>,
     h_a_i16: Vec<i16>,
     h_b_i16: Vec<i16>,
@@ -514,8 +727,24 @@ struct DpScratch {
 impl DpScratch {
     fn with_capacity(max_read_len: usize) -> Self {
         let padded = max_read_len.div_ceil(8).saturating_mul(8);
+        let seg_len = max_read_len.div_ceil(8);
         let h_len = padded.saturating_add(1);
+        let zero = V8([0i16; 8]);
         Self {
+            prof_s8: StripedQueryProfileI16 {
+                a: vec![zero; seg_len],
+                c: vec![zero; seg_len],
+                g: vec![zero; seg_len],
+                t: vec![zero; seg_len],
+                n: vec![zero; seg_len],
+            },
+            h_a_s8: vec![zero; seg_len],
+            h_b_s8: vec![zero; seg_len],
+            d1_s8: vec![zero; seg_len],
+            d2_s8: vec![zero; seg_len],
+            alt_h_s8: vec![zero; seg_len],
+            alt_d1_s8: vec![zero; seg_len],
+            alt_d2_s8: vec![zero; seg_len],
             prof_i16: QueryProfile {
                 a: vec![0; padded],
                 c: vec![0; padded],
@@ -531,6 +760,35 @@ impl DpScratch {
             alt_d1_i16: vec![0; padded],
             alt_d2_i16: vec![0; padded],
             ..Self::default()
+        }
+    }
+
+    fn ensure_s8(&mut self, seg_len: usize) {
+        let zero = V8([0i16; 8]);
+        if self.h_a_s8.len() < seg_len {
+            self.h_a_s8.resize(seg_len, zero);
+        }
+        if self.h_b_s8.len() < seg_len {
+            self.h_b_s8.resize(seg_len, zero);
+        }
+        if self.d1_s8.len() < seg_len {
+            self.d1_s8.resize(seg_len, zero);
+        }
+        if self.d2_s8.len() < seg_len {
+            self.d2_s8.resize(seg_len, zero);
+        }
+    }
+
+    fn ensure_alt_s8(&mut self, seg_len: usize) {
+        let zero = V8([0i16; 8]);
+        if self.alt_h_s8.len() < seg_len {
+            self.alt_h_s8.resize(seg_len, zero);
+        }
+        if self.alt_d1_s8.len() < seg_len {
+            self.alt_d1_s8.resize(seg_len, zero);
+        }
+        if self.alt_d2_s8.len() < seg_len {
+            self.alt_d2_s8.resize(seg_len, zero);
         }
     }
 
@@ -1173,6 +1431,7 @@ enum SeededOutcome {
     NeedDp {
         can_hit_gapless_max: bool,
         local_window_bound: Option<(usize, i32)>,
+        best_gapless: i32,
     },
 }
 
@@ -1240,6 +1499,7 @@ fn seeded_kadane_probe(
             return Some(SeededOutcome::NeedDp {
                 can_hit_gapless_max: any_overflowed,
                 local_window_bound: None,
+                best_gapless: 0,
             });
         }
         unvisited_loss = if !any_overflowed && complete == spaced_k {
@@ -1260,6 +1520,7 @@ fn seeded_kadane_probe(
             return Some(SeededOutcome::NeedDp {
                 can_hit_gapless_max: true,
                 local_window_bound: None,
+                best_gapless: 0,
             });
         }
         let mut disjoint_complete = 0usize;
@@ -1301,6 +1562,7 @@ fn seeded_kadane_probe(
             return Some(SeededOutcome::NeedDp {
                 can_hit_gapless_max: any_overflowed,
                 local_window_bound: None,
+                best_gapless: 0,
             });
         }
         let match_score = config.scoring.match_score;
@@ -1390,6 +1652,7 @@ fn seeded_kadane_probe(
     Some(SeededOutcome::NeedDp {
         can_hit_gapless_max: any_overflowed && global_absent_ub == max_possible,
         local_window_bound,
+        best_gapless,
     })
 }
 
@@ -1503,6 +1766,261 @@ fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
 }
 
 #[derive(Clone, Copy)]
+struct StripedDpParamsI16<'a> {
+    prof: &'a StripedQueryProfileI16,
+    seg_len: usize,
+    match_score: i16,
+    o1: i16,
+    e1: i16,
+    o2: i16,
+    thresh1: i16,
+    min_open_thresh: i16,
+    max_possible: i16,
+    init_best: i16,
+    init_zero: bool,
+    need_final_h: bool,
+}
+
+/// Pure-safe-Rust 16-byte aligned `V8` striped Farrar 2-piece convex-affine DP row stepper
+/// for `e2 == 0` (`max_possible <= I16_MAX_POSSIBLE_CAP = 26_000`) with exact piece-2 shutoff
+/// once `best >= max_possible - o2`, bit-for-bit identical to scalar DP.
+fn run_dp_rows_striped_i16_e2_zero<'a>(
+    hap_rows: &[u8],
+    p: &StripedDpParamsI16<'_>,
+    mut prev_h: &'a mut [V8],
+    mut curr_h: &'a mut [V8],
+    d1: &mut [V8],
+    d2: &mut [V8],
+) -> Option<(i16, bool, &'a mut [V8], &'a mut [V8])> {
+    let mut best = p.init_best;
+    let mut state_is_zero = p.init_zero;
+    let seg_len = p.seg_len;
+    if hap_rows.is_empty() || seg_len == 0 || best >= p.max_possible {
+        return Some((best.min(p.max_possible), state_is_zero, prev_h, curr_h));
+    }
+
+    let match_i64 = i64::from(p.match_score);
+    let o1 = p.o1;
+    let e1 = p.e1;
+    let o2 = p.o2;
+    let thresh1 = p.thresh1;
+    let min_open_thresh = p.min_open_thresh;
+    let vo1 = v8_splat(o1);
+    let ve1 = v8_splat(e1);
+    let vo2 = v8_splat(o2);
+    let vt1 = v8_splat(thresh1);
+    let vmin_open = v8_splat(min_open_thresh);
+    let vzero = v8_splat(0);
+
+    if e1 == 0 {
+        for (row_idx, &hb) in hap_rows.iter().enumerate() {
+            if state_is_zero && hb == 0 {
+                if !p.need_final_h {
+                    let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                    let rem_i64 = i64::try_from(rem_rows).ok()?;
+                    if rem_i64.saturating_mul(match_i64) <= i64::from(best) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let sub = p.prof.row(hb, seg_len)?;
+            let mut diag_vec = v8_slli(*prev_h.get(seg_len - 1)?);
+            let mut run_p = vzero;
+            let mut row_max_vec = vzero;
+            for (((&ph, &sub_v), (d1_s, d2_s)), ch_s) in prev_h
+                .iter()
+                .zip(sub.iter())
+                .zip(d1.iter_mut().zip(d2.iter_mut()))
+                .zip(curr_h.iter_mut())
+            {
+                let diag = v8_add(diag_vec, sub_v);
+                let d2v = v8_max(*d2_s, v8_sub(ph, vo2));
+                *d2_s = d2v;
+                let d1v = v8_max(*d1_s, v8_sub(ph, vo1));
+                *d1_s = d1v;
+                let v = v8_max(v8_max(diag, d2v), d1v);
+                *ch_s = v8_max(v, run_p);
+                row_max_vec = v8_max(row_max_vec, v);
+                run_p = v8_max(run_p, v8_sub(v, vmin_open));
+                diag_vec = ph;
+            }
+            let row_max_v = v8_hmax(row_max_vec);
+            if row_max_v > best {
+                best = row_max_v;
+                if best >= p.max_possible {
+                    return Some((p.max_possible, false, prev_h, curr_h));
+                }
+            }
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                let max_future =
+                    i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+                if max_future <= i64::from(best) {
+                    break;
+                }
+            }
+            if row_max_v > min_open_thresh {
+                let [p0, p1, p2, p3, p4, p5, p6, _] = run_p.0;
+                let c1 = p0.max(0);
+                let c2 = c1.max(p1);
+                let c3 = c2.max(p2);
+                let c4 = c3.max(p3);
+                let c5 = c4.max(p4);
+                let c6 = c5.max(p5);
+                let c7 = c6.max(p6);
+                if c7 > 0 {
+                    let cv = V8([0, c1, c2, c3, c4, c5, c6, c7]);
+                    for ch in curr_h.iter_mut() {
+                        *ch = v8_max(*ch, cv);
+                    }
+                }
+            }
+            state_is_zero = row_max_v == 0;
+            std::mem::swap(&mut prev_h, &mut curr_h);
+        }
+        return Some((best, state_is_zero, prev_h, curr_h));
+    }
+
+    let p2_shutoff = p.max_possible.saturating_sub(o2);
+    let mut p2_active = best < p2_shutoff;
+
+    for (row_idx, &hb) in hap_rows.iter().enumerate() {
+        if state_is_zero && hb == 0 {
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                if rem_i64.saturating_mul(match_i64) <= i64::from(best) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let sub = p.prof.row(hb, seg_len)?;
+        let mut diag_vec = v8_slli(*prev_h.get(seg_len - 1)?);
+        let mut i1_vec = vzero;
+        let mut row_max_vec = vzero;
+        let row_max_v;
+
+        if p2_active {
+            let mut i2_vec = vzero;
+            for (((&ph, &sub_v), (d1_s, d2_s)), ch_s) in prev_h
+                .iter()
+                .zip(sub.iter())
+                .zip(d1.iter_mut().zip(d2.iter_mut()))
+                .zip(curr_h.iter_mut())
+            {
+                let diag = v8_add(diag_vec, sub_v);
+                let d2v = v8_max(*d2_s, v8_sub(ph, vo2));
+                *d2_s = d2v;
+                let d1v = v8_max(v8_sub(v8_max(*d1_s, v8_sub(ph, vo1)), ve1), vzero);
+                *d1_s = d1v;
+                let v = v8_max(v8_max(diag, d2v), d1v);
+                *ch_s = v8_max(v8_max(v, i1_vec), i2_vec);
+                row_max_vec = v8_max(row_max_vec, v);
+                i1_vec = v8_max(v8_max(v8_sub(i1_vec, ve1), vzero), v8_sub(v, vt1));
+                i2_vec = v8_max(i2_vec, v8_sub(v, vo2));
+                diag_vec = ph;
+            }
+            row_max_v = v8_hmax(row_max_vec);
+            if row_max_v > best {
+                best = row_max_v;
+                if best >= p.max_possible {
+                    return Some((p.max_possible, false, prev_h, curr_h));
+                }
+                if best >= p2_shutoff {
+                    p2_active = false;
+                }
+            }
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                let max_future =
+                    i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+                if max_future <= i64::from(best) {
+                    break;
+                }
+            }
+            if p2_active && row_max_v > o2 {
+                let [p0, p1, p2, p3, p4, p5, p6, _] = i2_vec.0;
+                let c1 = p0.max(0);
+                let c2 = c1.max(p1);
+                let c3 = c2.max(p2);
+                let c4 = c3.max(p3);
+                let c5 = c4.max(p4);
+                let c6 = c5.max(p5);
+                let c7 = c6.max(p6);
+                if c7 > 0 {
+                    let cv = V8([0, c1, c2, c3, c4, c5, c6, c7]);
+                    for ch in curr_h.iter_mut() {
+                        *ch = v8_max(*ch, cv);
+                    }
+                }
+            }
+        } else {
+            for (((&ph, &sub_v), d1_s), ch_s) in prev_h
+                .iter()
+                .zip(sub.iter())
+                .zip(d1.iter_mut())
+                .zip(curr_h.iter_mut())
+            {
+                let diag = v8_add(diag_vec, sub_v);
+                let d1v = v8_max(v8_sub(v8_max(*d1_s, v8_sub(ph, vo1)), ve1), vzero);
+                *d1_s = d1v;
+                let v = v8_max(diag, d1v);
+                *ch_s = v8_max(v, i1_vec);
+                row_max_vec = v8_max(row_max_vec, v);
+                i1_vec = v8_max(v8_max(v8_sub(i1_vec, ve1), vzero), v8_sub(v, vt1));
+                diag_vec = ph;
+            }
+            row_max_v = v8_hmax(row_max_vec);
+            if row_max_v > best {
+                best = row_max_v;
+                if best >= p.max_possible {
+                    return Some((p.max_possible, false, prev_h, curr_h));
+                }
+            }
+            if !p.need_final_h {
+                let rem_rows = hap_rows.len().saturating_sub(1).saturating_sub(row_idx);
+                let rem_i64 = i64::try_from(rem_rows).ok()?;
+                let max_future =
+                    i64::from(row_max_v).saturating_add(rem_i64.saturating_mul(match_i64));
+                if max_future <= i64::from(best) {
+                    break;
+                }
+            }
+        }
+
+        if row_max_v > thresh1 {
+            let mut i1_c = v8_slli(i1_vec);
+            let mut s = 0usize;
+            while v8_any_gt(i1_c, vzero) {
+                let Some(ch_slot) = curr_h.get_mut(s) else {
+                    break;
+                };
+                let hb = *ch_slot;
+                let thresh_h = v8_max(v8_sub(hb, vo1), vzero);
+                if !v8_any_gt(i1_c, thresh_h) {
+                    break;
+                }
+                *ch_slot = v8_max(hb, i1_c);
+                let next_c = v8_max(v8_sub(i1_c, ve1), vzero);
+                i1_c = v8_mask_gt(i1_c, thresh_h, next_c);
+                s = s.saturating_add(1);
+                if s == seg_len {
+                    s = 0;
+                    i1_c = v8_slli(i1_c);
+                }
+            }
+        }
+        state_is_zero = row_max_v == 0;
+        std::mem::swap(&mut prev_h, &mut curr_h);
+    }
+    Some((best, state_is_zero, prev_h, curr_h))
+}
+
+#[derive(Clone, Copy)]
 struct DpStepParamsI16<'a> {
     prof: &'a QueryProfile<i16>,
     m: usize,
@@ -1538,9 +2056,9 @@ struct DpStepParamsI32<'a> {
     need_final_h: bool,
 }
 
-/// Plateau-SIMD lazy-`F` horizontal sweep for `e2 == 0` (`i16` row), bit-for-bit identical to
-/// column-by-column two-piece convex-affine recurrence while replacing plateau runs (`next_i1 <= run_i2`)
-/// with loop-dependency-free SIMD `max` fills and skipping zero-contribution spans.
+/// Vectorized 16-lane chunk horizontal sweep for `e2 == 0` (`i16` row), bit-for-bit identical to
+/// column-by-column two-piece convex-affine recurrence while skipping plateau chunks without
+/// scalar `Iterator::position` branches.
 #[inline]
 fn sweep_horiz_e2_zero_i16(
     ch_slice: &mut [i16],
@@ -1551,132 +2069,98 @@ fn sweep_horiz_e2_zero_i16(
     min_open_thresh: i16,
 ) {
     if e1 == 0 {
-        let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
-            return;
-        };
-        let Some(&first_h) = ch_slice.get(first_open) else {
-            return;
-        };
-        let mut run_p = (first_h - min_open_thresh).max(0);
-        let mut pos = first_open.saturating_add(1);
-        while let Some(rem) = ch_slice.get_mut(pos..) {
-            if rem.is_empty() {
-                break;
+        let mut run_p: i16 = 0;
+        let mut chunks = ch_slice.chunks_exact_mut(16);
+        for chunk in chunks.by_ref() {
+            let mut cmax = i16::MIN;
+            for &v in chunk.iter() {
+                cmax = cmax.max(v);
             }
             let wake = run_p.saturating_add(min_open_thresh);
-            match rem.iter().position(|&v| v > wake) {
-                Some(rel) => {
-                    if run_p > 0 && rel > 0 {
-                        if let Some(seg) = rem.get_mut(..rel) {
-                            for slot in seg {
-                                *slot = (*slot).max(run_p);
-                            }
-                        }
+            if cmax <= wake {
+                if run_p > 0 {
+                    for slot in chunk.iter_mut() {
+                        *slot = (*slot).max(run_p);
                     }
-                    let peak_idx = pos.saturating_add(rel);
-                    let Some(&peak_h) = ch_slice.get(peak_idx) else {
-                        break;
-                    };
-                    run_p = run_p.max(peak_h - min_open_thresh);
-                    pos = peak_idx.saturating_add(1);
                 }
-                None => {
-                    if run_p > 0 {
-                        for slot in rem {
-                            *slot = (*slot).max(run_p);
-                        }
-                    }
-                    break;
-                }
+                continue;
             }
+            for slot in chunk.iter_mut() {
+                let h = (*slot).max(run_p);
+                *slot = h;
+                run_p = run_p.max(h - min_open_thresh);
+            }
+        }
+        for slot in chunks.into_remainder() {
+            let h = (*slot).max(run_p);
+            *slot = h;
+            run_p = run_p.max(h - min_open_thresh);
         }
         return;
     }
 
     if row_max_v <= o2 {
-        let mut pos = 0usize;
-        while let Some(tail) = ch_slice.get(pos..) {
-            let Some(rel) = tail.iter().position(|&v| v > thresh1) else {
-                break;
-            };
-            let open_idx = pos.saturating_add(rel);
-            let Some(&first_h) = ch_slice.get(open_idx) else {
-                break;
-            };
-            let mut run_i1 = first_h - thresh1;
-            pos = open_idx.saturating_add(1);
-            while let Some(h_slot) = ch_slice.get_mut(pos) {
-                let h = (*h_slot).max(run_i1);
-                *h_slot = h;
-                pos = pos.saturating_add(1);
-                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
-                if run_i1 == 0 {
-                    break;
+        let mut run_i1: i16 = 0;
+        let mut chunks = ch_slice.chunks_exact_mut(16);
+        for chunk in chunks.by_ref() {
+            if run_i1 == 0 {
+                let mut cmax = i16::MIN;
+                for &v in chunk.iter() {
+                    cmax = cmax.max(v);
+                }
+                if cmax <= thresh1 {
+                    continue;
                 }
             }
+            for slot in chunk.iter_mut() {
+                let h = (*slot).max(run_i1);
+                *slot = h;
+                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+            }
+        }
+        for slot in chunks.into_remainder() {
+            let h = (*slot).max(run_i1);
+            *slot = h;
+            run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
         }
         return;
     }
 
-    let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
-        return;
-    };
-    let Some(&first_h) = ch_slice.get(first_open) else {
-        return;
-    };
-    let mut next_i1 = (first_h - thresh1).max(0);
-    let mut run_i2 = (first_h - o2).max(0);
-    let mut pos = first_open.saturating_add(1);
-
-    while pos < ch_slice.len() {
-        while next_i1 > run_i2 {
-            let dec1 = (next_i1 - e1).max(0);
-            let Some(h_slot) = ch_slice.get_mut(pos) else {
-                return;
-            };
-            let h = (*h_slot).max(next_i1);
-            *h_slot = h;
-            pos = pos.saturating_add(1);
-            next_i1 = dec1.max(h - thresh1);
+    let mut next_i1: i16 = 0;
+    let mut run_i2: i16 = 0;
+    let mut chunks = ch_slice.chunks_exact_mut(16);
+    for chunk in chunks.by_ref() {
+        let mut cmax = i16::MIN;
+        for &v in chunk.iter() {
+            cmax = cmax.max(v);
+        }
+        if next_i1 <= run_i2 && cmax <= run_i2.saturating_add(min_open_thresh) {
+            if run_i2 > 0 {
+                for slot in chunk.iter_mut() {
+                    *slot = (*slot).max(run_i2);
+                }
+            }
+            next_i1 = 0;
+            continue;
+        }
+        for slot in chunk.iter_mut() {
+            let active = next_i1.max(run_i2);
+            let h = (*slot).max(active);
+            *slot = h;
+            next_i1 = (next_i1 - e1).max(0).max(h - thresh1);
             run_i2 = run_i2.max(h - o2);
         }
-        let Some(rem) = ch_slice.get_mut(pos..) else {
-            break;
-        };
-        if rem.is_empty() {
-            break;
-        }
-        let wake = run_i2.saturating_add(min_open_thresh);
-        match rem.iter().position(|&v| v > wake) {
-            Some(rel) => {
-                if run_i2 > 0 && rel > 0 {
-                    if let Some(seg) = rem.get_mut(..rel) {
-                        for slot in seg {
-                            *slot = (*slot).max(run_i2);
-                        }
-                    }
-                }
-                let peak_idx = pos.saturating_add(rel);
-                let Some(&peak_h) = ch_slice.get(peak_idx) else {
-                    break;
-                };
-                run_i2 = run_i2.max(peak_h - o2);
-                next_i1 = (peak_h - thresh1).max(0);
-                pos = peak_idx.saturating_add(1);
-            }
-            None => {
-                if run_i2 > 0 {
-                    for slot in rem {
-                        *slot = (*slot).max(run_i2);
-                    }
-                }
-                break;
-            }
-        }
+    }
+    for slot in chunks.into_remainder() {
+        let active = next_i1.max(run_i2);
+        let h = (*slot).max(active);
+        *slot = h;
+        next_i1 = (next_i1 - e1).max(0).max(h - thresh1);
+        run_i2 = run_i2.max(h - o2);
     }
 }
 
-/// Plateau-SIMD lazy-`F` horizontal sweep for `e2 == 0` (`i32` row).
+/// Vectorized 8-lane chunk horizontal sweep for `e2 == 0` (`i32` row).
 #[inline]
 fn sweep_horiz_e2_zero_i32(
     ch_slice: &mut [i32],
@@ -1687,128 +2171,94 @@ fn sweep_horiz_e2_zero_i32(
     min_open_thresh: i32,
 ) {
     if e1 == 0 {
-        let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
-            return;
-        };
-        let Some(&first_h) = ch_slice.get(first_open) else {
-            return;
-        };
-        let mut run_p = (first_h - min_open_thresh).max(0);
-        let mut pos = first_open.saturating_add(1);
-        while let Some(rem) = ch_slice.get_mut(pos..) {
-            if rem.is_empty() {
-                break;
+        let mut run_p: i32 = 0;
+        let mut chunks = ch_slice.chunks_exact_mut(8);
+        for chunk in chunks.by_ref() {
+            let mut cmax = i32::MIN;
+            for &v in chunk.iter() {
+                cmax = cmax.max(v);
             }
             let wake = run_p.saturating_add(min_open_thresh);
-            match rem.iter().position(|&v| v > wake) {
-                Some(rel) => {
-                    if run_p > 0 && rel > 0 {
-                        if let Some(seg) = rem.get_mut(..rel) {
-                            for slot in seg {
-                                *slot = (*slot).max(run_p);
-                            }
-                        }
+            if cmax <= wake {
+                if run_p > 0 {
+                    for slot in chunk.iter_mut() {
+                        *slot = (*slot).max(run_p);
                     }
-                    let peak_idx = pos.saturating_add(rel);
-                    let Some(&peak_h) = ch_slice.get(peak_idx) else {
-                        break;
-                    };
-                    run_p = run_p.max(peak_h - min_open_thresh);
-                    pos = peak_idx.saturating_add(1);
                 }
-                None => {
-                    if run_p > 0 {
-                        for slot in rem {
-                            *slot = (*slot).max(run_p);
-                        }
-                    }
-                    break;
-                }
+                continue;
             }
+            for slot in chunk.iter_mut() {
+                let h = (*slot).max(run_p);
+                *slot = h;
+                run_p = run_p.max(h - min_open_thresh);
+            }
+        }
+        for slot in chunks.into_remainder() {
+            let h = (*slot).max(run_p);
+            *slot = h;
+            run_p = run_p.max(h - min_open_thresh);
         }
         return;
     }
 
     if row_max_v <= o2 {
-        let mut pos = 0usize;
-        while let Some(tail) = ch_slice.get(pos..) {
-            let Some(rel) = tail.iter().position(|&v| v > thresh1) else {
-                break;
-            };
-            let open_idx = pos.saturating_add(rel);
-            let Some(&first_h) = ch_slice.get(open_idx) else {
-                break;
-            };
-            let mut run_i1 = first_h - thresh1;
-            pos = open_idx.saturating_add(1);
-            while let Some(h_slot) = ch_slice.get_mut(pos) {
-                let h = (*h_slot).max(run_i1);
-                *h_slot = h;
-                pos = pos.saturating_add(1);
-                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
-                if run_i1 == 0 {
-                    break;
+        let mut run_i1: i32 = 0;
+        let mut chunks = ch_slice.chunks_exact_mut(8);
+        for chunk in chunks.by_ref() {
+            if run_i1 == 0 {
+                let mut cmax = i32::MIN;
+                for &v in chunk.iter() {
+                    cmax = cmax.max(v);
+                }
+                if cmax <= thresh1 {
+                    continue;
                 }
             }
+            for slot in chunk.iter_mut() {
+                let h = (*slot).max(run_i1);
+                *slot = h;
+                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+            }
+        }
+        for slot in chunks.into_remainder() {
+            let h = (*slot).max(run_i1);
+            *slot = h;
+            run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
         }
         return;
     }
 
-    let Some(first_open) = ch_slice.iter().position(|&v| v > min_open_thresh) else {
-        return;
-    };
-    let Some(&first_h) = ch_slice.get(first_open) else {
-        return;
-    };
-    let mut next_i1 = (first_h - thresh1).max(0);
-    let mut run_i2 = (first_h - o2).max(0);
-    let mut pos = first_open.saturating_add(1);
-
-    while pos < ch_slice.len() {
-        while next_i1 > run_i2 {
-            let dec1 = (next_i1 - e1).max(0);
-            let Some(h_slot) = ch_slice.get_mut(pos) else {
-                return;
-            };
-            let h = (*h_slot).max(next_i1);
-            *h_slot = h;
-            pos = pos.saturating_add(1);
-            next_i1 = dec1.max(h - thresh1);
+    let mut next_i1: i32 = 0;
+    let mut run_i2: i32 = 0;
+    let mut chunks = ch_slice.chunks_exact_mut(8);
+    for chunk in chunks.by_ref() {
+        let mut cmax = i32::MIN;
+        for &v in chunk.iter() {
+            cmax = cmax.max(v);
+        }
+        if next_i1 <= run_i2 && cmax <= run_i2.saturating_add(min_open_thresh) {
+            if run_i2 > 0 {
+                for slot in chunk.iter_mut() {
+                    *slot = (*slot).max(run_i2);
+                }
+            }
+            next_i1 = 0;
+            continue;
+        }
+        for slot in chunk.iter_mut() {
+            let active = next_i1.max(run_i2);
+            let h = (*slot).max(active);
+            *slot = h;
+            next_i1 = (next_i1 - e1).max(0).max(h - thresh1);
             run_i2 = run_i2.max(h - o2);
         }
-        let Some(rem) = ch_slice.get_mut(pos..) else {
-            break;
-        };
-        if rem.is_empty() {
-            break;
-        }
-        let wake = run_i2.saturating_add(min_open_thresh);
-        match rem.iter().position(|&v| v > wake) {
-            Some(rel) => {
-                if run_i2 > 0 && rel > 0 {
-                    if let Some(seg) = rem.get_mut(..rel) {
-                        for slot in seg {
-                            *slot = (*slot).max(run_i2);
-                        }
-                    }
-                }
-                let peak_idx = pos.saturating_add(rel);
-                let Some(&peak_h) = ch_slice.get(peak_idx) else {
-                    break;
-                };
-                run_i2 = run_i2.max(peak_h - o2);
-                next_i1 = (peak_h - thresh1).max(0);
-                pos = peak_idx.saturating_add(1);
-            }
-            None => {
-                if run_i2 > 0 {
-                    for slot in rem {
-                        *slot = (*slot).max(run_i2);
-                    }
-                }
-                break;
-            }
-        }
+    }
+    for slot in chunks.into_remainder() {
+        let active = next_i1.max(run_i2);
+        let h = (*slot).max(active);
+        *slot = h;
+        next_i1 = (next_i1 - e1).max(0).max(h - thresh1);
+        run_i2 = run_i2.max(h - o2);
     }
 }
 
@@ -2165,10 +2615,11 @@ fn run_dp_rows_i32<'a>(
     Some((best, state_is_zero, prev_h, curr_h))
 }
 
-fn sw_local_2piece_dp_with_count(
+fn sw_local_2piece_dp_with_lb(
     hap_upper: &[u8],
     active_read: &[u8],
     known_active_count: Option<usize>,
+    lower_bound: i32,
     config: &SvScoreConfig,
     dp_cells: &mut DpScratch,
 ) -> Option<i32> {
@@ -2189,10 +2640,12 @@ fn sw_local_2piece_dp_with_count(
     let tm = trimmed.len();
     let count_i32 = i32::try_from(active_count).ok()?;
     let max_possible = count_i32.checked_mul(config.scoring.match_score)?;
+    let init_best_i32 = lower_bound.clamp(0, max_possible);
+    if init_best_i32 >= max_possible {
+        return Some(max_possible);
+    }
 
     if max_possible <= I16_MAX_POSSIBLE_CAP {
-        let mp = tm.div_ceil(8).checked_mul(8)?;
-        let h_len = mp.checked_add(1)?;
         let match_score = i16::try_from(config.scoring.match_score).ok()?;
         let neg_mismatch = i16::try_from(-config.scoring.mismatch_penalty).ok()?;
         let o1 = i16::try_from(config.scoring.gap_open1).ok()?;
@@ -2202,6 +2655,46 @@ fn sw_local_2piece_dp_with_count(
         let thresh1 = o1.checked_add(e1)?;
         let thresh2 = o2.checked_add(e2)?;
         let max_poss_i16 = i16::try_from(max_possible).ok()?;
+        let init_best_i16 = i16::try_from(init_best_i32).ok()?;
+
+        if e2 == 0 {
+            let seg_len = tm.div_ceil(8);
+            let zero = V8([0i16; 8]);
+            dp_cells
+                .prof_s8
+                .prepare(trimmed, seg_len, match_score, neg_mismatch);
+            dp_cells.ensure_s8(seg_len);
+            dp_cells.h_a_s8.get_mut(..seg_len)?.fill(zero);
+            dp_cells.h_b_s8.get_mut(..seg_len)?.fill(zero);
+            dp_cells.d1_s8.get_mut(..seg_len)?.fill(zero);
+            dp_cells.d2_s8.get_mut(..seg_len)?.fill(zero);
+            let params = StripedDpParamsI16 {
+                prof: &dp_cells.prof_s8,
+                seg_len,
+                match_score,
+                o1,
+                e1,
+                o2,
+                thresh1,
+                min_open_thresh: thresh1.min(o2),
+                max_possible: max_poss_i16,
+                init_best: init_best_i16,
+                init_zero: true,
+                need_final_h: false,
+            };
+            let (best, _, _, _) = run_dp_rows_striped_i16_e2_zero(
+                hap_upper,
+                &params,
+                dp_cells.h_a_s8.get_mut(..seg_len)?,
+                dp_cells.h_b_s8.get_mut(..seg_len)?,
+                dp_cells.d1_s8.get_mut(..seg_len)?,
+                dp_cells.d2_s8.get_mut(..seg_len)?,
+            )?;
+            return Some(i32::from(best));
+        }
+
+        let mp = tm.div_ceil(16).checked_mul(16)?;
+        let h_len = mp.checked_add(1)?;
 
         dp_cells
             .prof_i16
@@ -2224,7 +2717,7 @@ fn sw_local_2piece_dp_with_count(
             thresh2,
             min_open_thresh: thresh1.min(thresh2),
             max_possible: max_poss_i16,
-            init_best: 0,
+            init_best: init_best_i16,
             init_zero: true,
             need_final_h: false,
         };
@@ -2239,7 +2732,7 @@ fn sw_local_2piece_dp_with_count(
         return Some(i32::from(best));
     }
 
-    let mp = tm.div_ceil(4).checked_mul(4)?;
+    let mp = tm.div_ceil(8).checked_mul(8)?;
     let h_len = mp.checked_add(1)?;
     let match_score = config.scoring.match_score;
     let neg_mismatch = -config.scoring.mismatch_penalty;
@@ -2271,7 +2764,7 @@ fn sw_local_2piece_dp_with_count(
         thresh2,
         min_open_thresh: thresh1.min(thresh2),
         max_possible,
-        init_best: 0,
+        init_best: init_best_i32,
         init_zero: true,
         need_final_h: false,
     };
@@ -2286,6 +2779,24 @@ fn sw_local_2piece_dp_with_count(
     Some(best)
 }
 
+#[cfg(test)]
+fn sw_local_2piece_dp_with_count(
+    hap_upper: &[u8],
+    active_read: &[u8],
+    known_active_count: Option<usize>,
+    config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
+) -> Option<i32> {
+    sw_local_2piece_dp_with_lb(
+        hap_upper,
+        active_read,
+        known_active_count,
+        0,
+        config,
+        dp_cells,
+    )
+}
+
 /// Full local two-piece convex-affine Smith-Waterman DP against uppercase `hap_upper`
 /// (`0` for non-ACGT `'N'`) with two-pass SIMD-friendly row evaluation and exact early exits.
 fn sw_local_2piece_dp(
@@ -2294,18 +2805,24 @@ fn sw_local_2piece_dp(
     config: &SvScoreConfig,
     dp_cells: &mut DpScratch,
 ) -> Option<i32> {
-    sw_local_2piece_dp_with_count(hap_upper, active_read, None, config, dp_cells)
+    sw_local_2piece_dp_with_lb(hap_upper, active_read, None, 0, config, dp_cells)
 }
 
 /// Paired local two-piece convex-affine Smith-Waterman DP against `(ref_upper, alt_upper)` sharing
 /// identical `0..common_prefix_len` DP rows before branching onto `ref_tail` and `alt_tail` with
-/// zero score drift (`100%` bit-for-bit identical to independent `sw_local_2piece_dp` calls).
-fn sw_local_2piece_dp_pair(
+/// exact achieved lower bounds (`ref_lb`, `alt_lb`) to enable early piece-2 shutoff and row exits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired prefix-sharing DP takes ref/alt slices, read buffer, lower bounds, and scratch"
+)]
+fn sw_local_2piece_dp_pair_with_lb(
     ref_upper: &[u8],
     alt_upper: &[u8],
     common_prefix_len: usize,
     active_read: &[u8],
     known_active_count: Option<usize>,
+    ref_lb: i32,
+    alt_lb: i32,
     config: &SvScoreConfig,
     dp_cells: &mut DpScratch,
 ) -> Option<(i32, i32)> {
@@ -2314,20 +2831,22 @@ fn sw_local_2piece_dp_pair(
         return Some((0, 0));
     }
     if ref_upper.is_empty() {
-        let alt_s = sw_local_2piece_dp_with_count(
+        let alt_s = sw_local_2piece_dp_with_lb(
             alt_upper,
             active_read,
             known_active_count,
+            alt_lb,
             config,
             dp_cells,
         )?;
         return Some((0, alt_s));
     }
     if alt_upper.is_empty() {
-        let ref_s = sw_local_2piece_dp_with_count(
+        let ref_s = sw_local_2piece_dp_with_lb(
             ref_upper,
             active_read,
             known_active_count,
+            ref_lb,
             config,
             dp_cells,
         )?;
@@ -2346,6 +2865,12 @@ fn sw_local_2piece_dp_pair(
     let tm = trimmed.len();
     let count_i32 = i32::try_from(active_count).ok()?;
     let max_possible = count_i32.checked_mul(config.scoring.match_score)?;
+    let ref_lb_clamped = ref_lb.clamp(0, max_possible);
+    let alt_lb_clamped = alt_lb.clamp(0, max_possible);
+    let prefix_lb = ref_lb_clamped.min(alt_lb_clamped);
+    if prefix_lb >= max_possible {
+        return Some((max_possible, max_possible));
+    }
 
     let cp = common_prefix_len.min(ref_upper.len()).min(alt_upper.len());
     let prefix_rows = ref_upper.get(..cp)?;
@@ -2353,8 +2878,6 @@ fn sw_local_2piece_dp_pair(
     let alt_tail = alt_upper.get(cp..)?;
 
     if max_possible <= I16_MAX_POSSIBLE_CAP {
-        let mp = tm.div_ceil(8).checked_mul(8)?;
-        let h_len = mp.checked_add(1)?;
         let match_score = i16::try_from(config.scoring.match_score).ok()?;
         let neg_mismatch = i16::try_from(-config.scoring.mismatch_penalty).ok()?;
         let o1 = i16::try_from(config.scoring.gap_open1).ok()?;
@@ -2364,6 +2887,128 @@ fn sw_local_2piece_dp_pair(
         let thresh1 = o1.checked_add(e1)?;
         let thresh2 = o2.checked_add(e2)?;
         let max_poss_i16 = i16::try_from(max_possible).ok()?;
+        let ref_lb_i16 = i16::try_from(ref_lb_clamped).ok()?;
+        let alt_lb_i16 = i16::try_from(alt_lb_clamped).ok()?;
+        let prefix_lb_i16 = i16::try_from(prefix_lb).ok()?;
+
+        if e2 == 0 {
+            let seg_len = tm.div_ceil(8);
+            let zero = V8([0i16; 8]);
+            dp_cells
+                .prof_s8
+                .prepare(trimmed, seg_len, match_score, neg_mismatch);
+            dp_cells.ensure_s8(seg_len);
+            dp_cells.ensure_alt_s8(seg_len);
+            dp_cells.h_a_s8.get_mut(..seg_len)?.fill(zero);
+            dp_cells.h_b_s8.get_mut(..seg_len)?.fill(zero);
+            dp_cells.d1_s8.get_mut(..seg_len)?.fill(zero);
+            dp_cells.d2_s8.get_mut(..seg_len)?.fill(zero);
+
+            let prefix_params = StripedDpParamsI16 {
+                prof: &dp_cells.prof_s8,
+                seg_len,
+                match_score,
+                o1,
+                e1,
+                o2,
+                thresh1,
+                min_open_thresh: thresh1.min(o2),
+                max_possible: max_poss_i16,
+                init_best: prefix_lb_i16,
+                init_zero: true,
+                need_final_h: true,
+            };
+            let (prefix_best, prefix_zero, prev_h, curr_h) = run_dp_rows_striped_i16_e2_zero(
+                prefix_rows,
+                &prefix_params,
+                dp_cells.h_a_s8.get_mut(..seg_len)?,
+                dp_cells.h_b_s8.get_mut(..seg_len)?,
+                dp_cells.d1_s8.get_mut(..seg_len)?,
+                dp_cells.d2_s8.get_mut(..seg_len)?,
+            )?;
+            if prefix_best >= max_poss_i16 {
+                return Some((max_possible, max_possible));
+            }
+
+            let ref_tail_init = prefix_best.max(ref_lb_i16);
+            let alt_tail_init = prefix_best.max(alt_lb_i16);
+            let ref_tail_params = StripedDpParamsI16 {
+                init_best: ref_tail_init,
+                init_zero: prefix_zero,
+                need_final_h: false,
+                ..prefix_params
+            };
+            let alt_tail_params = StripedDpParamsI16 {
+                init_best: alt_tail_init,
+                init_zero: prefix_zero,
+                need_final_h: false,
+                ..prefix_params
+            };
+            if ref_tail.is_empty() {
+                let (alt_best, _, _, _) = run_dp_rows_striped_i16_e2_zero(
+                    alt_tail,
+                    &alt_tail_params,
+                    prev_h,
+                    curr_h,
+                    dp_cells.d1_s8.get_mut(..seg_len)?,
+                    dp_cells.d2_s8.get_mut(..seg_len)?,
+                )?;
+                return Some((i32::from(prefix_best), i32::from(alt_best)));
+            }
+            if alt_tail.is_empty() {
+                let (ref_best, _, _, _) = run_dp_rows_striped_i16_e2_zero(
+                    ref_tail,
+                    &ref_tail_params,
+                    prev_h,
+                    curr_h,
+                    dp_cells.d1_s8.get_mut(..seg_len)?,
+                    dp_cells.d2_s8.get_mut(..seg_len)?,
+                )?;
+                return Some((i32::from(ref_best), i32::from(prefix_best)));
+            }
+
+            if prefix_zero {
+                dp_cells.alt_h_s8.get_mut(..seg_len)?.fill(zero);
+                dp_cells.alt_d1_s8.get_mut(..seg_len)?.fill(zero);
+                dp_cells.alt_d2_s8.get_mut(..seg_len)?.fill(zero);
+            } else {
+                dp_cells
+                    .alt_h_s8
+                    .get_mut(..seg_len)?
+                    .copy_from_slice(prev_h);
+                dp_cells
+                    .alt_d1_s8
+                    .get_mut(..seg_len)?
+                    .copy_from_slice(dp_cells.d1_s8.get(..seg_len)?);
+                if e1 == 0 || alt_tail_init < max_poss_i16.saturating_sub(o2) {
+                    dp_cells
+                        .alt_d2_s8
+                        .get_mut(..seg_len)?
+                        .copy_from_slice(dp_cells.d2_s8.get(..seg_len)?);
+                }
+            }
+
+            let (ref_best, _, _, curr_h_after_ref) = run_dp_rows_striped_i16_e2_zero(
+                ref_tail,
+                &ref_tail_params,
+                prev_h,
+                curr_h,
+                dp_cells.d1_s8.get_mut(..seg_len)?,
+                dp_cells.d2_s8.get_mut(..seg_len)?,
+            )?;
+            let (alt_best, _, _, _) = run_dp_rows_striped_i16_e2_zero(
+                alt_tail,
+                &alt_tail_params,
+                dp_cells.alt_h_s8.get_mut(..seg_len)?,
+                curr_h_after_ref,
+                dp_cells.alt_d1_s8.get_mut(..seg_len)?,
+                dp_cells.alt_d2_s8.get_mut(..seg_len)?,
+            )?;
+            return Some((i32::from(ref_best), i32::from(alt_best)));
+        }
+
+        let mp = tm.div_ceil(16).checked_mul(16)?;
+        let h_len = mp.checked_add(1)?;
 
         dp_cells
             .prof_i16
@@ -2387,7 +3032,7 @@ fn sw_local_2piece_dp_pair(
             thresh2,
             min_open_thresh: thresh1.min(thresh2),
             max_possible: max_poss_i16,
-            init_best: 0,
+            init_best: prefix_lb_i16,
             init_zero: true,
             need_final_h: true,
         };
@@ -2403,8 +3048,16 @@ fn sw_local_2piece_dp_pair(
             return Some((max_possible, max_possible));
         }
 
-        let tail_params = DpStepParamsI16 {
-            init_best: prefix_best,
+        let ref_tail_init = prefix_best.max(ref_lb_i16);
+        let alt_tail_init = prefix_best.max(alt_lb_i16);
+        let ref_tail_params = DpStepParamsI16 {
+            init_best: ref_tail_init,
+            init_zero: prefix_zero,
+            need_final_h: false,
+            ..prefix_params
+        };
+        let alt_tail_params = DpStepParamsI16 {
+            init_best: alt_tail_init,
             init_zero: prefix_zero,
             need_final_h: false,
             ..prefix_params
@@ -2412,7 +3065,7 @@ fn sw_local_2piece_dp_pair(
         if ref_tail.is_empty() {
             let (alt_best, _, _, _) = run_dp_rows_i16(
                 alt_tail,
-                &tail_params,
+                &alt_tail_params,
                 prev_h,
                 curr_h,
                 dp_cells.d1_i16.get_mut(..mp)?,
@@ -2423,7 +3076,7 @@ fn sw_local_2piece_dp_pair(
         if alt_tail.is_empty() {
             let (ref_best, _, _, _) = run_dp_rows_i16(
                 ref_tail,
-                &tail_params,
+                &ref_tail_params,
                 prev_h,
                 curr_h,
                 dp_cells.d1_i16.get_mut(..mp)?,
@@ -2450,7 +3103,7 @@ fn sw_local_2piece_dp_pair(
 
         let (ref_best, _, _, curr_h_after_ref) = run_dp_rows_i16(
             ref_tail,
-            &tail_params,
+            &ref_tail_params,
             prev_h,
             curr_h,
             dp_cells.d1_i16.get_mut(..mp)?,
@@ -2458,7 +3111,7 @@ fn sw_local_2piece_dp_pair(
         )?;
         let (alt_best, _, _, _) = run_dp_rows_i16(
             alt_tail,
-            &tail_params,
+            &alt_tail_params,
             dp_cells.alt_h_i16.get_mut(..h_len)?,
             curr_h_after_ref,
             dp_cells.alt_d1_i16.get_mut(..mp)?,
@@ -2467,7 +3120,7 @@ fn sw_local_2piece_dp_pair(
         return Some((i32::from(ref_best), i32::from(alt_best)));
     }
 
-    let mp = tm.div_ceil(4).checked_mul(4)?;
+    let mp = tm.div_ceil(8).checked_mul(8)?;
     let h_len = mp.checked_add(1)?;
     let match_score = config.scoring.match_score;
     let neg_mismatch = -config.scoring.mismatch_penalty;
@@ -2500,7 +3153,7 @@ fn sw_local_2piece_dp_pair(
         thresh2,
         min_open_thresh: thresh1.min(thresh2),
         max_possible,
-        init_best: 0,
+        init_best: prefix_lb,
         init_zero: true,
         need_final_h: true,
     };
@@ -2516,8 +3169,16 @@ fn sw_local_2piece_dp_pair(
         return Some((max_possible, max_possible));
     }
 
-    let tail_params = DpStepParamsI32 {
-        init_best: prefix_best,
+    let ref_tail_init = prefix_best.max(ref_lb_clamped);
+    let alt_tail_init = prefix_best.max(alt_lb_clamped);
+    let ref_tail_params = DpStepParamsI32 {
+        init_best: ref_tail_init,
+        init_zero: prefix_zero,
+        need_final_h: false,
+        ..prefix_params
+    };
+    let alt_tail_params = DpStepParamsI32 {
+        init_best: alt_tail_init,
         init_zero: prefix_zero,
         need_final_h: false,
         ..prefix_params
@@ -2525,7 +3186,7 @@ fn sw_local_2piece_dp_pair(
     if ref_tail.is_empty() {
         let (alt_best, _, _, _) = run_dp_rows_i32(
             alt_tail,
-            &tail_params,
+            &alt_tail_params,
             prev_h,
             curr_h,
             dp_cells.d1_i32.get_mut(..mp)?,
@@ -2536,7 +3197,7 @@ fn sw_local_2piece_dp_pair(
     if alt_tail.is_empty() {
         let (ref_best, _, _, _) = run_dp_rows_i32(
             ref_tail,
-            &tail_params,
+            &ref_tail_params,
             prev_h,
             curr_h,
             dp_cells.d1_i32.get_mut(..mp)?,
@@ -2563,7 +3224,7 @@ fn sw_local_2piece_dp_pair(
 
     let (ref_best, _, _, curr_h_after_ref) = run_dp_rows_i32(
         ref_tail,
-        &tail_params,
+        &ref_tail_params,
         prev_h,
         curr_h,
         dp_cells.d1_i32.get_mut(..mp)?,
@@ -2571,7 +3232,7 @@ fn sw_local_2piece_dp_pair(
     )?;
     let (alt_best, _, _, _) = run_dp_rows_i32(
         alt_tail,
-        &tail_params,
+        &alt_tail_params,
         dp_cells.alt_h_i32.get_mut(..h_len)?,
         curr_h_after_ref,
         dp_cells.alt_d1_i32.get_mut(..mp)?,
@@ -2580,9 +3241,37 @@ fn sw_local_2piece_dp_pair(
     Some((ref_best, alt_best))
 }
 
+#[cfg(test)]
+fn sw_local_2piece_dp_pair(
+    ref_upper: &[u8],
+    alt_upper: &[u8],
+    common_prefix_len: usize,
+    active_read: &[u8],
+    known_active_count: Option<usize>,
+    config: &SvScoreConfig,
+    dp_cells: &mut DpScratch,
+) -> Option<(i32, i32)> {
+    sw_local_2piece_dp_pair_with_lb(
+        ref_upper,
+        alt_upper,
+        common_prefix_len,
+        active_read,
+        known_active_count,
+        0,
+        0,
+        config,
+        dp_cells,
+    )
+}
+
 /// Evaluates bounded `[d - LOCAL_WINDOW_DRIFT_BP .. d + M + LOCAL_WINDOW_DRIFT_BP]` mini-windows
-/// around complete non-overflowed seed diagonals and returns `Some(best_local)` iff
-/// `best_local >= exact_floor` (provably equal to the global `hap_upper` maximum).
+/// around complete non-overflowed seed diagonals and returns `(Some(best_local), best_local)` iff
+/// `best_local >= exact_floor` (provably equal to the global `hap_upper` maximum), else
+/// `(None, best_local)` so full DP can reuse the achieved lower bound.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local gapped DP takes haplotype, probed diagonals, read buffer, scoring config, and scratch"
+)]
 fn try_verified_local_gapped_dp(
     hap_upper: &[u8],
     diags: &[isize; MAX_PROBED_DIAGONALS],
@@ -2592,25 +3281,33 @@ fn try_verified_local_gapped_dp(
     active_count: usize,
     config: &SvScoreConfig,
     dp_cells: &mut DpScratch,
-) -> Option<i32> {
+) -> (Option<i32>, i32) {
     let hap_len = hap_upper.len();
     if num_diags == 0 || hap_len == 0 {
-        return None;
+        return (None, 0);
     }
-    let hap_len_isize = isize::try_from(hap_len).ok()?;
-    let read_len_isize = isize::try_from(active_read.len()).ok()?;
-    let drift_isize = isize::try_from(LOCAL_WINDOW_DRIFT_BP).ok()?;
+    let (Some(hap_len_isize), Some(read_len_isize), Some(drift_isize)) = (
+        isize::try_from(hap_len).ok(),
+        isize::try_from(active_read.len()).ok(),
+        isize::try_from(LOCAL_WINDOW_DRIFT_BP).ok(),
+    ) else {
+        return (None, 0);
+    };
 
     let mut spans = [(0usize, 0usize); MAX_PROBED_DIAGONALS];
     let mut n_spans = 0usize;
-    for &d in diags.get(..num_diags)? {
+    let Some(diag_slice) = diags.get(..num_diags) else {
+        return (None, 0);
+    };
+    for &d in diag_slice {
         let lo_isize = d.saturating_sub(drift_isize).clamp(0, hap_len_isize);
         let hi_isize = d
             .saturating_add(read_len_isize)
             .saturating_add(drift_isize)
             .clamp(0, hap_len_isize);
-        let lo = usize::try_from(lo_isize).ok()?;
-        let hi = usize::try_from(hi_isize).ok()?;
+        let (Ok(lo), Ok(hi)) = (usize::try_from(lo_isize), usize::try_from(hi_isize)) else {
+            return (None, 0);
+        };
         if lo < hi {
             if let Some(slot) = spans.get_mut(n_spans) {
                 *slot = (lo, hi);
@@ -2619,16 +3316,17 @@ fn try_verified_local_gapped_dp(
         }
     }
     if n_spans == 0 {
-        return None;
+        return (None, 0);
     }
-    spans
-        .get_mut(..n_spans)?
-        .sort_unstable_by_key(|&(lo, _)| lo);
+    let Some(spans_mut) = spans.get_mut(..n_spans) else {
+        return (None, 0);
+    };
+    spans_mut.sort_unstable_by_key(|&(lo, _)| lo);
 
     let mut merged = [(0usize, 0usize); MAX_PROBED_DIAGONALS];
     let mut n_merged = 0usize;
     let mut total_rows = 0usize;
-    for &(lo, hi) in spans.get(..n_spans)? {
+    for &(lo, hi) in &*spans_mut {
         if n_merged > 0 {
             if let Some(prev) = merged.get_mut(n_merged - 1) {
                 if lo <= prev.1 {
@@ -2648,24 +3346,41 @@ fn try_verified_local_gapped_dp(
     }
 
     if total_rows == 0 || total_rows.saturating_mul(2) >= hap_len {
-        return None;
+        return (None, 0);
     }
 
+    let Some(merged_slice) = merged.get(..n_merged) else {
+        return (None, 0);
+    };
     let mut best_local = 0i32;
-    for &(lo, hi) in merged.get(..n_merged)? {
-        let sub_hap = hap_upper.get(lo..hi)?;
-        let sc = sw_local_2piece_dp_with_count(
+    for &(lo, hi) in merged_slice {
+        let Some(sub_hap) = hap_upper.get(lo..hi) else {
+            return (None, best_local);
+        };
+        let Some(sc) = sw_local_2piece_dp_with_lb(
             sub_hap,
             active_read,
             Some(active_count),
+            best_local,
             config,
             dp_cells,
-        )?;
+        ) else {
+            return (None, best_local);
+        };
         if sc > best_local {
             best_local = sc;
         }
     }
-    (best_local >= exact_floor).then_some(best_local)
+    (
+        (best_local >= exact_floor).then_some(best_local),
+        best_local,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastScoreOutcome {
+    Exact(i32),
+    NeedDp { lower_bound: i32 },
 }
 
 #[inline]
@@ -2676,13 +3391,14 @@ fn try_fast_gapless_score(
     active_count: usize,
     config: &SvScoreConfig,
     dp_cells: &mut DpScratch,
-) -> Option<Option<i32>> {
+) -> Option<FastScoreOutcome> {
     if active_count == 0 {
-        return Some(Some(0));
+        return Some(FastScoreOutcome::Exact(0));
     }
     let mut check_exact_ub = true;
     let mut diags = [0isize; MAX_PROBED_DIAGONALS];
     let mut pending_local_window = None;
+    let mut best_gapless = 0i32;
     if let Some(idx) = hap_index {
         match seeded_kadane_probe(
             hap_upper,
@@ -2692,13 +3408,15 @@ fn try_fast_gapless_score(
             config,
             &mut diags,
         )? {
-            SeededOutcome::Exact(seeded) => return Some(Some(seeded)),
+            SeededOutcome::Exact(seeded) => return Some(FastScoreOutcome::Exact(seeded)),
             SeededOutcome::NeedDp {
                 can_hit_gapless_max,
                 local_window_bound,
+                best_gapless: seeded_lb,
             } => {
                 check_exact_ub = can_hit_gapless_max;
                 pending_local_window = local_window_bound;
+                best_gapless = seeded_lb.max(0);
             }
         }
     }
@@ -2711,11 +3429,12 @@ fn try_fast_gapless_score(
             active_count,
             config.scoring.match_score,
         ) {
-            return Some(Some(exact));
+            return Some(FastScoreOutcome::Exact(exact));
         }
     }
+    let mut best_local = 0i32;
     if let Some((num_diags, exact_floor)) = pending_local_window {
-        if let Some(exact_score) = try_verified_local_gapped_dp(
+        let (exact_opt, local_lb) = try_verified_local_gapped_dp(
             hap_upper,
             &diags,
             num_diags,
@@ -2724,11 +3443,15 @@ fn try_fast_gapless_score(
             active_count,
             config,
             dp_cells,
-        ) {
-            return Some(Some(exact_score));
+        );
+        if let Some(exact_score) = exact_opt {
+            return Some(FastScoreOutcome::Exact(exact_score));
         }
+        best_local = local_lb.max(0);
     }
-    Some(None)
+    Some(FastScoreOutcome::NeedDp {
+        lower_bound: best_gapless.max(best_local).max(0),
+    })
 }
 
 #[cfg(test)]
@@ -2744,8 +3467,9 @@ fn score_active_read_against_hap(
     if active_count == 0 {
         return Some(0);
     }
+    let mut lower_bound = 0i32;
     if use_fast_path {
-        if let Some(fast) = try_fast_gapless_score(
+        match try_fast_gapless_score(
             hap_upper,
             hap_index,
             active_read,
@@ -2753,10 +3477,18 @@ fn score_active_read_against_hap(
             config,
             dp_cells,
         )? {
-            return Some(fast);
+            FastScoreOutcome::Exact(fast) => return Some(fast),
+            FastScoreOutcome::NeedDp { lower_bound: lb } => lower_bound = lb,
         }
     }
-    sw_local_2piece_dp_with_count(hap_upper, active_read, Some(active_count), config, dp_cells)
+    sw_local_2piece_dp_with_lb(
+        hap_upper,
+        active_read,
+        Some(active_count),
+        lower_bound,
+        config,
+        dp_cells,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2791,73 +3523,94 @@ fn score_active_read_against_hap_pair(
 
     let mut ref_from_cache = false;
     let mut alt_from_cache = false;
-    let mut ref_opt: Option<i32> = None;
-    let mut alt_opt: Option<i32> = None;
+    let mut ref_opt: Option<FastScoreOutcome> = None;
+    let mut alt_opt: Option<FastScoreOutcome> = None;
 
     if let Some(cache) = hap_cache.as_deref() {
         if let Some(rid) = ctx.ref_cache_id {
             if let Some(cached) = cache.get_by_id(rid, active_read) {
                 ref_from_cache = true;
-                ref_opt = Some(cached?);
+                ref_opt = Some(FastScoreOutcome::Exact(cached?));
             }
         }
         if let Some(aid) = ctx.alt_cache_id {
             if let Some(cached) = cache.get_by_id(aid, active_read) {
                 alt_from_cache = true;
-                alt_opt = Some(cached?);
+                alt_opt = Some(FastScoreOutcome::Exact(cached?));
             }
         }
     }
 
     if ref_opt.is_none() {
-        ref_opt = try_fast_gapless_score(
+        ref_opt = Some(try_fast_gapless_score(
             ctx.ref_upper,
             ctx.ref_index,
             active_read,
             active_count,
             config,
             dp_cells,
-        )?;
+        )?);
     }
     if alt_opt.is_none() {
-        alt_opt = try_fast_gapless_score(
+        alt_opt = Some(try_fast_gapless_score(
             ctx.alt_upper,
             ctx.alt_index,
             active_read,
             active_count,
             config,
             dp_cells,
-        )?;
+        )?);
     }
 
-    let (ref_res, alt_res) = match (ref_opt, alt_opt) {
-        (Some(r), Some(a)) => (Some(r), Some(a)),
-        (None, Some(a)) => (
-            sw_local_2piece_dp_with_count(
+    let (ref_res, alt_res) = match (ref_opt?, alt_opt?) {
+        (FastScoreOutcome::Exact(r), FastScoreOutcome::Exact(a)) => (Some(r), Some(a)),
+        (
+            FastScoreOutcome::NeedDp {
+                lower_bound: ref_lb,
+            },
+            FastScoreOutcome::Exact(a),
+        ) => (
+            sw_local_2piece_dp_with_lb(
                 ctx.ref_upper,
                 active_read,
                 Some(active_count),
+                ref_lb,
                 config,
                 dp_cells,
             ),
             Some(a),
         ),
-        (Some(r), None) => (
+        (
+            FastScoreOutcome::Exact(r),
+            FastScoreOutcome::NeedDp {
+                lower_bound: alt_lb,
+            },
+        ) => (
             Some(r),
-            sw_local_2piece_dp_with_count(
+            sw_local_2piece_dp_with_lb(
                 ctx.alt_upper,
                 active_read,
                 Some(active_count),
+                alt_lb,
                 config,
                 dp_cells,
             ),
         ),
-        (None, None) => match sw_local_2piece_dp_pair(
+        (
+            FastScoreOutcome::NeedDp {
+                lower_bound: ref_lb,
+            },
+            FastScoreOutcome::NeedDp {
+                lower_bound: alt_lb,
+            },
+        ) => match sw_local_2piece_dp_pair_with_lb(
             ctx.ref_upper,
             ctx.alt_upper,
             ctx.common_prefix_len,
             active_read,
             Some(active_count),
+            ref_lb,
+            alt_lb,
             config,
             dp_cells,
         ) {
@@ -3348,6 +4101,9 @@ enum AltBreakpointMode {
     },
 }
 
+const CUTPOINT_NEG_INF_I16: i16 = -24_000;
+const CUTPOINT_FINITE_FLOOR_I16: i16 = -16_000;
+
 #[derive(Default)]
 struct CutpointScratch {
     pref_h: Vec<i64>,
@@ -3357,6 +4113,16 @@ struct CutpointScratch {
     suf_d1: Vec<i64>,
     suf_d2: Vec<i64>,
     rev_read: Vec<u8>,
+    prof_fwd_i16: QueryProfile<i16>,
+    prof_rev_i16: QueryProfile<i16>,
+    h_a_i16: Vec<i16>,
+    h_b_i16: Vec<i16>,
+    pref_h_i16: Vec<i16>,
+    pref_d1_i16: Vec<i16>,
+    pref_d2_i16: Vec<i16>,
+    suf_h_i16: Vec<i16>,
+    suf_d1_i16: Vec<i16>,
+    suf_d2_i16: Vec<i16>,
 }
 
 impl CutpointScratch {
@@ -3368,6 +4134,22 @@ impl CutpointScratch {
             self.suf_h.resize(cols, 0);
             self.suf_d1.resize(cols, CUTPOINT_NEG_INF);
             self.suf_d2.resize(cols, CUTPOINT_NEG_INF);
+        }
+    }
+
+    fn ensure_cols_i16(&mut self, mp: usize) {
+        let cols = mp.saturating_add(1);
+        if self.h_a_i16.len() < cols {
+            self.h_a_i16.resize(cols, 0);
+            self.h_b_i16.resize(cols, 0);
+            self.pref_h_i16.resize(cols, 0);
+            self.suf_h_i16.resize(cols, 0);
+        }
+        if self.pref_d1_i16.len() < mp {
+            self.pref_d1_i16.resize(mp, CUTPOINT_NEG_INF_I16);
+            self.pref_d2_i16.resize(mp, CUTPOINT_NEG_INF_I16);
+            self.suf_d1_i16.resize(mp, CUTPOINT_NEG_INF_I16);
+            self.suf_d2_i16.resize(mp, CUTPOINT_NEG_INF_I16);
         }
     }
 }
@@ -3698,6 +4480,125 @@ fn run_cutpoint_half_dp<'a, I>(
     }
 }
 
+/// Branchless SIMD-friendly `i16` two-pass Gotoh 2-piece convex-affine cutpoint half-DP.
+/// Caller guarantees `max_possible <= 8_000`, `min_flank * (match + mismatch + o1 + e1 + o2 + e2) <= 2_000`,
+/// and `m * max(e1, e2) <= 4_000`, so all finite states stay well above `CUTPOINT_FINITE_FLOOR_I16`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SIMD-friendly i16 cutpoint half-DP mirrors run_cutpoint_half_dp without intermediate structs"
+)]
+fn run_cutpoint_half_dp_i16<'a, I>(
+    hap_iter: I,
+    hap_len: usize,
+    prof: &QueryProfile<i16>,
+    mp: usize,
+    min_flank: usize,
+    scoring: &ConvexAffineScoring,
+    prev_h: &'a mut [i16],
+    curr_h: &'a mut [i16],
+    d1_row: &mut [i16],
+    d2_row: &mut [i16],
+) -> Option<&'a mut [i16]>
+where
+    I: IntoIterator<Item = &'a u8>,
+{
+    let h_len = mp.checked_add(1)?;
+    let o1 = i16::try_from(scoring.gap_open1).ok()?;
+    let e1 = i16::try_from(scoring.gap_extend1).ok()?;
+    let o2 = i16::try_from(scoring.gap_open2).ok()?;
+    let e2 = i16::try_from(scoring.gap_extend2).ok()?;
+    let thresh1 = o1.checked_add(e1)?;
+    let thresh2 = o2.checked_add(e2)?;
+    let min_open_thresh = thresh1.min(thresh2);
+
+    let mut cur_prev = prev_h;
+    let mut cur_curr = curr_h;
+    cur_prev.get_mut(..h_len)?.fill(0);
+    cur_curr.get_mut(..h_len)?.fill(0);
+    d1_row.get_mut(..mp)?.fill(CUTPOINT_NEG_INF_I16);
+    d2_row.get_mut(..mp)?.fill(CUTPOINT_NEG_INF_I16);
+
+    let free_rows = hap_len.saturating_sub(min_flank);
+    for (row_idx, &hb) in hap_iter.into_iter().enumerate() {
+        let allow_zero = row_idx < free_rows;
+        let sub = prof.row(hb, mp)?;
+        let new_col0 = if allow_zero {
+            0i16
+        } else {
+            CUTPOINT_NEG_INF_I16
+        };
+        *cur_curr.first_mut()? = new_col0;
+
+        let mut row_max_v = CUTPOINT_NEG_INF_I16;
+        {
+            let ph_diag_slice = cur_prev.get(..mp)?;
+            let ph_up_slice = cur_prev.get(1..h_len)?;
+            let ch_slice = cur_curr.get_mut(1..h_len)?;
+            let d1_slice = d1_row.get_mut(..mp)?;
+            let d2_slice = d2_row.get_mut(..mp)?;
+            for (((((&ph_diag, &ph_up), &s), d1_slot), d2_slot), ch_slot) in ph_diag_slice
+                .iter()
+                .zip(ph_up_slice.iter())
+                .zip(sub.iter())
+                .zip(d1_slice.iter_mut())
+                .zip(d2_slice.iter_mut())
+                .zip(ch_slice.iter_mut())
+            {
+                let diag = (ph_diag + s).max(CUTPOINT_NEG_INF_I16);
+                let d1_val = ((*d1_slot).max(ph_up - o1) - e1).max(CUTPOINT_NEG_INF_I16);
+                let d2_val = ((*d2_slot).max(ph_up - o2) - e2).max(CUTPOINT_NEG_INF_I16);
+                *d1_slot = d1_val;
+                *d2_slot = d2_val;
+                let mut v = diag.max(d1_val).max(d2_val);
+                if allow_zero {
+                    v = v.max(0);
+                }
+                *ch_slot = v;
+                row_max_v = row_max_v.max(v);
+            }
+        }
+
+        if allow_zero {
+            if e2 == 0 {
+                if row_max_v > min_open_thresh {
+                    sweep_horiz_e2_zero_i16(
+                        cur_curr.get_mut(1..h_len)?,
+                        row_max_v,
+                        thresh1,
+                        e1,
+                        o2,
+                        min_open_thresh,
+                    );
+                }
+            } else if row_max_v > min_open_thresh {
+                let ch_slice = cur_curr.get_mut(1..h_len)?;
+                let mut run_i1 = 0i16;
+                let mut run_i2 = 0i16;
+                for h_slot in ch_slice.iter_mut() {
+                    let h = (*h_slot).max(run_i1).max(run_i2);
+                    *h_slot = h;
+                    run_i1 = (run_i1.max(h - o1) - e1).max(0);
+                    run_i2 = (run_i2.max(h - o2) - e2).max(0);
+                }
+            }
+        } else {
+            let mut left_h = new_col0;
+            let mut run_i1 = CUTPOINT_NEG_INF_I16;
+            let mut run_i2 = CUTPOINT_NEG_INF_I16;
+            for h_slot in cur_curr.get_mut(1..h_len)?.iter_mut() {
+                run_i1 = (run_i1.max(left_h - o1) - e1).max(CUTPOINT_NEG_INF_I16);
+                run_i2 = (run_i2.max(left_h - o2) - e2).max(CUTPOINT_NEG_INF_I16);
+                let h = (*h_slot).max(run_i1).max(run_i2);
+                *h_slot = h;
+                left_h = h;
+            }
+        }
+
+        std::mem::swap(&mut cur_prev, &mut cur_curr);
+    }
+    Some(cur_prev)
+}
+
 /// Exact 2-piece convex-affine Hirschberg cutpoint verifier: returns `true` iff at least one
 /// optimal local alignment of `active_read` on `alt_upper` achieving `alt_score` crosses haplotype
 /// coordinate `cut` with `>= MIN_ALT_BREAKPOINT_FLANK_BP` (`6 bp`) aligned on both sides.
@@ -3713,7 +4614,7 @@ fn crosses_sv_cutpoint(
     if alt_score <= 0 {
         return false;
     }
-    let Some((trimmed, _)) = trim_active_span(active_read, None) else {
+    let Some((trimmed, active_count)) = trim_active_span(active_read, None) else {
         return false;
     };
     let m = trimmed.len();
@@ -3729,9 +4630,151 @@ fn crosses_sv_cutpoint(
     ) {
         return true;
     }
-    let (Some(hap_pref), Some(hap_suf)) = (alt_upper.get(..cut), alt_upper.get(cut..)) else {
+
+    let max_possible = i32::try_from(active_count)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(scoring.match_score);
+    let mut hap_lo = 0usize;
+    let mut hap_hi = alt_upper.len();
+    if scoring.gap_open2 > 0
+        && scoring.gap_extend1 > 0
+        && alt_score > max_possible.saturating_sub(scoring.gap_open2)
+    {
+        let gap_budget = max_possible
+            .saturating_sub(alt_score)
+            .saturating_sub(scoring.gap_open1);
+        let max_del = if gap_budget >= 0 {
+            usize::try_from(gap_budget / scoring.gap_extend1).unwrap_or(0)
+        } else {
+            0
+        };
+        let span = m.saturating_add(max_del);
+        hap_lo = cut.saturating_sub(span);
+        hap_hi = cut.saturating_add(span).min(alt_upper.len());
+    }
+    let (Some(hap_pref), Some(hap_suf)) = (alt_upper.get(hap_lo..cut), alt_upper.get(cut..hap_hi))
+    else {
         return false;
     };
+
+    let param_sum = scoring
+        .match_score
+        .saturating_add(scoring.mismatch_penalty)
+        .saturating_add(scoring.gap_open1)
+        .saturating_add(scoring.gap_extend1)
+        .saturating_add(scoring.gap_open2)
+        .saturating_add(scoring.gap_extend2);
+    let max_ext = scoring.gap_extend1.max(scoring.gap_extend2);
+    let can_use_i16 = scoring_params_valid(scoring)
+        && min_flank >= 1
+        && max_possible <= 8_000
+        && min_flank.saturating_mul(usize::try_from(param_sum.max(0)).unwrap_or(usize::MAX))
+            <= 2_000
+        && m.saturating_mul(usize::try_from(max_ext.max(0)).unwrap_or(usize::MAX)) <= 4_000;
+
+    if can_use_i16 {
+        if let (Some(mp), Ok(match_i16), Ok(neg_mm_i16)) = (
+            m.div_ceil(16).checked_mul(16),
+            i16::try_from(scoring.match_score),
+            i16::try_from(-scoring.mismatch_penalty),
+        ) {
+            cut_scratch.rev_read.clear();
+            cut_scratch.rev_read.extend(trimmed.iter().rev().copied());
+            cut_scratch
+                .prof_fwd_i16
+                .prepare(trimmed, mp, match_i16, neg_mm_i16);
+            cut_scratch
+                .prof_rev_i16
+                .prepare(&cut_scratch.rev_read, mp, match_i16, neg_mm_i16);
+            cut_scratch.ensure_cols_i16(mp);
+
+            if let (Some(pref_final), Some(suf_final)) = (
+                run_cutpoint_half_dp_i16(
+                    hap_pref.iter(),
+                    hap_pref.len(),
+                    &cut_scratch.prof_fwd_i16,
+                    mp,
+                    min_flank,
+                    scoring,
+                    &mut cut_scratch.pref_h_i16,
+                    &mut cut_scratch.h_a_i16,
+                    &mut cut_scratch.pref_d1_i16,
+                    &mut cut_scratch.pref_d2_i16,
+                ),
+                run_cutpoint_half_dp_i16(
+                    hap_suf.iter().rev(),
+                    hap_suf.len(),
+                    &cut_scratch.prof_rev_i16,
+                    mp,
+                    min_flank,
+                    scoring,
+                    &mut cut_scratch.suf_h_i16,
+                    &mut cut_scratch.h_b_i16,
+                    &mut cut_scratch.suf_d1_i16,
+                    &mut cut_scratch.suf_d2_i16,
+                ),
+            ) {
+                let o1 = i32::from(i16::try_from(scoring.gap_open1).unwrap_or(0));
+                let o2 = i32::from(i16::try_from(scoring.gap_open2).unwrap_or(0));
+                for j in min_flank..=m.saturating_sub(min_flank) {
+                    let rev_j = m.saturating_sub(j);
+                    let ph = pref_final.get(j).copied().unwrap_or(CUTPOINT_NEG_INF_I16);
+                    let sh = suf_final
+                        .get(rev_j)
+                        .copied()
+                        .unwrap_or(CUTPOINT_NEG_INF_I16);
+                    if ph > CUTPOINT_FINITE_FLOOR_I16
+                        && sh > CUTPOINT_FINITE_FLOOR_I16
+                        && i32::from(ph).saturating_add(i32::from(sh)) >= alt_score
+                    {
+                        return true;
+                    }
+                    let d_idx = j.saturating_sub(1);
+                    let rd_idx = rev_j.saturating_sub(1);
+                    let pd1 = cut_scratch
+                        .pref_d1_i16
+                        .get(d_idx)
+                        .copied()
+                        .unwrap_or(CUTPOINT_NEG_INF_I16);
+                    let sd1 = cut_scratch
+                        .suf_d1_i16
+                        .get(rd_idx)
+                        .copied()
+                        .unwrap_or(CUTPOINT_NEG_INF_I16);
+                    if pd1 > CUTPOINT_FINITE_FLOOR_I16
+                        && sd1 > CUTPOINT_FINITE_FLOOR_I16
+                        && i32::from(pd1)
+                            .saturating_add(i32::from(sd1))
+                            .saturating_add(o1)
+                            >= alt_score
+                    {
+                        return true;
+                    }
+                    let pd2 = cut_scratch
+                        .pref_d2_i16
+                        .get(d_idx)
+                        .copied()
+                        .unwrap_or(CUTPOINT_NEG_INF_I16);
+                    let sd2 = cut_scratch
+                        .suf_d2_i16
+                        .get(rd_idx)
+                        .copied()
+                        .unwrap_or(CUTPOINT_NEG_INF_I16);
+                    if pd2 > CUTPOINT_FINITE_FLOOR_I16
+                        && sd2 > CUTPOINT_FINITE_FLOOR_I16
+                        && i32::from(pd2)
+                            .saturating_add(i32::from(sd2))
+                            .saturating_add(o2)
+                            >= alt_score
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
     let cols = m.saturating_add(1);
     cut_scratch.ensure_cols(cols);
     cut_scratch.rev_read.clear();
@@ -3876,7 +4919,8 @@ fn verify_mapped_alt_breakpoint(
             div_hi,
             mid,
         } => {
-            for &cand_lo in &[lo, div_lo] {
+            let lo_cands: &[usize] = if div_lo == lo { &[lo] } else { &[lo, div_lo] };
+            for &cand_lo in lo_cands {
                 if cand_lo >= MIN_ALT_BREAKPOINT_FLANK_BP
                     && alt_upper.len().saturating_sub(cand_lo) >= MIN_ALT_BREAKPOINT_FLANK_BP
                     && crosses_sv_cutpoint(
@@ -3892,7 +4936,8 @@ fn verify_mapped_alt_breakpoint(
                     return (true, true, false);
                 }
             }
-            for &cand_hi in &[hi, div_hi] {
+            let hi_cands: &[usize] = if div_hi == hi { &[hi] } else { &[hi, div_hi] };
+            for &cand_hi in hi_cands {
                 if cand_hi >= MIN_ALT_BREAKPOINT_FLANK_BP
                     && alt_upper.len().saturating_sub(cand_hi) >= MIN_ALT_BREAKPOINT_FLANK_BP
                     && crosses_sv_cutpoint(
@@ -6854,7 +7899,7 @@ mod tests {
                 &DEFAULT_SV_SCORE_CONFIG,
                 &mut scratch.dp_cells,
             ),
-            Some(Some(expected_1indel)),
+            Some(FastScoreOutcome::Exact(expected_1indel)),
             "1-indel Ultima read must be verified exact via local-window gapped DP"
         );
 
@@ -6863,17 +7908,22 @@ mod tests {
             QualSlice::Phred33(ULT_SV1_SPLIT_Q),
             DEFAULT_MIN_BASE_Q,
         );
-        assert_eq!(
-            try_fast_gapless_score(
-                &long_ref_up,
-                Some(&long_ref_idx),
-                &scratch.active_read,
-                cnt_split,
-                &DEFAULT_SV_SCORE_CONFIG,
-                &mut scratch.dp_cells,
-            ),
-            Some(None),
-            "chimeric chr1<->chr5 split read must decline local window bound cleanly without false ceiling"
+        let expected_split = textbook_oracle(
+            &long_ref_up,
+            &scratch.active_read,
+            &DEFAULT_CONVEX_AFFINE_SCORING,
+        );
+        let split_outcome = try_fast_gapless_score(
+            &long_ref_up,
+            Some(&long_ref_idx),
+            &scratch.active_read,
+            cnt_split,
+            &DEFAULT_SV_SCORE_CONFIG,
+            &mut scratch.dp_cells,
+        );
+        assert!(
+            matches!(split_outcome, Some(FastScoreOutcome::NeedDp { lower_bound }) if lower_bound >= 0 && lower_bound <= expected_split),
+            "chimeric chr1<->chr5 split read must decline local window bound cleanly without false ceiling: {split_outcome:?} vs expected={expected_split}"
         );
 
         let ultima_reads = [
@@ -7229,5 +8279,423 @@ mod tests {
             tel_read.count(crate::counters::SvCapCategory::SvAlignScoreCapped),
             1
         );
+    }
+
+    #[test]
+    fn pr2b_step3_sweep_horiz_and_cutpoint_i16_match_scalar_references() {
+        fn ref_sweep_i16(row: &mut [i16], thresh1: i16, e1: i16, o2: i16) {
+            let mut run_i1 = 0i16;
+            let mut run_i2 = 0i16;
+            for slot in row.iter_mut() {
+                let h = (*slot).max(run_i1).max(run_i2);
+                *slot = h;
+                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                run_i2 = run_i2.max(h - o2);
+            }
+        }
+        fn ref_sweep_i32(row: &mut [i32], thresh1: i32, e1: i32, o2: i32) {
+            let mut run_i1 = 0i32;
+            let mut run_i2 = 0i32;
+            for slot in row.iter_mut() {
+                let h = (*slot).max(run_i1).max(run_i2);
+                *slot = h;
+                run_i1 = (run_i1 - e1).max(0).max(h - thresh1);
+                run_i2 = run_i2.max(h - o2);
+            }
+        }
+
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for &len in &[1usize, 7, 15, 16, 17, 32, 63, 64, 150, 256, 300] {
+            for &e1 in &[0i16, 1, 2] {
+                let o1 = 4i16;
+                let o2 = 24i16;
+                let thresh1 = o1 + e1;
+                let min_open_thresh = thresh1.min(o2);
+                let base: Vec<i16> = (0..len)
+                    .map(|_| {
+                        let r = (next_u64() % 100) as i16;
+                        if r < 60 {
+                            0
+                        } else if r < 85 {
+                            (next_u64() % 20) as i16
+                        } else {
+                            (next_u64() % 120) as i16
+                        }
+                    })
+                    .collect();
+                let rmax = base.iter().copied().max().unwrap_or(0);
+                let mut got16 = base.clone();
+                let mut exp16 = base.clone();
+                sweep_horiz_e2_zero_i16(&mut got16, rmax, thresh1, e1, o2, min_open_thresh);
+                ref_sweep_i16(&mut exp16, thresh1, e1, o2);
+                assert_eq!(got16, exp16, "i16 len={len} e1={e1}");
+
+                let mut got32: Vec<i32> = base.iter().copied().map(i32::from).collect();
+                let mut exp32 = got32.clone();
+                sweep_horiz_e2_zero_i32(
+                    &mut got32,
+                    i32::from(rmax),
+                    i32::from(thresh1),
+                    i32::from(e1),
+                    i32::from(o2),
+                    i32::from(min_open_thresh),
+                );
+                ref_sweep_i32(&mut exp32, i32::from(thresh1), i32::from(e1), i32::from(o2));
+                assert_eq!(got32, exp32, "i32 len={len} e1={e1}");
+            }
+        }
+
+        // Exact equality of `run_cutpoint_half_dp_i16` vs `i64` reference across gapless, indel, long-gap:
+        let hap = b"GCTAGCTAGCTAGCATCGATCGATCGAAAATTTTTGGGGCCCCACGTTGCAGTCAGTCAGTCAGTC";
+        let read = b"CTAGCATCGATCGGGGCCCCACGTTGCAGTCAGT";
+        let active: Vec<u8> = read.iter().copied().map(acgt_upper_or_zero).collect();
+        let scoring = DEFAULT_CONVEX_AFFINE_SCORING;
+        let mp = active.len().div_ceil(16) * 16;
+        let mut prof = QueryProfile::<i16>::default();
+        prof.prepare(
+            &active,
+            mp,
+            scoring.match_score as i16,
+            -(scoring.mismatch_penalty as i16),
+        );
+        let mut h_a = vec![0i16; mp + 1];
+        let mut h_b = vec![0i16; mp + 1];
+        let mut d1_16 = vec![0i16; mp];
+        let mut d2_16 = vec![0i16; mp];
+        let h16 = run_cutpoint_half_dp_i16(
+            hap.iter(),
+            hap.len(),
+            &prof,
+            mp,
+            MIN_ALT_BREAKPOINT_FLANK_BP,
+            &scoring,
+            &mut h_a,
+            &mut h_b,
+            &mut d1_16,
+            &mut d2_16,
+        )
+        .expect("i16 cutpoint half dp");
+
+        let mut h64 = vec![0i64; active.len() + 1];
+        let mut d1_64 = vec![CUTPOINT_NEG_INF; active.len() + 1];
+        let mut d2_64 = vec![CUTPOINT_NEG_INF; active.len() + 1];
+        run_cutpoint_half_dp(
+            hap.iter(),
+            hap.len(),
+            &active,
+            MIN_ALT_BREAKPOINT_FLANK_BP,
+            &scoring,
+            &mut h64,
+            &mut d1_64,
+            &mut d2_64,
+        );
+        for j in 0..=active.len() {
+            let v16 = h16[j];
+            let v64 = h64[j];
+            if v64 <= CUTPOINT_NEG_INF / 2 {
+                assert!(
+                    v16 <= CUTPOINT_FINITE_FLOOR_I16,
+                    "j={j} v16={v16} v64={v64}"
+                );
+            } else {
+                assert_eq!(i64::from(v16), v64, "h mismatch at j={j}");
+            }
+            if j >= 1 {
+                let d1v = d1_16[j - 1];
+                let d1r = d1_64[j];
+                if d1r <= CUTPOINT_NEG_INF / 2 {
+                    assert!(
+                        d1v <= CUTPOINT_FINITE_FLOOR_I16,
+                        "d1 j={j} d1v={d1v} d1r={d1r}"
+                    );
+                } else {
+                    assert_eq!(i64::from(d1v), d1r, "d1 mismatch at j={j}");
+                }
+                let d2v = d2_16[j - 1];
+                let d2r = d2_64[j];
+                if d2r <= CUTPOINT_NEG_INF / 2 {
+                    assert!(
+                        d2v <= CUTPOINT_FINITE_FLOOR_I16,
+                        "d2 j={j} d2v={d2v} d2r={d2r}"
+                    );
+                } else {
+                    assert_eq!(i64::from(d2v), d2r, "d2 mismatch at j={j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr2b_round2_striped_farrar_i16_matches_scalar_reference() {
+        fn scalar_sw_2piece(hap: &[u8], read: &[u8], s: &ConvexAffineScoring) -> i32 {
+            let m = read.len();
+            let mut prev_h = vec![0i32; m + 1];
+            let mut curr_h = vec![0i32; m + 1];
+            let mut d1 = vec![0i32; m + 1];
+            let mut d2 = vec![0i32; m + 1];
+            let mut best = 0i32;
+            for &hb in hap {
+                curr_h[0] = 0;
+                let mut i1 = 0i32;
+                let mut i2 = 0i32;
+                for j in 1..=m {
+                    let rb = read[j - 1];
+                    let sub = if rb != 0 && hb != 0 {
+                        if rb == hb {
+                            s.match_score
+                        } else {
+                            -s.mismatch_penalty
+                        }
+                    } else {
+                        0
+                    };
+                    let diag = prev_h[j - 1] + sub;
+                    let nd1 = (d1[j].max(prev_h[j] - s.gap_open1) - s.gap_extend1).max(0);
+                    let nd2 = (d2[j].max(prev_h[j] - s.gap_open2) - s.gap_extend2).max(0);
+                    d1[j] = nd1;
+                    d2[j] = nd2;
+                    i1 = (i1.max(curr_h[j - 1] - s.gap_open1) - s.gap_extend1).max(0);
+                    i2 = (i2.max(curr_h[j - 1] - s.gap_open2) - s.gap_extend2).max(0);
+                    let h = 0.max(diag).max(nd1).max(nd2).max(i1).max(i2);
+                    curr_h[j] = h;
+                    if h > best {
+                        best = h;
+                    }
+                }
+                std::mem::swap(&mut prev_h, &mut curr_h);
+            }
+            best
+        }
+
+        let profiles = [
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 6,
+                gap_extend1: 1,
+                gap_open2: 24,
+                gap_extend2: 0,
+            },
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 0,
+                gap_extend1: 1,
+                gap_open2: 24,
+                gap_extend2: 0,
+            },
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 6,
+                gap_extend1: 0,
+                gap_open2: 24,
+                gap_extend2: 0,
+            },
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 2,
+                gap_extend1: 1,
+                gap_open2: 4,
+                gap_extend2: 0,
+            },
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 12,
+                gap_extend1: 3,
+                gap_open2: 40,
+                gap_extend2: 0,
+            },
+            ConvexAffineScoring {
+                match_score: 2,
+                mismatch_penalty: 4,
+                gap_open1: 12,
+                gap_extend1: 4,
+                gap_open2: 10,
+                gap_extend2: 0,
+            },
+        ];
+        let edge_lens = [1usize, 7, 8, 9, 15, 16, 17, 250];
+        let bases = [b'A', b'C', b'G', b'T', 0u8];
+        let mut seed: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let mut dp = DpScratch::with_capacity(300);
+        let mut total_cases = 0usize;
+        for (p_idx, scoring) in profiles.iter().enumerate() {
+            let cfg = SvScoreConfig {
+                scoring: *scoring,
+                ..DEFAULT_SV_SCORE_CONFIG
+            };
+            for c_idx in 0..108usize {
+                let read_len = if c_idx < edge_lens.len() {
+                    edge_lens[c_idx]
+                } else {
+                    1 + (next_u64() as usize % 300)
+                };
+                let hap_len = 1 + (next_u64() as usize % 180);
+                let mut read = Vec::with_capacity(read_len);
+                for _ in 0..read_len {
+                    let r = next_u64() % 20;
+                    read.push(if r == 0 {
+                        bases[4]
+                    } else {
+                        bases[(r as usize) % 4]
+                    });
+                }
+                let mut ref_hap = Vec::with_capacity(hap_len);
+                for _ in 0..hap_len {
+                    let r = next_u64() % 24;
+                    ref_hap.push(if r == 0 {
+                        bases[4]
+                    } else {
+                        bases[(r as usize) % 4]
+                    });
+                }
+                // Build `alt_hap` with a shared prefix and varied indel/substitution tail.
+                let cp = if c_idx % 5 == 0 {
+                    0
+                } else {
+                    (next_u64() as usize) % (ref_hap.len() + 1)
+                };
+                let mut alt_hap = ref_hap[..cp].to_vec();
+                match c_idx % 4 {
+                    0 => {
+                        let ins_len = 1 + (next_u64() as usize % 35);
+                        for _ in 0..ins_len {
+                            alt_hap.push(bases[(next_u64() as usize) % 4]);
+                        }
+                        alt_hap.extend_from_slice(&ref_hap[cp..]);
+                    }
+                    1 => {
+                        let drop = (next_u64() as usize % 40).min(ref_hap.len() - cp);
+                        alt_hap.extend_from_slice(&ref_hap[cp + drop..]);
+                    }
+                    2 => {
+                        let alt_tail = 1 + (next_u64() as usize % 60);
+                        for _ in 0..alt_tail {
+                            let r = next_u64() % 24;
+                            alt_hap.push(if r == 0 {
+                                bases[4]
+                            } else {
+                                bases[(r as usize) % 4]
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                let active_count = read.iter().filter(|&&b| b != 0).count();
+                let exp_ref = scalar_sw_2piece(&ref_hap, &read, scoring);
+                let exp_alt = scalar_sw_2piece(&alt_hap, &read, scoring);
+
+                let got_single_ref = sw_local_2piece_dp_with_count(
+                    &ref_hap,
+                    &read,
+                    Some(active_count),
+                    &cfg,
+                    &mut dp,
+                )
+                .expect("single ref");
+                assert_eq!(
+                    got_single_ref, exp_ref,
+                    "single ref mismatch profile={p_idx} case={c_idx} read_len={read_len} hap_len={hap_len}"
+                );
+                let got_single_alt = sw_local_2piece_dp_with_count(
+                    &alt_hap,
+                    &read,
+                    Some(active_count),
+                    &cfg,
+                    &mut dp,
+                )
+                .expect("single alt");
+                assert_eq!(
+                    got_single_alt, exp_alt,
+                    "single alt mismatch profile={p_idx} case={c_idx} read_len={read_len} alt_len={}",
+                    alt_hap.len()
+                );
+
+                let shared = shared_prefix_len(&ref_hap, &alt_hap);
+                let (got_pair_ref, got_pair_alt) = sw_local_2piece_dp_pair(
+                    &ref_hap,
+                    &alt_hap,
+                    shared,
+                    &read,
+                    Some(active_count),
+                    &cfg,
+                    &mut dp,
+                )
+                .expect("pair");
+                assert_eq!(
+                    (got_pair_ref, got_pair_alt),
+                    (exp_ref, exp_alt),
+                    "pair mismatch profile={p_idx} case={c_idx} read_len={read_len} cp={shared} ref_len={} alt_len={}",
+                    ref_hap.len(),
+                    alt_hap.len()
+                );
+                if c_idx < 24 {
+                    let ref_idx = HapSeedIndex::build(&ref_hap);
+                    let alt_idx = HapSeedIndex::build(&alt_hap);
+                    let ctx_fast = HapPairEvalCtx {
+                        ref_upper: &ref_hap,
+                        ref_index: Some(&ref_idx),
+                        ref_cache_id: None,
+                        alt_upper: &alt_hap,
+                        alt_index: Some(&alt_idx),
+                        alt_cache_id: None,
+                        common_prefix_len: shared,
+                        use_fast_path: true,
+                    };
+                    let ctx_slow = HapPairEvalCtx {
+                        use_fast_path: false,
+                        ..ctx_fast
+                    };
+                    let got_fast = score_active_read_against_hap_pair(
+                        &ctx_fast,
+                        &read,
+                        active_count,
+                        &cfg,
+                        &mut dp,
+                        None,
+                    )
+                    .expect("fast hap pair");
+                    let got_slow = score_active_read_against_hap_pair(
+                        &ctx_slow,
+                        &read,
+                        active_count,
+                        &cfg,
+                        &mut dp,
+                        None,
+                    )
+                    .expect("slow hap pair");
+                    assert_eq!(
+                        got_fast, got_slow,
+                        "fast vs slow hap pair mismatch profile={p_idx} case={c_idx} read_len={read_len} cp={shared} ref_len={} alt_len={}",
+                        ref_hap.len(),
+                        alt_hap.len()
+                    );
+                    assert_eq!(
+                        got_fast,
+                        (exp_ref, exp_alt),
+                        "fast hap pair vs scalar mismatch profile={p_idx} case={c_idx} read_len={read_len} cp={shared}"
+                    );
+                }
+                total_cases += 1;
+            }
+        }
+        assert!(total_cases >= 500);
     }
 }
