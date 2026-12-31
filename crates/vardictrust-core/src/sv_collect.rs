@@ -266,6 +266,13 @@ pub struct CollectorConfig {
     pub min_nm_for_sv: i32,
     /// Fixed 64-bit hash seed for deterministic priority reservoir sampling.
     pub reservoir_seed: u64,
+    /// Optional tighter per-window `Wildtype` retained byte cap (clamped to `<= raw_win_wt`)
+    /// preventing tile-wide WT eviction from leaking across split-tile boundaries (`Tiled == Untiled`).
+    pub max_window_wt_bytes: Option<usize>,
+    /// Optional wider capture halo (clamped to `>= window_halo_bp`, validated `<= window_size_bp / 2`)
+    /// applied exclusively to placed one-end-anchored (`0x4`, mate mapped) reads so large-insertion
+    /// OEA anchors spanning `> window_halo_bp` from a window seam remain visible to assembly.
+    pub oea_window_halo_bp: Option<u32>,
 }
 
 impl Default for CollectorConfig {
@@ -285,6 +292,8 @@ impl Default for CollectorConfig {
             min_indel_bp: DEFAULT_MIN_INDEL_BP,
             min_nm_for_sv: DEFAULT_MIN_NM_FOR_SV,
             reservoir_seed: DEFAULT_RESERVOIR_SEED,
+            max_window_wt_bytes: None,
+            oea_window_halo_bp: None,
         }
     }
 }
@@ -357,6 +366,18 @@ impl CollectorConfig {
                 "CollectorConfig::max_tile_bytes ({}) must be >= {MIN_OEA_TILE_BYTES} when allow_placed_oea is enabled (max_oea_dedup_entries >= 1)",
                 self.max_tile_bytes
             )));
+        }
+        if matches!(self.max_window_wt_bytes, Some(0)) {
+            return Err(VardictError::Parse(
+                "CollectorConfig::max_window_wt_bytes must be >= 1 when specified".to_string(),
+            ));
+        }
+        if let Some(oea_halo) = self.oea_window_halo_bp {
+            if oea_halo > max_halo {
+                return Err(VardictError::Parse(format!(
+                    "CollectorConfig::oea_window_halo_bp ({oea_halo}) must be <= window_size_bp / 2 ({max_halo})"
+                )));
+            }
         }
         Ok(())
     }
@@ -1140,7 +1161,10 @@ impl LocalSvCollector {
         let sv_pct = usize::from(config.sv_budget_percent);
         let win_sv_budget = ((config.max_window_bytes.saturating_mul(sv_pct)) / 100)
             .max(usize::from(config.max_window_bytes > 0));
-        let win_wt_budget = config.max_window_bytes.saturating_sub(win_sv_budget);
+        let raw_win_wt_budget = config.max_window_bytes.saturating_sub(win_sv_budget);
+        let win_wt_budget = config
+            .max_window_wt_bytes
+            .map_or(raw_win_wt_budget, |cap| raw_win_wt_budget.min(cap));
 
         let tile_read_cap = rem_tile_cap.saturating_sub(cutoff_budget);
         let tile_sv_budget =
@@ -1616,8 +1640,8 @@ impl LocalSvCollector {
 
         let eff_cigar = if is_placed_oea { &[] } else { read.cigar };
         let clip_summary = extract_cigar_soft_clip_summary(eff_cigar);
-        let (target_windows, target_len, span_trunc) =
-            self.overlapping_windows_for_span_with_trunc(read.pos, end_pos, eff_cigar);
+        let (target_windows, target_len, span_trunc) = self
+            .overlapping_windows_for_span_with_trunc(read.pos, end_pos, eff_cigar, is_placed_oea);
         if span_trunc {
             self.stats.span_windows_truncated = self.stats.span_windows_truncated.saturating_add(1);
         }
@@ -1864,7 +1888,7 @@ impl LocalSvCollector {
         end: Pos1,
         cigar: &[(u32, CigarKind)],
     ) -> ([u32; MAX_SPAN_WINDOWS], usize) {
-        let (out, len, _) = self.overlapping_windows_for_span_with_trunc(start, end, cigar);
+        let (out, len, _) = self.overlapping_windows_for_span_with_trunc(start, end, cigar, false);
         (out, len)
     }
 
@@ -1874,8 +1898,18 @@ impl LocalSvCollector {
         start: Pos1,
         end: Pos1,
         cigar: &[(u32, CigarKind)],
+        is_placed_oea: bool,
     ) -> ([u32; MAX_SPAN_WINDOWS], usize, bool) {
-        let halo = self.config.window_halo_bp;
+        let halo = if is_placed_oea {
+            self.config
+                .oea_window_halo_bp
+                .map_or(self.config.window_halo_bp, |h| {
+                    h.max(self.config.window_halo_bp)
+                        .min(self.config.window_size_bp / 2)
+                })
+        } else {
+            self.config.window_halo_bp
+        };
         let ws = self.config.window_size_bp;
         let max_w = self.num_windows.saturating_sub(1);
         let mut out = [0u32; MAX_SPAN_WINDOWS];
@@ -5951,5 +5985,110 @@ mod tests {
         let evicted_loci = tight_sv_col.sv_evicted_example_loci();
         assert_eq!(evicted_loci.len(), 1);
         assert!(evicted_loci.iter().next().unwrap().starts_with("chr13:"));
+    }
+
+    /// Real-data provenance:
+    /// Uses verbatim `GRCh38` *FLT3* exon 14-15 prefix (`FLT3_EX14_15_SEQ`) to verify per-window
+    /// WT byte-cap isolation across differing tile budgets and placed-OEA seam halo capture.
+    #[test]
+    fn pr4_per_window_wt_cap_and_oea_window_halo_isolation() {
+        let base_cfg = CollectorConfig::default();
+        assert!(CollectorConfig {
+            max_window_wt_bytes: Some(0),
+            ..base_cfg
+        }
+        .validate()
+        .is_err());
+        assert!(CollectorConfig {
+            oea_window_halo_bp: Some(base_cfg.window_size_bp / 2 + 1),
+            ..base_cfg
+        }
+        .validate()
+        .is_err());
+
+        // Per-window WT cap isolates WT retention across differing `max_tile_bytes` budgets.
+        const SEQ_101: &[u8] = b"AAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTG";
+        const QUAL_101: &[u8] = b"AEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEAEEEEEEEEEEAAAAA";
+        const CIG_101M: &[(u32, CigarKind)] = &[(101, CigarKind::Match)];
+
+        let run_wt_tile = |max_tile_bytes: usize| -> usize {
+            let mut col = LocalSvCollector::new(
+                "chr1",
+                Pos1(1),
+                Pos1(4_096),
+                CollectorConfig {
+                    max_window_bytes: 65_536,
+                    max_tile_bytes,
+                    max_window_wt_bytes: Some(1_024),
+                    oea_window_halo_bp: Some(512),
+                    ..CollectorConfig::default()
+                },
+            )
+            .expect("wt cap collector");
+            // Seed window 0 with one SV-candidate read so it activates, then flood WT.
+            let _ = col.observe_read(
+                BorrowedSvRead {
+                    qname: b"sv_seed",
+                    flags: 99,
+                    pos: Pos1(100),
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: &[(20, CigarKind::SoftClip), (81, CigarKind::Match)],
+                    seq: SEQ_101,
+                    qual: QualSlice::Phred33(QUAL_101),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+            for i in 0..30u32 {
+                let qn = format!("wt_{i}");
+                let _ = col.observe_read(
+                    BorrowedSvRead {
+                        qname: qn.as_bytes(),
+                        flags: 99,
+                        pos: Pos1(200 + i),
+                        mapq: 60,
+                        mate_mapq: Some(60),
+                        cigar: CIG_101M,
+                        seq: SEQ_101,
+                        qual: QualSlice::Phred33(QUAL_101),
+                        sa_present: false,
+                        inter_chrom_mate: false,
+                        nm: Some(0),
+                        color: SampleColor::Tumor,
+                    },
+                    None,
+                );
+            }
+            col.window(0).expect("win 0").wt_count()
+        };
+        let small_tile_wt = run_wt_tile(65_536);
+        let large_tile_wt = run_wt_tile(1_048_576);
+        assert_eq!(small_tile_wt, large_tile_wt);
+        assert!(small_tile_wt > 0 && small_tile_wt < 10);
+
+        // `oea_window_halo_bp = Some(512)` captures placed OEA reads 350 bp from window seam
+        // into the adjacent window without widening mapped-read `window_halo_bp = 128`.
+        let col = LocalSvCollector::new(
+            "chr1",
+            Pos1(1),
+            Pos1(2_048),
+            CollectorConfig {
+                window_size_bp: 1_024,
+                window_halo_bp: 128,
+                oea_window_halo_bp: Some(512),
+                ..CollectorConfig::default()
+            },
+        )
+        .expect("halo collector");
+        let (mapped_wins, mapped_len, _) =
+            col.overlapping_windows_for_span_with_trunc(Pos1(650), Pos1(750), CIG_101M, false);
+        assert_eq!(&mapped_wins[..mapped_len], &[0]);
+        let (oea_wins, oea_len, _) =
+            col.overlapping_windows_for_span_with_trunc(Pos1(650), Pos1(750), &[], true);
+        assert_eq!(&oea_wins[..oea_len], &[0, 1]);
     }
 }

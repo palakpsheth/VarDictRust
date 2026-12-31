@@ -83,9 +83,55 @@ const MAX_SEARCH_EXPANSIONS: usize = 32_768;
 /// preventing `~32,768` clones on `100+` sequential SNP bubble chains while keeping SV subclones.
 const MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION: usize = 2_048;
 
-/// Maximum distinct candidate paths emitted per signed length delta (`len - ref_len`) at one `k`,
-/// preventing minor SNP-error perturbations of a dominant clone from crowding out low-AF subclones.
+/// Maximum distinct candidate paths emitted per signed length delta (`len - ref_len`) at one `k`
+/// for `len_delta == 0` SNP bubbles and `|len_delta| >= 30 bp` SVs, preventing minor SNP-error
+/// perturbations of a dominant clone from crowding out low-AF subclones.
 const MAX_PATHS_PER_LEN_DELTA: u32 = 8;
+
+/// Minimum absolute length delta (`30 bp`) classifying a sink candidate as an SV (rather than a
+/// `1..=29 bp` small indel) for saturation tracking and equal-length slot eviction.
+const MIN_SV_SATURATION_DELTA: usize = 30;
+
+/// Tighter per-delta cap (`4`) for small `1..30 bp` indel length deltas so homopolymer/stutter
+/// indels cannot consume all `MAX_CANDIDATE_PATHS = 32` slots and crowd out `>= 30 bp` SVs.
+const MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA: u32 = 4;
+
+/// Tightened per-`(node, seq_len)` expansion and push caps enforced on equal-length spine states
+/// once `len_delta == 0` SNP bubbles have saturated their `MAX_PATHS_PER_LEN_DELTA` quota.
+const SATURATED_SNP_EXPANSIONS_PER_NODE_LEN: u32 = 4;
+const SATURATED_SNP_PUSHES_PER_NODE_LEN: u32 = 6;
+
+#[inline]
+const fn max_paths_for_len_delta(len_delta: isize) -> u32 {
+    if len_delta == 0 || len_delta.unsigned_abs() >= MIN_SV_SATURATION_DELTA {
+        MAX_PATHS_PER_LEN_DELTA
+    } else {
+        MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA
+    }
+}
+
+#[inline]
+fn is_eq_len_spine_state(
+    graph: &PrunedGraph<'_>,
+    node: usize,
+    seq_len: usize,
+    node_k: usize,
+    ref_span_len: usize,
+) -> bool {
+    if node == graph.sink_node {
+        seq_len == ref_span_len
+    } else {
+        graph
+            .node_ref_bounds
+            .get(node)
+            .copied()
+            .flatten()
+            .is_some_and(|(first, last)| {
+                let ref_pos = seq_len.saturating_sub(node_k);
+                first <= ref_pos && ref_pos <= last
+            })
+    }
+}
 
 /// Maximum heap expansions permitted per `(branch_node, prefix_len)` pair at one `k`.
 const MAX_EXPANSIONS_PER_NODE_LEN: u32 = 8;
@@ -2190,10 +2236,15 @@ struct ChildPushCtx<'a> {
     node_k: usize,
     max_visits_u8: u8,
     max_contig_len: usize,
+    ref_span_len: usize,
     ref_span_isize: isize,
 }
 
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal search helper threading immutable context and mutable counters"
+)]
 fn should_prune_child_before_push(
     ctx: &ChildPushCtx<'_>,
     target: usize,
@@ -2203,37 +2254,37 @@ fn should_prune_child_before_push(
     node_len_expansions: &FxHashMap<(usize, usize), u32>,
     node_len_pushes: &FxHashMap<(usize, usize), u32>,
     len_delta_emitted: &FxHashMap<isize, u32>,
-    sink_saturated: &mut bool,
+    snp_sink_saturated: &mut bool,
+    sv_sink_saturated: &mut bool,
     caps: &mut AsmWindowCaps,
 ) -> bool {
     let total_exhausted =
         node_total_expansions.get(target).copied().unwrap_or(0) >= MAX_EXPANSIONS_PER_NODE;
+    let is_eq_len_target =
+        is_eq_len_spine_state(ctx.graph, target, new_len, ctx.node_k, ctx.ref_span_len);
+    let (nl_exp_cap, nl_push_cap) = if *snp_sink_saturated && is_eq_len_target {
+        (
+            SATURATED_SNP_EXPANSIONS_PER_NODE_LEN,
+            SATURATED_SNP_PUSHES_PER_NODE_LEN,
+        )
+    } else {
+        (MAX_EXPANSIONS_PER_NODE_LEN, MAX_PUSHES_PER_NODE_LEN)
+    };
     let len_only_exhausted = node_len_expansions
         .get(&(target, new_len))
         .copied()
         .unwrap_or(0)
-        >= MAX_EXPANSIONS_PER_NODE_LEN
+        >= nl_exp_cap
         || node_len_pushes
             .get(&(target, new_len))
             .copied()
             .unwrap_or(0)
-            >= MAX_PUSHES_PER_NODE_LEN;
+            >= nl_push_cap;
     let target_exhausted = next_n_nr > 0 && (total_exhausted || len_only_exhausted);
     let new_isize = isize::try_from(new_len).unwrap_or(isize::MAX);
     let child_delta = new_isize.saturating_sub(ctx.ref_span_isize);
     if target_exhausted {
-        let is_eq_len_spine_bubble = !total_exhausted
-            && len_only_exhausted
-            && ctx
-                .graph
-                .node_ref_bounds
-                .get(target)
-                .copied()
-                .flatten()
-                .is_some_and(|(first, last)| {
-                    let ref_pos = new_len.saturating_sub(ctx.node_k);
-                    first <= ref_pos && ref_pos <= last
-                });
+        let is_eq_len_spine_bubble = !total_exhausted && len_only_exhausted && is_eq_len_target;
         if (target == ctx.graph.sink_node && child_delta == 0) || is_eq_len_spine_bubble {
             caps.snp_bubble_dedup_capped = true;
         } else {
@@ -2242,11 +2293,15 @@ fn should_prune_child_before_push(
     }
     if target == ctx.graph.sink_node && next_n_nr > 0 {
         let emitted_for_delta = len_delta_emitted.get(&child_delta).copied().unwrap_or(0);
-        if emitted_for_delta >= MAX_PATHS_PER_LEN_DELTA {
-            *sink_saturated = true;
+        let delta_cap = max_paths_for_len_delta(child_delta);
+        if emitted_for_delta >= delta_cap {
             if child_delta == 0 {
+                *snp_sink_saturated = true;
                 caps.snp_bubble_dedup_capped = true;
             } else {
+                if child_delta.unsigned_abs() >= MIN_SV_SATURATION_DELTA {
+                    *sv_sink_saturated = true;
+                }
                 caps.candidate_paths_capped = true;
             }
             let sink_has_out = ctx
@@ -2313,7 +2368,8 @@ fn try_expand_unitig(
     node_len_expansions: &FxHashMap<(usize, usize), u32>,
     node_len_pushes: &mut FxHashMap<(usize, usize), u32>,
     len_delta_emitted: &FxHashMap<isize, u32>,
-    sink_saturated: &mut bool,
+    snp_sink_saturated: &mut bool,
+    sv_sink_saturated: &mut bool,
     caps: &mut AsmWindowCaps,
     path_arena: &mut Vec<PathStep>,
     next_push_seq: &mut u64,
@@ -2549,7 +2605,8 @@ fn try_expand_unitig(
         node_len_expansions,
         node_len_pushes,
         len_delta_emitted,
-        sink_saturated,
+        snp_sink_saturated,
+        sv_sink_saturated,
         caps,
     ) {
         return;
@@ -2762,6 +2819,10 @@ fn try_expand_unitig(
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal search helper threading immutable context and mutable counters"
+)]
 fn try_emit_sink_candidate(
     state: &SearchState,
     spine: &ReferenceSpine,
@@ -2770,17 +2831,50 @@ fn try_emit_sink_candidate(
     k: usize,
     ref_span_len: usize,
     ref_span_isize: isize,
+    max_candidate_paths: usize,
     seen_contigs: &mut FxHashSet<Vec<u8>>,
     len_delta_emitted: &mut FxHashMap<isize, u32>,
-    sink_saturated: &mut bool,
+    snp_sink_saturated: &mut bool,
+    sv_sink_saturated: &mut bool,
     caps: &mut AsmWindowCaps,
     out_candidates: &mut Vec<SingleKCandidate>,
 ) -> bool {
     let seq_isize = isize::try_from(state.seq_len).unwrap_or(isize::MAX);
     let len_delta = seq_isize.saturating_sub(ref_span_isize);
+    let delta_cap = max_paths_for_len_delta(len_delta);
     let delta_count = len_delta_emitted.get(&len_delta).copied().unwrap_or(0);
-    if delta_count >= MAX_PATHS_PER_LEN_DELTA {
-        *sink_saturated = true;
+    if delta_count >= delta_cap {
+        if len_delta == 0 {
+            *snp_sink_saturated = true;
+            caps.snp_bubble_dedup_capped = true;
+        } else {
+            if len_delta.unsigned_abs() >= MIN_SV_SATURATION_DELTA {
+                *sv_sink_saturated = true;
+            }
+            caps.candidate_paths_capped = true;
+        }
+        return false;
+    }
+    let at_cap = out_candidates.len() >= max_candidate_paths;
+    let replace_eq_len_idx = if at_cap {
+        if max_candidate_paths >= (MAX_PATHS_PER_LEN_DELTA as usize)
+            && len_delta.unsigned_abs() >= MIN_SV_SATURATION_DELTA
+        {
+            out_candidates
+                .iter()
+                .rposition(|c| c.contig.seq.len() == ref_span_len)
+        } else {
+            if len_delta == 0 {
+                caps.snp_bubble_dedup_capped = true;
+            } else {
+                caps.candidate_paths_capped = true;
+            }
+            return false;
+        }
+    } else {
+        None
+    };
+    if at_cap && replace_eq_len_idx.is_none() {
         if len_delta == 0 {
             caps.snp_bubble_dedup_capped = true;
         } else {
@@ -2802,10 +2896,14 @@ fn try_emit_sink_candidate(
     }
     let next_delta_count = delta_count.saturating_add(1);
     len_delta_emitted.insert(len_delta, next_delta_count);
-    if next_delta_count >= MAX_PATHS_PER_LEN_DELTA {
-        *sink_saturated = true;
+    if next_delta_count >= delta_cap {
+        if len_delta == 0 {
+            *snp_sink_saturated = true;
+        } else if len_delta.unsigned_abs() >= MIN_SV_SATURATION_DELTA {
+            *sv_sink_saturated = true;
+        }
     }
-    out_candidates.push(SingleKCandidate {
+    let new_cand = SingleKCandidate {
         contig: AssembledContig {
             seq,
             k_used: k,
@@ -2817,7 +2915,15 @@ fn try_emit_sink_candidate(
         },
         n_nonref_unitigs: state.n_nonref_unitigs,
         ref_span_len,
-    });
+    };
+    if let Some(evict_idx) = replace_eq_len_idx {
+        if let Some(slot) = out_candidates.get_mut(evict_idx) {
+            *slot = new_cand;
+        }
+        caps.candidate_paths_capped = true;
+    } else {
+        out_candidates.push(new_cand);
+    }
     true
 }
 
@@ -2858,10 +2964,12 @@ fn search_candidate_paths(
     ));
 
     let mut expansions = 0usize;
-    let mut sink_saturated = false;
+    let mut snp_sink_saturated = false;
+    let mut sv_sink_saturated = false;
     let mut stale_expansions = 0usize;
     let ref_span_len = spine.active_ref_upper.len();
     let ref_span_isize = isize::try_from(ref_span_len).unwrap_or(isize::MAX);
+    let allow_sv_evict_eq_len = config.max_candidate_paths >= (MAX_PATHS_PER_LEN_DELTA as usize);
     let ctx = ChildPushCtx {
         graph,
         compacted,
@@ -2869,21 +2977,38 @@ fn search_candidate_paths(
         node_k: k.saturating_sub(1),
         max_visits_u8,
         max_contig_len: config.max_contig_len,
+        ref_span_len,
         ref_span_isize,
     };
 
     while let Some(state) = heap.pop() {
-        if out_candidates.len() >= config.max_candidate_paths {
+        let cap_full_no_evict = out_candidates.len() >= config.max_candidate_paths
+            && (!allow_sv_evict_eq_len
+                || !out_candidates
+                    .iter()
+                    .any(|c| c.contig.seq.len() == ref_span_len));
+        if cap_full_no_evict {
             caps.candidate_paths_capped = true;
             break;
         }
+        let any_sink_saturated = snp_sink_saturated || sv_sink_saturated;
         if expansions >= MAX_SEARCH_EXPANSIONS
-            || (sink_saturated && stale_expansions >= MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION)
+            || (any_sink_saturated
+                && stale_expansions >= MAX_STALE_EXPANSIONS_AFTER_SINK_SATURATION)
         {
             caps.search_truncated = true;
             break;
         }
         expansions = expansions.saturating_add(1);
+        let counts_as_stale = sv_sink_saturated
+            || (snp_sink_saturated
+                && is_eq_len_spine_state(
+                    graph,
+                    state.node,
+                    state.seq_len,
+                    ctx.node_k,
+                    ref_span_len,
+                ));
 
         if state.node == graph.sink_node && state.n_nonref_unitigs > 0 {
             let emitted = try_emit_sink_candidate(
@@ -2894,15 +3019,22 @@ fn search_candidate_paths(
                 k,
                 ref_span_len,
                 ref_span_isize,
+                config.max_candidate_paths,
                 &mut seen_contigs,
                 &mut len_delta_emitted,
-                &mut sink_saturated,
+                &mut snp_sink_saturated,
+                &mut sv_sink_saturated,
                 &mut caps,
                 &mut out_candidates,
             );
             if emitted {
                 stale_expansions = 0;
-                if out_candidates.len() >= config.max_candidate_paths {
+                let now_full_no_evict = out_candidates.len() >= config.max_candidate_paths
+                    && (!allow_sv_evict_eq_len
+                        || !out_candidates
+                            .iter()
+                            .any(|c| c.contig.seq.len() == ref_span_len));
+                if now_full_no_evict {
                     if !heap.is_empty()
                         || compacted
                             .branch_unitigs
@@ -2913,7 +3045,7 @@ fn search_candidate_paths(
                     }
                     break;
                 }
-            } else if sink_saturated {
+            } else if counts_as_stale {
                 stale_expansions = stale_expansions.saturating_add(1);
             }
             if compacted
@@ -2923,7 +3055,7 @@ fn search_candidate_paths(
             {
                 continue;
             }
-        } else if sink_saturated {
+        } else if counts_as_stale {
             stale_expansions = stale_expansions.saturating_add(1);
         }
 
@@ -2950,7 +3082,14 @@ fn search_candidate_paths(
             let nl_entry = node_len_expansions
                 .entry((state.node, state.seq_len))
                 .or_insert(0);
-            if *nl_entry >= MAX_EXPANSIONS_PER_NODE_LEN {
+            let pop_nl_exp_cap = if snp_sink_saturated
+                && is_eq_len_spine_state(graph, state.node, state.seq_len, ctx.node_k, ref_span_len)
+            {
+                SATURATED_SNP_EXPANSIONS_PER_NODE_LEN
+            } else {
+                MAX_EXPANSIONS_PER_NODE_LEN
+            };
+            if *nl_entry >= pop_nl_exp_cap {
                 continue;
             }
             *node_tot_slot = node_tot_slot.saturating_add(1);
@@ -2984,7 +3123,8 @@ fn search_candidate_paths(
                 &node_len_expansions,
                 &mut node_len_pushes,
                 &len_delta_emitted,
-                &mut sink_saturated,
+                &mut snp_sink_saturated,
+                &mut sv_sink_saturated,
                 &mut caps,
                 &mut path_arena,
                 &mut next_push_seq,
@@ -5624,5 +5764,257 @@ mod tests {
             poly_a_after >= 48,
             "unspanned 3' poly-A tract must expand to ~50 bp instead of collapsing to 21 bp, got {poly_a_after}"
         );
+    }
+
+    #[test]
+    fn pr4_small_indel_cap_snp_sv_saturation_split_and_eq_len_eviction() {
+        assert_eq!(max_paths_for_len_delta(0), MAX_PATHS_PER_LEN_DELTA);
+        assert_eq!(
+            max_paths_for_len_delta(1),
+            MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA
+        );
+        assert_eq!(
+            max_paths_for_len_delta(-29),
+            MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA
+        );
+        assert_eq!(max_paths_for_len_delta(30), MAX_PATHS_PER_LEN_DELTA);
+        assert_eq!(max_paths_for_len_delta(-50), MAX_PATHS_PER_LEN_DELTA);
+
+        let ref_span_len = 200usize;
+        let ref_span_isize = ref_span_len as isize;
+        let active_ref_upper = vec![b'A'; ref_span_len];
+        let dummy_kmer = Kmer192::ZERO;
+        let ref_edge_offsets: FxHashMap<Kmer192, RefOffsets> = FxHashMap::default();
+        let spine = ReferenceSpine {
+            active_ref_upper: active_ref_upper.clone(),
+            ref_anchor_left: Pos1(1),
+            ref_anchor_right: Pos1(ref_span_len as u32),
+            source_kmer: dummy_kmer,
+            sink_kmer: dummy_kmer,
+            source_bytes: vec![b'A'; 30],
+            ref_node_bounds: FxHashMap::default(),
+            ref_edge_offsets: ref_edge_offsets.clone(),
+            ref_fwd_edges: FxHashSet::default(),
+            ref_rev_edges: FxHashSet::default(),
+            outer_trimmed_ref_edges: FxHashSet::default(),
+            edge_tallies: FxHashMap::default(),
+            edge_keys: Vec::new(),
+        };
+        let graph = PrunedGraph {
+            num_nodes: 2,
+            node_k: 30,
+            source_node: 0,
+            sink_node: 1,
+            active_ref_upper: &active_ref_upper,
+            ref_edge_offsets: &ref_edge_offsets,
+            node_ref_bounds: vec![Some((0, 0)), Some((ref_span_len - 30, ref_span_len - 30))],
+            g_out: vec![Vec::new(), Vec::new()],
+            in_deg: vec![0, 0],
+            keep_node: vec![true, true],
+        };
+        assert!(is_eq_len_spine_state(
+            &graph,
+            1,
+            ref_span_len,
+            30,
+            ref_span_len
+        ));
+        assert!(!is_eq_len_spine_state(
+            &graph,
+            1,
+            ref_span_len + 40,
+            30,
+            ref_span_len
+        ));
+
+        let empty_compacted = CompactedUnitigs {
+            unitigs: Vec::new(),
+            branch_unitigs: Vec::new(),
+            edge_to_unitig: FxHashMap::default(),
+        };
+        let path_arena: Vec<PathStep> = Vec::new();
+        let mut seen_contigs: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut len_delta_emitted: FxHashMap<isize, u32> = FxHashMap::default();
+        let mut snp_sat = false;
+        let mut sv_sat = false;
+        let mut caps = AsmWindowCaps::default();
+        let mut out_cands: Vec<SingleKCandidate> = Vec::new();
+
+        // Populate 8 equal-length SNP-bubble placeholders (filling `max_candidate_paths = 8`).
+        for i in 0..8usize {
+            let mut seq = vec![b'A'; ref_span_len];
+            seq[10 + i] = b'C';
+            out_cands.push(SingleKCandidate {
+                contig: AssembledContig {
+                    seq: seq.clone(),
+                    k_used: 31,
+                    ref_anchor_left: Pos1(1),
+                    ref_anchor_right: Pos1(ref_span_len as u32),
+                    min_edge_support: 5,
+                    tumor_support: 50,
+                    normal_support: 0,
+                },
+                n_nonref_unitigs: 1,
+                ref_span_len,
+            });
+            seen_contigs.insert(seq);
+        }
+        len_delta_emitted.insert(0, MAX_PATHS_PER_LEN_DELTA);
+
+        // A 9th `len_delta == 0` bubble trips `snp_sat` without tripping `sv_sat`.
+        let mut snp9 = SearchState::initial(1, ref_span_len, Some(ref_span_len - 30));
+        snp9.push_seq = 9;
+        snp9.n_nonref_unitigs = 1;
+        assert!(!try_emit_sink_candidate(
+            &snp9,
+            &spine,
+            &empty_compacted,
+            &path_arena,
+            31,
+            ref_span_len,
+            ref_span_isize,
+            8,
+            &mut seen_contigs,
+            &mut len_delta_emitted,
+            &mut snp_sat,
+            &mut sv_sat,
+            &mut caps,
+            &mut out_cands,
+        ));
+        assert!(snp_sat);
+        assert!(!sv_sat);
+        assert!(caps.snp_bubble_dedup_capped);
+        assert!(!caps.candidate_paths_capped);
+
+        // A `+5 bp` small indel hitting `MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA` (4) must NOT trip
+        // `sv_sat` and must NOT evict an equal-length placeholder at `max_candidate_paths = 8`.
+        let small_compacted = CompactedUnitigs {
+            unitigs: vec![Unitig {
+                id: 0,
+                target: 1,
+                suffix: vec![b'A'; ref_span_len + 5 - 30],
+                has_nonref: true,
+                min_total_nonref: 6,
+                min_tumor_nonref: 6,
+                min_normal_nonref: 0,
+                ref_start_offsets: Vec::new(),
+                homopolymer_self_loop_base: None,
+            }],
+            branch_unitigs: Vec::new(),
+            edge_to_unitig: FxHashMap::default(),
+        };
+        let small_arena = vec![PathStep {
+            parent: None,
+            unitig_id: 0,
+            repeat_count: 1,
+        }];
+        len_delta_emitted.insert(5, MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA);
+        let mut small_state = SearchState::initial(1, ref_span_len + 5, None);
+        small_state.push_seq = 10;
+        small_state.path_tail = Some(0);
+        small_state.n_nonref_unitigs = 1;
+        assert!(!try_emit_sink_candidate(
+            &small_state,
+            &spine,
+            &small_compacted,
+            &small_arena,
+            31,
+            ref_span_len,
+            ref_span_isize,
+            8,
+            &mut seen_contigs,
+            &mut len_delta_emitted,
+            &mut snp_sat,
+            &mut sv_sat,
+            &mut caps,
+            &mut out_cands,
+        ));
+        assert!(!sv_sat, "small indel cap must not set sv_sink_saturated");
+        len_delta_emitted.insert(5, MAX_SMALL_INDEL_PATHS_PER_LEN_DELTA - 1);
+        assert!(!try_emit_sink_candidate(
+            &small_state,
+            &spine,
+            &small_compacted,
+            &small_arena,
+            31,
+            ref_span_len,
+            ref_span_isize,
+            8,
+            &mut seen_contigs,
+            &mut len_delta_emitted,
+            &mut snp_sat,
+            &mut sv_sat,
+            &mut caps,
+            &mut out_cands,
+        ));
+        assert!(!sv_sat);
+        assert_eq!(
+            out_cands
+                .iter()
+                .filter(|c| c.contig.seq.len() == ref_span_len)
+                .count(),
+            8,
+            "small indel must not evict equal-length placeholder"
+        );
+        caps.candidate_paths_capped = false;
+
+        // Verify `len_delta != 0` SV path (`+40 bp >= 30`) evicts a `len_delta == 0` placeholder at `max_candidate_paths = 8`.
+        let mut sv_suffix = vec![b'A'; ref_span_len + 40 - 30];
+        sv_suffix[70] = b'G';
+        let sv_compacted = CompactedUnitigs {
+            unitigs: vec![Unitig {
+                id: 0,
+                target: 1,
+                suffix: sv_suffix,
+                has_nonref: true,
+                min_total_nonref: 6,
+                min_tumor_nonref: 6,
+                min_normal_nonref: 0,
+                ref_start_offsets: Vec::new(),
+                homopolymer_self_loop_base: None,
+            }],
+            branch_unitigs: Vec::new(),
+            edge_to_unitig: FxHashMap::default(),
+        };
+        let sv_arena = vec![PathStep {
+            parent: None,
+            unitig_id: 0,
+            repeat_count: 1,
+        }];
+        let mut sv_state = SearchState::initial(1, ref_span_len + 40, None);
+        sv_state.push_seq = 10;
+        sv_state.path_tail = Some(0);
+        sv_state.n_nonref_unitigs = 1;
+        sv_state.min_total_nonref = 6;
+        sv_state.min_tumor_nonref = 6;
+        assert!(try_emit_sink_candidate(
+            &sv_state,
+            &spine,
+            &sv_compacted,
+            &sv_arena,
+            31,
+            ref_span_len,
+            ref_span_isize,
+            8,
+            &mut seen_contigs,
+            &mut len_delta_emitted,
+            &mut snp_sat,
+            &mut sv_sat,
+            &mut caps,
+            &mut out_cands,
+        ));
+        assert_eq!(out_cands.len(), 8);
+        assert!(out_cands
+            .iter()
+            .any(|c| c.contig.seq.len() == ref_span_len + 40));
+        assert_eq!(
+            out_cands
+                .iter()
+                .filter(|c| c.contig.seq.len() == ref_span_len)
+                .count(),
+            7
+        );
+        assert!(!sv_sat);
+        assert!(caps.candidate_paths_capped);
     }
 }

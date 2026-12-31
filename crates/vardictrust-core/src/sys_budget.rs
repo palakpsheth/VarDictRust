@@ -45,6 +45,10 @@ pub const VCF_SPILL_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_PENDING_MIN_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PENDING_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// Minimum/maximum bounds for the global two-pass SV breakpoint graph (`128 MiB ..= 512 MiB`).
+pub const GLOBAL_SV_GRAPH_MIN_BYTES: usize = 128 * 1024 * 1024;
+pub const GLOBAL_SV_GRAPH_MAX_BYTES: usize = 512 * 1024 * 1024;
+
 /// Clamped, host-aware cache and I/O budgets computed from `(avail_bytes, threads)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysBudget {
@@ -56,6 +60,7 @@ pub struct SysBudget {
     pub cram_shard_max_bytes: usize,
     pub vcf_spill_bytes: usize,
     pub max_pending_bytes: usize,
+    pub global_sv_graph_bytes: usize,
     pub fasta_readers: usize,
 }
 
@@ -95,6 +100,8 @@ impl SysBudget {
             to_usize_sat(eff_avail / 64).clamp(VCF_SPILL_MIN_BYTES, VCF_SPILL_MAX_BYTES);
         let max_pending_bytes =
             to_usize_sat(eff_avail / 32).clamp(MAX_PENDING_MIN_BYTES, MAX_PENDING_MAX_BYTES);
+        let global_sv_graph_bytes = to_usize_sat(eff_avail / 32)
+            .clamp(GLOBAL_SV_GRAPH_MIN_BYTES, GLOBAL_SV_GRAPH_MAX_BYTES);
         let fasta_readers = (FASTA_READERS_GLOBAL_FD_BUDGET / eff_threads)
             .clamp(FASTA_READERS_MIN_PER_THREAD, FASTA_READERS_MAX_PER_THREAD);
 
@@ -107,6 +114,7 @@ impl SysBudget {
             cram_shard_max_bytes,
             vcf_spill_bytes,
             max_pending_bytes,
+            global_sv_graph_bytes,
             fasta_readers,
         }
     }
@@ -233,6 +241,7 @@ mod tests {
         assert_eq!(c.cram_shard_max_bytes, 16 * 1024 * 1024);
         assert_eq!(c.vcf_spill_bytes, 128 * 1024 * 1024);
         assert_eq!(c.max_pending_bytes, 256 * 1024 * 1024);
+        assert_eq!(c.global_sv_graph_bytes, 256 * 1024 * 1024);
         assert_eq!(c.fasta_readers, 4);
 
         // High-vCPU / low-RAM containers keep shard budget >= 16 MiB (CRAM_MIN_SHARD_BYTES)
@@ -256,7 +265,14 @@ mod tests {
         assert_eq!(h.cram_shard_max_bytes, 20 * 1024 * 1024);
         assert_eq!(h.vcf_spill_bytes, VCF_SPILL_MAX_BYTES);
         assert_eq!(h.max_pending_bytes, MAX_PENDING_MAX_BYTES);
+        assert_eq!(h.global_sv_graph_bytes, GLOBAL_SV_GRAPH_MAX_BYTES);
         assert_eq!(h.fasta_readers, 2);
+
+        // Low-RAM (4 GiB) clamps global SV graph budget to 128 MiB; 16 GiB reaches 512 MiB
+        let low4 = SysBudget::from_available(4 * GIB, 8);
+        assert_eq!(low4.global_sv_graph_bytes, GLOBAL_SV_GRAPH_MIN_BYTES);
+        let mid16 = SysBudget::from_available(16 * GIB, 8);
+        assert_eq!(mid16.global_sv_graph_bytes, GLOBAL_SV_GRAPH_MAX_BYTES);
 
         // Tiny memory clamps to safe minimums (`64 MiB / 16 MiB = 4` shards)
         let tiny = SysBudget::from_available(64 * MIB, 0);
@@ -267,6 +283,7 @@ mod tests {
         assert_eq!(tiny.cram_shard_max_bytes, 16 * 1024 * 1024);
         assert_eq!(tiny.vcf_spill_bytes, VCF_SPILL_MIN_BYTES);
         assert_eq!(tiny.max_pending_bytes, MAX_PENDING_MIN_BYTES);
+        assert_eq!(tiny.global_sv_graph_bytes, GLOBAL_SV_GRAPH_MIN_BYTES);
         assert_eq!(tiny.fasta_readers, 8);
 
         // Huge thread count caps shards to 8 (160 MiB / 16 MiB) and per-thread readers to 2
