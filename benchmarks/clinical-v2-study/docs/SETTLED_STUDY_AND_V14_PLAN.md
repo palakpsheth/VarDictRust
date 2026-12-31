@@ -72,6 +72,10 @@
 4. **Deferred to `v2.0.0`:**
    - Issue `#184` (promoting `--compat=off` to default + `release/v1.x` LTS branch).
    - Issue `#214` (`CompatProfile` regrouping).
+5. **Cross-Platform Equality & Phase-2 Local/Cloud Budget Split (user-confirmed `2026-12-31`):**
+   - **Retain all 5 Element AVITI PCR-free WGS cohorts** (`C01-D1`, `C01-D2`, `C01-D4`, `C12-D3`, `C11-D3`) in Phase-1 Wave WGS-2 lossless markdup + rerun for strict apples-to-apples cross-platform equality (skipping AVITI rejected).
+   - **Phase-2 local/cloud split accepted:** run Phase-2 P1/P2 small cohorts (`a1_cram/` + `DNA+RNA`) locally (`$0` GCP), and reserve GCP Spot strictly for heavy Phase-2 WGS + multi-platform WGS hybrid pairs using `v1.4.0` production/ablation arms only (skipping legacy `v1.3.x` SubArms).
+   - **Projected GCP total (`$300` credit, `$280` unlink ceiling):** Phase 1 full scope `~$207–$249` + Phase-2 cloud WGS `~$35–$50` = **`~$242–$299`**. Re-check exact credit headroom at the `$160` soft-cap check-in (and before Phase 2) to decide whether to adjust the `$250` spawn-freeze inside the `$280` zero-out-of-pocket wall or offload selected Phase-2 germline WGS runs locally if tight.
 
 ## Branch E — Promoted GCP Orchestration Scripts
 
