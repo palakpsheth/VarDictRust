@@ -97,8 +97,9 @@ pub const HARD_MAX_SCORE_READ_LEN: usize = 65_536;
 /// Default hard cap on per-read Smith-Waterman DP cells (`4,194,304` cells).
 pub const DEFAULT_MAX_SCORE_DP_CELLS: usize = 4_194_304;
 
-/// Absolute upper ceiling (`16,777,216` cells) on `max_dp_cells` enforced by [`SvScoreConfig::validate`].
-pub const HARD_MAX_SCORE_DP_CELLS: usize = 16_777_216;
+/// Absolute upper ceiling (`67,108,864` cells = `4,096 * 16,384`) on `max_dp_cells` enforced by
+/// [`SvScoreConfig::validate`] (striped Farrar score-only DP scratch remains `O(read_len)`).
+pub const HARD_MAX_SCORE_DP_CELLS: usize = 67_108_864;
 
 /// Self-contained read view scored against `Ref` and `Alt` haplotype windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +262,7 @@ pub struct SvScoreConfig {
     pub max_haplotype_len: usize,
     /// Hard cap on scored read length (`1..=HARD_MAX_SCORE_READ_LEN`, `default: 8_192`).
     pub max_read_len: usize,
-    /// Hard cap on `(hap_len + 1) * (read_len + 1)` DP cells (`1..=HARD_MAX_SCORE_DP_CELLS`, `default: 4_194_304`).
+    /// Hard cap on `(hap_len + 1) * (read_len + 1)` DP cells (`1..=HARD_MAX_SCORE_DP_CELLS`, `default: 4_194_304`; `67_108_864` ceiling covers `4,096 bp` short-tier long reads).
     pub max_dp_cells: usize,
     /// Rescue unmapped reverse-complemented placed-OEA reads when forward alignment matches `< 50%`.
     pub rescue_reverse_complement_oea: bool,
@@ -6009,6 +6010,14 @@ mod tests {
             &DEFAULT_SV_SCORE_CONFIG
         )
         .is_none());
+
+        assert_eq!(HARD_MAX_SCORE_DP_CELLS, 67_108_864);
+        assert!(SvScoreConfig {
+            max_dp_cells: HARD_MAX_SCORE_DP_CELLS,
+            ..DEFAULT_SV_SCORE_CONFIG
+        }
+        .validate()
+        .is_ok());
 
         for bad_cfg in [
             SvScoreConfig {

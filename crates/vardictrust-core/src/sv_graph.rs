@@ -97,11 +97,68 @@ pub const MAX_TILE_EDGES: usize = 32_768;
 /// Hard per-tile `SvMode::Full` [`OeaAnchorBucket`] (and unplaced `QNAME` hash) cap (`16,384`).
 pub const MAX_TILE_OEA_ANCHORS: usize = 16_384;
 
-/// Hard global breakpoint graph memory ceiling (`128 MiB`).
+/// Default global breakpoint graph memory ceiling (`128 MiB`).
 pub const MAX_GLOBAL_GRAPH_BYTES: usize = 128 * 1024 * 1024;
 
-/// Hard maximum number of admitted Pass 2 breakpoint clusters (`8,192`).
+/// Host-budget-scaled upper ceiling (`512 MiB`) on [`GlobalSvGraph::with_max_bytes`].
+pub const HARD_MAX_GLOBAL_GRAPH_BYTES: usize = 512 * 1024 * 1024;
+
+/// Hard maximum number of admitted Pass 2 breakpoint clusters (`8,192`) for single-contig runs.
 pub const MAX_PASS2_CLUSTERS: usize = 8_192;
+
+/// Hard maximum number of admitted Pass 2 breakpoint clusters (`32,768`) for multi-contig WGS runs.
+pub const MAX_PASS2_CLUSTERS_WGS: usize = 32_768;
+
+/// Per-contig Pass 2 cluster scaling increment (`2,048`) applied across multi-contig runs up to
+/// [`MAX_PASS2_CLUSTERS_WGS`].
+const PASS2_CLUSTERS_PER_CONTIG: usize = 2_048;
+
+/// Minimum graph byte budget (`16 MiB`) above which `unplaced_qname_hashes` is capped at
+/// `max_bytes / 4` so unplaced hashes cannot starve breakpoint edges or OEA anchors.
+const UNPLACED_HASH_SUBBUDGET_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+
+/// 2D spatial grid cell width (`3,000 bp = 2 * MAX_CLUSTER_RADIUS_BP`) for lossless `3x3`
+/// singleton edge compaction.
+const COMPACT_CELL_BP: u32 = MAX_CLUSTER_RADIUS_BP.saturating_mul(2);
+
+/// Strict superset single-linkage gap (`1,536 bp`) for lossless OEA bucket compaction.
+const OEA_COMPACT_MAX_GAP_BP: u32 =
+    ((MAX_CLUSTER_RADIUS_BP / OEA_ANCHOR_BIN_BP) + 1) * OEA_ANCHOR_BIN_BP;
+
+#[inline]
+fn effective_pass2_cluster_cap(distinct_contigs: usize) -> usize {
+    if distinct_contigs <= 1 {
+        MAX_PASS2_CLUSTERS
+    } else {
+        distinct_contigs
+            .saturating_mul(PASS2_CLUSTERS_PER_CONTIG)
+            .clamp(MAX_PASS2_CLUSTERS, MAX_PASS2_CLUSTERS_WGS)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CellTumorState {
+    One(u64),
+    TwoOrMore,
+}
+
+#[inline]
+fn insert_cell_tumor_qh(
+    grid: &mut FxHashMap<(u32, u32), CellTumorState>,
+    cell: (u32, u32),
+    qh: u64,
+) {
+    match grid.entry(cell) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(CellTumorState::One(qh));
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            if matches!(*slot.get(), CellTumorState::One(existing) if existing != qh) {
+                slot.insert(CellTumorState::TwoOrMore);
+            }
+        }
+    }
+}
 
 /// Lower clamp (`500 bp`) on `GlobalSvGraph` 2D breakpoint clustering radius.
 pub const MIN_CLUSTER_RADIUS_BP: u32 = 500;
@@ -2193,19 +2250,22 @@ fn estimate_sr_mode_coordinate(positions: &BTreeMap<u32, u32>, clip_is_right: bo
     best.map(|(p, _)| p)
 }
 
-/// Bounded global two-pass structural variant breakpoint graph (`<= 128 MiB`).
+/// Bounded global two-pass structural variant breakpoint graph (`128 MiB ..= 512 MiB`).
 ///
 /// Accumulates single-owner [`TileSvSketch`] summaries in deterministic tile order, enforces a
-/// hard [`MAX_GLOBAL_GRAPH_BYTES`] (`128 MiB`) memory ceiling using exact capacity reservations,
-/// clusters canonical `(tid1, tid2, orient)` edges within
-/// `cluster_radius = max_normal_tlen.clamp(500, 1_500)` with `qname_hash` R1+R2+supplementary
-/// deduplication, and emits up to [`MAX_PASS2_CLUSTERS`] (`8,192`) Pass 2 candidates.
+/// hard `max_bytes` memory ceiling (`<= HARD_MAX_GLOBAL_GRAPH_BYTES`, `512 MiB`) using exact
+/// capacity reservations and lossless contig-boundary singleton compaction, clusters canonical
+/// `(tid1, tid2, orient)` edges within `cluster_radius = max_normal_tlen.clamp(500, 1_500)` with
+/// `qname_hash` R1+R2+supplementary deduplication, and emits up to [`MAX_PASS2_CLUSTERS`]
+/// (`8,192` single-contig) / [`MAX_PASS2_CLUSTERS_WGS`] (`32,768` multi-contig fair-share) Pass 2
+/// candidates.
 #[derive(Clone, Debug)]
 pub struct GlobalSvGraph {
     max_bytes: usize,
     used_bytes: usize,
     tlen_hist: TlenHistogram,
     partitions: BTreeMap<PartitionKey, Vec<PartitionEdge>>,
+    completed_tids: BTreeSet<u32>,
     total_edges: usize,
     oea_anchors: BTreeMap<(u32, u32, bool), OeaAnchorBucket>,
     unplaced_qname_hashes: FxHashSet<u64>,
@@ -2233,17 +2293,18 @@ impl GlobalSvGraph {
     }
 
     /// Creates an empty [`GlobalSvGraph`] with a custom memory cap clamped to
-    /// `std::mem::size_of::<Self>()..=MAX_GLOBAL_GRAPH_BYTES`.
+    /// `std::mem::size_of::<Self>()..=HARD_MAX_GLOBAL_GRAPH_BYTES`.
     #[inline]
     #[must_use]
     pub fn with_max_bytes(max_bytes: usize) -> Self {
         let min_bytes = std::mem::size_of::<Self>();
-        let effective_max = max_bytes.clamp(min_bytes, MAX_GLOBAL_GRAPH_BYTES);
+        let effective_max = max_bytes.clamp(min_bytes, HARD_MAX_GLOBAL_GRAPH_BYTES);
         Self {
             max_bytes: effective_max,
             used_bytes: min_bytes,
             tlen_hist: TlenHistogram::new(),
             partitions: BTreeMap::new(),
+            completed_tids: BTreeSet::new(),
             total_edges: 0,
             oea_anchors: BTreeMap::new(),
             unplaced_qname_hashes: FxHashSet::default(),
@@ -2256,14 +2317,14 @@ impl GlobalSvGraph {
         }
     }
 
-    /// Hard memory ceiling (`<= MAX_GLOBAL_GRAPH_BYTES`) configured on this graph.
+    /// Hard memory ceiling (`<= HARD_MAX_GLOBAL_GRAPH_BYTES`) configured on this graph.
     #[inline]
     #[must_use]
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
     }
 
-    /// Accounted memory footprint in bytes (`<= self.max_bytes() <= MAX_GLOBAL_GRAPH_BYTES`),
+    /// Accounted memory footprint in bytes (`<= self.max_bytes() <= HARD_MAX_GLOBAL_GRAPH_BYTES`),
     /// tracking actual allocated `Vec` capacities, `BTreeMap` node overheads, and `FxHashSet` slots.
     #[inline]
     #[must_use]
@@ -2510,16 +2571,278 @@ impl GlobalSvGraph {
             }
         }
 
+        let unplaced_cap_bytes = if self.max_bytes >= UNPLACED_HASH_SUBBUDGET_THRESHOLD_BYTES {
+            self.max_bytes / 4
+        } else {
+            self.max_bytes
+        };
         for qh in sketch.unplaced_qname_hashes {
             if self.unplaced_qname_hashes.contains(&qh) {
                 continue;
             }
-            if self.used_bytes.saturating_add(FXHASH_SLOT_BYTES) > self.max_bytes {
+            let next_unplaced_bytes = self
+                .unplaced_qname_hashes
+                .len()
+                .saturating_add(1)
+                .saturating_mul(FXHASH_SLOT_BYTES);
+            if next_unplaced_bytes > unplaced_cap_bytes
+                || self.used_bytes.saturating_add(FXHASH_SLOT_BYTES) > self.max_bytes
+            {
                 self.overflowed = true;
                 continue;
             }
             self.unplaced_qname_hashes.insert(qh);
             self.used_bytes = self.used_bytes.saturating_add(FXHASH_SLOT_BYTES);
+        }
+    }
+
+    /// Losslessly prunes closed non-viable [`OeaAnchorBucket`] components on `tid` whose
+    /// `bin_pos` lies strictly before `safe_before_pos` (or across all of `tid` when `None`).
+    ///
+    /// Uses [`OEA_COMPACT_MAX_GAP_BP`] (`1,536 bp`), a strict superset of any possible
+    /// `collect_oea_ins_loci` merge gap (`<= 1,500 bp`), and retains the trailing component
+    /// when it could still link to buckets at or after `safe_before_pos`.
+    pub(crate) fn compact_oea_for_tid(&mut self, tid: u32, safe_before_pos: Option<u32>) {
+        let min_bytes = std::mem::size_of::<Self>();
+        let oea_entry_bytes = std::mem::size_of::<(u32, u32, bool)>()
+            .saturating_add(std::mem::size_of::<OeaAnchorBucket>())
+            .saturating_add(BTREE_NODE_OVERHEAD_BYTES);
+        let cut = safe_before_pos.unwrap_or(u32::MAX);
+        let mut buckets: Vec<((u32, u32, bool), OeaAnchorBucket)> = Vec::new();
+        for (&key, &bucket) in self
+            .oea_anchors
+            .range((tid, 0, false)..=(tid, u32::MAX, true))
+        {
+            if bucket.bin_pos.0 < cut {
+                buckets.push((key, bucket));
+            }
+        }
+        if buckets.is_empty() {
+            return;
+        }
+        buckets.sort_unstable_by_key(|(_, b)| (b.bin_pos.0, b.is_rev));
+
+        let mut to_remove: Vec<(u32, u32, bool)> = Vec::new();
+        let mut group_start = 0usize;
+        while group_start < buckets.len() {
+            let mut group_end = group_start.saturating_add(1);
+            while let (Some((_, prev)), Some((_, cur))) = (
+                buckets.get(group_end.saturating_sub(1)),
+                buckets.get(group_end),
+            ) {
+                if cur.bin_pos.0.saturating_sub(prev.bin_pos.0) <= OEA_COMPACT_MAX_GAP_BP {
+                    group_end = group_end.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if let Some(slice) = buckets.get(group_start..group_end) {
+                let open_tail = safe_before_pos.is_some_and(|c| {
+                    slice.last().is_some_and(|(_, b)| {
+                        b.bin_pos.0.saturating_add(OEA_COMPACT_MAX_GAP_BP) >= c
+                    })
+                });
+                if !open_tail {
+                    let mut tot_fwd = 0u32;
+                    let mut tot_rev = 0u32;
+                    let mut tot_clip = 0u32;
+                    let mut max_mq = 0u8;
+                    for &(_, b) in slice {
+                        if b.tumor_count > 0 {
+                            max_mq = max_mq.max(b.max_mapq);
+                        }
+                        tot_clip = tot_clip.saturating_add(b.tumor_clipped_count);
+                        if b.is_rev {
+                            tot_rev = tot_rev.saturating_add(b.tumor_count);
+                        } else {
+                            tot_fwd = tot_fwd.saturating_add(b.tumor_count);
+                        }
+                    }
+                    let viable = max_mq >= MIN_TLEN_HIST_MAPQ
+                        && ((tot_fwd >= 2 && tot_rev >= 2)
+                            || (tot_fwd.saturating_add(tot_rev) >= 3 && tot_clip >= 1));
+                    if !viable {
+                        for &(key, _) in slice {
+                            to_remove.push(key);
+                        }
+                    }
+                }
+            }
+            group_start = group_end;
+        }
+
+        let mut removed = 0usize;
+        for key in to_remove {
+            if self.oea_anchors.remove(&key).is_some() {
+                removed = removed.saturating_add(1);
+            }
+        }
+        if removed > 0 {
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(removed.saturating_mul(oea_entry_bytes))
+                .max(min_bytes);
+        }
+    }
+
+    fn compact_partition_group(&mut self, keys: &[PartitionKey], edge_cut: Option<u32>) {
+        let min_bytes = std::mem::size_of::<Self>();
+        let partition_node_bytes = std::mem::size_of::<PartitionKey>()
+            .saturating_add(std::mem::size_of::<Vec<PartitionEdge>>())
+            .saturating_add(BTREE_NODE_OVERHEAD_BYTES);
+        let edge_bytes = std::mem::size_of::<PartitionEdge>();
+
+        let mut tumor_grid: FxHashMap<(u32, u32), CellTumorState> = FxHashMap::default();
+        let mut any_present = false;
+        for key in keys {
+            let Some(vec) = self.partitions.get(key) else {
+                continue;
+            };
+            any_present = true;
+            for edge in vec {
+                if edge.is_tumor() {
+                    let cell = (edge.pos1 / COMPACT_CELL_BP, edge.pos2 / COMPACT_CELL_BP);
+                    insert_cell_tumor_qh(&mut tumor_grid, cell, edge.qname_hash);
+                }
+            }
+        }
+        if !any_present {
+            return;
+        }
+
+        let tumor_has_distinct_neighbor = |edge: &PartitionEdge| -> bool {
+            let b1 = edge.pos1 / COMPACT_CELL_BP;
+            let b2 = edge.pos2 / COMPACT_CELL_BP;
+            for c1 in b1.saturating_sub(1)..=b1.saturating_add(1) {
+                for c2 in b2.saturating_sub(1)..=b2.saturating_add(1) {
+                    match tumor_grid.get(&(c1, c2)) {
+                        Some(CellTumorState::TwoOrMore) => return true,
+                        Some(CellTumorState::One(qh)) if *qh != edge.qname_hash => return true,
+                        _ => {}
+                    }
+                }
+            }
+            false
+        };
+
+        let mut kept_tumor_cells: FxHashSet<(u32, u32)> = FxHashSet::default();
+        for key in keys {
+            let Some(vec) = self.partitions.get(key) else {
+                continue;
+            };
+            for edge in vec {
+                if edge.is_tumor()
+                    && (edge_cut.is_some_and(|cut| edge.pos1 >= cut || edge.pos2 >= cut)
+                        || tumor_has_distinct_neighbor(edge))
+                {
+                    kept_tumor_cells
+                        .insert((edge.pos1 / COMPACT_CELL_BP, edge.pos2 / COMPACT_CELL_BP));
+                }
+            }
+        }
+
+        let normal_near_kept_tumor = |edge: &PartitionEdge| -> bool {
+            let b1 = edge.pos1 / COMPACT_CELL_BP;
+            let b2 = edge.pos2 / COMPACT_CELL_BP;
+            for c1 in b1.saturating_sub(1)..=b1.saturating_add(1) {
+                for c2 in b2.saturating_sub(1)..=b2.saturating_add(1) {
+                    if kept_tumor_cells.contains(&(c1, c2)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        for &key in keys {
+            let Some(vec) = self.partitions.get_mut(&key) else {
+                continue;
+            };
+            let old_len = vec.len();
+            let old_cap = vec.capacity();
+            vec.retain(|edge| {
+                if edge_cut.is_some_and(|cut| edge.pos1 >= cut || edge.pos2 >= cut) {
+                    return true;
+                }
+                if edge.is_tumor() {
+                    tumor_has_distinct_neighbor(edge)
+                } else {
+                    normal_near_kept_tumor(edge)
+                }
+            });
+            let removed = old_len.saturating_sub(vec.len());
+            if removed == 0 {
+                continue;
+            }
+            self.total_edges = self.total_edges.saturating_sub(removed);
+            if vec.is_empty() {
+                self.partitions.remove(&key);
+                let refund =
+                    partition_node_bytes.saturating_add(old_cap.saturating_mul(edge_bytes));
+                self.used_bytes = self.used_bytes.saturating_sub(refund).max(min_bytes);
+            } else {
+                vec.shrink_to_fit();
+                let new_cap = vec.capacity();
+                let refund = old_cap.saturating_sub(new_cap).saturating_mul(edge_bytes);
+                self.used_bytes = self.used_bytes.saturating_sub(refund).max(min_bytes);
+            }
+        }
+    }
+
+    /// Marks `tid` completed (no further tiles will observe `tid`), losslessly compacting its
+    /// OEA buckets, intra-chromosomal partitions, and inter-chromosomal partitions paired with any
+    /// previously completed contig (sharing one 2D grid across all 4 orientations per `(a, b)` pair
+    /// so `estimate_mei_donor_span` remains exact).
+    pub(crate) fn mark_contig_completed(&mut self, tid: u32) {
+        const ALL_ORIENTS: [BndOrientation; 4] = [
+            BndOrientation::PlusMinus,
+            BndOrientation::MinusPlus,
+            BndOrientation::PlusPlus,
+            BndOrientation::MinusMinus,
+        ];
+        self.compact_oea_for_tid(tid, None);
+        self.completed_tids.insert(tid);
+        for orient in ALL_ORIENTS {
+            self.compact_partition_group(&[(tid, tid, orient)], None);
+        }
+        let prior_tids: Vec<u32> = self
+            .completed_tids
+            .iter()
+            .copied()
+            .filter(|&other| other != tid)
+            .collect();
+        for other_tid in prior_tids {
+            let (a, b) = if tid < other_tid {
+                (tid, other_tid)
+            } else {
+                (other_tid, tid)
+            };
+            let pair_keys = [
+                (a, b, BndOrientation::PlusMinus),
+                (a, b, BndOrientation::MinusPlus),
+                (a, b, BndOrientation::PlusPlus),
+                (a, b, BndOrientation::MinusMinus),
+            ];
+            self.compact_partition_group(&pair_keys, None);
+        }
+    }
+
+    /// Losslessly compacts dead singleton edges strictly upstream of
+    /// `safe_before_pos - (65_536 + COMPACT_CELL_BP)` inside intra-chromosomal partitions on `tid`
+    /// while keeping all edges at or past the boundary cutoff unconditionally.
+    pub(crate) fn compact_intra_edges_before(&mut self, tid: u32, safe_before_pos: u32) {
+        const ALL_ORIENTS: [BndOrientation; 4] = [
+            BndOrientation::PlusMinus,
+            BndOrientation::MinusPlus,
+            BndOrientation::PlusPlus,
+            BndOrientation::MinusMinus,
+        ];
+        let edge_cut = safe_before_pos.saturating_sub(65_536u32.saturating_add(COMPACT_CELL_BP));
+        if edge_cut == 0 {
+            return;
+        }
+        for orient in ALL_ORIENTS {
+            self.compact_partition_group(&[(tid, tid, orient)], Some(edge_cut));
         }
     }
 
@@ -2837,9 +3160,14 @@ impl GlobalSvGraph {
             }
         }
 
+        let mut distinct_tids: BTreeSet<u32> = BTreeSet::new();
+        for c in &admitted {
+            distinct_tids.insert(c.tid1);
+        }
+        let cluster_cap = effective_pass2_cluster_cap(distinct_tids.len());
         let mut dropped_clusters = 0u64;
-        if admitted.len() > MAX_PASS2_CLUSTERS {
-            admitted.sort_by(|a, b| {
+        if admitted.len() > cluster_cap {
+            let cmp_bnd = |a: &BndClusterCandidate, b: &BndClusterCandidate| {
                 let a_in_bed = a.bp1_in_bed || a.bp2_in_bed;
                 let b_in_bed = b.bp1_in_bed || b.bp2_in_bed;
                 let a_somatic_clean = a.normal_sr == 0 && a.normal_dp == 0;
@@ -2862,9 +3190,26 @@ impl GlobalSvGraph {
                             b.orient.orient_bits(),
                         ))
                     })
-            });
-            dropped_clusters = (admitted.len() - MAX_PASS2_CLUSTERS) as u64;
-            if let Some(tail) = admitted.get(MAX_PASS2_CLUSTERS..) {
+            };
+            let mut by_tid: BTreeMap<u32, Vec<BndClusterCandidate>> = BTreeMap::new();
+            for c in admitted {
+                by_tid.entry(c.tid1).or_default().push(c);
+            }
+            let fair_share = (cluster_cap / by_tid.len()).max(1);
+            let mut selected: Vec<BndClusterCandidate> = Vec::with_capacity(cluster_cap);
+            let mut overflow: Vec<BndClusterCandidate> = Vec::new();
+            for mut group in by_tid.into_values() {
+                group.sort_by(cmp_bnd);
+                if group.len() > fair_share {
+                    overflow.extend(group.drain(fair_share..));
+                }
+                selected.extend(group);
+            }
+            overflow.sort_by(cmp_bnd);
+            let rem = cluster_cap.saturating_sub(selected.len());
+            let take = rem.min(overflow.len());
+            if let Some(tail) = overflow.get(take..) {
+                dropped_clusters = tail.len() as u64;
                 for dropped in tail {
                     let end = if dropped.tid1 == dropped.tid2 {
                         dropped.bp1_est.max(dropped.bp2_est)
@@ -2874,7 +3219,8 @@ impl GlobalSvGraph {
                     on_capped_cluster(dropped.tid1, dropped.bp1_est.min(end), end);
                 }
             }
-            admitted.truncate(MAX_PASS2_CLUSTERS);
+            selected.extend(overflow.into_iter().take(take));
+            admitted = selected;
         }
 
         admitted.sort_by_key(|c| (c.tid1, c.bp1_est, c.tid2, c.bp2_est, c.orient.orient_bits()));
@@ -2931,25 +3277,48 @@ impl GlobalSvGraph {
             }
         }
 
+        let mut distinct_tids: BTreeSet<u32> = BTreeSet::new();
+        for l in &loci {
+            distinct_tids.insert(l.tid);
+        }
+        let locus_cap = effective_pass2_cluster_cap(distinct_tids.len());
         let mut dropped_loci = 0u64;
-        if loci.len() > MAX_PASS2_CLUSTERS {
-            loci.sort_by(|a, b| {
+        if loci.len() > locus_cap {
+            let cmp_locus = |a: &OeaInsLocus, b: &OeaInsLocus| {
                 b.is_bilateral
                     .cmp(&a.is_bilateral)
                     .then_with(|| b.tumor_clipped_count.cmp(&a.tumor_clipped_count))
                     .then_with(|| b.tumor_total_count().cmp(&a.tumor_total_count()))
                     .then_with(|| b.max_mapq.cmp(&a.max_mapq))
                     .then_with(|| (a.tid, a.pos_est).cmp(&(b.tid, b.pos_est)))
-            });
-            dropped_loci = (loci.len() - MAX_PASS2_CLUSTERS) as u64;
-            if let Some(tail) = loci.get(MAX_PASS2_CLUSTERS..) {
+            };
+            let mut by_tid: BTreeMap<u32, Vec<OeaInsLocus>> = BTreeMap::new();
+            for l in loci {
+                by_tid.entry(l.tid).or_default().push(l);
+            }
+            let fair_share = (locus_cap / by_tid.len()).max(1);
+            let mut selected: Vec<OeaInsLocus> = Vec::with_capacity(locus_cap);
+            let mut overflow: Vec<OeaInsLocus> = Vec::new();
+            for mut group in by_tid.into_values() {
+                group.sort_by(cmp_locus);
+                if group.len() > fair_share {
+                    overflow.extend(group.drain(fair_share..));
+                }
+                selected.extend(group);
+            }
+            overflow.sort_by(cmp_locus);
+            let rem = locus_cap.saturating_sub(selected.len());
+            let take = rem.min(overflow.len());
+            if let Some(tail) = overflow.get(take..) {
+                dropped_loci = tail.len() as u64;
                 for dropped in tail {
                     let lo = dropped.window_start.min(dropped.pos_est);
                     let hi = dropped.window_end.max(dropped.pos_est);
                     on_capped_locus(dropped.tid, lo, hi);
                 }
             }
-            loci.truncate(MAX_PASS2_CLUSTERS);
+            selected.extend(overflow.into_iter().take(take));
+            loci = selected;
         }
         loci.sort_by_key(|l| (l.tid, l.pos_est));
         (loci, dropped_loci)
@@ -6885,5 +7254,310 @@ mod tests {
         sk.observe_record(&mk("r3", 140), true, true, false, tid_lookup);
         assert_eq!(sk.dropped_oea_anchors, 1);
         assert!(sk.oea_overflowed);
+    }
+
+    #[test]
+    fn pr4_subbudget_lossless_compaction_and_multicontig_fair_share() {
+        // 1. `unplaced_qname_hashes` caps at `max_bytes / 4` when `max_bytes >= 16 MiB`.
+        let mut g_sub = GlobalSvGraph::with_max_bytes(16 * 1024 * 1024);
+        let unplaced_cap = (16 * 1024 * 1024usize / 4) / FXHASH_SLOT_BYTES;
+        let mut sk_u = TileSvSketch::new(0, Pos1(1), Pos1(10_000));
+        sk_u.unplaced_qname_hashes = (1..=(unplaced_cap as u64 + 5)).collect();
+        g_sub.merge_tile_sketch(sk_u);
+        assert_eq!(g_sub.unplaced_qname_hashes.len(), unplaced_cap);
+        assert!(g_sub.overflowed);
+        assert!(g_sub.approx_bytes() < g_sub.max_bytes());
+
+        // 2. `compact_oea_for_tid` removes closed non-viable singleton, preserves viable cluster
+        //    and trailing open bucket within `OEA_COMPACT_MAX_GAP_BP` of `safe_before_pos`.
+        let mut g_oea = GlobalSvGraph::new();
+        let mk_oea = |bin_pos: u32, is_rev: bool, tc: u32, clip: u32| OeaAnchorBucket {
+            tid: 0,
+            bin_pos: Pos1(bin_pos),
+            is_rev,
+            tumor_count: tc,
+            normal_count: 0,
+            tumor_clipped_count: clip,
+            max_mapq: 60,
+            normal_max_mapq: 0,
+            inner_pos_est: Pos1(bin_pos),
+        };
+        g_oea
+            .oea_anchors
+            .insert((0, 10, false), mk_oea(641, false, 1, 0)); // closed non-viable
+        g_oea
+            .oea_anchors
+            .insert((0, 200, false), mk_oea(12_801, false, 2, 0)); // viable bilateral
+        g_oea
+            .oea_anchors
+            .insert((0, 202, true), mk_oea(12_929, true, 2, 0));
+        g_oea
+            .oea_anchors
+            .insert((0, 1_000, false), mk_oea(64_001, false, 1, 0)); // open tail
+        g_oea.compact_oea_for_tid(0, Some(64_001 + OEA_COMPACT_MAX_GAP_BP));
+        assert!(!g_oea.oea_anchors.contains_key(&(0, 10, false)));
+        assert!(g_oea.oea_anchors.contains_key(&(0, 200, false)));
+        assert!(g_oea.oea_anchors.contains_key(&(0, 202, true)));
+        assert!(g_oea.oea_anchors.contains_key(&(0, 1_000, false)));
+
+        // 3. `mark_contig_completed` losslessly compacts isolated tumor & distant normal edges
+        //    across all 4 orientations while preserving paired tumor cluster, nearby normal,
+        //    and `estimate_mei_donor_span`.
+        let mut g_cmp = GlobalSvGraph::new();
+        let mk_edge = |tid1: u32,
+                       p1: u32,
+                       tid2: u32,
+                       p2: u32,
+                       orient: BndOrientation,
+                       qh: u64,
+                       is_tumor: bool| {
+            PartitionEdge::from_sketch(SketchEdge {
+                tid1,
+                pos1: Pos1(p1),
+                tid2,
+                pos2: Pos1(p2),
+                abs_tlen: 0,
+                orient,
+                kind: EdgeKind::SplitRead,
+                is_tumor,
+                dir_bits: 0,
+                qname_hash: qh,
+                mapq1: Some(60),
+                mapq2: Some(60),
+            })
+        };
+        // Paired inter-chrom MEI donor cluster on (0, 1) with opposite orientations sharing one
+        // donor region (`PlusMinus` + `MinusPlus`, 3 molecules per side) plus isolated noise.
+        g_cmp.partitions.insert(
+            (0, 1, BndOrientation::PlusMinus),
+            vec![
+                mk_edge(0, 10_000, 1, 50_000, BndOrientation::PlusMinus, 101, true),
+                mk_edge(0, 10_004, 1, 50_010, BndOrientation::PlusMinus, 104, true),
+                mk_edge(0, 10_008, 1, 50_020, BndOrientation::PlusMinus, 106, true),
+                mk_edge(0, 10_050, 1, 50_100, BndOrientation::PlusMinus, 102, false), // nearby normal
+                mk_edge(0, 900_000, 1, 900_000, BndOrientation::PlusMinus, 999, true), // isolated singleton
+                mk_edge(
+                    0,
+                    500_000,
+                    1,
+                    500_000,
+                    BndOrientation::PlusMinus,
+                    888,
+                    false,
+                ), // distant normal
+            ],
+        );
+        g_cmp.partitions.insert(
+            (0, 1, BndOrientation::MinusPlus),
+            vec![
+                mk_edge(0, 10_020, 1, 50_400, BndOrientation::MinusPlus, 103, true),
+                mk_edge(0, 10_024, 1, 50_410, BndOrientation::MinusPlus, 105, true),
+                mk_edge(0, 10_028, 1, 50_420, BndOrientation::MinusPlus, 107, true),
+            ],
+        );
+        // Cross-orientation singleton pooling on (2, 3): 1 edge per orientation survives together.
+        g_cmp.partitions.insert(
+            (2, 3, BndOrientation::PlusMinus),
+            vec![mk_edge(
+                2,
+                20_000,
+                3,
+                60_000,
+                BndOrientation::PlusMinus,
+                301,
+                true,
+            )],
+        );
+        g_cmp.partitions.insert(
+            (2, 3, BndOrientation::MinusPlus),
+            vec![mk_edge(
+                2,
+                20_020,
+                3,
+                60_100,
+                BndOrientation::MinusPlus,
+                302,
+                true,
+            )],
+        );
+        // Intra-chrom upstream singleton vs boundary-retained edge.
+        g_cmp.partitions.insert(
+            (0, 0, BndOrientation::PlusMinus),
+            vec![
+                mk_edge(0, 1_000, 0, 5_000, BndOrientation::PlusMinus, 201, true),
+                mk_edge(0, 200_000, 0, 205_000, BndOrientation::PlusMinus, 202, true),
+            ],
+        );
+        let mei_before = g_cmp.estimate_mei_donor_span(0, 10_000, 10_020, &BTreeMap::new(), true);
+        assert!(mei_before.is_some());
+        g_cmp.compact_intra_edges_before(0, 200_000);
+        assert_eq!(
+            g_cmp.partitions[&(0, 0, BndOrientation::PlusMinus)].len(),
+            1
+        );
+        g_cmp.mark_contig_completed(0);
+        g_cmp.mark_contig_completed(1);
+        g_cmp.mark_contig_completed(2);
+        g_cmp.mark_contig_completed(3);
+        let pm = &g_cmp.partitions[&(0, 1, BndOrientation::PlusMinus)];
+        assert_eq!(pm.len(), 4);
+        assert!(pm.iter().any(|e| e.qname_hash == 101));
+        assert!(pm.iter().any(|e| e.qname_hash == 104));
+        assert!(pm.iter().any(|e| e.qname_hash == 106));
+        assert!(pm.iter().any(|e| e.qname_hash == 102));
+        assert!(!pm
+            .iter()
+            .any(|e| e.qname_hash == 999 || e.qname_hash == 888));
+        assert_eq!(
+            g_cmp.partitions[&(2, 3, BndOrientation::PlusMinus)].len(),
+            1
+        );
+        assert_eq!(
+            g_cmp.partitions[&(2, 3, BndOrientation::MinusPlus)].len(),
+            1
+        );
+        assert_eq!(
+            g_cmp.estimate_mei_donor_span(0, 10_000, 10_020, &BTreeMap::new(), true),
+            mei_before
+        );
+
+        // 4. Multi-contig fair-share Pass-2 caps prevent chr1 starving chr2 on BND and OEA.
+        assert_eq!(effective_pass2_cluster_cap(1), MAX_PASS2_CLUSTERS);
+        assert_eq!(
+            effective_pass2_cluster_cap(5),
+            5 * PASS2_CLUSTERS_PER_CONTIG
+        );
+        assert_eq!(effective_pass2_cluster_cap(22), MAX_PASS2_CLUSTERS_WGS);
+
+        let mut g_fs = GlobalSvGraph::new();
+        let mut t0_edges = Vec::with_capacity(17_000);
+        for i in 0..8_500u32 {
+            let p1 = 10_000 + i * 5_000;
+            let p2 = p1 + 3_000;
+            t0_edges.push(mk_edge(
+                0,
+                p1,
+                0,
+                p2,
+                BndOrientation::PlusMinus,
+                1_000_000 + u64::from(i) * 2,
+                true,
+            ));
+            t0_edges.push(mk_edge(
+                0,
+                p1 + 10,
+                0,
+                p2 + 10,
+                BndOrientation::PlusMinus,
+                1_000_001 + u64::from(i) * 2,
+                true,
+            ));
+        }
+        g_fs.partitions
+            .insert((0, 0, BndOrientation::PlusMinus), t0_edges);
+        let mut t1_edges = Vec::with_capacity(100);
+        for i in 0..50u32 {
+            let p1 = 10_000 + i * 5_000;
+            let p2 = p1 + 3_000;
+            t1_edges.push(mk_edge(
+                1,
+                p1,
+                1,
+                p2,
+                BndOrientation::PlusMinus,
+                2_000_000 + u64::from(i) * 2,
+                true,
+            ));
+            t1_edges.push(mk_edge(
+                1,
+                p1 + 10,
+                1,
+                p2 + 10,
+                BndOrientation::PlusMinus,
+                2_000_001 + u64::from(i) * 2,
+                true,
+            ));
+        }
+        g_fs.partitions
+            .insert((1, 1, BndOrientation::PlusMinus), t1_edges);
+        let mut dropped_bnd = 0u64;
+        let (clusters, d_bnd) =
+            g_fs.finalize_clusters_with_mode_and_caps(&BTreeMap::new(), true, |_, _, _| {
+                dropped_bnd += 1;
+            });
+        assert_eq!(clusters.len(), MAX_PASS2_CLUSTERS);
+        assert_eq!(d_bnd, 358);
+        assert_eq!(dropped_bnd, 358);
+        assert_eq!(clusters.iter().filter(|c| c.tid1 == 1).count(), 50);
+
+        let mut g_oea_fs = GlobalSvGraph::new();
+        for i in 0..8_500u32 {
+            let bin = i * 40;
+            let bp = bin * OEA_ANCHOR_BIN_BP + 1;
+            g_oea_fs.oea_anchors.insert(
+                (0, bin, false),
+                OeaAnchorBucket {
+                    tid: 0,
+                    bin_pos: Pos1(bp),
+                    is_rev: false,
+                    tumor_count: 2,
+                    normal_count: 0,
+                    tumor_clipped_count: 1,
+                    max_mapq: 60,
+                    normal_max_mapq: 0,
+                    inner_pos_est: Pos1(bp),
+                },
+            );
+            g_oea_fs.oea_anchors.insert(
+                (0, bin + 1, true),
+                OeaAnchorBucket {
+                    tid: 0,
+                    bin_pos: Pos1(bp + OEA_ANCHOR_BIN_BP),
+                    is_rev: true,
+                    tumor_count: 2,
+                    normal_count: 0,
+                    tumor_clipped_count: 1,
+                    max_mapq: 60,
+                    normal_max_mapq: 0,
+                    inner_pos_est: Pos1(bp + OEA_ANCHOR_BIN_BP),
+                },
+            );
+        }
+        for i in 0..50u32 {
+            let bin = i * 40;
+            let bp = bin * OEA_ANCHOR_BIN_BP + 1;
+            g_oea_fs.oea_anchors.insert(
+                (1, bin, false),
+                OeaAnchorBucket {
+                    tid: 1,
+                    bin_pos: Pos1(bp),
+                    is_rev: false,
+                    tumor_count: 2,
+                    normal_count: 0,
+                    tumor_clipped_count: 1,
+                    max_mapq: 60,
+                    normal_max_mapq: 0,
+                    inner_pos_est: Pos1(bp),
+                },
+            );
+            g_oea_fs.oea_anchors.insert(
+                (1, bin + 1, true),
+                OeaAnchorBucket {
+                    tid: 1,
+                    bin_pos: Pos1(bp + OEA_ANCHOR_BIN_BP),
+                    is_rev: true,
+                    tumor_count: 2,
+                    normal_count: 0,
+                    tumor_clipped_count: 1,
+                    max_mapq: 60,
+                    normal_max_mapq: 0,
+                    inner_pos_est: Pos1(bp + OEA_ANCHOR_BIN_BP),
+                },
+            );
+        }
+        let (loci, d_oea) = g_oea_fs.collect_oea_ins_loci_with_caps(|_, _, _| {});
+        assert_eq!(loci.len(), MAX_PASS2_CLUSTERS);
+        assert_eq!(d_oea, 358);
+        assert_eq!(loci.iter().filter(|l| l.tid == 1).count(), 50);
     }
 }

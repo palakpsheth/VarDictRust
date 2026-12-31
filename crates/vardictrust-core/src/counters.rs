@@ -413,12 +413,13 @@ pub enum SvCapCategory {
     /// Long-read tile collector evictions/skips across `MAX_LONG_READ_TILE_BYTES = 16 MiB`,
     /// `MAX_LONG_READ_CLUSTERS = 1,024`, and `MAX_LONG_READ_TILE_SPANS = 8,192`.
     PoaTileCapEvictions = 10,
-    /// Breakpoint-graph edges dropped at `MAX_TILE_EDGES = 32,768` or `MAX_GLOBAL_GRAPH_BYTES = 128 MiB`.
+    /// Breakpoint-graph edges dropped at `MAX_TILE_EDGES = 32,768..2,097,152` or
+    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB..512 MiB`.
     GraphDroppedEdges = 11,
-    /// Breakpoint-graph OEA anchor bins dropped at `MAX_TILE_OEA_ANCHORS = 16,384` or
-    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB`.
+    /// Breakpoint-graph OEA anchor bins dropped at `MAX_TILE_OEA_ANCHORS = 16,384..1,048,576` or
+    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB..512 MiB`.
     GraphDroppedOeaAnchors = 12,
-    /// Pass 2 BND/OEA candidate clusters truncated at `MAX_PASS2_CLUSTERS = 8,192`.
+    /// Pass 2 BND/OEA candidate clusters truncated at `MAX_PASS2_CLUSTERS = 8,192..32,768`.
     Pass2ClustersCapped = 13,
     /// Pass 2 windows whose BAM/CRAM stream hit `MAX_PASS2_SCAN_READS = 16,384` (or EOF
     /// unplaced-unmapped `UnplacedScanBudget`).
@@ -513,18 +514,20 @@ impl SvCapCategory {
             Self::PoaTileCapEvictions => {
                 "MAX_LONG_READ_TILE_BYTES=16MiB/MAX_LONG_READ_CLUSTERS=1024..65536/MAX_LONG_READ_TILE_SPANS=8192"
             }
-            Self::GraphDroppedEdges => "MAX_TILE_EDGES=32768..2097152/MAX_GLOBAL_GRAPH_BYTES=128MiB",
-            Self::GraphDroppedOeaAnchors => {
-                "MAX_TILE_OEA_ANCHORS=16384..1048576/MAX_GLOBAL_GRAPH_BYTES=128MiB"
+            Self::GraphDroppedEdges => {
+                "MAX_TILE_EDGES=32768..2097152/MAX_GLOBAL_GRAPH_BYTES=128MiB..512MiB"
             }
-            Self::Pass2ClustersCapped => "MAX_PASS2_CLUSTERS=8192",
+            Self::GraphDroppedOeaAnchors => {
+                "MAX_TILE_OEA_ANCHORS=16384..1048576/MAX_GLOBAL_GRAPH_BYTES=128MiB..512MiB"
+            }
+            Self::Pass2ClustersCapped => "MAX_PASS2_CLUSTERS=8192..32768",
             Self::Pass2ScanTruncatedWindows => "MAX_PASS2_SCAN_READS=16384",
             Self::Pass2WindowReadsCappedWindows => {
                 "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096/MAX_OEA_SPAN=dynamic"
             }
             Self::Pass2OffFastaPartnersSkipped => "fasta_fai_missing_contig=skip",
             Self::SvAlignScoreCapped => {
-                "MAX_SEQ_LEN=32768/MAX_DP_CELLS=4194304/MAX_HAP_LEN=16384/MAX_SCORE_READ=8192"
+                "MAX_SEQ_LEN=32768/MAX_DP_CELLS=4194304..67108864/MAX_HAP_LEN=16384/MAX_SCORE_READ=8192"
             }
             Self::BamAuxTagOrOeaCapped => {
                 "SA_TAG_BYTES=dynamic/MM_ML_TAG_BYTES=dynamic/OEA_READ_LEN=dynamic/SA_SEGMENTS=dynamic"

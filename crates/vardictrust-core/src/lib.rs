@@ -1602,6 +1602,16 @@ enum LocalSvPipelineMode<'a> {
 /// identical genomic core and capture coordinates under tiled and untiled runs (`Tiled == Untiled`),
 /// returning `(sv_start, sv_end, logical_windows_capped)`.
 #[inline]
+const fn canonical_sv_grid_floor(pos1: u32, ws: u32) -> u32 {
+    pos1.saturating_sub(1) / ws * ws + 1
+}
+
+#[inline]
+const fn canonical_sv_grid_ceil_end(pos1: u32, ws: u32) -> u32 {
+    canonical_sv_grid_floor(pos1, ws).saturating_add(ws.saturating_sub(1))
+}
+
+#[inline]
 fn align_local_sv_tile_bounds_with_cap(
     raw_start: crate::types::Pos1,
     raw_end: crate::types::Pos1,
@@ -1613,25 +1623,13 @@ fn align_local_sv_tile_bounds_with_cap(
     let max_wins = crate::sv_collect::MAX_LOGICAL_WINDOWS;
     let mut capped = false;
 
-    let unpadded_start = match parent_original_start {
-        Some(orig_s) if raw_start.0 > orig_s.0 => {
-            let k = (raw_start.0 - orig_s.0) / ws;
-            crate::types::Pos1(orig_s.0.saturating_add(k.saturating_mul(ws)))
+    let unpadded_start = crate::types::Pos1(canonical_sv_grid_floor(raw_start.0.max(1), ws));
+    let unpadded_end = match parent_original_end {
+        Some(orig_e) if raw_end.0 < orig_e.0 => {
+            crate::types::Pos1(canonical_sv_grid_ceil_end(raw_end.0.max(1), ws).min(orig_e.0))
         }
-        Some(orig_s) => orig_s,
-        None => raw_start,
-    };
-    let unpadded_end = match (parent_original_start, parent_original_end) {
-        (Some(orig_s), Some(orig_e)) if raw_end.0 >= orig_s.0 && raw_end.0 < orig_e.0 => {
-            let k = (raw_end.0 - orig_s.0) / ws;
-            let win_hi = orig_s
-                .0
-                .saturating_add(k.saturating_add(1).saturating_mul(ws))
-                .saturating_sub(1);
-            crate::types::Pos1(win_hi.min(orig_e.0))
-        }
-        (_, Some(orig_e)) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
-        _ => raw_end,
+        Some(orig_e) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
+        None => raw_end,
     };
 
     let mut sv_start = unpadded_start;
@@ -1647,17 +1645,15 @@ fn align_local_sv_tile_bounds_with_cap(
         capped = true;
     }
 
-    // Pad `sv_start` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) snapped onto the parent
-    // `1,024 bp` grid (preserving exact `core_start = tile_start + w * 1,024` grid alignment).
+    // Pad `sv_start` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) snapped onto the canonical
+    // absolute `1,024 bp` grid (`1, 1025, 2049, ...`) so slice BEDs and full-chromosome WGS BEDs
+    // share identical local-SV window phases (`Slice == WGS`, `Tiled == Untiled`).
     if let Some(orig_s) = parent_original_start {
-        if sv_start.0 > orig_s.0 {
-            let padded_lo = sv_start.0.saturating_sub(halo);
-            let cand_start = if padded_lo > orig_s.0 {
-                let k_pad = (padded_lo - orig_s.0) / ws;
-                crate::types::Pos1(orig_s.0.saturating_add(k_pad.saturating_mul(ws)))
-            } else {
-                orig_s
-            };
+        let grid_orig_s = canonical_sv_grid_floor(orig_s.0.max(1), ws);
+        if sv_start.0 > grid_orig_s {
+            let padded_lo = sv_start.0.saturating_sub(halo).max(1);
+            let cand_start =
+                crate::types::Pos1(canonical_sv_grid_floor(padded_lo, ws).max(grid_orig_s));
             let cand_wins = ((sv_end.0 - cand_start.0) / ws).saturating_add(1);
             if cand_wins <= max_wins {
                 sv_start = cand_start;
@@ -7135,11 +7131,50 @@ fn write_sv_cap_warning_to_stderr(sv_caps: &crate::counters::SvCapTelemetry) {
     }
 }
 
+#[derive(Default)]
+struct CompactionScheduleState {
+    last_oea_compact_tid: Option<u32>,
+    tiles_since_oea_compact: usize,
+}
+
+/// For each flattened tile entry in `tile_batches`, computes `Some(min_future_owned_start)` if any
+/// later tile shares the same `tile_tid`, or `None` when this tile is the final tile on `tile_tid`.
+fn build_tile_compaction_hints(
+    tile_batches: &[Vec<(crate::regions::Tile, Option<TileSketchPlan>)>],
+) -> Vec<Option<u32>> {
+    let flat_plans: Vec<Option<u32>> = tile_batches
+        .iter()
+        .flat_map(|batch| batch.iter().map(|(_, p)| p.as_ref().map(|sp| sp.tile_tid)))
+        .collect();
+    let flat_starts: Vec<Option<u32>> = tile_batches
+        .iter()
+        .flat_map(|batch| batch.iter().map(|(_, p)| p.as_ref().map(|sp| sp.min_pos.0)))
+        .collect();
+    let mut hints = vec![None; flat_plans.len()];
+    let mut suffix_min_by_tid: std::collections::BTreeMap<u32, u32> =
+        std::collections::BTreeMap::new();
+    for idx in (0..flat_plans.len()).rev() {
+        if let (Some(tid), Some(start)) = (
+            flat_plans.get(idx).copied().flatten(),
+            flat_starts.get(idx).copied().flatten(),
+        ) {
+            if let Some(slot) = hints.get_mut(idx) {
+                *slot = suffix_min_by_tid.get(&tid).copied();
+            }
+            let entry = suffix_min_by_tid.entry(tid).or_insert(start);
+            *entry = (*entry).min(start);
+        }
+    }
+    hints
+}
+
 fn record_graph_sketch_merge_caps(
     graph: &mut crate::sv_graph::GlobalSvGraph,
     sketch: crate::sv_graph::TileSvSketch,
     plan: Option<&GraphSvRunPlan>,
     telemetry: Option<&RunTelemetryCounters>,
+    next_min_start: Option<u32>,
+    compact_state: &mut CompactionScheduleState,
 ) {
     if let Some(tel) = telemetry {
         for (&missing_tid, &cnt) in sketch.off_fasta_skipped_by_tid() {
@@ -7190,6 +7225,32 @@ fn record_graph_sketch_merge_caps(
                     delta_sa_segs,
                     loc.as_deref(),
                 );
+            }
+        }
+    }
+    match next_min_start {
+        None => {
+            graph.mark_contig_completed(tile_tid);
+            compact_state.last_oea_compact_tid = None;
+            compact_state.tiles_since_oea_compact = 0;
+        }
+        Some(future_lo) => {
+            if compact_state.last_oea_compact_tid == Some(tile_tid) {
+                compact_state.tiles_since_oea_compact =
+                    compact_state.tiles_since_oea_compact.saturating_add(1);
+            } else {
+                compact_state.last_oea_compact_tid = Some(tile_tid);
+                compact_state.tiles_since_oea_compact = 1;
+            }
+            let safe_cut = future_lo.saturating_sub(65_536);
+            let near_oea_pressure =
+                graph.approx_bytes().saturating_mul(4) >= graph.max_bytes().saturating_mul(3);
+            if compact_state.tiles_since_oea_compact >= 32 || near_oea_pressure {
+                graph.compact_oea_for_tid(tile_tid, Some(safe_cut));
+                compact_state.tiles_since_oea_compact = 0;
+            }
+            if graph.approx_bytes().saturating_mul(5) >= graph.max_bytes().saturating_mul(4) {
+                graph.compact_intra_edges_before(tile_tid, future_lo);
             }
         }
     }
@@ -10047,9 +10108,17 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
         };
 
-    let mut global_sv_graph = graph_sv_plan
-        .is_some()
-        .then(crate::sv_graph::GlobalSvGraph::new);
+    let compaction_hints = graph_sv_plan
+        .as_ref()
+        .map(|_| build_tile_compaction_hints(&tile_batches))
+        .unwrap_or_default();
+    let mut hint_cursor = 0usize;
+    let mut compact_state = CompactionScheduleState::default();
+    let mut global_sv_graph = graph_sv_plan.is_some().then(|| {
+        crate::sv_graph::GlobalSvGraph::with_max_bytes(
+            crate::sys_budget::SysBudget::detect(config.threads).global_sv_graph_bytes,
+        )
+    });
 
     // Process tiles in parallel, print variants in deterministic index order
     crate::runner::run_parallel_batched_for_bam_weighted(
@@ -10512,8 +10581,17 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
         },
         |(output, maybe_sketch)| {
+            let next_min_start = compaction_hints.get(hint_cursor).copied().flatten();
+            hint_cursor = hint_cursor.saturating_add(1);
             if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
-                record_graph_sketch_merge_caps(graph, sketch, graph_sv_plan.as_ref(), telemetry);
+                record_graph_sketch_merge_caps(
+                    graph,
+                    sketch,
+                    graph_sv_plan.as_ref(),
+                    telemetry,
+                    next_min_start,
+                    &mut compact_state,
+                );
             }
             if !matches!(output, SimpleTileOutput::SeamSplit { .. }) {
                 if let Some((prev_reg, prev_held, prev_ts)) = simple_seam.take() {
@@ -11884,9 +11962,17 @@ fn run_somatic<W: EngineWriter>(
         }
     };
 
-    let mut global_sv_graph = graph_sv_plan
-        .is_some()
-        .then(crate::sv_graph::GlobalSvGraph::new);
+    let compaction_hints = graph_sv_plan
+        .as_ref()
+        .map(|_| build_tile_compaction_hints(&tile_batches))
+        .unwrap_or_default();
+    let mut hint_cursor = 0usize;
+    let mut compact_state = CompactionScheduleState::default();
+    let mut global_sv_graph = graph_sv_plan.is_some().then(|| {
+        crate::sv_graph::GlobalSvGraph::with_max_bytes(
+            crate::sys_budget::SysBudget::detect(config.threads).global_sv_graph_bytes,
+        )
+    });
 
     // Process tiles: run both BAMs through pipeline, then somatic postprocess
     crate::runner::run_parallel_batched_for_bam_weighted(
@@ -12772,8 +12858,17 @@ fn run_somatic<W: EngineWriter>(
             }
         },
         |(output, maybe_sketch)| {
+            let next_min_start = compaction_hints.get(hint_cursor).copied().flatten();
+            hint_cursor = hint_cursor.saturating_add(1);
             if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
-                record_graph_sketch_merge_caps(graph, sketch, graph_sv_plan.as_ref(), telemetry);
+                record_graph_sketch_merge_caps(
+                    graph,
+                    sketch,
+                    graph_sv_plan.as_ref(),
+                    telemetry,
+                    next_min_start,
+                    &mut compact_state,
+                );
             }
             if !matches!(output, SomaticTileOutput::SeamSplit { .. }) {
                 if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) =
@@ -25806,5 +25901,63 @@ mod shared_helper_tests {
             !hifi_off_json.contains("\"sv_caps\""),
             "--preset hifi --sv=off must omit sv_caps when SA:Z is unused: {hifi_off_json}"
         );
+    }
+
+    #[test]
+    fn canonical_sv_grid_slice_equals_wgs_and_compaction_hints_suffix_min() {
+        use crate::types::Pos1;
+
+        assert_eq!(canonical_sv_grid_floor(1, 1_024), 1);
+        assert_eq!(canonical_sv_grid_floor(1_024, 1_024), 1);
+        assert_eq!(canonical_sv_grid_floor(1_025, 1_024), 1_025);
+        assert_eq!(canonical_sv_grid_ceil_end(1, 1_024), 1_024);
+        assert_eq!(canonical_sv_grid_ceil_end(1_025, 1_024), 2_048);
+
+        // Slice BED starting at offset `500` must snap to the exact same absolute `1,024 bp`
+        // window bounds as a full-chromosome WGS BED starting at `1`.
+        let slice_bounds = align_local_sv_tile_bounds(
+            Pos1(10_500),
+            Pos1(20_000),
+            Some(Pos1(500)),
+            Some(Pos1(50_000)),
+        );
+        let wgs_bounds = align_local_sv_tile_bounds(
+            Pos1(10_500),
+            Pos1(20_000),
+            Some(Pos1(1)),
+            Some(Pos1(200_000)),
+        );
+        assert_eq!(slice_bounds, wgs_bounds);
+        assert_eq!(slice_bounds, (Pos1(9_217), Pos1(20_608)));
+
+        // Suffix-min compaction hints over interleaved multi-contig batches.
+        let mk_tile = |tid: u32, start: u32, end: u32| {
+            let tile = regions::Tile {
+                chr: "chr".to_string(),
+                start: Pos1(start),
+                end: Pos1(end),
+                gene: String::new(),
+                halo_start: Pos1(start),
+                halo_end: Pos1(end),
+                amplicon: None,
+                original_start: Pos1(start),
+                original_end: Pos1(end),
+            };
+            let plan = TileSketchPlan {
+                tile_tid: tid,
+                prev_covered_end: 0,
+                min_pos: Pos1(start),
+                max_pos: Pos1(end),
+                spans: Box::new([(tid, Pos1(start), Pos1(end))]),
+            };
+            (tile, Some(plan))
+        };
+        let batches = vec![
+            vec![mk_tile(0, 1, 1_000), mk_tile(0, 1_001, 2_000)],
+            vec![mk_tile(1, 1, 500), mk_tile(0, 2_001, 3_000)],
+            vec![mk_tile(1, 501, 1_000)],
+        ];
+        let hints = build_tile_compaction_hints(&batches);
+        assert_eq!(hints, vec![Some(1_001), Some(2_001), Some(501), None, None]);
     }
 }
