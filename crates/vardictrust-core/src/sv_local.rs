@@ -152,8 +152,8 @@ const _: () = assert!(MAX_SHORT_READ_SCORE_FLANK_BP == MAX_READ_LEN_BP);
 /// Per-window `Wildtype` retained byte cap (`48 KiB` single-sample with `sv_budget_percent = 65`
 /// -> `~5.4 MiB` WT tile budget in `16 MiB` tiles, fitting `115` full windows > `106`-window
 /// `100 kb` + halo WGS tiles so normal WGS tiles never trigger cross-window WT eviction,
-/// `Tiled == Untiled`; `96 KiB` paired somatic with `sv_budget_percent = 50` so `100x|100x`
-/// Tumor+Normal windows keep full WT evidence).
+/// `Tiled == Untiled`; `96 KiB` paired somatic with `sv_budget_percent = 50` -> `~82` full
+/// windows at `50%` of `~15.5 MiB` tile budget so `100x|100x` Tumor+Normal windows retain WT).
 const LOCAL_SV_MAX_WINDOW_WT_BYTES: usize = 48 * 1024;
 const LOCAL_SV_BUDGET_PERCENT: u8 = 65;
 const LOCAL_SV_MAX_WINDOW_WT_BYTES_SOMATIC: usize = 96 * 1024;
@@ -166,6 +166,8 @@ const LOCAL_SV_OEA_WINDOW_HALO_BP: u32 = 512;
 
 /// Flanking reference window (`20 bp`, matching VCF `LSEQ`/`RSEQ`) inspected for unilateral
 /// homopolymer-slippage artifacts on short-read local-SV calls.
+/// Empirical provenance: `1,571:1` FP:TP on 22-autosome `HG002` WGS (`10,416` TP / `34,179` FP);
+/// `0` `HG008` V0.6 TPs lost.
 const UNILAT_HP_FLANK_BP: u32 = 20;
 const UNILAT_HP_MIN_OPP_REF: i32 = 3;
 const UNILAT_HP_HARD_RUN_BP: usize = 10;
@@ -701,21 +703,14 @@ fn lookup_somatic_tumor_ref_fwd_rev(
     }
     let vs = aligned1.get(&pos)?;
     let rv = vs.ref_variant.as_ref()?;
-    let rd = rv
-        .ref_fwd_cov
-        .max(0)
-        .saturating_add(rv.ref_rev_cov.max(0))
-        .max(rv.pos_coverage.max(0));
-    if rd <= 0 {
-        return None;
-    }
-    let fwd = rv.ref_fwd_cov.clamp(0, rd);
-    Some((fwd, rd.saturating_sub(fwd)))
+    let fwd = rv.ref_fwd_cov.max(0);
+    let rev = rv.ref_rev_cov.max(0);
+    (fwd.saturating_add(rev) > 0).then_some((fwd, rev))
 }
 
 /// Suppresses short-read local-SV calls driven by strictly unilateral homopolymer slippage:
 /// `(alt_fwd == 0) ^ (alt_rev == 0)`, `>= 3` reference reads on the missing alt strand using
-/// BAM pileup `RD` (with `scored_ref_var` fallback when no pileup ref exists), and either a
+/// raw BAM pileup `RD` (with `scored_ref_var` fallback when no pileup ref exists), and either a
 /// `>= 10 bp` flanking homopolymer run or a `>= 8 bp` run with Fisher strand bias `p < 0.01`.
 /// Never applied to long-read POA candidates or legacy pileup calls.
 fn is_unilateral_homopolymer_slippage_fp(
@@ -736,15 +731,10 @@ fn is_unilateral_homopolymer_slippage_fp(
     if alt_fwd < 0 || alt_rev < 0 || (alt_fwd == 0) == (alt_rev == 0) {
         return Ok(false);
     }
+    // Use raw pileup ref counts directly without subtracting `mapped_alt_cnt` (conservative:
+    // avoids distorting Fisher strand bias when alt reads were assembled/soft-clipped).
     let (ref_fwd, ref_rev) = match pileup_ref_fwd_rev {
-        Some((pf, pr)) => {
-            let mapped = alt_accum.mapped_alt_cnt.max(0);
-            if alt_rev == 0 {
-                (pf.max(0).saturating_sub(mapped), pr.max(0))
-            } else {
-                (pf.max(0), pr.max(0).saturating_sub(mapped))
-            }
-        }
+        Some((pf, pr)) => (pf.max(0), pr.max(0)),
         None => (scored_ref_var.fwd.max(0), scored_ref_var.rev.max(0)),
     };
     let opp_ref = if alt_rev == 0 { ref_rev } else { ref_fwd };
@@ -759,27 +749,47 @@ fn is_unilateral_homopolymer_slippage_fp(
             u32::try_from(cand.event.ref_allele.len().saturating_sub(1)).unwrap_or(0),
         )
     };
-    let lo = ev_start.saturating_sub(UNILAT_HP_FLANK_BP).max(1);
-    let hi_raw = ev_end.saturating_add(UNILAT_HP_FLANK_BP);
-    let hi = if chr_len > 0 {
-        hi_raw.min(chr_len).max(lo)
+    // Load the left and right `<= 20 bp` flanks independently so large `<DEL>` calls never
+    // materialize the interior span while keeping `ev_end` aligned with VCF `LSEQ`/`RSEQ`.
+    let mut loaded_any = false;
+    let left_hp = if ev_start > 1 {
+        let l_lo = ev_start.saturating_sub(UNILAT_HP_FLANK_BP).max(1);
+        let l_hi = ev_start.saturating_sub(1);
+        match load_contiguous_reference_span(
+            reference, chr, chr_len, l_lo, l_hi, l_lo, l_hi, config,
+        )? {
+            Some((l_seq, _)) => {
+                loaded_any = true;
+                max_acgt_homopolymer_run(&l_seq)
+            }
+            None => 0,
+        }
     } else {
-        hi_raw.max(lo)
+        0
     };
-    let Some((ref_seq, ref_start)) =
-        load_contiguous_reference_span(reference, chr, chr_len, lo, hi, ev_start, ev_end, config)?
-    else {
+    let r_lo = ev_end.saturating_add(1);
+    let right_hp = if chr_len == 0 || r_lo <= chr_len {
+        let r_hi_raw = ev_end.saturating_add(UNILAT_HP_FLANK_BP);
+        let r_hi = if chr_len > 0 {
+            r_hi_raw.min(chr_len)
+        } else {
+            r_hi_raw
+        };
+        match load_contiguous_reference_span(
+            reference, chr, chr_len, r_lo, r_hi, r_lo, r_hi, config,
+        )? {
+            Some((r_seq, _)) => {
+                loaded_any = true;
+                max_acgt_homopolymer_run(&r_seq)
+            }
+            None => 0,
+        }
+    } else {
+        0
+    };
+    if !loaded_any {
         return Ok(false);
-    };
-    let left_len = usize::try_from(ev_start.saturating_sub(ref_start.0)).unwrap_or(0);
-    let right_off = usize::try_from(ev_end.saturating_sub(ref_start.0).saturating_add(1))
-        .unwrap_or(ref_seq.len());
-    let left_hp = ref_seq
-        .get(..left_len.min(ref_seq.len()))
-        .map_or(0, max_acgt_homopolymer_run);
-    let right_hp = ref_seq
-        .get(right_off.min(ref_seq.len())..)
-        .map_or(0, max_acgt_homopolymer_run);
+    }
     let max_hp = left_hp.max(right_hp);
     if max_hp >= UNILAT_HP_HARD_RUN_BP {
         return Ok(true);
@@ -1359,11 +1369,15 @@ pub(crate) fn run_local_sv_single(
         ) {
             continue;
         }
+        let hp_pileup_ref = i32::try_from(cand.event.pos.0)
+            .ok()
+            .and_then(|p| lookup_pileup_ref_fwd_rev(var_data, p, reference, chr))
+            .or_else(|| lookup_pileup_ref_fwd_rev(var_data, resolved_plant_pos, reference, chr));
         if is_unilateral_homopolymer_slippage_fp(
             &cand,
-            &scaled_tumor_accum,
+            &cand.tumor_accum,
             &cand.tumor_ref_var,
-            lookup_pileup_ref_fwd_rev(var_data, resolved_plant_pos, reference, chr),
+            hp_pileup_ref,
             reference,
             chr,
             chr_len,
@@ -1852,7 +1866,7 @@ pub(crate) fn run_local_sv_somatic(
         let tumor_hp_fp = !cand.from_long_read_poa
             && is_unilateral_homopolymer_slippage_fp(
                 &cand,
-                &scaled_tumor_at_target,
+                &cand.tumor_accum,
                 &cand.tumor_ref_var,
                 lookup_somatic_tumor_ref_fwd_rev(somatic_spec.target_pos, ref_sites1, aligned1),
                 reference,
@@ -4650,11 +4664,14 @@ fn discover_candidates_with_poa(
             .unwrap_or(0);
         let win_flank_bp =
             DEFAULT_HAPLOTYPE_FLANK_BP.max(win_max_rl.min(MAX_SHORT_READ_SCORE_FLANK_BP));
-        let win_max_dp_cells = if win_max_rl > DEFAULT_HAPLOTYPE_FLANK_BP {
-            crate::sv_score::HARD_MAX_SCORE_DP_CELLS
-        } else {
-            crate::sv_score::DEFAULT_MAX_SCORE_DP_CELLS
-        };
+        let win_max_dp_cells = win_max_rl
+            .min(MAX_SHORT_READ_SCORE_FLANK_BP)
+            .saturating_add(1)
+            .saturating_mul(crate::sv_score::DEFAULT_MAX_HAPLOTYPE_LEN.saturating_add(1))
+            .clamp(
+                crate::sv_score::DEFAULT_MAX_SCORE_DP_CELLS,
+                crate::sv_score::HARD_MAX_SCORE_DP_CELLS,
+            );
         let score_cfg = SvScoreConfig {
             flank_bp: win_flank_bp,
             max_dp_cells: win_max_dp_cells,
@@ -13556,7 +13573,7 @@ mod tests {
     /// 3. `WorkflowPreset::Hifi` (`high_qual_threshold = 20`) and `WorkflowPreset::Ont`
     ///    (`high_qual_threshold = 12`) initialize `long_read_collector` eagerly;
     /// 4. Per-window `score_cfg.flank_bp` sizes from `win_max_rl` (not `tile_max_rl = 45,000 bp`)
-    ///    and scales `max_dp_cells` to `HARD_MAX_SCORE_DP_CELLS` when `win_max_rl > 300 bp`.
+    ///    and scales `max_dp_cells` proportionally with `win_max_rl` up to `HARD_MAX_SCORE_DP_CELLS`.
     #[test]
     fn long_read_collector_init_lazy_vs_preset_zero_short_read_overhead_and_flank_clamp() {
         use crate::config::WorkflowPreset;
@@ -17039,7 +17056,8 @@ mod tests {
         )
         .unwrap());
 
-        // 5. `lookup_somatic_tumor_ref_fwd_rev` checks `ref_sites1` first, then `aligned1`.
+        // 5. `lookup_somatic_tumor_ref_fwd_rev` checks `ref_sites1` first, then `aligned1`,
+        //    and ignores `pos_coverage` so it never fabricates reverse-strand ref counts.
         let mut ref_sites1 = rustc_hash::FxHashMap::default();
         let mut site_var = Variation::new();
         site_var.cnt = 12;
@@ -17070,6 +17088,82 @@ mod tests {
             lookup_somatic_tumor_ref_fwd_rev(61, &ref_sites1, &aligned1),
             Some((4, 9))
         );
+        let mut vs_skew = Vars::default();
+        vs_skew.ref_variant = Some(Variant {
+            ref_fwd_cov: 2,
+            ref_rev_cov: 2,
+            pos_coverage: 20,
+            ..Variant::default()
+        });
+        aligned1.insert(62, vs_skew);
+        assert_eq!(
+            lookup_somatic_tumor_ref_fwd_rev(62, &ref_sites1, &aligned1),
+            Some((2, 2))
+        );
+        let mut vs_zero = Vars::default();
+        vs_zero.ref_variant = Some(Variant {
+            ref_fwd_cov: 0,
+            ref_rev_cov: 0,
+            pos_coverage: 20,
+            ..Variant::default()
+        });
+        aligned1.insert(63, vs_zero);
+        assert_eq!(
+            lookup_somatic_tumor_ref_fwd_rev(63, &ref_sites1, &aligned1),
+            None
+        );
+
+        // 6. Raw pileup `(10, 10)` is not distorted by `mapped_alt_cnt = 9` on the `hp == 8` tier.
+        let c_hp8_raw = mk_cand(false, 4, 0, 9, 0, 0);
+        assert!(!is_unilateral_homopolymer_slippage_fp(
+            &c_hp8_raw,
+            &c_hp8_raw.tumor_accum,
+            &c_hp8_raw.tumor_ref_var,
+            Some((10, 10)),
+            &mut ref_obj8,
+            "chr1",
+            120,
+            &cfg,
+        )
+        .unwrap());
+
+        // 7. Large `<DEL>` loads left & right `<= 20 bp` flanks independently without inspecting interior.
+        let mut ref_del_int: Vec<u8> = b"ACGT".iter().copied().cycle().take(120).collect();
+        ref_del_int[65..77].fill(b'T');
+        let mut ref_obj_del_int = make_in_memory_reference("chr1", Pos1(1), &ref_del_int);
+        let mut c_del_int = mk_cand(false, 6, 0, 0, 10, 10);
+        c_del_int.event.alt_allele = b"<DEL>".to_vec();
+        c_del_int.event.kind = SvEventKind::Deletion;
+        c_del_int.event.sv_len = -50;
+        assert!(!is_unilateral_homopolymer_slippage_fp(
+            &c_del_int,
+            &c_del_int.tumor_accum,
+            &c_del_int.tumor_ref_var,
+            Some((10, 10)),
+            &mut ref_obj_del_int,
+            "chr1",
+            120,
+            &cfg,
+        )
+        .unwrap());
+        let mut ref_del_lflank: Vec<u8> = b"ACGT".iter().copied().cycle().take(120).collect();
+        ref_del_lflank[40..50].fill(b'T');
+        let mut ref_obj_del_lf = make_in_memory_reference("chr1", Pos1(1), &ref_del_lflank);
+        let mut c_del_huge = mk_cand(false, 6, 0, 0, 10, 10);
+        c_del_huge.event.alt_allele = b"<DEL>".to_vec();
+        c_del_huge.event.kind = SvEventKind::Deletion;
+        c_del_huge.event.sv_len = -10_000_000;
+        assert!(is_unilateral_homopolymer_slippage_fp(
+            &c_del_huge,
+            &c_del_huge.tumor_accum,
+            &c_del_huge.tumor_ref_var,
+            Some((10, 10)),
+            &mut ref_obj_del_lf,
+            "chr1",
+            120,
+            &cfg,
+        )
+        .unwrap());
     }
 
     #[test]

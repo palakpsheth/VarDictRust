@@ -1596,13 +1596,14 @@ enum LocalSvPipelineMode<'a> {
     },
 }
 
-/// Snaps split-tile SV collector bounds outward to the parent region's `1,024 bp`
-/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid padded by
+/// Snaps split-tile SV collector bounds outward to the canonical absolute `1,024 bp`
+/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid (`1, 1025, 2049, ...`) padded by
 /// [`crate::sv_collect::DEFAULT_WINDOW_HALO_BP`] (`128 bp`) so every active window has
-/// identical genomic core and capture coordinates under tiled and untiled runs (`Tiled == Untiled`),
-/// returning `(sv_start, sv_end, logical_windows_capped)`.
+/// identical genomic core and capture coordinates under slice/WGS and tiled/untiled runs
+/// (`Slice == WGS`, `Tiled == Untiled`), returning `(sv_start, sv_end, logical_windows_capped)`.
 #[inline]
 const fn canonical_sv_grid_floor(pos1: u32, ws: u32) -> u32 {
+    debug_assert!(ws > 0);
     pos1.saturating_sub(1) / ws * ws + 1
 }
 
@@ -7131,38 +7132,58 @@ fn write_sv_cap_warning_to_stderr(sv_caps: &crate::counters::SvCapTelemetry) {
     }
 }
 
-#[derive(Default)]
-struct CompactionScheduleState {
-    last_oea_compact_tid: Option<u32>,
-    tiles_since_oea_compact: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileCompactionHint {
+    expected_tid: Option<u32>,
+    /// `(min_future_owned_start, min_future_prev_covered_end)` across later tiles on `expected_tid`.
+    next_tid_bounds: Option<(u32, u32)>,
 }
 
-/// For each flattened tile entry in `tile_batches`, computes `Some(min_future_owned_start)` if any
-/// later tile shares the same `tile_tid`, or `None` when this tile is the final tile on `tile_tid`.
+#[derive(Default)]
+struct CompactionScheduleState {
+    tiles_since_oea_by_tid: std::collections::BTreeMap<u32, usize>,
+    tiles_since_intra_by_tid: std::collections::BTreeMap<u32, usize>,
+    bytes_at_last_oea_compact: usize,
+    bytes_at_last_intra_compact: usize,
+}
+
+/// For each flattened tile entry in `tile_batches`, computes a [`TileCompactionHint`] recording
+/// `expected_tid` and `(min_future_owned_start, min_future_prev_covered_end)` across all later
+/// tiles sharing `tile_tid` (or `next_tid_bounds: None` on the final tile for `tile_tid`).
 fn build_tile_compaction_hints(
     tile_batches: &[Vec<(crate::regions::Tile, Option<TileSketchPlan>)>],
-) -> Vec<Option<u32>> {
-    let flat_plans: Vec<Option<u32>> = tile_batches
-        .iter()
-        .flat_map(|batch| batch.iter().map(|(_, p)| p.as_ref().map(|sp| sp.tile_tid)))
-        .collect();
-    let flat_starts: Vec<Option<u32>> = tile_batches
-        .iter()
-        .flat_map(|batch| batch.iter().map(|(_, p)| p.as_ref().map(|sp| sp.min_pos.0)))
-        .collect();
-    let mut hints = vec![None; flat_plans.len()];
-    let mut suffix_min_by_tid: std::collections::BTreeMap<u32, u32> =
+) -> Vec<TileCompactionHint> {
+    let total_tiles: usize = tile_batches.iter().map(Vec::len).sum();
+    let mut hints = vec![
+        TileCompactionHint {
+            expected_tid: None,
+            next_tid_bounds: None,
+        };
+        total_tiles
+    ];
+    let mut suffix_bounds_by_tid: std::collections::BTreeMap<u32, (u32, u32)> =
         std::collections::BTreeMap::new();
-    for idx in (0..flat_plans.len()).rev() {
-        if let (Some(tid), Some(start)) = (
-            flat_plans.get(idx).copied().flatten(),
-            flat_starts.get(idx).copied().flatten(),
-        ) {
-            if let Some(slot) = hints.get_mut(idx) {
-                *slot = suffix_min_by_tid.get(&tid).copied();
+    let mut cursor = total_tiles;
+    for batch in tile_batches.iter().rev() {
+        for (_, plan_opt) in batch.iter().rev() {
+            cursor = cursor.saturating_sub(1);
+            let Some(sp) = plan_opt.as_ref() else {
+                continue;
+            };
+            if let Some(slot) = hints.get_mut(cursor) {
+                *slot = TileCompactionHint {
+                    expected_tid: Some(sp.tile_tid),
+                    next_tid_bounds: suffix_bounds_by_tid.get(&sp.tile_tid).copied(),
+                };
             }
-            let entry = suffix_min_by_tid.entry(tid).or_insert(start);
-            *entry = (*entry).min(start);
+            let cur_bounds = (sp.min_pos.0, sp.prev_covered_end);
+            suffix_bounds_by_tid
+                .entry(sp.tile_tid)
+                .and_modify(|(min_start, min_prev_end)| {
+                    *min_start = (*min_start).min(cur_bounds.0);
+                    *min_prev_end = (*min_prev_end).min(cur_bounds.1);
+                })
+                .or_insert(cur_bounds);
         }
     }
     hints
@@ -7173,7 +7194,7 @@ fn record_graph_sketch_merge_caps(
     sketch: crate::sv_graph::TileSvSketch,
     plan: Option<&GraphSvRunPlan>,
     telemetry: Option<&RunTelemetryCounters>,
-    next_min_start: Option<u32>,
+    hint: Option<TileCompactionHint>,
     compact_state: &mut CompactionScheduleState,
 ) {
     if let Some(tel) = telemetry {
@@ -7192,6 +7213,7 @@ fn record_graph_sketch_merge_caps(
     }
     let prev_edges = graph.dropped_edges();
     let prev_oea = graph.dropped_oea_anchors();
+    let prev_unplaced = graph.dropped_unplaced_qname_hashes();
     let prev_sa_segs = graph.dropped_sa_segments();
     let tile_tid = sketch.tile_tid();
     let owned_lo = sketch.owned_start().0;
@@ -7199,8 +7221,12 @@ fn record_graph_sketch_merge_caps(
     graph.merge_tile_sketch(sketch);
     let delta_edges = graph.dropped_edges().saturating_sub(prev_edges);
     let delta_oea = graph.dropped_oea_anchors().saturating_sub(prev_oea);
+    let delta_unplaced = graph
+        .dropped_unplaced_qname_hashes()
+        .saturating_sub(prev_unplaced);
+    let delta_oea_total = delta_oea.saturating_add(delta_unplaced);
     let delta_sa_segs = graph.dropped_sa_segments().saturating_sub(prev_sa_segs);
-    if delta_edges > 0 || delta_oea > 0 || delta_sa_segs > 0 {
+    if delta_edges > 0 || delta_oea_total > 0 || delta_sa_segs > 0 {
         if let Some(tel) = telemetry {
             let loc = plan
                 .and_then(|p| p.contigs.get(&tile_tid))
@@ -7212,10 +7238,10 @@ fn record_graph_sketch_merge_caps(
                     loc.as_deref(),
                 );
             }
-            if delta_oea > 0 {
+            if delta_oea_total > 0 {
                 tel.sv_caps.record(
                     crate::counters::SvCapCategory::GraphDroppedOeaAnchors,
-                    delta_oea,
+                    delta_oea_total,
                     loc.as_deref(),
                 );
             }
@@ -7228,29 +7254,59 @@ fn record_graph_sketch_merge_caps(
             }
         }
     }
-    match next_min_start {
-        None => {
-            graph.mark_contig_completed(tile_tid);
-            compact_state.last_oea_compact_tid = None;
-            compact_state.tiles_since_oea_compact = 0;
-        }
-        Some(future_lo) => {
-            if compact_state.last_oea_compact_tid == Some(tile_tid) {
-                compact_state.tiles_since_oea_compact =
-                    compact_state.tiles_since_oea_compact.saturating_add(1);
-            } else {
-                compact_state.last_oea_compact_tid = Some(tile_tid);
-                compact_state.tiles_since_oea_compact = 1;
-            }
-            let safe_cut = future_lo.saturating_sub(65_536);
-            let near_oea_pressure =
-                graph.approx_bytes().saturating_mul(4) >= graph.max_bytes().saturating_mul(3);
-            if compact_state.tiles_since_oea_compact >= 32 || near_oea_pressure {
-                graph.compact_oea_for_tid(tile_tid, Some(safe_cut));
-                compact_state.tiles_since_oea_compact = 0;
-            }
-            if graph.approx_bytes().saturating_mul(5) >= graph.max_bytes().saturating_mul(4) {
-                graph.compact_intra_edges_before(tile_tid, future_lo);
+    if let Some(h) = hint {
+        debug_assert_eq!(h.expected_tid, Some(tile_tid));
+        if h.expected_tid == Some(tile_tid) {
+            match h.next_tid_bounds {
+                None => {
+                    graph.mark_contig_completed(tile_tid);
+                    compact_state.tiles_since_oea_by_tid.remove(&tile_tid);
+                    compact_state.tiles_since_intra_by_tid.remove(&tile_tid);
+                    let cur_bytes = graph.approx_bytes();
+                    compact_state.bytes_at_last_oea_compact = cur_bytes;
+                    compact_state.bytes_at_last_intra_compact = cur_bytes;
+                }
+                Some((future_lo, future_prev_cov_end)) => {
+                    let future_owned_floor = future_lo.min(future_prev_cov_end.saturating_add(1));
+                    let safe_cut = future_owned_floor.saturating_sub(65_536);
+                    let cur_bytes = graph.approx_bytes();
+                    let growth_5pct = (graph.max_bytes() / 20).max(1);
+                    let oea_tiles = compact_state
+                        .tiles_since_oea_by_tid
+                        .entry(tile_tid)
+                        .or_insert(0);
+                    *oea_tiles = oea_tiles.saturating_add(1);
+                    let oea_pressure = cur_bytes.saturating_mul(4)
+                        >= graph.max_bytes().saturating_mul(3)
+                        && cur_bytes
+                            >= compact_state
+                                .bytes_at_last_oea_compact
+                                .saturating_add(growth_5pct);
+                    if *oea_tiles >= 32 || oea_pressure {
+                        graph.compact_oea_for_tid(tile_tid, Some(safe_cut));
+                        *oea_tiles = 0;
+                        compact_state.bytes_at_last_oea_compact = graph.approx_bytes();
+                    }
+                    let intra_tiles = compact_state
+                        .tiles_since_intra_by_tid
+                        .entry(tile_tid)
+                        .or_insert(0);
+                    *intra_tiles = intra_tiles.saturating_add(1);
+                    let post_oea_bytes = graph.approx_bytes();
+                    let intra_pressure =
+                        post_oea_bytes.saturating_mul(5) >= graph.max_bytes().saturating_mul(4);
+                    if intra_pressure
+                        && (*intra_tiles >= 32
+                            || post_oea_bytes
+                                >= compact_state
+                                    .bytes_at_last_intra_compact
+                                    .saturating_add(growth_5pct))
+                    {
+                        graph.compact_intra_edges_before(tile_tid, future_owned_floor);
+                        *intra_tiles = 0;
+                        compact_state.bytes_at_last_intra_compact = graph.approx_bytes();
+                    }
+                }
             }
         }
     }
@@ -10581,7 +10637,7 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
         },
         |(output, maybe_sketch)| {
-            let next_min_start = compaction_hints.get(hint_cursor).copied().flatten();
+            let compaction_hint = compaction_hints.get(hint_cursor).copied();
             hint_cursor = hint_cursor.saturating_add(1);
             if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
                 record_graph_sketch_merge_caps(
@@ -10589,7 +10645,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                     sketch,
                     graph_sv_plan.as_ref(),
                     telemetry,
-                    next_min_start,
+                    compaction_hint,
                     &mut compact_state,
                 );
             }
@@ -12858,7 +12914,7 @@ fn run_somatic<W: EngineWriter>(
             }
         },
         |(output, maybe_sketch)| {
-            let next_min_start = compaction_hints.get(hint_cursor).copied().flatten();
+            let compaction_hint = compaction_hints.get(hint_cursor).copied();
             hint_cursor = hint_cursor.saturating_add(1);
             if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
                 record_graph_sketch_merge_caps(
@@ -12866,7 +12922,7 @@ fn run_somatic<W: EngineWriter>(
                     sketch,
                     graph_sv_plan.as_ref(),
                     telemetry,
-                    next_min_start,
+                    compaction_hint,
                     &mut compact_state,
                 );
             }
@@ -25930,8 +25986,8 @@ mod shared_helper_tests {
         assert_eq!(slice_bounds, wgs_bounds);
         assert_eq!(slice_bounds, (Pos1(9_217), Pos1(20_608)));
 
-        // Suffix-min compaction hints over interleaved multi-contig batches.
-        let mk_tile = |tid: u32, start: u32, end: u32| {
+        // Suffix-min compaction hints over interleaved multi-contig batches (including sparse-BED prev_covered_end).
+        let mk_tile = |tid: u32, start: u32, end: u32, prev_covered_end: u32| {
             let tile = regions::Tile {
                 chr: "chr".to_string(),
                 start: Pos1(start),
@@ -25945,7 +26001,7 @@ mod shared_helper_tests {
             };
             let plan = TileSketchPlan {
                 tile_tid: tid,
-                prev_covered_end: 0,
+                prev_covered_end,
                 min_pos: Pos1(start),
                 max_pos: Pos1(end),
                 spans: Box::new([(tid, Pos1(start), Pos1(end))]),
@@ -25953,11 +26009,35 @@ mod shared_helper_tests {
             (tile, Some(plan))
         };
         let batches = vec![
-            vec![mk_tile(0, 1, 1_000), mk_tile(0, 1_001, 2_000)],
-            vec![mk_tile(1, 1, 500), mk_tile(0, 2_001, 3_000)],
-            vec![mk_tile(1, 501, 1_000)],
+            vec![mk_tile(0, 1, 1_000, 0), mk_tile(0, 1_001, 2_000, 1_000)],
+            vec![mk_tile(1, 1, 500, 0), mk_tile(0, 100_001, 101_000, 2_000)],
+            vec![mk_tile(1, 501, 1_000, 500)],
         ];
         let hints = build_tile_compaction_hints(&batches);
-        assert_eq!(hints, vec![Some(1_001), Some(2_001), Some(501), None, None]);
+        assert_eq!(
+            hints,
+            vec![
+                TileCompactionHint {
+                    expected_tid: Some(0),
+                    next_tid_bounds: Some((1_001, 1_000)),
+                },
+                TileCompactionHint {
+                    expected_tid: Some(0),
+                    next_tid_bounds: Some((100_001, 2_000)),
+                },
+                TileCompactionHint {
+                    expected_tid: Some(1),
+                    next_tid_bounds: Some((501, 500)),
+                },
+                TileCompactionHint {
+                    expected_tid: Some(0),
+                    next_tid_bounds: None,
+                },
+                TileCompactionHint {
+                    expected_tid: Some(1),
+                    next_tid_bounds: None,
+                },
+            ]
+        );
     }
 }

@@ -266,12 +266,12 @@ pub struct CollectorConfig {
     pub min_nm_for_sv: i32,
     /// Fixed 64-bit hash seed for deterministic priority reservoir sampling.
     pub reservoir_seed: u64,
-    /// Optional tighter per-window `Wildtype` retained byte cap (`<= raw_win_wt`) preventing
-    /// tile-wide WT eviction from leaking across split-tile boundaries (`Tiled == Untiled`).
+    /// Optional tighter per-window `Wildtype` retained byte cap (clamped to `<= raw_win_wt`)
+    /// preventing tile-wide WT eviction from leaking across split-tile boundaries (`Tiled == Untiled`).
     pub max_window_wt_bytes: Option<usize>,
-    /// Optional wider capture halo (`window_halo_bp..=(window_size_bp / 2)`) applied exclusively
-    /// to placed one-end-anchored (`0x4`, mate mapped) reads so large-insertion OEA anchors
-    /// spanning `> window_halo_bp` from a window seam remain visible to assembly.
+    /// Optional wider capture halo (clamped to `>= window_halo_bp`, validated `<= window_size_bp / 2`)
+    /// applied exclusively to placed one-end-anchored (`0x4`, mate mapped) reads so large-insertion
+    /// OEA anchors spanning `> window_halo_bp` from a window seam remain visible to assembly.
     pub oea_window_halo_bp: Option<u32>,
 }
 
@@ -5987,6 +5987,9 @@ mod tests {
         assert!(evicted_loci.iter().next().unwrap().starts_with("chr13:"));
     }
 
+    /// Real-data provenance:
+    /// Uses verbatim `GRCh38` *FLT3* exon 14-15 prefix (`FLT3_EX14_15_SEQ`) to verify per-window
+    /// WT byte-cap isolation across differing tile budgets and placed-OEA seam halo capture.
     #[test]
     fn pr4_per_window_wt_cap_and_oea_window_halo_isolation() {
         let base_cfg = CollectorConfig::default();
