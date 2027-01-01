@@ -11734,7 +11734,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (63 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (64 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -12298,7 +12298,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=63`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=64`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -13362,8 +13362,8 @@ fn main() {
                 l_hash != ref_l_hash,
             );
         } else if sw_num == 51 {
-            let (_, prereq_h) = run_mask(CompatProfile::from_mask(1u64 << 41), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
-            let (_, coupled_h) = run_mask(CompatProfile::from_mask((1u64 << 41) | (1u64 << 50)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
+            let (_, prereq_h) = run_mask(CompatProfile::from_mask(1u128 << 41), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
+            let (_, coupled_h) = run_mask(CompatProfile::from_mask((1u128 << 41) | (1u128 << 50)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
             assert!(
                 coupled_h != prereq_h && l_hash != off_hash,
                 "Switch 51 ({}) must exhibit live real-BAM coupled {{41,50}} & loo_51 deltas (c_diff={}, l_diff={})",
@@ -13372,9 +13372,9 @@ fn main() {
                 l_hash != off_hash,
             );
         } else if sw_num == 53 {
-            let prereq_m = (1u64 << 14) | (1u64 << 34);
+            let prereq_m = (1u128 << 14) | (1u128 << 34);
             let (_, prereq_h) = run_mask(CompatProfile::from_mask(prereq_m), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
-            let (_, coupled_h) = run_mask(CompatProfile::from_mask(prereq_m | (1u64 << 52)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
+            let (_, coupled_h) = run_mask(CompatProfile::from_mask(prereq_m | (1u128 << 52)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
             assert!(
                 coupled_h != prereq_h && l_hash != off_hash,
                 "Switch 53 ({}) must exhibit live real-BAM coupled {{14,34,52}} & loo_53 deltas (c_diff={}, l_diff={})",
@@ -13443,11 +13443,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 63
+        ab_data["switches"] != 64
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"63-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"64-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")

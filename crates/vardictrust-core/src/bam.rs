@@ -3203,11 +3203,12 @@ impl IndexedSamReader {
                         )
                     })?;
                 let interval = region.interval();
-                let container_offsets = meta
+                let slice_plans = meta
                     .indexed_crai
-                    .query_offsets(reference_sequence_id, interval);
+                    .query_slice_plans(reference_sequence_id, interval);
+                let bypass_cache_on_miss = should_bypass_cram_cache(&slice_plans);
                 let hint_contig = region.name().to_vec();
-                let pinned_slot = if container_offsets.is_empty() {
+                let pinned_slot = if slice_plans.is_empty() {
                     None
                 } else {
                     Some(meta.fasta_repo.warm_contig_slot(&hint_contig))
@@ -3221,8 +3222,10 @@ impl IndexedSamReader {
                         pinned_slot,
                         interval,
                         prefilter: BamPreFilter::none(),
-                        container_offsets: container_offsets.into_iter(),
+                        slice_plans: slice_plans.into_iter(),
+                        pending_blocks: std::collections::VecDeque::new(),
                         current_block: None,
+                        bypass_cache_on_miss,
                         decode_methylation: false,
                         last_sa_tag_dropped: false,
                         last_mm_ml_tag_dropped: false,
@@ -5604,18 +5607,18 @@ impl BamPreFilter {
         )
     }
 
-    /// Evaluates `self` on a [`CachedCramRecord`] at [`CramFeed`] yield time so shared
+    /// Evaluates `self` on a [`CachedCramRecordMeta`] at [`CramFeed`] yield time so shared
     /// [`CRAM_CONTAINER_CACHE`] blocks remain format-neutral and never leak placed OEA
     /// reads across concurrent or subsequent non-OEA callers.
     #[inline]
-    fn matches_cached_cram(&self, record: &CachedCramRecord) -> bool {
+    fn matches_cached_cram_meta(&self, record: &CachedCramRecordMeta, seq_bytes: &[u8]) -> bool {
         self.matches_fields(
-            record.sam.flags,
+            record.flags,
             record.reference_sequence_id.is_some(),
             record.alignment_start.map(usize::from),
-            u32::from(record.sam.mapping_quality.unwrap_or(255)),
-            record.sam.sequence.len(),
-            record.sam.sequence.as_slice() == b"*",
+            u32::from(record.mapping_quality.unwrap_or(255)),
+            seq_bytes.len(),
+            seq_bytes == b"*",
         )
     }
 }
@@ -6867,8 +6870,21 @@ struct CraiSpanEntry {
     start: usize,
     end: usize,
     offset: u64,
+    landmark: u64,
     slice_length: u64,
     orig_idx: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CramSliceSelection {
+    All,
+    Landmarks(Vec<u64>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CramContainerPlan {
+    container_offset: u64,
+    slices: CramSliceSelection,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -6927,6 +6943,7 @@ impl IndexedCrai {
                 start,
                 end,
                 offset,
+                landmark: rec.landmark(),
                 slice_length: rec.slice_length(),
                 orig_idx,
             });
@@ -6991,18 +7008,26 @@ impl IndexedCrai {
             .is_some_and(|g| !g.unbounded_offsets.is_empty())
     }
 
-    fn query_offsets(
+    fn query_slice_plans(
         &self,
         reference_sequence_id: usize,
         region_interval: noodles::core::region::Interval,
-    ) -> Vec<u64> {
+    ) -> Vec<CramContainerPlan> {
         let Some(group) = self.by_ref.get(&reference_sequence_id) else {
             return Vec::new();
         };
         if region_interval.start().is_none() && region_interval.end().is_none() {
             crate::count!(CraiRowsExamined, group.unbounded_offsets.len());
             crate::count!(CraiRowsMatched, group.unbounded_offsets.len());
-            return group.unbounded_offsets.clone();
+            return group
+                .unbounded_offsets
+                .iter()
+                .copied()
+                .map(|container_offset| CramContainerPlan {
+                    container_offset,
+                    slices: CramSliceSelection::All,
+                })
+                .collect();
         }
 
         let q_start = region_interval.start().map(usize::from).unwrap_or(1);
@@ -7017,14 +7042,36 @@ impl IndexedCrai {
         let window = group.valid_spans.get(lower..upper).unwrap_or(&[]);
         crate::count!(CraiRowsExamined, window.len());
 
-        let mut container_offsets: Vec<u64> = Vec::new();
+        let mut seen_slices: rustc_hash::FxHashSet<(u64, u64)> = rustc_hash::FxHashSet::default();
+        let mut plan_idx_by_offset: HashMap<u64, usize> = HashMap::new();
+        let mut plans: Vec<CramContainerPlan> = Vec::new();
+        let mut push_entry = |entry: CraiSpanEntry| {
+            if !seen_slices.insert((entry.offset, entry.landmark)) {
+                return;
+            }
+            if let Some(&plan_idx) = plan_idx_by_offset.get(&entry.offset) {
+                if let Some(CramContainerPlan {
+                    slices: CramSliceSelection::Landmarks(ref mut lms),
+                    ..
+                }) = plans.get_mut(plan_idx)
+                {
+                    lms.push(entry.landmark);
+                }
+            } else {
+                let idx = plans.len();
+                plan_idx_by_offset.insert(entry.offset, idx);
+                plans.push(CramContainerPlan {
+                    container_offset: entry.offset,
+                    slices: CramSliceSelection::Landmarks(vec![entry.landmark]),
+                });
+            }
+        };
+
         if group.is_sorted_by_start {
-            for entry in window {
+            for &entry in window {
                 if entry.end >= q_start {
                     crate::count!(CraiRowsMatched);
-                    if !container_offsets.contains(&entry.offset) {
-                        container_offsets.push(entry.offset);
-                    }
+                    push_entry(entry);
                 }
             }
         } else {
@@ -7036,12 +7083,22 @@ impl IndexedCrai {
             crate::count!(CraiRowsMatched, matched.len());
             matched.sort_by_key(|e| e.orig_idx);
             for entry in matched {
-                if !container_offsets.contains(&entry.offset) {
-                    container_offsets.push(entry.offset);
-                }
+                push_entry(entry);
             }
         }
-        container_offsets
+        plans
+    }
+
+    #[cfg(test)]
+    fn query_offsets(
+        &self,
+        reference_sequence_id: usize,
+        region_interval: noodles::core::region::Interval,
+    ) -> Vec<u64> {
+        self.query_slice_plans(reference_sequence_id, region_interval)
+            .into_iter()
+            .map(|p| p.container_offset)
+            .collect()
     }
 }
 
@@ -7654,21 +7711,138 @@ pub(crate) fn cram_slice_density_in_window(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CramSliceKey {
+    meta_id: u64,
+    /// Bit 63 = `decode_methylation`; bits `0..63` = `container_offset`.
+    container_offset_and_flags: u64,
+    /// `.crai` / container slice landmark byte offset, or `u64::MAX` for whole-container fallback.
+    slice_landmark: u64,
+}
+
+const WHOLE_CONTAINER_LANDMARK: u64 = u64::MAX;
+
+impl CramSliceKey {
+    #[inline]
+    const fn slice(
+        meta_id: u64,
+        container_offset: u64,
+        landmark: u64,
+        decode_methylation: bool,
+    ) -> Self {
+        // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX`), so bit 63 partitions
+        // `decode_methylation == false` vs `decode_methylation == true`.
+        let meth_bit = if decode_methylation { 1u64 << 63 } else { 0u64 };
+        Self {
+            meta_id,
+            container_offset_and_flags: container_offset | meth_bit,
+            slice_landmark: landmark,
+        }
+    }
+
+    #[inline]
+    const fn whole_container(
+        meta_id: u64,
+        container_offset: u64,
+        decode_methylation: bool,
+    ) -> Self {
+        Self::slice(
+            meta_id,
+            container_offset,
+            WHOLE_CONTAINER_LANDMARK,
+            decode_methylation,
+        )
+    }
+
+    #[inline]
+    fn shard_index(self, num_shards: usize) -> usize {
+        cache_shard_index_dynamic(
+            num_shards,
+            self.meta_id,
+            self.container_offset_and_flags ^ self.slice_landmark.rotate_left(17),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
-struct CachedCramRecord {
+struct CachedCramExtraAux {
+    sa: Option<String>,
+    mc: Option<String>,
+    mm: Option<Vec<u8>>,
+    ml: Option<Vec<u8>>,
+    consensus_bases: ConsensusBaseScratch,
+}
+
+impl CachedCramExtraAux {
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.sa.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.mc.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.mm.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.ml.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.consensus_bases.heap_bytes())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedCramRecordMeta {
     reference_sequence_id: Option<usize>,
     alignment_start: Option<noodles::core::Position>,
     alignment_end: Option<noodles::core::Position>,
     reference_name: Option<std::sync::Arc<str>>,
     mate_reference_name: Option<std::sync::Arc<str>>,
+    mate_alignment_start: Option<Pos1>,
+    name_range: (u32, u32),
+    seq_range: (u32, u32),
+    qual_range: (u32, u32),
+    cigar_range: (u32, u32),
+    flags: u16,
+    mapping_quality: Option<u8>,
+    mq: Option<u8>,
+    hp: Option<u8>,
+    duplex_both_strands: bool,
     sa_tag_dropped: bool,
     mm_ml_tag_dropped: bool,
-    sam: SamRecord,
+    template_length: i32,
+    nm: Option<i32>,
+    ps: Option<u32>,
+    consensus_depth: Option<std::num::NonZeroU32>,
+    consensus_mol_id: Option<u64>,
+    extra_aux: Option<Box<CachedCramExtraAux>>,
 }
 
-#[derive(Clone, Debug)]
+#[inline]
+fn arena_slice<T>(buf: &[T], range: (u32, u32)) -> &[T] {
+    let start = range.0 as usize;
+    let end = start.saturating_add(range.1 as usize);
+    buf.get(start..end).unwrap_or(&[])
+}
+
+#[inline]
+fn checked_arena_range(start: usize, len: usize) -> Result<(u32, u32), crate::types::VardictError> {
+    let s = u32::try_from(start).map_err(|_| {
+        crate::types::VardictError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "CRAM arena offset exceeds u32::MAX",
+        ))
+    })?;
+    let l = u32::try_from(len).map_err(|_| {
+        crate::types::VardictError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "CRAM arena slice length exceeds u32::MAX",
+        ))
+    })?;
+    Ok((s, l))
+}
+
+#[derive(Clone, Debug, Default)]
 struct CachedCramContainer {
-    records: Vec<CachedCramRecord>,
+    records: Vec<CachedCramRecordMeta>,
+    names: Vec<u8>,
+    sequences: Vec<u8>,
+    qualities: Vec<u8>,
+    cigars: Vec<(u32, CigarKind)>,
     /// `Some((ref_id, max_span_minus_1))` when every record in `records` belongs to
     /// `Some(ref_id)` with monotonically non-decreasing `alignment_start`, enabling
     /// `O(log N)` binary-search start positioning and `O(1)` post-interval early exit
@@ -7677,7 +7851,18 @@ struct CachedCramContainer {
 }
 
 impl CachedCramContainer {
-    fn from_records(records: Vec<CachedCramRecord>) -> Self {
+    fn from_arena(
+        mut records: Vec<CachedCramRecordMeta>,
+        mut names: Vec<u8>,
+        mut sequences: Vec<u8>,
+        mut qualities: Vec<u8>,
+        mut cigars: Vec<(u32, CigarKind)>,
+    ) -> Self {
+        records.shrink_to_fit();
+        names.shrink_to_fit();
+        sequences.shrink_to_fit();
+        qualities.shrink_to_fit();
+        cigars.shrink_to_fit();
         let sorted_single_ref = (|| -> Option<(usize, usize)> {
             let first = records.first()?;
             let ref_id = first.reference_sequence_id?;
@@ -7705,7 +7890,89 @@ impl CachedCramContainer {
         })();
         Self {
             records,
+            names,
+            sequences,
+            qualities,
+            cigars,
             sorted_single_ref,
+        }
+    }
+
+    #[inline]
+    fn seq_bytes(&self, rec: &CachedCramRecordMeta) -> &[u8] {
+        arena_slice(&self.sequences, rec.seq_range)
+    }
+
+    #[inline]
+    fn fill_sam_record(&self, rec: &CachedCramRecordMeta, out: &mut SamRecord) {
+        out.name.clear();
+        out.name
+            .extend_from_slice(arena_slice(&self.names, rec.name_range));
+        out.flags = rec.flags;
+        copy_opt_arc_str(&mut out.reference_name, &rec.reference_name);
+        out.alignment_start = rec.alignment_start.map(crate::types::Pos1::from);
+        out.alignment_end = rec.alignment_end.map(crate::types::Pos1::from);
+        out.mapping_quality = rec.mapping_quality;
+        out.cigar.clear();
+        out.cigar
+            .extend_from_slice(arena_slice(&self.cigars, rec.cigar_range));
+        out.sequence.clear();
+        out.sequence
+            .extend_from_slice(arena_slice(&self.sequences, rec.seq_range));
+        out.quality_scores.clear();
+        out.quality_scores
+            .extend_from_slice(arena_slice(&self.qualities, rec.qual_range));
+        copy_opt_arc_str(&mut out.mate_reference_name, &rec.mate_reference_name);
+        out.mate_alignment_start = rec.mate_alignment_start;
+        out.template_length = rec.template_length;
+        out.nm = rec.nm;
+        out.mq = rec.mq;
+        out.consensus_depth = rec.consensus_depth;
+        out.duplex_both_strands = rec.duplex_both_strands;
+        out.consensus_mol_id = rec.consensus_mol_id;
+        out.hp = rec.hp;
+        out.ps = rec.ps;
+        if let Some(ref extra) = rec.extra_aux {
+            match extra.sa {
+                Some(ref s) => {
+                    let buf = out.sa.get_or_insert_with(String::new);
+                    buf.clear();
+                    buf.push_str(s);
+                }
+                None => out.sa = None,
+            }
+            match extra.mc {
+                Some(ref s) => {
+                    let buf = out.mc.get_or_insert_with(String::new);
+                    buf.clear();
+                    buf.push_str(s);
+                }
+                None => out.mc = None,
+            }
+            match extra.mm {
+                Some(ref b) => {
+                    let buf = out.mm.get_or_insert_with(Vec::new);
+                    buf.clear();
+                    buf.extend_from_slice(b);
+                }
+                None => out.mm = None,
+            }
+            match extra.ml {
+                Some(ref b) => {
+                    let buf = out.ml.get_or_insert_with(Vec::new);
+                    buf.clear();
+                    buf.extend_from_slice(b);
+                }
+                None => out.ml = None,
+            }
+            out.consensus_bases
+                .clone_from_scratch(&extra.consensus_bases);
+        } else {
+            out.sa = None;
+            out.mc = None;
+            out.mm = None;
+            out.ml = None;
+            out.consensus_bases.clear();
         }
     }
 
@@ -7737,7 +8004,7 @@ impl CachedCramContainer {
 }
 
 impl std::ops::Deref for CachedCramContainer {
-    type Target = [CachedCramRecord];
+    type Target = [CachedCramRecordMeta];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -7750,6 +8017,7 @@ type CachedCramBlock = std::sync::Arc<CachedCramContainer>;
 enum InflightCramState {
     Pending,
     Ready(Option<CachedCramBlock>),
+    Bypassed,
     Failed,
 }
 
@@ -7769,16 +8037,24 @@ impl InflightCramDecode {
 
 #[derive(Default)]
 struct CramContainerCacheShard {
-    lru: LruCacheShard<CachedCramBlock, CRAM_CONTAINER_SLOTS_PER_SHARD>,
-    entry_bytes: Vec<((u64, u64), usize)>,
+    entries: Vec<(CramSliceKey, CachedCramBlock)>,
+    entry_bytes: Vec<(CramSliceKey, usize)>,
     cached_bytes: usize,
-    inflight: Vec<((u64, u64), std::sync::Arc<InflightCramDecode>)>,
+    inflight: Vec<(CramSliceKey, std::sync::Arc<InflightCramDecode>)>,
     #[cfg(test)]
     decodes: usize,
 }
 
 impl CramContainerCacheShard {
-    fn take_tracked_bytes(&mut self, key: (u64, u64)) -> usize {
+    fn get(&mut self, key: CramSliceKey) -> Option<CachedCramBlock> {
+        let idx = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(idx);
+        let val = std::sync::Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(val)
+    }
+
+    fn take_tracked_bytes(&mut self, key: CramSliceKey) -> usize {
         if let Some(pos) = self.entry_bytes.iter().position(|(k, _)| *k == key) {
             let (_, bytes) = self.entry_bytes.swap_remove(pos);
             self.cached_bytes = self.cached_bytes.saturating_sub(bytes);
@@ -7790,34 +8066,34 @@ impl CramContainerCacheShard {
 
     fn insert_with_budget(
         &mut self,
-        key: (u64, u64),
+        key: CramSliceKey,
         block: CachedCramBlock,
         block_bytes: usize,
         max_shard_bytes: usize,
     ) {
-        if let Some(idx) = self.lru.entries.iter().position(|(k, _)| *k == key) {
-            self.lru.entries.remove(idx);
+        if let Some(idx) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(idx);
             let _ = self.take_tracked_bytes(key);
         }
         if block_bytes > max_shard_bytes {
             return;
         }
-        while !self.lru.entries.is_empty()
-            && (self.lru.entries.len() >= CRAM_CONTAINER_SLOTS_PER_SHARD
+        while !self.entries.is_empty()
+            && (self.entries.len() >= CRAM_CONTAINER_SLOTS_PER_SHARD
                 || self.cached_bytes.saturating_add(block_bytes) > max_shard_bytes)
         {
-            let (evicted_key, _) = self.lru.entries.remove(0);
+            let (evicted_key, _) = self.entries.remove(0);
             let _ = self.take_tracked_bytes(evicted_key);
         }
-        self.lru.entries.push((key, block));
+        self.entries.push((key, block));
         self.entry_bytes.push((key, block_bytes));
         self.cached_bytes = self.cached_bytes.saturating_add(block_bytes);
     }
 
     #[cfg(test)]
-    fn remove_key(&mut self, key: (u64, u64)) {
-        if let Some(idx) = self.lru.entries.iter().position(|(k, _)| *k == key) {
-            self.lru.entries.remove(idx);
+    fn remove_key(&mut self, key: CramSliceKey) {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(idx);
         }
         let _ = self.take_tracked_bytes(key);
         let _ = CRAM_LAST_CONTAINER_TLS.try_with(|tls| {
@@ -7832,11 +8108,11 @@ impl CramContainerCacheShard {
     }
 
     fn clear_production(&mut self) {
-        self.lru.clear_production();
         #[cfg(test)]
         {
+            self.entries.retain(|(k, _)| k.meta_id >= TEST_META_ID_BASE);
             self.entry_bytes
-                .retain(|((id, _), _)| *id >= TEST_META_ID_BASE);
+                .retain(|(k, _)| k.meta_id >= TEST_META_ID_BASE);
             self.cached_bytes = self
                 .entry_bytes
                 .iter()
@@ -7845,6 +8121,7 @@ impl CramContainerCacheShard {
         }
         #[cfg(not(test))]
         {
+            self.entries.clear();
             self.entry_bytes.clear();
             self.cached_bytes = 0;
         }
@@ -7853,7 +8130,7 @@ impl CramContainerCacheShard {
 
 struct InflightCramGuard<'a> {
     shard_mutex: &'a std::sync::Mutex<CramContainerCacheShard>,
-    key: (u64, u64),
+    key: CramSliceKey,
     entry: std::sync::Arc<InflightCramDecode>,
     completed: bool,
 }
@@ -7901,6 +8178,32 @@ impl InflightCramGuard<'_> {
         *st = InflightCramState::Ready(result);
         self.entry.cvar.notify_all();
     }
+
+    fn complete_uncached_ready(mut self, result: Option<CachedCramBlock>) {
+        self.completed = true;
+        {
+            let mut shard = self.shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shard
+                .inflight
+                .retain(|(k, w)| !(*k == self.key && std::sync::Arc::ptr_eq(w, &self.entry)));
+        }
+        let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        *st = InflightCramState::Ready(result);
+        self.entry.cvar.notify_all();
+    }
+
+    fn complete_bypassed(mut self) {
+        self.completed = true;
+        {
+            let mut shard = self.shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shard
+                .inflight
+                .retain(|(k, w)| !(*k == self.key && std::sync::Arc::ptr_eq(w, &self.entry)));
+        }
+        let mut st = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        *st = InflightCramState::Bypassed;
+        self.entry.cvar.notify_all();
+    }
 }
 
 impl Drop for InflightCramGuard<'_> {
@@ -7919,7 +8222,7 @@ impl Drop for InflightCramGuard<'_> {
     }
 }
 
-type CramContainerTlsEntry = (u64, (u64, u64), CachedCramBlock);
+type CramContainerTlsEntry = (u64, CramSliceKey, CachedCramBlock);
 
 /// Maximum decoded heap size (`1 MiB`) of one CRAM container kept in the
 /// per-thread [`CRAM_LAST_CONTAINER_TLS`] MRU cursor.
@@ -7946,21 +8249,21 @@ thread_local! {
 }
 
 #[inline]
-fn lookup_cram_container_tls(cur_epoch: u64, key: (u64, u64)) -> Option<CachedCramBlock> {
+fn lookup_cram_container_tls(cur_epoch: u64, key: CramSliceKey) -> Option<CachedCramBlock> {
     CRAM_LAST_CONTAINER_TLS
         .try_with(|tls| {
             let mut slots = tls.try_borrow_mut().ok()?;
-            sweep_stale_tls_slots(&mut slots, |(ep, (meta_id, _), _)| {
-                tls_epoch_valid(*ep, cur_epoch, *meta_id)
+            sweep_stale_tls_slots(&mut slots, |(ep, k, _)| {
+                tls_epoch_valid(*ep, cur_epoch, k.meta_id)
             });
             let [s0, s1] = &mut *slots;
             if let Some((ep, k, block)) = s0.as_ref() {
-                if tls_epoch_valid(*ep, cur_epoch, k.0) && *k == key {
+                if tls_epoch_valid(*ep, cur_epoch, k.meta_id) && *k == key {
                     return Some(std::sync::Arc::clone(block));
                 }
             }
             if let Some((ep, k, block)) = s1.as_ref() {
-                if tls_epoch_valid(*ep, cur_epoch, k.0) && *k == key {
+                if tls_epoch_valid(*ep, cur_epoch, k.meta_id) && *k == key {
                     let hit = std::sync::Arc::clone(block);
                     std::mem::swap(s0, s1);
                     return Some(hit);
@@ -7973,7 +8276,7 @@ fn lookup_cram_container_tls(cur_epoch: u64, key: (u64, u64)) -> Option<CachedCr
 }
 
 #[inline]
-fn store_cram_container_tls(cur_epoch: u64, key: (u64, u64), block: CachedCramBlock) {
+fn store_cram_container_tls(cur_epoch: u64, key: CramSliceKey, block: CachedCramBlock) {
     // Never retain a container in TLS that the shard budget would itself reject:
     // the two strong `Arc`s per thread are outside that budget (finding 12).
     if approx_cram_container_bytes(&block) > MAX_CRAM_TLS_CONTAINER_BYTES {
@@ -7982,10 +8285,10 @@ fn store_cram_container_tls(cur_epoch: u64, key: (u64, u64), block: CachedCramBl
     let live_epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let _ = CRAM_LAST_CONTAINER_TLS.try_with(|tls| {
         if let Ok(mut slots) = tls.try_borrow_mut() {
-            sweep_stale_tls_slots(&mut slots, |(ep, (meta_id, _), _)| {
-                tls_epoch_valid(*ep, live_epoch, *meta_id)
+            sweep_stale_tls_slots(&mut slots, |(ep, k, _)| {
+                tls_epoch_valid(*ep, live_epoch, k.meta_id)
             });
-            if !tls_epoch_valid(cur_epoch, live_epoch, key.0) {
+            if !tls_epoch_valid(cur_epoch, live_epoch, key.meta_id) {
                 return;
             }
             let [s0, s1] = &mut *slots;
@@ -8053,34 +8356,32 @@ fn crai_record_intersects(
 }
 
 /// Approximates total heap memory owned by a decoded [`CachedCramBlock`].
-fn approx_cram_container_bytes(records: &CachedCramBlock) -> usize {
-    let mut total = std::mem::size_of::<CachedCramContainer>().saturating_add(
-        records
-            .records
-            .capacity()
-            .saturating_mul(std::mem::size_of::<CachedCramRecord>()),
-    );
-    for rec in records.iter() {
-        let sam = &rec.sam;
-        let cigar_bytes = sam
-            .cigar
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(u32, CigarKind)>());
-        let rec_heap = sam
-            .name
-            .capacity()
-            .saturating_add(cigar_bytes)
-            .saturating_add(sam.sequence.capacity())
-            .saturating_add(sam.quality_scores.capacity())
-            .saturating_add(sam.reference_name.as_ref().map_or(0, String::capacity))
-            .saturating_add(sam.mate_reference_name.as_ref().map_or(0, String::capacity))
-            .saturating_add(sam.sa.as_ref().map_or(0, String::capacity))
-            .saturating_add(sam.mc.as_ref().map_or(0, String::capacity))
-            .saturating_add(sam.mm.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(sam.ml.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(sam.consensus_bases.heap_bytes())
-            .saturating_add(rec.reference_name.as_deref().map_or(0, str::len))
+fn approx_cram_container_bytes(container: &CachedCramBlock) -> usize {
+    let mut total = std::mem::size_of::<CachedCramContainer>()
+        .saturating_add(
+            container
+                .records
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CachedCramRecordMeta>()),
+        )
+        .saturating_add(container.names.capacity())
+        .saturating_add(container.sequences.capacity())
+        .saturating_add(container.qualities.capacity())
+        .saturating_add(
+            container
+                .cigars
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u32, CigarKind)>()),
+        );
+    for rec in container.iter() {
+        let mut rec_heap = rec
+            .reference_name
+            .as_deref()
+            .map_or(0, str::len)
             .saturating_add(rec.mate_reference_name.as_deref().map_or(0, str::len));
+        if let Some(ref extra) = rec.extra_aux {
+            rec_heap = rec_heap.saturating_add(extra.heap_bytes());
+        }
         total = total.saturating_add(rec_heap);
     }
     total
@@ -8106,7 +8407,7 @@ fn should_cache_cram_container(records: &CachedCramBlock, max_cached_bytes: usiz
 }
 
 fn cram_record_intersects(
-    record: &CachedCramRecord,
+    record: &CachedCramRecordMeta,
     reference_sequence_id: usize,
     region_interval: noodles::core::region::Interval,
 ) -> bool {
@@ -8210,13 +8511,95 @@ fn cram_effective_mapq(
     raw.map(|m| m.get()).unwrap_or(255)
 }
 
-fn cram_record_to_cached(
+#[derive(Default)]
+struct CramArenaBuilder {
+    records: Vec<CachedCramRecordMeta>,
+    names: Vec<u8>,
+    sequences: Vec<u8>,
+    qualities: Vec<u8>,
+    cigars: Vec<(u32, CigarKind)>,
+}
+
+impl CramArenaBuilder {
+    fn for_cram_records(cram_records: &[noodles::cram::Record<'_>]) -> Self {
+        let mut arena = Self {
+            records: Vec::new(),
+            names: Vec::new(),
+            sequences: Vec::new(),
+            qualities: Vec::new(),
+            cigars: Vec::new(),
+        };
+        arena.reserve_for_cram_slice(cram_records);
+        arena
+    }
+
+    fn reserve_for_cram_slice(&mut self, cram_records: &[noodles::cram::Record<'_>]) {
+        use noodles::sam::alignment::record::Cigar as _;
+        use noodles::sam::alignment::Record as _;
+        let mut name_bytes = 0usize;
+        let mut seq_bytes = 0usize;
+        let mut qual_bytes = 0usize;
+        let mut cigar_ops = 0usize;
+        for record in cram_records {
+            name_bytes = name_bytes.saturating_add(record.name().map_or(0, |n| n.len()));
+            seq_bytes = seq_bytes.saturating_add(record.sequence().len());
+            qual_bytes = qual_bytes.saturating_add(record.quality_scores().len());
+            cigar_ops = cigar_ops.saturating_add(record.cigar().len());
+        }
+        self.records.reserve_exact(cram_records.len());
+        self.names.reserve_exact(name_bytes);
+        self.sequences.reserve_exact(seq_bytes);
+        self.qualities.reserve_exact(qual_bytes);
+        self.cigars.reserve_exact(cigar_ops);
+    }
+
+    fn with_capacity_hint(rec_count: usize) -> Self {
+        let cap = rec_count.min(16_384);
+        Self {
+            records: Vec::with_capacity(cap),
+            names: Vec::with_capacity(cap.saturating_mul(24).min(2 * 1024 * 1024)),
+            sequences: Vec::with_capacity(cap.saturating_mul(150).min(8 * 1024 * 1024)),
+            qualities: Vec::with_capacity(cap.saturating_mul(150).min(8 * 1024 * 1024)),
+            cigars: Vec::with_capacity(cap.saturating_mul(2).min(65_536)),
+        }
+    }
+
+    fn finish(self) -> CachedCramContainer {
+        CachedCramContainer::from_arena(
+            self.records,
+            self.names,
+            self.sequences,
+            self.qualities,
+            self.cigars,
+        )
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<CachedCramContainer>()
+            .saturating_add(
+                self.records
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CachedCramRecordMeta>()),
+            )
+            .saturating_add(self.names.capacity())
+            .saturating_add(self.sequences.capacity())
+            .saturating_add(self.qualities.capacity())
+            .saturating_add(
+                self.cigars
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, CigarKind)>()),
+            )
+    }
+}
+
+fn push_cram_record_to_arena(
+    arena: &mut CramArenaBuilder,
     cram_path: &Path,
     record: &noodles::cram::Record<'_>,
     meta: &SharedCramMeta,
     hint_bounds: Option<(usize, usize, usize)>,
     decode_methylation: bool,
-) -> Result<CachedCramRecord, crate::types::VardictError> {
+) -> Result<(), crate::types::VardictError> {
     use noodles::sam::alignment::record::data::field::value::Array;
     use noodles::sam::alignment::record::data::field::{Tag, Value};
     use noodles::sam::alignment::Record as _;
@@ -8230,8 +8613,7 @@ fn cram_record_to_cached(
     // Fast pre-filter for unplaced / unaligned CRAM records: records lacking
     // a reference sequence or alignment start never intersect any indexed
     // region query (`cram_record_intersects` returns `false`), so skip
-    // materializing heap buffers (`name`, `cigar`, `sequence`, `quality_scores`,
-    // `sa`, `mc`) while still validating raw fields.
+    // materializing arena buffers while still validating raw fields.
     if reference_sequence_id.is_none() || alignment_start.is_none() {
         let _ = record.mapping_quality().transpose()?;
         for result in record.cigar().iter() {
@@ -8268,40 +8650,48 @@ fn cram_record_to_cached(
                 }
             }
         }
-        return Ok(CachedCramRecord {
+        arena.records.push(CachedCramRecordMeta {
             reference_sequence_id,
             alignment_start,
             alignment_end: None,
             reference_name: None,
             mate_reference_name: None,
+            mate_alignment_start: None,
+            name_range: (0, 0),
+            seq_range: (0, 0),
+            qual_range: (0, 0),
+            cigar_range: (0, 0),
+            flags: 0,
+            mapping_quality: None,
+            mq: None,
+            hp: None,
+            duplex_both_strands: false,
             sa_tag_dropped: false,
             mm_ml_tag_dropped: false,
-            sam: SamRecord::new(),
+            template_length: 0,
+            nm: None,
+            ps: None,
+            consensus_depth: None,
+            consensus_mol_id: None,
+            extra_aux: None,
         });
+        return Ok(());
     }
-    let mut name = record
-        .name()
-        .map(|n| {
-            let bytes: &[u8] = n.as_ref();
-            bytes.to_vec()
-        })
-        .unwrap_or_default();
-    if name.capacity() > name.len() {
-        name.shrink_to_fit();
+
+    let name_start = arena.names.len();
+    if let Some(n) = record.name() {
+        let bytes: &[u8] = n.as_ref();
+        arena.names.extend_from_slice(bytes);
     }
+    let name_len = arena.names.len().saturating_sub(name_start);
+    let name_range = checked_arena_range(name_start, name_len)?;
     let reference_name = reference_sequence_id
         .and_then(|id| contig_names.get(id))
         .cloned();
     let raw_mapq = record.mapping_quality().transpose()?;
     let mapping_quality = Some(cram_effective_mapq(raw_mapq, (flags & 0x4) != 0));
 
-    // In `noodles-cram 0.100.0`, `Cigar::len()` calls `self.iter().count()`,
-    // boxing and walking all CRAM features just to count ops. Buffer up to 8 ops
-    // on the stack so common Illumina reads allocate once at exact capacity without
-    // per-record `shrink_to_fit` reallocations.
-    let mut cigar_inline = [(0_u32, CigarKind::Match); 8];
-    let mut cigar_inline_len = 0usize;
-    let mut cigar_spill: Vec<(u32, CigarKind)> = Vec::new();
+    let cigar_start = arena.cigars.len();
     let mut alignment_span = 0usize;
     for result in record.cigar().iter() {
         let op = result?;
@@ -8314,27 +8704,11 @@ fn cram_record_to_cached(
                 )
             })?;
         }
-        if cigar_spill.is_empty() {
-            if let Some(slot) = cigar_inline.get_mut(cigar_inline_len) {
-                *slot = (op_len, op.kind());
-                cigar_inline_len += 1;
-            } else {
-                cigar_spill.reserve_exact(16);
-                cigar_spill.extend_from_slice(&cigar_inline);
-                cigar_spill.push((op_len, op.kind()));
-            }
-        } else {
-            cigar_spill.push((op_len, op.kind()));
-        }
+        arena.cigars.push((op_len, op.kind()));
     }
-    let cigar = if cigar_spill.is_empty() {
-        cigar_inline.get(..cigar_inline_len).unwrap_or(&[]).to_vec()
-    } else {
-        if cigar_spill.capacity() > cigar_spill.len() {
-            cigar_spill.shrink_to_fit();
-        }
-        cigar_spill
-    };
+    let cigar_len = arena.cigars.len().saturating_sub(cigar_start);
+    let cigar_range = checked_arena_range(cigar_start, cigar_len)?;
+    let (lead_h, trail_h) = outer_hard_clips(arena_slice(&arena.cigars, cigar_range));
     let alignment_end = match alignment_start {
         Some(start) => Some(checked_alignment_end(start, alignment_span)?),
         None => None,
@@ -8359,36 +8733,40 @@ fn cram_record_to_cached(
     let mate_reference_name = mate_reference_sequence_id
         .and_then(|id| contig_names.get(id))
         .cloned();
-    let mate_alignment_start = record.mate_alignment_start().transpose()?;
+    let mate_alignment_start = record
+        .mate_alignment_start()
+        .transpose()?
+        .map(crate::types::Pos1::from);
     let template_length = record.template_length()?;
 
     let raw_seq = record.sequence();
-    let mut sequence = Vec::with_capacity(raw_seq.len());
+    let seq_start = arena.sequences.len();
+    arena.sequences.reserve(raw_seq.len());
     for (idx, b) in raw_seq.iter().enumerate() {
         let Some(norm) = normalize_cram_base(b) else {
+            let name_bytes = arena_slice(&arena.names, name_range);
             return Err(crate::types::VardictError::Parse(format!(
                 "CRAM {} read {}: non-ASCII base 0x{:02x} at {}",
                 cram_path.display(),
-                String::from_utf8_lossy(&name),
+                String::from_utf8_lossy(name_bytes),
                 b,
                 idx + 1,
             )));
         };
-        sequence.push(norm);
+        arena.sequences.push(norm);
     }
-    if sequence.capacity() > sequence.len() {
-        sequence.shrink_to_fit();
-    }
+    let seq_len = arena.sequences.len().saturating_sub(seq_start);
+    let seq_range = checked_arena_range(seq_start, seq_len)?;
 
     let raw_quals = record.quality_scores();
-    let mut quality_scores = Vec::with_capacity(raw_quals.len());
+    let qual_start = arena.qualities.len();
+    arena.qualities.reserve(raw_quals.len());
     for result in raw_quals.iter() {
         let score = result?;
-        quality_scores.push(score.saturating_add(33));
+        arena.qualities.push(score.saturating_add(33));
     }
-    if quality_scores.capacity() > quality_scores.len() {
-        quality_scores.shrink_to_fit();
-    }
+    let qual_len = arena.qualities.len().saturating_sub(qual_start);
+    let qual_range = checked_arena_range(qual_start, qual_len)?;
 
     const TAG_NM_LOWER: Tag = Tag::new(b'n', b'M');
     const TAG_NM_UPPER: Tag = Tag::EDIT_DISTANCE;
@@ -8412,8 +8790,6 @@ fn cram_record_to_cached(
     let mut mq: Option<u8> = None;
     let mut mm: Option<Vec<u8>> = None;
     let mut ml: Option<Vec<u8>> = None;
-    let seq_len = sequence.len();
-    let (lead_h, trail_h) = outer_hard_clips(&cigar);
     let tag_len_cap = consensus_tag_len_cap(seq_len, lead_h, trail_h);
     let mut consensus_aux = ConsensusAuxState::default();
     let mut consensus_bases = ConsensusBaseScratch::default();
@@ -8509,7 +8885,7 @@ fn cram_record_to_cached(
     }
     let per_base_valid = consensus_bases.finalize(
         flags,
-        &sequence,
+        arena_slice(&arena.sequences, seq_range),
         lead_h,
         trail_h,
         meta.pg_consensus_orientation,
@@ -8522,40 +8898,60 @@ fn cram_record_to_cached(
     } else {
         None
     };
-    let (consensus_depth, duplex_both_strands, consensus_mol_id) = consensus_aux.finish();
-    let duplex_both_strands = duplex_both_strands && per_base_valid;
+    let (mut consensus_depth, mut duplex_both_strands, mut consensus_mol_id) =
+        consensus_aux.finish();
+    duplex_both_strands = duplex_both_strands && per_base_valid;
     let (hp, ps) = hap_aux.finish();
-    let dup_consensus = dup_tags.report(&name);
+    let dup_consensus = dup_tags.report(arena_slice(&arena.names, name_range));
+    if dup_consensus {
+        consensus_depth = None;
+        duplex_both_strands = false;
+        consensus_mol_id = None;
+        consensus_bases.clear();
+    }
 
-    let mut sam = SamRecord {
-        name,
+    let has_consensus_bases = consensus_bases
+        .0
+        .as_ref()
+        .is_some_and(|b| b.present_mask != 0);
+    let extra_aux =
+        if sa.is_some() || mc.is_some() || mm.is_some() || ml.is_some() || has_consensus_bases {
+            Some(Box::new(CachedCramExtraAux {
+                sa,
+                mc,
+                mm,
+                ml,
+                consensus_bases,
+            }))
+        } else {
+            None
+        };
+
+    let rec_meta = CachedCramRecordMeta {
+        reference_sequence_id,
+        alignment_start,
+        alignment_end,
+        reference_name,
+        mate_reference_name,
+        mate_alignment_start,
+        name_range,
+        seq_range,
+        qual_range,
+        cigar_range,
         flags,
-        reference_name: None,
-        alignment_start: alignment_start.map(crate::types::Pos1::from),
-        alignment_end: alignment_end.map(crate::types::Pos1::from),
         mapping_quality,
-        cigar,
-        sequence,
-        quality_scores,
-        mate_reference_name: None,
-        mate_alignment_start: mate_alignment_start.map(crate::types::Pos1::from),
+        mq,
+        hp,
+        duplex_both_strands,
+        sa_tag_dropped,
+        mm_ml_tag_dropped: mm_dropped || ml_dropped,
         template_length,
         nm,
-        sa,
-        mc,
-        mq,
-        consensus_depth,
-        duplex_both_strands,
-        consensus_mol_id,
-        consensus_bases,
-        hp,
         ps,
-        mm,
-        ml,
+        consensus_depth,
+        consensus_mol_id,
+        extra_aux,
     };
-    if dup_consensus {
-        sam.invalidate_consensus_state();
-    }
 
     #[cfg(test)]
     {
@@ -8596,8 +8992,6 @@ fn cram_record_to_cached(
             expected_sam.mm = exp_mm;
             expected_sam.ml = exp_ml;
         }
-        // `RecordBuf` collapses duplicate CRAM aux tags (`IndexMap`, last-seen-wins); mirror the raw
-        // `record.data()` `SAMv1 §1.5` duplicate-consensus-tag invalidation (Issue #204).
         {
             let mut exp_dups = DupAuxTagTracker::default();
             for item in record.data().iter() {
@@ -8608,14 +9002,21 @@ fn cram_record_to_cached(
                 expected_sam.invalidate_consensus_state();
             }
         }
-        let mut check_sam = sam.clone();
-        check_sam.reference_name = reference_name.as_deref().map(str::to_owned);
-        check_sam.mate_reference_name = mate_reference_name.as_deref().map(str::to_owned);
+        let mut check_sam = SamRecord::new();
+        let tmp_container = CachedCramContainer {
+            records: Vec::new(),
+            names: std::mem::take(&mut arena.names),
+            sequences: std::mem::take(&mut arena.sequences),
+            qualities: std::mem::take(&mut arena.qualities),
+            cigars: std::mem::take(&mut arena.cigars),
+            sorted_single_ref: None,
+        };
+        tmp_container.fill_sam_record(&rec_meta, &mut check_sam);
+        arena.names = tmp_container.names;
+        arena.sequences = tmp_container.sequences;
+        arena.qualities = tmp_container.qualities;
+        arena.cigars = tmp_container.cigars;
         if rec_buf.flags().is_unmapped() {
-            // htsjdk's CRAM reader never decodes MAPQ for unmapped records
-            // (`isSegmentUnmapped` jumps past `putfield mappingQuality`), so the
-            // Java default 0 is what `SAMRecord.getMappingQuality()` reports;
-            // the generic SAM fill above would instead keep the stored byte.
             expected_sam.mapping_quality = Some(0);
         }
         assert_eq!(reference_sequence_id, rec_buf.reference_sequence_id());
@@ -8624,16 +9025,148 @@ fn cram_record_to_cached(
         assert_eq!(check_sam, expected_sam);
     }
 
-    Ok(CachedCramRecord {
-        reference_sequence_id,
-        alignment_start,
-        alignment_end,
-        reference_name,
-        mate_reference_name,
-        sa_tag_dropped,
-        mm_ml_tag_dropped: mm_dropped || ml_dropped,
-        sam,
-    })
+    arena.records.push(rec_meta);
+    Ok(())
+}
+
+fn estimate_cram_slice_bytes(cram_records: &[noodles::cram::Record<'_>]) -> usize {
+    use noodles::sam::alignment::Record as _;
+    let n = cram_records.len();
+    if n == 0 {
+        return 0;
+    }
+    let samples = n.min(16);
+    let mut max_seq_len = 0usize;
+    for s in 0..samples {
+        let idx = if samples == 1 {
+            0
+        } else {
+            s.saturating_mul(n - 1) / (samples - 1)
+        };
+        if let Some(rec) = cram_records.get(idx) {
+            max_seq_len = max_seq_len.max(rec.sequence().len());
+        }
+    }
+    let est_rec_bytes = max_seq_len.max(150).saturating_mul(2).saturating_add(160);
+    n.saturating_mul(est_rec_bytes)
+}
+
+fn should_bypass_cram_cache(slice_plans: &[CramContainerPlan]) -> bool {
+    let total_planned_slices: usize = slice_plans.iter().fold(0usize, |acc, p| {
+        let add = match &p.slices {
+            CramSliceSelection::All => 1,
+            CramSliceSelection::Landmarks(lms) => lms.len(),
+        };
+        acc.saturating_add(add)
+    });
+    let total_cache_slots = cram_container_cache_shards()
+        .len()
+        .saturating_mul(CRAM_CONTAINER_SLOTS_PER_SHARD);
+    total_planned_slices > total_cache_slots
+}
+
+/// Filter-before-materialize CRAM slice decoder used strictly on non-cached direct fast paths
+/// (self-thrashing `> total_cache_slots` queries or oversized slices exceeding cache bounds).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct CRAM fast path threads query filter, telemetry, and arena bounds together"
+)]
+fn filter_and_materialize_cram_slice(
+    cram_path: &Path,
+    cram_records: &[noodles::cram::Record<'_>],
+    meta: &SharedCramMeta,
+    hint_bounds: Option<(usize, usize, usize)>,
+    decode_methylation: bool,
+    query_ref_id: usize,
+    interval: noodles::core::region::Interval,
+    prefilter: BamPreFilter,
+    dup_tel: &mut FeedDupTelemetry,
+) -> Result<CachedCramContainer, crate::types::VardictError> {
+    use noodles::sam::alignment::Record as _;
+
+    let header = &meta.header;
+    let mut arena = CramArenaBuilder::with_capacity_hint(cram_records.len().min(1024));
+    for record in cram_records {
+        let flags = record.flags()?.bits();
+        let ref_id = record.reference_sequence_id(header).transpose()?;
+        if ref_id != Some(query_ref_id) {
+            crate::count!(CramRecordsSkippedPreMaterialize);
+            continue;
+        }
+        let Some(start) = record.alignment_start().transpose()? else {
+            crate::count!(CramRecordsSkippedPreMaterialize);
+            continue;
+        };
+        let aln_span = if (flags & 0x4) != 0 {
+            let mut span = 0usize;
+            for op_res in record.cigar().iter() {
+                let op = op_res?;
+                if op.kind().consumes_reference() {
+                    span = span.checked_add(op.len()).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "CRAM CIGAR alignment_span overflow",
+                        )
+                    })?;
+                }
+            }
+            span
+        } else {
+            record.alignment_span().transpose()?.unwrap_or(0)
+        };
+        let aln_end = checked_alignment_end(start, aln_span)?;
+        if (interval.start().is_some() || interval.end().is_some())
+            && !interval.intersects((start..=aln_end).into())
+        {
+            crate::count!(CramRecordsSkippedPreMaterialize);
+            continue;
+        }
+        let raw_mapq = record.mapping_quality().transpose()?;
+        let eff_mapq = u32::from(cram_effective_mapq(raw_mapq, (flags & 0x4) != 0));
+        let raw_seq = record.sequence();
+        let seq_len = raw_seq.len();
+        // Match cached path: `normalize_cram_base(b'*')` yields `Some(b'N')`, so normalized
+        // `seq_bytes` is never literal `b"*"`.
+        let seq_is_star = false;
+        let pos_1based = Some(usize::from(start));
+        if !prefilter.matches_fields(flags, true, pos_1based, eff_mapq, seq_len, seq_is_star) {
+            if dup_tel.enabled
+                && (flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                && dup_tel.in_span(Some(start), Some(aln_end))
+            {
+                if prefilter.is_filtered_solely_by_dup_no_mapq(
+                    flags,
+                    true,
+                    pos_1based,
+                    seq_len,
+                    seq_is_star,
+                ) {
+                    dup_tel.dup_filtered = dup_tel.dup_filtered.saturating_add(1);
+                } else if prefilter.min_mapq.is_some()
+                    && prefilter.is_primary_passed_no_mapq(
+                        flags,
+                        true,
+                        pos_1based,
+                        seq_len,
+                        seq_is_star,
+                    )
+                {
+                    dup_tel.primary_passed = dup_tel.primary_passed.saturating_add(1);
+                }
+            }
+            crate::count!(CramRecordsSkippedPreMaterialize);
+            continue;
+        }
+        push_cram_record_to_arena(
+            &mut arena,
+            cram_path,
+            record,
+            meta,
+            hint_bounds,
+            decode_methylation,
+        )?;
+    }
+    Ok(arena.finish())
 }
 
 fn read_cram_itf8<R: std::io::Read + ?Sized>(reader: &mut R) -> std::io::Result<i32> {
@@ -9682,38 +10215,26 @@ fn fetch_cram_container(
     hint_contig: &[u8],
     pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
-    fetch_cram_container_with_opts(
-        path,
-        meta,
+    let plan = CramContainerPlan {
         container_offset,
-        hint_contig,
-        pinned_slot,
-        false,
-    )
-}
-
-fn fetch_cram_container_with_opts(
-    path: &Path,
-    meta: &std::sync::Arc<SharedCramMeta>,
-    container_offset: u64,
-    hint_contig: &[u8],
-    pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
-    decode_methylation: bool,
-) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
+        slices: CramSliceSelection::All,
+    };
     let global_shards = cram_container_cache_shards();
     let shard_budget = crate::sys_budget::default_budget().cram_shard_max_bytes;
     let container_cap = MAX_CACHED_CRAM_CONTAINER_BYTES.min(shard_budget);
-    fetch_cram_container_in_opts(
+    let mut blocks = fetch_cram_plan_slices_in_opts(
         path,
         meta,
-        container_offset,
+        &plan,
         hint_contig,
         pinned_slot,
         global_shards,
         container_cap,
         shard_budget,
-        decode_methylation,
-    )
+        false,
+        None,
+    )?;
+    Ok(blocks.pop())
 }
 
 #[cfg(test)]
@@ -9726,17 +10247,23 @@ fn fetch_cram_container_in(
     cache: &[std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS],
     max_cached_bytes: usize,
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
-    fetch_cram_container_in_opts(
+    let plan = CramContainerPlan {
+        container_offset,
+        slices: CramSliceSelection::All,
+    };
+    let mut blocks = fetch_cram_plan_slices_in_opts(
         path,
         meta,
-        container_offset,
+        &plan,
         hint_contig,
         pinned_slot,
         cache,
         max_cached_bytes,
         MAX_SHARD_CACHED_CRAM_BYTES,
         false,
-    )
+        None,
+    )?;
+    Ok(blocks.pop())
 }
 
 fn read_and_prevalidate_cram_container(
@@ -9903,73 +10430,209 @@ fn read_and_prevalidate_cram_container(
     }
 }
 
-fn fetch_cram_container_in_opts(
+struct CramDirectFilter<'a> {
+    reference_sequence_id: usize,
+    interval: noodles::core::region::Interval,
+    prefilter: BamPreFilter,
+    bypass_cache_on_miss: bool,
+    dup_tel: &'a mut FeedDupTelemetry,
+}
+
+#[inline]
+fn lookup_cached_cram_key(
+    cache: &[std::sync::Mutex<CramContainerCacheShard>],
+    key: CramSliceKey,
+    start_epoch: Option<u64>,
+) -> Option<CachedCramBlock> {
+    if let Some(ep) = start_epoch {
+        if let Some(block) = lookup_cram_container_tls(ep, key) {
+            return Some(block);
+        }
+    }
+    let shard_idx = key.shard_index(cache.len());
+    let shard_mutex = cache.get(shard_idx)?;
+    let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let block = shard.get(key)?;
+    if let Some(ep) = start_epoch {
+        store_cram_container_tls(ep, key, std::sync::Arc::clone(&block));
+    }
+    Some(block)
+}
+
+#[inline]
+fn store_cached_cram_key(
+    cache: &[std::sync::Mutex<CramContainerCacheShard>],
+    key: CramSliceKey,
+    block: &CachedCramBlock,
+    max_container_bytes: usize,
+    max_shard_bytes: usize,
+    start_epoch: Option<u64>,
+) {
+    let Some(block_bytes) = cacheable_cram_container_bytes(block, max_container_bytes) else {
+        return;
+    };
+    if start_epoch
+        .is_some_and(|ep| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != ep)
+    {
+        return;
+    }
+    let shard_idx = key.shard_index(cache.len());
+    if let Some(shard_mutex) = cache.get(shard_idx) {
+        let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if start_epoch
+            .is_some_and(|ep| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != ep)
+        {
+            return;
+        }
+        shard.insert_with_budget(
+            key,
+            std::sync::Arc::clone(block),
+            block_bytes,
+            max_shard_bytes,
+        );
+        if let Some(ep) = start_epoch {
+            if block_bytes <= max_shard_bytes {
+                store_cram_container_tls(ep, key, std::sync::Arc::clone(block));
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slice-granular CRAM fetch threads cache bounds, inflight dedup, and optional direct prefilter"
+)]
+fn fetch_cram_plan_slices_in_opts(
     path: &Path,
     meta: &std::sync::Arc<SharedCramMeta>,
-    container_offset: u64,
+    plan: &CramContainerPlan,
     hint_contig: &[u8],
     pinned_slot: Option<&std::sync::Arc<ContigSlot>>,
     cache: &[std::sync::Mutex<CramContainerCacheShard>],
     max_container_bytes: usize,
     max_shard_bytes: usize,
     decode_methylation: bool,
-) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
-    // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX == 0x7FFF_FFFF_FFFF_FFFF`),
-    // so bit 63 is guaranteed 0 on valid `container_offset`s and cleanly partitions
-    // `decode_methylation == false` vs `decode_methylation == true` cached blocks.
-    let key = (
-        meta.id,
-        container_offset | (u64::from(decode_methylation) << 63),
-    );
-    let shard_idx = cache_shard_index_dynamic(cache.len(), meta.id, container_offset);
+    mut direct_filter: Option<CramDirectFilter<'_>>,
+) -> Result<Vec<CachedCramBlock>, crate::types::VardictError> {
+    let container_offset = plan.container_offset;
     let is_global_cache = CRAM_CONTAINER_CACHE
         .get()
         .is_some_and(|global| std::ptr::eq(cache, global.as_slice()));
     let start_epoch =
         is_global_cache.then(|| BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire));
-    if let Some(ep) = start_epoch {
-        if let Some(records) = lookup_cram_container_tls(ep, key) {
-            return Ok(Some(records));
-        }
-    }
 
-    let inflight_guard = if let Some(shard_mutex) = cache.get(shard_idx) {
-        loop {
-            let waiter_opt = {
-                let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(records) = shard.lru.get(key) {
-                    if let Some(ep) = start_epoch {
-                        store_cram_container_tls(ep, key, std::sync::Arc::clone(&records));
+    let single_coord_key = match &plan.slices {
+        CramSliceSelection::All => Some(CramSliceKey::whole_container(
+            meta.id,
+            container_offset,
+            decode_methylation,
+        )),
+        CramSliceSelection::Landmarks(lms) => {
+            if let [only_lm] = lms.as_slice() {
+                Some(CramSliceKey::slice(
+                    meta.id,
+                    container_offset,
+                    *only_lm,
+                    decode_methylation,
+                ))
+            } else {
+                None
+            }
+        }
+    };
+
+    let mut resolved_slots: Vec<Option<CachedCramBlock>> = Vec::new();
+    let mut missed_landmarks: Vec<(usize, u64)> = Vec::new();
+    let bypass_on_miss = direct_filter
+        .as_ref()
+        .is_some_and(|f| f.bypass_cache_on_miss);
+    let mut force_direct_bypass = bypass_on_miss;
+
+    let inflight_guard = if let Some(key) = single_coord_key {
+        if bypass_on_miss {
+            if let Some(block) = lookup_cached_cram_key(cache, key, start_epoch) {
+                return Ok(vec![block]);
+            }
+            None
+        } else {
+            if let Some(ep) = start_epoch {
+                if let Some(block) = lookup_cram_container_tls(ep, key) {
+                    return Ok(vec![block]);
+                }
+            }
+            let shard_idx = key.shard_index(cache.len());
+            if let Some(shard_mutex) = cache.get(shard_idx) {
+                loop {
+                    let waiter_opt = {
+                        let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(block) = shard.get(key) {
+                            if let Some(ep) = start_epoch {
+                                store_cram_container_tls(ep, key, std::sync::Arc::clone(&block));
+                            }
+                            return Ok(vec![block]);
+                        }
+                        if let Some((_, waiter)) = shard.inflight.iter().find(|(k, _)| *k == key) {
+                            Some(std::sync::Arc::clone(waiter))
+                        } else {
+                            let inflight = std::sync::Arc::new(InflightCramDecode::new());
+                            shard.inflight.push((key, std::sync::Arc::clone(&inflight)));
+                            break Some(InflightCramGuard {
+                                shard_mutex,
+                                key,
+                                entry: inflight,
+                                completed: false,
+                            });
+                        }
+                    };
+                    if let Some(waiter) = waiter_opt {
+                        let mut st = waiter.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while matches!(*st, InflightCramState::Pending) {
+                            st = waiter.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match *st {
+                            InflightCramState::Ready(ref opt) => {
+                                return Ok(opt.clone().into_iter().collect());
+                            }
+                            InflightCramState::Bypassed => {
+                                force_direct_bypass = true;
+                                break None;
+                            }
+                            InflightCramState::Failed | InflightCramState::Pending => continue,
+                        }
                     }
-                    return Ok(Some(records));
                 }
-                if let Some((_, waiter)) = shard.inflight.iter().find(|(k, _)| *k == key) {
-                    Some(std::sync::Arc::clone(waiter))
-                } else {
-                    let inflight = std::sync::Arc::new(InflightCramDecode::new());
-                    shard.inflight.push((key, std::sync::Arc::clone(&inflight)));
-                    break Some(InflightCramGuard {
-                        shard_mutex,
-                        key,
-                        entry: inflight,
-                        completed: false,
-                    });
-                }
-            };
-            if let Some(waiter) = waiter_opt {
-                let mut st = waiter.state.lock().unwrap_or_else(|e| e.into_inner());
-                while matches!(*st, InflightCramState::Pending) {
-                    st = waiter.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-                match *st {
-                    InflightCramState::Ready(ref opt) => return Ok(opt.clone()),
-                    InflightCramState::Failed | InflightCramState::Pending => continue,
-                }
+            } else {
+                None
             }
         }
     } else {
+        if let CramSliceSelection::Landmarks(ref lms) = plan.slices {
+            resolved_slots.resize_with(lms.len(), || None);
+            for (idx, &lm) in lms.iter().enumerate() {
+                let key = CramSliceKey::slice(meta.id, container_offset, lm, decode_methylation);
+                if let Some(block) = lookup_cached_cram_key(cache, key, start_epoch) {
+                    if let Some(slot) = resolved_slots.get_mut(idx) {
+                        *slot = Some(block);
+                    }
+                } else {
+                    missed_landmarks.push((idx, lm));
+                }
+            }
+            if missed_landmarks.is_empty() {
+                return Ok(resolved_slots.into_iter().flatten().collect());
+            }
+        }
         None
     };
+
+    if single_coord_key.is_some() {
+        if let CramSliceSelection::Landmarks(ref lms) = plan.slices {
+            resolved_slots.resize_with(lms.len(), || None);
+            if let Some(&lm) = lms.first() {
+                missed_landmarks.push((0, lm));
+            }
+        }
+    }
 
     let pre_hint_bounds = pinned_slot
         .filter(|slot| slot.name.as_slice() == hint_contig)
@@ -9999,7 +10662,7 @@ fn fetch_cram_container_in_opts(
         if let Some(g) = inflight_guard {
             g.complete(None, max_container_bytes, max_shard_bytes, start_epoch);
         }
-        return Ok(None);
+        return Ok(Vec::new());
     };
 
     let (hint_repo, hint_seq) = match pinned_slot {
@@ -10029,6 +10692,30 @@ fn fetch_cram_container_in_opts(
         }
     }
 
+    let hdr_landmarks = container.header().landmarks();
+    let use_slice_select = !missed_landmarks.is_empty()
+        && missed_landmarks.iter().all(|&(_, lm)| {
+            usize::try_from(lm)
+                .ok()
+                .is_some_and(|lm_usize| hdr_landmarks.contains(&lm_usize))
+        });
+
+    // If a synthetic `.crai` has a landmark absent from the container header, fall back
+    // to whole-container decode once (never duplicating reads across missed slots).
+    if !use_slice_select && matches!(plan.slices, CramSliceSelection::Landmarks(_)) {
+        let whole_key =
+            CramSliceKey::whole_container(meta.id, container_offset, decode_methylation);
+        if let Some(block) = lookup_cached_cram_key(cache, whole_key, start_epoch) {
+            meta.fasta_repo.reclaim_delegated_bytes(hint_contig);
+            if let Some(g) = inflight_guard {
+                // `g.key` is the missing `.crai` landmark, not `whole_key`; broadcast `Ready`
+                // without inserting `whole_block` under the bogus landmark key.
+                g.complete_uncached_ready(Some(std::sync::Arc::clone(&block)));
+            }
+            return Ok(vec![block]);
+        }
+    }
+
     crate::count!(CramContainerDecodes);
     #[cfg(test)]
     if is_global_cache {
@@ -10036,85 +10723,225 @@ fn fetch_cram_container_in_opts(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(test)]
-    if let Some(shard_mutex) = cache.get(shard_idx) {
-        shard_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .decodes += 1;
+    if let Some(key) = single_coord_key {
+        let shard_idx = key.shard_index(cache.len());
+        if let Some(shard_mutex) = cache.get(shard_idx) {
+            shard_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .decodes += 1;
+        }
+    }
+
+    enum DecodeOutcome {
+        PerSlice(Vec<(usize, u64, CachedCramBlock, bool)>),
+        WholeContainer(CachedCramBlock, bool),
     }
 
     // guideline deviation: M-PANIC-CONTINUATION — defensive boundary converting upstream noodles-cram parser panics on malformed untrusted CRAM inputs into io::ErrorKind::InvalidData without shared mutable state
     let decoded_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> Result<Vec<CachedCramRecord>, crate::types::VardictError> {
+        || -> Result<DecodeOutcome, crate::types::VardictError> {
             let compression_header = container.compression_header()?;
-            let record_count = container.header().record_count();
-            let mut out_records = Vec::with_capacity(record_count.min(16_384));
 
-            for slice_res in container.slices() {
-                let slice = slice_res?;
-                let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
-                let cram_records = slice.records(
-                    hint_repo.clone(),
-                    &meta.header,
-                    &compression_header,
-                    &core_data_src,
-                    &external_data_srcs,
-                )?;
-                if out_records.len().saturating_add(cram_records.len()) > MAX_CRAM_CONTAINER_RECORDS
-                {
+            if use_slice_select {
+                let mut results: Vec<(usize, u64, CachedCramBlock, bool)> =
+                    Vec::with_capacity(missed_landmarks.len());
+                for (slice_res, &lm_usize) in container.slices().zip(hdr_landmarks.iter()) {
+                    let lm_u64 = lm_usize as u64;
+                    let Some(&(slot_idx, _)) = missed_landmarks.iter().find(|&&(_, m)| m == lm_u64)
+                    else {
+                        let _ = slice_res?;
+                        continue;
+                    };
+                    let slice = slice_res?;
+                    let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
+                    let cram_records = slice.records(
+                        hint_repo.clone(),
+                        &meta.header,
+                        &compression_header,
+                        &core_data_src,
+                        &external_data_srcs,
+                    )?;
+                    if cram_records.len() > MAX_CRAM_CONTAINER_RECORDS {
+                        return Err(crate::types::VardictError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "CRAM slice decoded records in '{}' exceed maximum allowed ({MAX_CRAM_CONTAINER_RECORDS})",
+                                path.display()
+                            ),
+                        )));
+                    }
+                    crate::count!(CramSlicesDecoded);
+                    crate::count!(CramRecordsVisited, cram_records.len());
+
+                    let est_bytes = estimate_cram_slice_bytes(&cram_records);
+                    let use_direct = force_direct_bypass || est_bytes > max_container_bytes;
+                    let (block, cacheable) =
+                        if let (true, Some(df)) = (use_direct, direct_filter.as_mut()) {
+                            let container_blk = filter_and_materialize_cram_slice(
+                                path,
+                                &cram_records,
+                                meta,
+                                hint_bounds,
+                                decode_methylation,
+                                df.reference_sequence_id,
+                                df.interval,
+                                df.prefilter,
+                                df.dup_tel,
+                            )?;
+                            (std::sync::Arc::new(container_blk), false)
+                        } else {
+                            let mut arena = CramArenaBuilder::for_cram_records(&cram_records);
+                            for record in cram_records {
+                                push_cram_record_to_arena(
+                                    &mut arena,
+                                    path,
+                                    &record,
+                                    meta,
+                                    hint_bounds,
+                                    decode_methylation,
+                                )?;
+                            }
+                            (std::sync::Arc::new(arena.finish()), true)
+                        };
+                    results.push((slot_idx, lm_u64, block, cacheable));
+                    if results.len() == missed_landmarks.len() {
+                        break;
+                    }
+                }
+                if results.len() != missed_landmarks.len() {
                     return Err(crate::types::VardictError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
-                            "CRAM container decoded records in '{}' exceed maximum allowed ({MAX_CRAM_CONTAINER_RECORDS})",
+                            "CRAM container header in '{}' lists landmarks absent from decoded slices",
                             path.display()
                         ),
                     )));
                 }
-
-                crate::count!(CramRecordsVisited, cram_records.len());
-                out_records.reserve(cram_records.len());
-                for record in cram_records {
-                    let mut cached = cram_record_to_cached(
-                        path,
-                        &record,
-                        meta,
-                        hint_bounds,
-                        decode_methylation,
+                Ok(DecodeOutcome::PerSlice(results))
+            } else {
+                let mut total_recs = 0usize;
+                let mut use_direct_whole = force_direct_bypass && direct_filter.is_some();
+                let mut arena = CramArenaBuilder::with_capacity_hint(0);
+                for slice_res in container.slices() {
+                    let slice = slice_res?;
+                    let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
+                    let cram_records = slice.records(
+                        hint_repo.clone(),
+                        &meta.header,
+                        &compression_header,
+                        &core_data_src,
+                        &external_data_srcs,
                     )?;
-                    if cached.sam.nm.is_none()
-                        && cached.reference_sequence_id.is_some()
-                        && cached.alignment_start.is_some()
-                    {
-                        match cached.reference_name.as_deref() {
-                            Some(rn) if rn.as_bytes() == hint_contig => {
-                                if let Some(seq) = hint_seq.as_deref() {
-                                    cached.sam.nm = compute_cram_nm(
-                                        &cached.sam,
-                                        SharedFastaRepo::unpadded_slice(seq),
-                                    );
-                                }
-                            }
-                            Some(rn) => {
-                                if let Some(ref seq) = meta.fasta_repo.warm_contig(rn.as_bytes()).1
-                                {
-                                    cached.sam.nm = compute_cram_nm(
-                                        &cached.sam,
-                                        SharedFastaRepo::unpadded_slice(seq),
-                                    );
-                                }
-                            }
-                            None => {}
+                    total_recs = total_recs.saturating_add(cram_records.len());
+                    if total_recs > MAX_CRAM_CONTAINER_RECORDS {
+                        return Err(crate::types::VardictError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "CRAM container decoded records in '{}' exceed maximum allowed ({MAX_CRAM_CONTAINER_RECORDS})",
+                                path.display()
+                            ),
+                        )));
+                    }
+                    crate::count!(CramSlicesDecoded);
+                    crate::count!(CramRecordsVisited, cram_records.len());
+
+                    if !use_direct_whole && direct_filter.is_some() {
+                        let est_total = arena
+                            .approx_bytes()
+                            .saturating_add(estimate_cram_slice_bytes(&cram_records));
+                        if est_total > max_container_bytes {
+                            use_direct_whole = true;
                         }
                     }
-                    out_records.push(cached);
+
+                    if use_direct_whole {
+                        if let Some(ref mut df) = direct_filter {
+                            let filtered = filter_and_materialize_cram_slice(
+                                path,
+                                &cram_records,
+                                meta,
+                                hint_bounds,
+                                decode_methylation,
+                                df.reference_sequence_id,
+                                df.interval,
+                                df.prefilter,
+                                df.dup_tel,
+                            )?;
+                            // Append filtered slice into `arena`, checking both base offset and final length <= u32::MAX.
+                            let checked_end = |base: usize, add: usize, label: &str| {
+                                let total = base.checked_add(add).ok_or_else(|| {
+                                    crate::types::VardictError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("CRAM {label} arena length overflow"),
+                                    ))
+                                })?;
+                                let _ = checked_arena_range(total, 0)?;
+                                Ok::<u32, crate::types::VardictError>(
+                                    checked_arena_range(base, 0)?.0,
+                                )
+                            };
+                            let checked_rebase = |base: u32, off: u32, label: &str| {
+                                base.checked_add(off).ok_or_else(|| {
+                                    crate::types::VardictError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("CRAM {label} arena offset overflow"),
+                                    ))
+                                })
+                            };
+                            let name_off =
+                                checked_end(arena.names.len(), filtered.names.len(), "names")?;
+                            let seq_off = checked_end(
+                                arena.sequences.len(),
+                                filtered.sequences.len(),
+                                "sequences",
+                            )?;
+                            let qual_off = checked_end(
+                                arena.qualities.len(),
+                                filtered.qualities.len(),
+                                "qualities",
+                            )?;
+                            let cig_off =
+                                checked_end(arena.cigars.len(), filtered.cigars.len(), "cigars")?;
+                            arena.names.extend_from_slice(&filtered.names);
+                            arena.sequences.extend_from_slice(&filtered.sequences);
+                            arena.qualities.extend_from_slice(&filtered.qualities);
+                            arena.cigars.extend_from_slice(&filtered.cigars);
+                            for mut r in filtered.records {
+                                r.name_range.0 = checked_rebase(r.name_range.0, name_off, "names")?;
+                                r.seq_range.0 =
+                                    checked_rebase(r.seq_range.0, seq_off, "sequences")?;
+                                r.qual_range.0 =
+                                    checked_rebase(r.qual_range.0, qual_off, "qualities")?;
+                                r.cigar_range.0 =
+                                    checked_rebase(r.cigar_range.0, cig_off, "cigars")?;
+                                arena.records.push(r);
+                            }
+                            continue;
+                        }
+                    }
+                    arena.reserve_for_cram_slice(&cram_records);
+                    for record in cram_records {
+                        push_cram_record_to_arena(
+                            &mut arena,
+                            path,
+                            &record,
+                            meta,
+                            hint_bounds,
+                            decode_methylation,
+                        )?;
+                    }
                 }
+                Ok(DecodeOutcome::WholeContainer(
+                    std::sync::Arc::new(arena.finish()),
+                    !use_direct_whole,
+                ))
             }
-            Ok(out_records)
         },
     ));
     meta.fasta_repo.reclaim_delegated_bytes(hint_contig);
 
-    let mut out_records = match decoded_res {
+    let outcome = match decoded_res {
         Ok(res) => res?,
         Err(_) => {
             return Err(crate::types::VardictError::Io(std::io::Error::new(
@@ -10123,10 +10950,7 @@ fn fetch_cram_container_in_opts(
             )));
         }
     };
-    out_records.shrink_to_fit();
 
-    let arc_records: CachedCramBlock =
-        std::sync::Arc::new(CachedCramContainer::from_records(out_records));
     #[cfg(test)]
     if let Some(hook) = TEST_MID_CRAM_DECODE_HOOK
         .try_with(|h| h.try_borrow_mut().ok().and_then(|mut g| g.take()))
@@ -10135,20 +10959,101 @@ fn fetch_cram_container_in_opts(
     {
         hook();
     }
-    if let Some(g) = inflight_guard {
-        g.complete(
-            Some(std::sync::Arc::clone(&arc_records)),
-            max_container_bytes,
-            max_shard_bytes,
-            start_epoch,
-        );
+
+    match outcome {
+        DecodeOutcome::PerSlice(items) => {
+            if let Some(g) = inflight_guard {
+                if let Some((slot_idx, _, block, cacheable)) = items.into_iter().next() {
+                    if cacheable {
+                        g.complete(
+                            Some(std::sync::Arc::clone(&block)),
+                            max_container_bytes,
+                            max_shard_bytes,
+                            start_epoch,
+                        );
+                    } else {
+                        g.complete_bypassed();
+                    }
+                    if let Some(slot) = resolved_slots.get_mut(slot_idx) {
+                        *slot = Some(block);
+                    }
+                } else {
+                    g.complete(None, max_container_bytes, max_shard_bytes, start_epoch);
+                }
+            } else {
+                for (slot_idx, lm_u64, block, cacheable) in items {
+                    if cacheable {
+                        let key = CramSliceKey::slice(
+                            meta.id,
+                            container_offset,
+                            lm_u64,
+                            decode_methylation,
+                        );
+                        store_cached_cram_key(
+                            cache,
+                            key,
+                            &block,
+                            max_container_bytes,
+                            max_shard_bytes,
+                            start_epoch,
+                        );
+                    }
+                    if let Some(slot) = resolved_slots.get_mut(slot_idx) {
+                        *slot = Some(block);
+                    }
+                }
+            }
+            Ok(resolved_slots.into_iter().flatten().collect())
+        }
+        DecodeOutcome::WholeContainer(block, cacheable) => {
+            let is_landmark_fallback = matches!(plan.slices, CramSliceSelection::Landmarks(_));
+            if let Some(g) = inflight_guard {
+                if !cacheable {
+                    g.complete_bypassed();
+                } else if is_landmark_fallback {
+                    // Never store a whole-container fallback under a missing `.crai` landmark key.
+                    let whole_key = CramSliceKey::whole_container(
+                        meta.id,
+                        container_offset,
+                        decode_methylation,
+                    );
+                    store_cached_cram_key(
+                        cache,
+                        whole_key,
+                        &block,
+                        max_container_bytes,
+                        max_shard_bytes,
+                        start_epoch,
+                    );
+                    g.complete_uncached_ready(Some(std::sync::Arc::clone(&block)));
+                } else {
+                    g.complete(
+                        Some(std::sync::Arc::clone(&block)),
+                        max_container_bytes,
+                        max_shard_bytes,
+                        start_epoch,
+                    );
+                }
+            } else if cacheable {
+                let whole_key =
+                    CramSliceKey::whole_container(meta.id, container_offset, decode_methylation);
+                store_cached_cram_key(
+                    cache,
+                    whole_key,
+                    &block,
+                    max_container_bytes,
+                    max_shard_bytes,
+                    start_epoch,
+                );
+            }
+            Ok(vec![block])
+        }
     }
-    Ok(Some(arc_records))
 }
 
-/// CRAM arm of the feed: lazily streams one decoded container at a time from
+/// CRAM arm of the feed: lazily streams one decoded slice/container at a time from
 /// `CRAM_CONTAINER_CACHE` / `CRAM_READER_POOL` (`AR-4`), refilling `out`
-/// in place via [`SamRecord::clone_from_record`].
+/// in place with flat-arena copies and lazy `compute_cram_nm`.
 pub struct CramFeed {
     inner: CramFeedInner,
     sam: SamRecord,
@@ -10173,8 +11078,10 @@ struct CramFeedInner {
     pinned_slot: Option<std::sync::Arc<ContigSlot>>,
     interval: noodles::core::region::Interval,
     prefilter: BamPreFilter,
-    container_offsets: std::vec::IntoIter<u64>,
+    slice_plans: std::vec::IntoIter<CramContainerPlan>,
+    pending_blocks: std::collections::VecDeque<CachedCramBlock>,
     current_block: Option<(CachedCramBlock, usize, Option<usize>)>,
+    bypass_cache_on_miss: bool,
     decode_methylation: bool,
     last_sa_tag_dropped: bool,
     last_mm_ml_tag_dropped: bool,
@@ -10190,6 +11097,39 @@ impl Drop for CramFeedInner {
 }
 
 impl CramFeedInner {
+    #[inline]
+    fn populate_lazy_nm(&self, rec: &CachedCramRecordMeta, out: &mut SamRecord) {
+        if out.nm.is_some()
+            || (rec.flags & 0x4) != 0
+            || out.cigar.is_empty()
+            || out.sequence.is_empty()
+            || rec.reference_sequence_id.is_none()
+            || rec.alignment_start.is_none()
+        {
+            return;
+        }
+        let Some(rn) = rec.reference_name.as_deref() else {
+            return;
+        };
+        let rn_bytes = rn.as_bytes();
+        if let Some(slot) = self
+            .pinned_slot
+            .as_ref()
+            .filter(|s| s.name.as_slice() == rn_bytes)
+        {
+            if let Some(Ok(loaded)) = slot.loaded.get() {
+                if let Some(seq) = loaded.seq.as_ref() {
+                    out.nm = compute_cram_nm(out, SharedFastaRepo::unpadded_slice(seq));
+                    return;
+                }
+            }
+        }
+        if let Some(ref seq) = self.meta.fasta_repo.warm_contig(rn_bytes).1 {
+            out.nm = compute_cram_nm(out, SharedFastaRepo::unpadded_slice(seq));
+        }
+        self.meta.fasta_repo.reclaim_delegated_bytes(rn_bytes);
+    }
+
     fn pump(&mut self, out: &mut SamRecord) -> Result<bool, crate::types::VardictError> {
         loop {
             if let Some((ref block, ref mut idx, end_bound)) = self.current_block {
@@ -10201,22 +11141,15 @@ impl CramFeedInner {
                         }
                     }
                     if cram_record_intersects(rec, self.reference_sequence_id, self.interval) {
-                        if self.prefilter.matches_cached_cram(rec) {
+                        let seq_bytes = block.seq_bytes(rec);
+                        if self.prefilter.matches_cached_cram_meta(rec, seq_bytes) {
                             crate::count!(CramRecordsYielded);
-                            let prev_ref_name = out.reference_name.take();
-                            let prev_mate_ref_name = out.mate_reference_name.take();
-                            out.clone_from_record(&rec.sam);
-                            out.reference_name = prev_ref_name;
-                            out.mate_reference_name = prev_mate_ref_name;
-                            copy_opt_arc_str(&mut out.reference_name, &rec.reference_name);
-                            copy_opt_arc_str(
-                                &mut out.mate_reference_name,
-                                &rec.mate_reference_name,
-                            );
+                            block.fill_sam_record(rec, out);
+                            self.populate_lazy_nm(rec, out);
                             self.last_sa_tag_dropped = rec.sa_tag_dropped;
                             self.last_mm_ml_tag_dropped = rec.mm_ml_tag_dropped;
                             if self.dup_tel.enabled
-                                && (rec.sam.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                                && (rec.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
                                 && self.dup_tel.in_span(rec.alignment_start, rec.alignment_end)
                             {
                                 self.dup_tel.primary_passed =
@@ -10225,15 +11158,15 @@ impl CramFeedInner {
                             return Ok(true);
                         }
                         if self.dup_tel.enabled
-                            && (rec.sam.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                            && (rec.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
                             && self.dup_tel.in_span(rec.alignment_start, rec.alignment_end)
                         {
                             let is_placed = rec.reference_sequence_id.is_some();
                             let pos_1based = rec.alignment_start.map(usize::from);
-                            let seq_len = rec.sam.sequence.len();
-                            let seq_is_star = rec.sam.sequence.as_slice() == b"*";
+                            let seq_len = seq_bytes.len();
+                            let seq_is_star = seq_bytes == b"*";
                             if self.prefilter.is_filtered_solely_by_dup_no_mapq(
-                                rec.sam.flags,
+                                rec.flags,
                                 is_placed,
                                 pos_1based,
                                 seq_len,
@@ -10243,7 +11176,7 @@ impl CramFeedInner {
                                     self.dup_tel.dup_filtered.saturating_add(1);
                             } else if self.prefilter.min_mapq.is_some()
                                 && self.prefilter.is_primary_passed_no_mapq(
-                                    rec.sam.flags,
+                                    rec.flags,
                                     is_placed,
                                     pos_1based,
                                     seq_len,
@@ -10258,27 +11191,41 @@ impl CramFeedInner {
                 }
                 self.current_block = None;
             }
-            let Some(offset) = self.container_offsets.next() else {
+            if let Some(block) = self.pending_blocks.pop_front() {
+                let (start_idx, end_bound) =
+                    block.start_index_and_upper_bound(self.reference_sequence_id, self.interval);
+                self.current_block = Some((block, start_idx, end_bound));
+                continue;
+            }
+            let Some(plan) = self.slice_plans.next() else {
                 return Ok(false);
             };
-            match fetch_cram_container_with_opts(
+            let global_shards = cram_container_cache_shards();
+            let shard_budget = crate::sys_budget::default_budget().cram_shard_max_bytes;
+            let container_cap = MAX_CACHED_CRAM_CONTAINER_BYTES.min(shard_budget);
+            let blocks = fetch_cram_plan_slices_in_opts(
                 &self.path,
                 &self.meta,
-                offset,
+                &plan,
                 &self.hint_contig,
                 self.pinned_slot.as_ref(),
+                global_shards,
+                container_cap,
+                shard_budget,
                 self.decode_methylation,
-            )? {
-                Some(block) => {
-                    let (start_idx, end_bound) = block
-                        .start_index_and_upper_bound(self.reference_sequence_id, self.interval);
-                    self.current_block = Some((block, start_idx, end_bound));
-                }
-                None => {
-                    self.container_offsets = Vec::new().into_iter();
-                    return Ok(false);
-                }
+                Some(CramDirectFilter {
+                    reference_sequence_id: self.reference_sequence_id,
+                    interval: self.interval,
+                    prefilter: self.prefilter,
+                    bypass_cache_on_miss: self.bypass_cache_on_miss,
+                    dup_tel: &mut self.dup_tel,
+                }),
+            )?;
+            if blocks.is_empty() {
+                self.slice_plans = Vec::new().into_iter();
+                return Ok(false);
             }
+            self.pending_blocks.extend(blocks);
         }
     }
 }
@@ -10294,8 +11241,10 @@ impl CramFeed {
                 pinned_slot: None,
                 interval: noodles::core::region::Interval::from(..),
                 prefilter,
-                container_offsets: Vec::new().into_iter(),
+                slice_plans: Vec::new().into_iter(),
+                pending_blocks: std::collections::VecDeque::new(),
                 current_block: None,
+                bypass_cache_on_miss: false,
                 decode_methylation: false,
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
@@ -10532,11 +11481,12 @@ pub fn query_region_iter_with_prefilter(
                 ))
             })?;
         let interval = region.interval();
-        let container_offsets = meta
+        let slice_plans = meta
             .indexed_crai
-            .query_offsets(reference_sequence_id, interval);
+            .query_slice_plans(reference_sequence_id, interval);
+        let bypass_cache_on_miss = should_bypass_cram_cache(&slice_plans);
         let hint_contig = region.name().to_vec();
-        let pinned_slot = if container_offsets.is_empty() {
+        let pinned_slot = if slice_plans.is_empty() {
             None
         } else {
             Some(meta.fasta_repo.warm_contig_slot(&hint_contig))
@@ -10550,8 +11500,10 @@ pub fn query_region_iter_with_prefilter(
                 pinned_slot,
                 interval,
                 prefilter,
-                container_offsets: container_offsets.into_iter(),
+                slice_plans: slice_plans.into_iter(),
+                pending_blocks: std::collections::VecDeque::new(),
                 current_block: None,
+                bypass_cache_on_miss,
                 decode_methylation: config.methylation,
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
@@ -10948,6 +11900,7 @@ fn scan_cram_unplaced_unmapped(
                             ),
                         )));
                     }
+                    crate::count!(CramSlicesDecoded);
                     crate::count!(CramRecordsVisited, cram_records.len());
 
                     for record in cram_records {
@@ -12630,11 +13583,10 @@ pub(crate) mod tests {
             }
             for shard_mutex in cram_container_cache_shards() {
                 let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let keys: Vec<(u64, u64)> = shard
-                    .lru
+                let keys: Vec<CramSliceKey> = shard
                     .entries
                     .iter()
-                    .filter_map(|((mid, off), _)| (*mid == meta.id).then_some((*mid, *off)))
+                    .filter_map(|(k, _)| (k.meta_id == meta.id).then_some(*k))
                     .collect();
                 for k in keys {
                     shard.remove_key(k);
@@ -14884,11 +15836,10 @@ pub(crate) mod tests {
             }
             for shard_mutex in cram_container_cache_shards() {
                 let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                let keys: Vec<(u64, u64)> = shard
-                    .lru
+                let keys: Vec<CramSliceKey> = shard
                     .entries
                     .iter()
-                    .filter_map(|((mid, off), _)| (*mid == meta.id).then_some((*mid, *off)))
+                    .filter_map(|(k, _)| (k.meta_id == meta.id).then_some(*k))
                     .collect();
                 for k in keys {
                     shard.remove_key(k);
@@ -17008,31 +17959,51 @@ pub(crate) mod tests {
 
         let chr1_arc: std::sync::Arc<str> = std::sync::Arc::from("chr1");
         let build_cached_block = |count: usize, read_len: usize| -> CachedCramBlock {
-            let mut out = Vec::with_capacity(count);
+            let mut arena = CramArenaBuilder::with_capacity_hint(count);
             for idx in 0..count {
-                let mut sam = SamRecord::new();
-                sam.name = format!("read_{idx:05}").into_bytes();
-                let mut cigar = Vec::with_capacity(4);
-                cigar.push((read_len as u32, CigarKind::Match));
-                sam.cigar = cigar;
-                sam.sequence = vec![b'A'; read_len];
-                sam.quality_scores = vec![35u8; read_len];
-                out.push(CachedCramRecord {
+                let name = format!("read_{idx:05}");
+                let name_range = checked_arena_range(arena.names.len(), name.len()).unwrap();
+                arena.names.extend_from_slice(name.as_bytes());
+                let cigar_range = checked_arena_range(arena.cigars.len(), 1).unwrap();
+                arena.cigars.push((read_len as u32, CigarKind::Match));
+                let seq_range = checked_arena_range(arena.sequences.len(), read_len).unwrap();
+                arena
+                    .sequences
+                    .resize(arena.sequences.len() + read_len, b'A');
+                let qual_range = checked_arena_range(arena.qualities.len(), read_len).unwrap();
+                arena
+                    .qualities
+                    .resize(arena.qualities.len() + read_len, 35u8);
+                arena.records.push(CachedCramRecordMeta {
                     reference_sequence_id: Some(0),
                     alignment_start: Position::new(100),
                     alignment_end: Position::new(100 + read_len - 1),
                     reference_name: Some(std::sync::Arc::clone(&chr1_arc)),
                     mate_reference_name: None,
+                    mate_alignment_start: None,
+                    name_range,
+                    seq_range,
+                    qual_range,
+                    cigar_range,
+                    flags: 0,
+                    mapping_quality: None,
+                    mq: None,
+                    hp: None,
+                    duplex_both_strands: false,
                     sa_tag_dropped: false,
                     mm_ml_tag_dropped: false,
-                    sam,
+                    template_length: 0,
+                    nm: None,
+                    ps: None,
+                    consensus_depth: None,
+                    consensus_mol_id: None,
+                    extra_aux: None,
                 });
             }
-            out.shrink_to_fit();
-            std::sync::Arc::new(CachedCramContainer::from_records(out))
+            std::sync::Arc::new(arena.finish())
         };
 
-        // Part A: Standard 10,000 × 150 bp Illumina CRAM container (~6.28 MiB > 4 MiB)
+        // Part A: Standard 10,000 × 150 bp Illumina CRAM container (~4.6 MiB flat arena > 4 MiB)
         // must be eligible under MAX_CACHED_CRAM_CONTAINER_BYTES (16 MiB), whereas an
         // oversized 240 × 40 kbp long-read container (~18.39 MiB > 16 MiB) must bypass.
         let illumina_10k = build_cached_block(10_000, 150);
@@ -17160,7 +18131,7 @@ pub(crate) mod tests {
         assert_eq!(block_1.len(), read_count);
         let hit_entries: usize = hit_cache
             .iter()
-            .map(|s| s.lock().unwrap().lru.entries.len())
+            .map(|s| s.lock().unwrap().entries.len())
             .sum();
         assert_eq!(
             hit_entries, 1,
@@ -17199,12 +18170,16 @@ pub(crate) mod tests {
         .expect("decoded CRAM container on bypass");
         let bypass_entries: usize = bypass_cache
             .iter()
-            .map(|s| s.lock().unwrap().lru.entries.len())
+            .map(|s| s.lock().unwrap().entries.len())
             .sum();
         assert_eq!(bypass_entries, 0, "oversized container must bypass cache");
         assert_eq!(bypassed.len(), block_1.len());
+        let mut sam_a = SamRecord::new();
+        let mut sam_b = SamRecord::new();
         for (a, b) in block_1.iter().zip(bypassed.iter()) {
-            assert_eq!(a.sam, b.sam);
+            block_1.fill_sam_record(a, &mut sam_a);
+            bypassed.fill_sam_record(b, &mut sam_b);
+            assert_eq!(sam_a, sam_b);
         }
 
         // (iii) Global `CRAM_CONTAINER_CACHE` remains epoch-protected when `BAM_CACHE_EPOCH`
@@ -17222,12 +18197,8 @@ pub(crate) mod tests {
             .unwrap();
             let meta_global = acquire_cram_meta(&global_cram, &config).unwrap();
             assert!(meta_global.id >= TEST_META_ID_BASE);
-            let global_key = (meta_global.id, container_offset);
-            let global_shard_idx = cache_shard_index_dynamic(
-                cram_container_cache_shards().len(),
-                meta_global.id,
-                container_offset,
-            );
+            let global_key = CramSliceKey::whole_container(meta_global.id, container_offset, false);
+            let global_shard_idx = global_key.shard_index(cram_container_cache_shards().len());
 
             TEST_MID_CRAM_DECODE_HOOK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(|| {
@@ -17247,7 +18218,6 @@ pub(crate) mod tests {
             let cached_after_race = cram_container_cache_shards()[global_shard_idx]
                 .lock()
                 .unwrap()
-                .lru
                 .get(global_key)
                 .is_some();
             assert!(
@@ -17273,7 +18243,6 @@ pub(crate) mod tests {
                 let hit = cram_container_cache_shards()[global_shard_idx]
                     .lock()
                     .unwrap()
-                    .lru
                     .get(global_key);
                 assert!(
                     hit.is_some_and(|b| std::sync::Arc::ptr_eq(&b, &clean_global)),
@@ -18722,9 +19691,8 @@ pub(crate) mod tests {
             Arc::new(std::array::from_fn(|_| {
                 Mutex::new(CramContainerCacheShard::default())
             }));
-        let shard_idx =
-            cache_shard_index::<CRAM_CONTAINER_CACHE_SHARDS>(meta_a.id, container_offset);
-        let key = (meta_a.id, container_offset);
+        let key = CramSliceKey::whole_container(meta_a.id, container_offset, false);
+        let shard_idx = key.shard_index(CRAM_CONTAINER_CACHE_SHARDS);
         let fake_inflight = Arc::new(InflightCramDecode::new());
         retry_cache[shard_idx]
             .lock()
@@ -18817,26 +19785,48 @@ pub(crate) mod tests {
         use std::sync::Arc;
 
         let build_block = |count: usize, read_len: usize| -> CachedCramBlock {
-            let mut out = Vec::with_capacity(count);
+            let mut arena = CramArenaBuilder::with_capacity_hint(count);
             for idx in 0..count {
-                let mut sam = SamRecord::new();
-                sam.name = format!("r{idx:05}").into_bytes();
-                sam.cigar = vec![(read_len as u32, CigarKind::Match)];
-                sam.sequence = vec![b'A'; read_len];
-                sam.quality_scores = vec![35u8; read_len];
-                out.push(CachedCramRecord {
+                let name = format!("r{idx:05}");
+                let name_range = checked_arena_range(arena.names.len(), name.len()).unwrap();
+                arena.names.extend_from_slice(name.as_bytes());
+                let cigar_range = checked_arena_range(arena.cigars.len(), 1).unwrap();
+                arena.cigars.push((read_len as u32, CigarKind::Match));
+                let seq_range = checked_arena_range(arena.sequences.len(), read_len).unwrap();
+                arena
+                    .sequences
+                    .resize(arena.sequences.len() + read_len, b'A');
+                let qual_range = checked_arena_range(arena.qualities.len(), read_len).unwrap();
+                arena
+                    .qualities
+                    .resize(arena.qualities.len() + read_len, 35u8);
+                arena.records.push(CachedCramRecordMeta {
                     reference_sequence_id: Some(0),
                     alignment_start: Position::new(10),
                     alignment_end: Position::new(10 + read_len - 1),
                     reference_name: None,
                     mate_reference_name: None,
+                    mate_alignment_start: None,
+                    name_range,
+                    seq_range,
+                    qual_range,
+                    cigar_range,
+                    flags: 0,
+                    mapping_quality: None,
+                    mq: None,
+                    hp: None,
+                    duplex_both_strands: false,
                     sa_tag_dropped: false,
                     mm_ml_tag_dropped: false,
-                    sam,
+                    template_length: 0,
+                    nm: None,
+                    ps: None,
+                    consensus_depth: None,
+                    consensus_mol_id: None,
+                    extra_aux: None,
                 });
             }
-            out.shrink_to_fit();
-            Arc::new(CachedCramContainer::from_records(out))
+            Arc::new(arena.finish())
         };
 
         let epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
@@ -18846,21 +19836,33 @@ pub(crate) mod tests {
         let small = build_block(32, 150);
         let small_bytes = approx_cram_container_bytes(&small);
         assert!(small_bytes <= MAX_CRAM_TLS_CONTAINER_BYTES);
-        store_cram_container_tls(epoch, (meta_id, 1), Arc::clone(&small));
-        store_cram_container_tls(epoch, (meta_id, 2), Arc::clone(&small));
+        store_cram_container_tls(
+            epoch,
+            CramSliceKey::whole_container(meta_id, 1, false),
+            Arc::clone(&small),
+        );
+        store_cram_container_tls(
+            epoch,
+            CramSliceKey::whole_container(meta_id, 2, false),
+            Arc::clone(&small),
+        );
         // The counter is derived from the retained blocks themselves.
         assert_eq!(cram_retained_tls_bytes(), 2 * small_bytes);
         assert!(cram_retained_tls_bytes() <= MAX_CRAM_TLS_BYTES);
 
         let big = build_block(10_000, 150);
         assert!(approx_cram_container_bytes(&big) > MAX_CRAM_TLS_CONTAINER_BYTES);
-        store_cram_container_tls(epoch, (meta_id, 3), Arc::clone(&big));
+        store_cram_container_tls(
+            epoch,
+            CramSliceKey::whole_container(meta_id, 3, false),
+            Arc::clone(&big),
+        );
         assert!(
             CRAM_LAST_CONTAINER_TLS.with(|tls| tls
                 .borrow()
                 .iter()
                 .flatten()
-                .all(|(_, k, _)| k.1 != 3)),
+                .all(|(_, k, _)| k.container_offset_and_flags != 3)),
             "oversized container must bypass the TLS cursor"
         );
         assert!(cram_retained_tls_bytes() <= MAX_CRAM_TLS_BYTES);
@@ -18894,27 +19896,48 @@ pub(crate) mod tests {
         //    total cached bytes in the shard `<= MAX_SHARD_CACHED_CRAM_BYTES`.
         let chr1_arc: std::sync::Arc<str> = std::sync::Arc::from("chr1");
         let build_block = |read_count: usize, read_len: usize| -> CachedCramBlock {
-            let mut out = Vec::with_capacity(read_count);
+            let mut arena = CramArenaBuilder::with_capacity_hint(read_count);
             for idx in 0..read_count {
-                let mut sam = SamRecord::new();
-                sam.name = format!("r{idx:05}").into_bytes();
-                sam.name.shrink_to_fit();
-                sam.cigar = vec![(read_len as u32, CigarKind::Match)];
-                sam.sequence = vec![b'A'; read_len];
-                sam.quality_scores = vec![35u8; read_len];
-                out.push(CachedCramRecord {
+                let name = format!("r{idx:05}");
+                let name_range = checked_arena_range(arena.names.len(), name.len()).unwrap();
+                arena.names.extend_from_slice(name.as_bytes());
+                let cigar_range = checked_arena_range(arena.cigars.len(), 1).unwrap();
+                arena.cigars.push((read_len as u32, CigarKind::Match));
+                let seq_range = checked_arena_range(arena.sequences.len(), read_len).unwrap();
+                arena
+                    .sequences
+                    .resize(arena.sequences.len() + read_len, b'A');
+                let qual_range = checked_arena_range(arena.qualities.len(), read_len).unwrap();
+                arena
+                    .qualities
+                    .resize(arena.qualities.len() + read_len, 35u8);
+                arena.records.push(CachedCramRecordMeta {
                     reference_sequence_id: Some(0),
                     alignment_start: Position::new(10),
                     alignment_end: Position::new(10 + read_len - 1),
                     reference_name: Some(std::sync::Arc::clone(&chr1_arc)),
                     mate_reference_name: None,
+                    mate_alignment_start: None,
+                    name_range,
+                    seq_range,
+                    qual_range,
+                    cigar_range,
+                    flags: 0,
+                    mapping_quality: None,
+                    mq: None,
+                    hp: None,
+                    duplex_both_strands: false,
                     sa_tag_dropped: false,
                     mm_ml_tag_dropped: false,
-                    sam,
+                    template_length: 0,
+                    nm: None,
+                    ps: None,
+                    consensus_depth: None,
+                    consensus_mol_id: None,
+                    extra_aux: None,
                 });
             }
-            out.shrink_to_fit();
-            std::sync::Arc::new(CachedCramContainer::from_records(out))
+            std::sync::Arc::new(arena.finish())
         };
 
         // Choose block sizes each `<= MAX_CACHED_CRAM_CONTAINER_BYTES` (16 MiB):
@@ -18939,33 +19962,37 @@ pub(crate) mod tests {
         assert!(s1 + s3 + s4 > MAX_SHARD_CACHED_CRAM_BYTES);
         assert!(s1 + s4 <= MAX_SHARD_CACHED_CRAM_BYTES);
 
+        let k1 = CramSliceKey::whole_container(1, 100, false);
+        let k2 = CramSliceKey::whole_container(1, 200, false);
+        let k3 = CramSliceKey::whole_container(1, 300, false);
+        let k4 = CramSliceKey::whole_container(1, 400, false);
         let mut shard = CramContainerCacheShard::default();
         shard.insert_with_budget(
-            (1, 100),
+            k1,
             std::sync::Arc::clone(&b1),
             s1,
             MAX_SHARD_CACHED_CRAM_BYTES,
         );
         shard.insert_with_budget(
-            (1, 200),
+            k2,
             std::sync::Arc::clone(&b2),
             s2,
             MAX_SHARD_CACHED_CRAM_BYTES,
         );
         shard.insert_with_budget(
-            (1, 300),
+            k3,
             std::sync::Arc::clone(&b3),
             s3,
             MAX_SHARD_CACHED_CRAM_BYTES,
         );
-        assert_eq!(shard.lru.entries.len(), 3);
+        assert_eq!(shard.entries.len(), 3);
         assert_eq!(shard.cached_bytes, s1 + s2 + s3);
         assert!(shard.cached_bytes <= MAX_SHARD_CACHED_CRAM_BYTES);
 
-        // Promote (1, 100) to MRU so LRU order is [(1, 200), (1, 300), (1, 100)].
-        assert!(shard.lru.get((1, 100)).is_some());
+        // Promote k1 to MRU so LRU order is [k2, k3, k1].
+        assert!(shard.get(k1).is_some());
         shard.insert_with_budget(
-            (1, 400),
+            k4,
             std::sync::Arc::clone(&b4),
             s4,
             MAX_SHARD_CACHED_CRAM_BYTES,
@@ -18976,23 +20003,20 @@ pub(crate) mod tests {
             shard.cached_bytes
         );
         assert_eq!(shard.cached_bytes, s1 + s4);
-        assert_eq!(shard.lru.entries.len(), 2);
+        assert_eq!(shard.entries.len(), 2);
         assert!(
-            shard.lru.get((1, 200)).is_none(),
+            shard.get(k2).is_none(),
             "oldest LRU entry b2 must be evicted"
         );
         assert!(
-            shard.lru.get((1, 300)).is_none(),
+            shard.get(k3).is_none(),
             "second LRU entry b3 must also be evicted to meet 40 MiB cap"
         );
         assert!(
-            shard.lru.get((1, 100)).is_some(),
+            shard.get(k1).is_some(),
             "MRU-promoted b1 must remain cached"
         );
-        assert!(
-            shard.lru.get((1, 400)).is_some(),
-            "newly inserted b4 must be cached"
-        );
+        assert!(shard.get(k4).is_some(), "newly inserted b4 must be cached");
         drop((b1, b2, b3, b4, shard));
 
         // 2. Verify `pin_cram_contig_for_spec` keeps `tile.chr` pinned across consecutive
@@ -19082,7 +20106,7 @@ pub(crate) mod tests {
         // Budget holds at most 1 contig (`chr1` OR `chr2`).
         meta_t.fasta_repo.set_budget_bytes(per_contig_bytes);
 
-        // Verify `cram_record_to_cached` shrinks `name`/`cigar`/`sequence`/`quality_scores` to exact length.
+        // Verify flat-arena `CachedCramContainer` shrinks `records`/arenas to exact length.
         let shrink_cache: [std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS] =
             std::array::from_fn(|_| std::sync::Mutex::new(CramContainerCacheShard::default()));
         let decoded_block = fetch_cram_container_in(
@@ -19097,13 +20121,19 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(decoded_block.len(), 1);
-        let cached_sam = &decoded_block[0].sam;
-        assert_eq!(cached_sam.name.capacity(), cached_sam.name.len());
-        assert_eq!(cached_sam.cigar.capacity(), cached_sam.cigar.len());
-        assert_eq!(cached_sam.sequence.capacity(), cached_sam.sequence.len());
         assert_eq!(
-            cached_sam.quality_scores.capacity(),
-            cached_sam.quality_scores.len()
+            decoded_block.records.capacity(),
+            decoded_block.records.len()
+        );
+        assert_eq!(decoded_block.names.capacity(), decoded_block.names.len());
+        assert_eq!(decoded_block.cigars.capacity(), decoded_block.cigars.len());
+        assert_eq!(
+            decoded_block.sequences.capacity(),
+            decoded_block.sequences.len()
+        );
+        assert_eq!(
+            decoded_block.qualities.capacity(),
+            decoded_block.qualities.len()
         );
 
         // Simulate a concurrent worker holding `chr2` pinned (`resident_bytes > budget`):
@@ -21679,32 +22709,67 @@ pub(crate) mod tests {
             expected_oea_names
         );
 
-        // Verify `matches_cached_cram` parity + `0x800`, custom `-F`, `pos > i32::MAX`, `SEQ = "*"`, and unplaced rejection:
-        let to_cached = |r: &SamRecord| CachedCramRecord {
-            reference_sequence_id: r.reference_name.as_ref().map(|_| 0usize),
-            alignment_start: r.alignment_start.and_then(|p| Position::new(p.0 as usize)),
-            alignment_end: r.alignment_end.and_then(|p| Position::new(p.0 as usize)),
-            reference_name: r.reference_name.as_deref().map(std::sync::Arc::from),
-            mate_reference_name: r.mate_reference_name.as_deref().map(std::sync::Arc::from),
-            sa_tag_dropped: false,
-            mm_ml_tag_dropped: false,
-            sam: r.clone(),
+        // Verify `matches_cached_cram_meta` parity + `0x800`, custom `-F`, `pos > i32::MAX`, `SEQ = "*"`, and unplaced rejection:
+        let to_cached = |r: &SamRecord| {
+            let mut arena = CramArenaBuilder::with_capacity_hint(1);
+            let name_range = checked_arena_range(0, r.name.len()).unwrap();
+            arena.names.extend_from_slice(&r.name);
+            let seq_range = checked_arena_range(0, r.sequence.len()).unwrap();
+            arena.sequences.extend_from_slice(&r.sequence);
+            let qual_range = checked_arena_range(0, r.quality_scores.len()).unwrap();
+            arena.qualities.extend_from_slice(&r.quality_scores);
+            let cigar_range = checked_arena_range(0, r.cigar.len()).unwrap();
+            arena.cigars.extend_from_slice(&r.cigar);
+            arena.records.push(CachedCramRecordMeta {
+                reference_sequence_id: r.reference_name.as_ref().map(|_| 0usize),
+                alignment_start: r.alignment_start.and_then(|p| Position::new(p.0 as usize)),
+                alignment_end: r.alignment_end.and_then(|p| Position::new(p.0 as usize)),
+                reference_name: r.reference_name.as_deref().map(std::sync::Arc::from),
+                mate_reference_name: r.mate_reference_name.as_deref().map(std::sync::Arc::from),
+                mate_alignment_start: r.mate_alignment_start,
+                name_range,
+                seq_range,
+                qual_range,
+                cigar_range,
+                flags: r.flags,
+                mapping_quality: r.mapping_quality,
+                mq: r.mq,
+                hp: r.hp,
+                duplex_both_strands: r.duplex_both_strands,
+                sa_tag_dropped: false,
+                mm_ml_tag_dropped: false,
+                template_length: r.template_length,
+                nm: r.nm,
+                ps: r.ps,
+                consensus_depth: r.consensus_depth,
+                consensus_mol_id: r.consensus_mol_id,
+                extra_aux: None,
+            });
+            arena.finish()
         };
         for r in &bam_oea {
-            assert!(pf_oea.matches_cached_cram(&to_cached(r)));
+            let blk = to_cached(r);
+            assert!(pf_oea.matches_cached_cram_meta(&blk[0], blk.seq_bytes(&blk[0])));
         }
         let mut oea_past_i32 = to_cached(&bam_oea[1]);
-        oea_past_i32.alignment_start = Position::new((i32::MAX as usize) + 1);
-        assert!(!pf_oea.matches_cached_cram(&oea_past_i32));
+        oea_past_i32.records[0].alignment_start = Position::new((i32::MAX as usize) + 1);
+        assert!(!pf_oea
+            .matches_cached_cram_meta(&oea_past_i32[0], oea_past_i32.seq_bytes(&oea_past_i32[0])));
         let mut oea_star_seq = to_cached(&bam_oea[1]);
-        oea_star_seq.sam.sequence = b"*".to_vec();
-        assert!(!pf_oea.matches_cached_cram(&oea_star_seq));
+        oea_star_seq.sequences = b"*".to_vec();
+        oea_star_seq.records[0].seq_range = (0, 1);
+        assert!(!pf_oea
+            .matches_cached_cram_meta(&oea_star_seq[0], oea_star_seq.seq_bytes(&oea_star_seq[0])));
         let mut oea_unplaced = to_cached(&bam_oea[1]);
-        oea_unplaced.reference_sequence_id = None;
-        assert!(!pf_oea.matches_cached_cram(&oea_unplaced));
+        oea_unplaced.records[0].reference_sequence_id = None;
+        assert!(!pf_oea
+            .matches_cached_cram_meta(&oea_unplaced[0], oea_unplaced.seq_bytes(&oea_unplaced[0])));
         let mut oea_supp_0x800 = to_cached(&bam_oea[1]);
-        oea_supp_0x800.sam.flags |= 0x0800;
-        assert!(!pf_oea.matches_cached_cram(&oea_supp_0x800));
+        oea_supp_0x800.records[0].flags |= 0x0800;
+        assert!(!pf_oea.matches_cached_cram_meta(
+            &oea_supp_0x800[0],
+            oea_supp_0x800.seq_bytes(&oea_supp_0x800[0])
+        ));
 
         // Custom `-F` bits (e.g. `0x0080` second-in-pair in `0x0584`) MUST remain enforced
         // even when `allow_placed_oea == true`, clearing ONLY `0x0004` symmetrically in BAM & CRAM:
@@ -21806,11 +22871,10 @@ pub(crate) mod tests {
                 });
                 for shard_mutex in cram_container_cache_shards() {
                     let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    let keys: Vec<(u64, u64)> = shard
-                        .lru
+                    let keys: Vec<CramSliceKey> = shard
                         .entries
                         .iter()
-                        .filter_map(|((mid, off), _)| (*mid == meta.id).then_some((*mid, *off)))
+                        .filter_map(|(k, _)| (k.meta_id == meta.id).then_some(*k))
                         .collect();
                     for k in keys {
                         shard.remove_key(k);
@@ -23731,5 +24795,404 @@ pub(crate) mod tests {
             &sink_cfg,
             &cfg_504
         ));
+    }
+
+    #[test]
+    fn cram_t1a_multislice_selective_decode_and_per_slice_cache() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("t1a.fa");
+        let bam_path = dir.path().join("t1a.bam");
+        let cram_path = dir.path().join("t1a.cram");
+        let ref_len = 8_000usize;
+        let motif = b"ACGTTGCAAGCTTAGCGATCGATCCGTAAGCT";
+        let ref_bases: Vec<u8> = (0..ref_len).map(|i| motif[i % motif.len()]).collect();
+        std::fs::write(
+            &ref_fa,
+            format!(">chr1\n{}\n", std::str::from_utf8(&ref_bases).unwrap()),
+        )
+        .unwrap();
+        let fai_res = Command::new("samtools")
+            .args(["faidx", ref_fa.to_str().unwrap()])
+            .status()
+            .expect("samtools faidx");
+        assert!(fai_res.success());
+
+        // Write 32 reads spread across 4 distinct genomic intervals so htslib places them in 4 slices
+        // inside a single CRAM container (`seqs_per_slice=8,slices_per_container=4`).
+        let sam_path = dir.path().join("t1a.sam");
+        let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:8000\n");
+        let qual = "I".repeat(100);
+        for i in 0..32usize {
+            let slice_idx = i / 8;
+            let in_slice = i % 8;
+            let pos1 = 100 + slice_idx * 1_800 + in_slice * 10;
+            let seq = std::str::from_utf8(&ref_bases[(pos1 - 1)..(pos1 - 1 + 100)]).unwrap();
+            sam.push_str(&format!(
+                "r{i:02}\t0\tchr1\t{pos1}\t60\t100M\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\n"
+            ));
+        }
+        std::fs::write(&sam_path, sam).unwrap();
+        assert!(Command::new("samtools")
+            .args([
+                "view",
+                "-b",
+                "-o",
+                bam_path.to_str().unwrap(),
+                sam_path.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("samtools")
+            .args(["index", bam_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("samtools")
+            .args([
+                "view",
+                "-C",
+                "-T",
+                ref_fa.to_str().unwrap(),
+                "-O",
+                "cram,seqs_per_slice=8,slices_per_container=4",
+                "-o",
+                cram_path.to_str().unwrap(),
+                bam_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("samtools")
+            .args(["index", cram_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let crai = noodles::cram::fs::read_associated_index(&cram_path).unwrap();
+        assert!(
+            crai.len() >= 4,
+            "expected >= 4 slices in multi-slice CRAM, got {}",
+            crai.len()
+        );
+        let distinct_containers: std::collections::BTreeSet<u64> =
+            crai.iter().map(|r| r.offset()).collect();
+        let distinct_landmarks: std::collections::BTreeSet<u64> =
+            crai.iter().map(|r| r.landmark()).collect();
+        assert_eq!(
+            distinct_containers.len(),
+            1,
+            "expected all 4 slices inside 1 CRAM container"
+        );
+        assert!(
+            distinct_landmarks.len() >= 4,
+            "expected 4 distinct slice landmarks, got {distinct_landmarks:?}"
+        );
+
+        let cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        NEXT_BAM_META_ID.fetch_max(TEST_META_ID_BASE, std::sync::atomic::Ordering::Relaxed);
+        let meta = acquire_cram_meta(&cram_path, &cfg).unwrap();
+        let bam_s2: Vec<SamRecord> =
+            query_region_iter(&bam_path, "chr1", Pos0(1_899), Pos0(2_100), &cfg)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        assert_eq!(bam_s2.len(), 8);
+
+        let local_cache: [std::sync::Mutex<CramContainerCacheShard>; CRAM_CONTAINER_CACHE_SHARDS] =
+            std::array::from_fn(|_| std::sync::Mutex::new(CramContainerCacheShard::default()));
+        let plans_s2 = meta.indexed_crai.query_slice_plans(
+            0,
+            (noodles::core::Position::new(1_900).unwrap()
+                ..=noodles::core::Position::new(2_100).unwrap())
+                .into(),
+        );
+        assert_eq!(plans_s2.len(), 1);
+        let CramSliceSelection::Landmarks(ref lms_s2) = plans_s2[0].slices else {
+            panic!("expected Landmarks selection");
+        };
+        assert_eq!(
+            lms_s2.len(),
+            1,
+            "query inside slice 2 must match only 1 landmark"
+        );
+
+        #[cfg(feature = "profile-counters")]
+        crate::counters::reset_local();
+        let blocks_1 = fetch_cram_plan_slices_in_opts(
+            &cram_path,
+            &meta,
+            &plans_s2[0],
+            b"chr1",
+            None,
+            &local_cache,
+            MAX_CACHED_CRAM_CONTAINER_BYTES,
+            MAX_SHARD_CACHED_CRAM_BYTES,
+            false,
+            None,
+        )
+        .unwrap();
+        #[cfg(feature = "profile-counters")]
+        assert_eq!(
+            crate::counters::get_local(crate::counters::Ctr::CramSlicesDecoded),
+            1,
+            "T1-A must decode strictly the 1 overlapping slice, not all 4 slices in the container"
+        );
+        assert_eq!(blocks_1.len(), 1);
+        assert_eq!(blocks_1[0].len(), 8);
+
+        // Repeat slice 2 fetch hits cache (`Arc::ptr_eq`, 0 extra decodes).
+        let blocks_2 = fetch_cram_plan_slices_in_opts(
+            &cram_path,
+            &meta,
+            &plans_s2[0],
+            b"chr1",
+            None,
+            &local_cache,
+            MAX_CACHED_CRAM_CONTAINER_BYTES,
+            MAX_SHARD_CACHED_CRAM_BYTES,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&blocks_1[0], &blocks_2[0]));
+        #[cfg(feature = "profile-counters")]
+        assert_eq!(
+            crate::counters::get_local(crate::counters::Ctr::CramSlicesDecoded),
+            1
+        );
+
+        // Query slice 1 independently -> 1 more slice decoded, both cached independently.
+        let plans_s1 = meta.indexed_crai.query_slice_plans(
+            0,
+            (noodles::core::Position::new(100).unwrap()
+                ..=noodles::core::Position::new(300).unwrap())
+                .into(),
+        );
+        let blocks_s1 = fetch_cram_plan_slices_in_opts(
+            &cram_path,
+            &meta,
+            &plans_s1[0],
+            b"chr1",
+            None,
+            &local_cache,
+            MAX_CACHED_CRAM_CONTAINER_BYTES,
+            MAX_SHARD_CACHED_CRAM_BYTES,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&blocks_1[0], &blocks_s1[0]));
+        #[cfg(feature = "profile-counters")]
+        assert_eq!(
+            crate::counters::get_local(crate::counters::Ctr::CramSlicesDecoded),
+            2
+        );
+
+        // End-to-end `query_region_iter` matches BAM on slice 2 verbatim.
+        let cram_s2: Vec<SamRecord> =
+            query_region_iter(&cram_path, "chr1", Pos0(1_899), Pos0(2_100), &cfg)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        assert_eq!(cram_s2, bam_s2);
+
+        // Synthetic `.crai` missing-landmark fallback: bogus landmark `0` must fall back
+        // to whole-container decode without duplicating or dropping reads.
+        let bad_cram = dir.path().join("t1a_bad_lm.cram");
+        std::fs::copy(&cram_path, &bad_cram).unwrap();
+        let bad_crai = vec![
+            noodles::cram::crai::Record::new(
+                Some(0),
+                noodles::core::Position::new(1_900),
+                200,
+                crai[0].offset(),
+                0,
+                100,
+            ),
+            noodles::cram::crai::Record::new(
+                Some(0),
+                noodles::core::Position::new(1_950),
+                200,
+                crai[0].offset(),
+                1,
+                100,
+            ),
+        ];
+        noodles::cram::crai::fs::write(bad_cram.with_extension("cram.crai"), &bad_crai).unwrap();
+        let fallback_s2: Vec<SamRecord> =
+            query_region_iter(&bad_cram, "chr1", Pos0(1_899), Pos0(2_100), &cfg)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        assert_eq!(fallback_s2, bam_s2);
+    }
+
+    #[test]
+    fn cram_t1b_filter_before_materialize_bypass_and_dup_telemetry_parity() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("t1b.fa");
+        let bam_path = dir.path().join("t1b.bam");
+        let cram_path = dir.path().join("t1b.cram");
+        let total_cache_slots =
+            cram_container_cache_shards().len() * CRAM_CONTAINER_SLOTS_PER_SHARD;
+        let n_slices = total_cache_slots + 4;
+        let ref_len = (n_slices + 2) * 1_000;
+        let motif = b"ACGTACGTACGTTGCATGCATGCA";
+        let ref_bases: Vec<u8> = (0..ref_len).map(|i| motif[i % motif.len()]).collect();
+        std::fs::write(
+            &ref_fa,
+            format!(">chr1\n{}\n", std::str::from_utf8(&ref_bases).unwrap()),
+        )
+        .unwrap();
+        assert!(Command::new("samtools")
+            .args(["faidx", ref_fa.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        // Create `total_cache_slots + 4` slices inside 1-slice-per-container CRAM so
+        // `bypass_cache_on_miss == true` exercises the filter-before-materialize direct path
+        // on every host (where `cram_cache_shards` scales dynamically from 4 to 8).
+        let sam_path = dir.path().join("t1b.sam");
+        let mut sam = format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:{ref_len}\n");
+        let qual = "I".repeat(100);
+        for s in 0..n_slices {
+            let base_pos = 100 + s * 1_000;
+            let seq =
+                std::str::from_utf8(&ref_bases[(base_pos - 1)..(base_pos - 1 + 100)]).unwrap();
+            // Passing MAPQ=60 read, dup (0x400) MAPQ=60 read, low-MAPQ=0 read, and placed-OEA read.
+            sam.push_str(&format!(
+                "p_{s:02}\t65\tchr1\t{base_pos}\t60\t100M\t=\t{}\t0\t{seq}\t{qual}\tNM:i:0\n",
+                base_pos + 10
+            ));
+            sam.push_str(&format!(
+                "d_{s:02}\t1024\tchr1\t{}\t60\t100M\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\n",
+                base_pos + 2
+            ));
+            sam.push_str(&format!(
+                "l_{s:02}\t0\tchr1\t{}\t0\t100M\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\n",
+                base_pos + 4
+            ));
+            sam.push_str(&format!(
+                "o_{s:02}\t69\tchr1\t{}\t0\t*\t=\t{}\t0\t{seq}\t{qual}\n",
+                base_pos + 6,
+                base_pos + 6
+            ));
+        }
+        std::fs::write(&sam_path, sam).unwrap();
+        assert!(Command::new("samtools")
+            .args([
+                "view",
+                "-b",
+                "-o",
+                bam_path.to_str().unwrap(),
+                sam_path.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("samtools")
+            .args(["index", bam_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("samtools")
+            .args([
+                "view",
+                "-C",
+                "-T",
+                ref_fa.to_str().unwrap(),
+                "-O",
+                "cram,seqs_per_slice=4,slices_per_container=1",
+                "-o",
+                cram_path.to_str().unwrap(),
+                bam_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("samtools")
+            .args(["index", cram_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let crai = noodles::cram::fs::read_associated_index(&cram_path).unwrap();
+        assert!(
+            crai.len() >= n_slices,
+            "expected >= {n_slices} slices, got {}",
+            crai.len()
+        );
+        let end0 = Pos0((ref_len - 1) as u32);
+        #[cfg(feature = "profile-counters")]
+        let expected_skips = (n_slices * 3) as u64;
+
+        let cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            flag_filter: 0x0504,
+            map_qual: Some(10),
+            ..Default::default()
+        };
+        let pf_cfg = BamPreFilter::from_config(&cfg);
+        let pf_none = BamPreFilter::none();
+
+        for (label, pf) in [("from_config", pf_cfg), ("none", pf_none)] {
+            let mut bam_feed =
+                query_region_iter_with_prefilter(&bam_path, "chr1", Pos0(0), end0, &cfg, pf)
+                    .unwrap();
+            let mut cram_feed =
+                query_region_iter_with_prefilter(&cram_path, "chr1", Pos0(0), end0, &cfg, pf)
+                    .unwrap();
+            bam_feed.enable_dup_telemetry(None);
+            cram_feed.enable_dup_telemetry(None);
+            #[cfg(feature = "profile-counters")]
+            crate::counters::reset_local();
+            let mut rec = SamRecord::new();
+            let mut bam_recs = Vec::new();
+            while bam_feed.next_into(&mut rec).unwrap() {
+                bam_recs.push(rec.clone());
+            }
+            let mut cram_recs = Vec::new();
+            while cram_feed.next_into(&mut rec).unwrap() {
+                cram_recs.push(rec.clone());
+            }
+            assert_eq!(cram_recs, bam_recs, "T1-B parity mismatch for {label}");
+            assert_eq!(
+                cram_feed.upstream_dup_filtered_count(),
+                bam_feed.upstream_dup_filtered_count(),
+                "dup_filtered mismatch for {label}"
+            );
+            assert_eq!(
+                cram_feed.primary_yielded_count(),
+                bam_feed.primary_yielded_count(),
+                "primary_passed mismatch for {label}"
+            );
+            #[cfg(feature = "profile-counters")]
+            if label == "from_config" {
+                let skipped = crate::counters::get_local(
+                    crate::counters::Ctr::CramRecordsSkippedPreMaterialize,
+                );
+                assert!(
+                    skipped >= expected_skips,
+                    "expected >= {expected_skips} pre-materialize skips (dup+low-MQ+OEA across {n_slices} slices), got {skipped}"
+                );
+            }
+        }
+        // Verify zero placed-OEA leak on non-OEA `from_config` query.
+        let non_oea: Vec<SamRecord> =
+            query_region_iter_with_prefilter(&cram_path, "chr1", Pos0(0), end0, &cfg, pf_cfg)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        assert_eq!(non_oea.len(), n_slices);
+        assert!(non_oea.iter().all(|r| (r.flags & 0x0004) == 0));
     }
 }
