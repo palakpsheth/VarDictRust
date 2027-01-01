@@ -227,6 +227,9 @@ sudo chown ubuntu:ubuntu /run/vardictrust-rclone
 sudo chmod 0700 /run/vardictrust-rclone
 mkdir -p /mnt/media_backups/logs /mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/pods/P7
 
+# Disable unattended-upgrades before apt-get so kernel/NVIDIA driver versions stay aligned
+sudo systemctl disable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+
 # Ensure required CLI tools + GPU driver + docker are present on the DLVM image
 sudo apt-get update -qq
 sudo apt-get install -y -qq samtools tabix bcftools rsync curl ca-certificates unzip docker.io
