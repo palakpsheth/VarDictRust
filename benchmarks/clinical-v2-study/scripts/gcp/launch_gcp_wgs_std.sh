@@ -231,6 +231,9 @@ done
 # 5. Prepare 4x375G NVMe RAID0 /scratch, tmpfs rclone dir, and base OS packages.
 ssh "${SSH_OPTS[@]}" "ubuntu@${VM_IP}" 'bash -s' <<'REMOTE_PREP'
 set -euo pipefail
+# Disable unattended-upgrades before apt-get so background upgrades do not race apt or reboot
+sudo systemctl disable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+
 sudo apt-get update -qq
 sudo apt-get install -y -qq mdadm curl jq pigz aria2 unzip bzip2 ca-certificates rsync
 

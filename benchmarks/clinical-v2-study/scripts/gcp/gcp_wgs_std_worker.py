@@ -234,17 +234,20 @@ COHORTS: list[dict[str, Any]] = [
                 "id": "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
                 "dest": "pods/P8/C03-D1_HG008_N_D_169x.cram",
                 "gdrive": "prestage/pods/P8/C03-D1_HG008_N_D_169x.cram",
+                "gcs_prefer": "prestage_markdup/pods/P8/C03-D1_HG008_N_D_169x.cram",
                 "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-N-D_Illumina_169x_GRCh38-GIABv3.bam",
             },
             {
                 "id": "P8_C03D1_HG008_BCM_ILMN_T_195x",
                 "dest": "pods/P8/C03-D1_HG008_T_195x.cram",
                 "gdrive": "prestage/pods/P8/C03-D1_HG008_T_195x.cram",
+                "gcs_prefer": "prestage_markdup/pods/P8/C03-D1_HG008_T_195x.cram",
                 "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam",
             },
             {
                 "id": "P8_C03D1_HG008_BCM_ILMN_p13",
                 "dest": "pods/P8/C03-D1_HG008T_p13.cram",
+                "gcs_prefer": "prestage_markdup/pods/P8/C03-D1_HG008T_p13.cram",
                 "ref_file_override": "GRCh38.d1.vd1.fa",
                 "skip_if_already_marked": True,
                 "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp13_20250521/BCM_HTB3066_MGH3066_p13_MGH3066_p13_1.cram",
@@ -252,6 +255,7 @@ COHORTS: list[dict[str, Any]] = [
             {
                 "id": "P8_C03D1_HG008_BCM_ILMN_p2",
                 "dest": "pods/P8/C03-D1_HG008T_p2.cram",
+                "gcs_prefer": "prestage_markdup/pods/P8/C03-D1_HG008T_p2.cram",
                 "ref_file_override": "GRCh38.d1.vd1.fa",
                 "skip_if_already_marked": True,
                 "url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp2_20250521/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram",
