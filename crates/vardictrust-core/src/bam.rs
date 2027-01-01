@@ -24797,10 +24797,217 @@ pub(crate) mod tests {
         ));
     }
 
+    fn write_cram_itf8(w: &mut impl std::io::Write, n: i32) -> std::io::Result<()> {
+        if n >> (8 - 1) == 0 {
+            w.write_all(&[n as u8])
+        } else if n >> (16 - 2) == 0 {
+            let m = (n as u16) | (0x80 << 8);
+            w.write_all(&m.to_be_bytes())
+        } else if n >> (24 - 3) == 0 {
+            let m = (n as u32) | (0xc0 << 16);
+            w.write_all(&m.to_be_bytes()[1..])
+        } else if n >> (32 - 4) == 0 {
+            let m = (n as u32) | (0xe0 << 24);
+            w.write_all(&m.to_be_bytes())
+        } else {
+            let m = n as u32 as u64;
+            let m = (0xf0 << 32) | ((m & 0xffff_fff0) << 4) | (m & 0x0f);
+            w.write_all(&m.to_be_bytes()[3..])
+        }
+    }
+
+    fn write_cram_ltf8(w: &mut impl std::io::Write, n: i64) -> std::io::Result<()> {
+        if n >> (8 - 1) == 0 {
+            w.write_all(&[n as u8])
+        } else if n >> (16 - 2) == 0 {
+            let m = (n as u16) | (0x80 << 8);
+            w.write_all(&m.to_be_bytes())
+        } else if n >> (24 - 3) == 0 {
+            let m = (n as u32) | (0xc0 << 16);
+            w.write_all(&m.to_be_bytes()[1..])
+        } else if n >> (32 - 4) == 0 {
+            let m = (n as u32) | (0xe0 << 24);
+            w.write_all(&m.to_be_bytes())
+        } else if n >> (40 - 5) == 0 {
+            let m = (n as u64) | (0xf0 << 32);
+            w.write_all(&m.to_be_bytes()[3..])
+        } else if n >> (48 - 6) == 0 {
+            let m = (n as u64) | (0xf8 << 40);
+            w.write_all(&m.to_be_bytes()[2..])
+        } else if n >> (56 - 7) == 0 {
+            let m = (n as u64) | (0xfc << 48);
+            w.write_all(&m.to_be_bytes()[1..])
+        } else if n >> (64 - 8) == 0 {
+            let m = (n as u64) | (0xfe << 56);
+            w.write_all(&m.to_be_bytes())
+        } else {
+            w.write_all(&[0xff])?;
+            w.write_all(&n.to_be_bytes())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_test_cram_container_header(
+        body_len: usize,
+        ref_seq_id: i32,
+        alignment_start: i32,
+        alignment_span: i32,
+        record_count: usize,
+        record_counter: u64,
+        base_count: u64,
+        block_count: usize,
+        landmarks: &[usize],
+    ) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut crc_w = flate2::CrcWriter::new(Vec::new());
+        crc_w
+            .write_all(&i32::try_from(body_len).unwrap().to_le_bytes())
+            .unwrap();
+        write_cram_itf8(&mut crc_w, ref_seq_id).unwrap();
+        write_cram_itf8(&mut crc_w, alignment_start).unwrap();
+        write_cram_itf8(&mut crc_w, alignment_span).unwrap();
+        write_cram_itf8(&mut crc_w, i32::try_from(record_count).unwrap()).unwrap();
+        write_cram_ltf8(&mut crc_w, i64::try_from(record_counter).unwrap()).unwrap();
+        write_cram_ltf8(&mut crc_w, i64::try_from(base_count).unwrap()).unwrap();
+        write_cram_itf8(&mut crc_w, i32::try_from(block_count).unwrap()).unwrap();
+        write_cram_itf8(&mut crc_w, i32::try_from(landmarks.len()).unwrap()).unwrap();
+        for &lm in landmarks {
+            write_cram_itf8(&mut crc_w, i32::try_from(lm).unwrap()).unwrap();
+        }
+        let crc32 = crc_w.crc().sum();
+        let mut out = crc_w.into_inner();
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out
+    }
+
+    struct EncodedSingleCramContainer {
+        buf: Vec<u8>,
+        c_start: usize,
+        c_end: usize,
+        body_len: usize,
+        lm0: usize,
+        block_count: usize,
+    }
+
+    impl EncodedSingleCramContainer {
+        fn header_prefix(&self) -> &[u8] {
+            &self.buf[..self.c_start]
+        }
+
+        fn full_container(&self) -> &[u8] {
+            &self.buf[self.c_start..self.c_end]
+        }
+
+        fn body(&self) -> &[u8] {
+            &self.buf[(self.c_end - self.body_len)..self.c_end]
+        }
+
+        fn eof_suffix(&self) -> &[u8] {
+            &self.buf[self.c_end..]
+        }
+
+        fn compression_header_block(&self) -> &[u8] {
+            &self.body()[..self.lm0]
+        }
+
+        fn slice_blocks(&self) -> &[u8] {
+            &self.body()[self.lm0..]
+        }
+    }
+
+    fn encode_single_cram_container(
+        sam_header: &noodles::sam::Header,
+        repo: &noodles::fasta::Repository,
+        records: &[noodles::sam::alignment::RecordBuf],
+    ) -> EncodedSingleCramContainer {
+        use noodles::sam::alignment::io::Write as _;
+
+        let mut buf = Vec::new();
+        {
+            let mut writer = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo.clone())
+                .build_from_writer(&mut buf);
+            writer.write_alignment_header(sam_header).unwrap();
+            for rec in records {
+                writer.write_alignment_record(sam_header, rec).unwrap();
+            }
+            writer.try_finish(sam_header).unwrap();
+        }
+        let mut reader = noodles::cram::io::Reader::new(std::io::Cursor::new(&buf[..]));
+        reader.read_header().unwrap();
+        let c_start = reader.position().unwrap() as usize;
+        let mut container = noodles::cram::io::reader::Container::default();
+        let body_len = reader.read_container(&mut container).unwrap();
+        assert!(body_len > 0, "expected non-empty CRAM container");
+        let c_end = reader.position().unwrap() as usize;
+        let header = container.header();
+        assert_eq!(
+            header.landmarks().len(),
+            1,
+            "expected single-slice container from noodles writer"
+        );
+        let lm0 = header.landmarks()[0];
+        let block_count = header.block_count();
+        EncodedSingleCramContainer {
+            buf,
+            c_start,
+            c_end,
+            body_len,
+            lm0,
+            block_count,
+        }
+    }
+
+    fn write_test_fasta_bam_from_sam(
+        ref_fa: &std::path::Path,
+        ref_bases: &[u8],
+        sam: &str,
+        bam_path: &std::path::Path,
+    ) -> (
+        noodles::sam::Header,
+        Vec<noodles::sam::alignment::RecordBuf>,
+        noodles::fasta::Repository,
+    ) {
+        use noodles::sam::alignment::io::Write as _;
+
+        std::fs::write(
+            ref_fa,
+            format!(">chr1\n{}\n", std::str::from_utf8(ref_bases).unwrap()),
+        )
+        .unwrap();
+        let fai = noodles::fasta::fs::index(ref_fa).unwrap();
+        noodles::fasta::fai::fs::write(ref_fa.with_extension("fa.fai"), &fai).unwrap();
+
+        let mut sam_reader = noodles::sam::io::Reader::new(std::io::Cursor::new(sam.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let records: Vec<noodles::sam::alignment::RecordBuf> = sam_reader
+            .record_bufs(&header)
+            .collect::<std::io::Result<_>>()
+            .unwrap();
+
+        {
+            let mut bam_writer =
+                noodles::bam::io::Writer::new(std::fs::File::create(bam_path).unwrap());
+            bam_writer.write_alignment_header(&header).unwrap();
+            for rec in &records {
+                bam_writer.write_alignment_record(&header, rec).unwrap();
+            }
+            bam_writer.try_finish().unwrap();
+        }
+        let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(bam_path).unwrap() else {
+            panic!("expected BAI index for test BAM");
+        };
+        noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+
+        let repo = noodles::fasta::Repository::new(vec![noodles::fasta::Record::new(
+            noodles::fasta::record::Definition::new("chr1", None),
+            noodles::fasta::record::Sequence::from(ref_bases.to_vec()),
+        )]);
+        (header, records, repo)
+    }
+
     #[test]
     fn cram_t1a_multislice_selective_decode_and_per_slice_cache() {
-        use std::process::Command;
-
         let dir = tempfile::tempdir().unwrap();
         let ref_fa = dir.path().join("t1a.fa");
         let bam_path = dir.path().join("t1a.bam");
@@ -24808,20 +25015,9 @@ pub(crate) mod tests {
         let ref_len = 8_000usize;
         let motif = b"ACGTTGCAAGCTTAGCGATCGATCCGTAAGCT";
         let ref_bases: Vec<u8> = (0..ref_len).map(|i| motif[i % motif.len()]).collect();
-        std::fs::write(
-            &ref_fa,
-            format!(">chr1\n{}\n", std::str::from_utf8(&ref_bases).unwrap()),
-        )
-        .unwrap();
-        let fai_res = Command::new("samtools")
-            .args(["faidx", ref_fa.to_str().unwrap()])
-            .status()
-            .expect("samtools faidx");
-        assert!(fai_res.success());
 
-        // Write 32 reads spread across 4 distinct genomic intervals so htslib places them in 4 slices
-        // inside a single CRAM container (`seqs_per_slice=8,slices_per_container=4`).
-        let sam_path = dir.path().join("t1a.sam");
+        // Write 32 reads spread across 4 distinct genomic intervals and merge the 4 pure-Rust
+        // noodles slices into a single multi-slice CRAM 3.0 container.
         let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:8000\n");
         let qual = "I".repeat(100);
         for i in 0..32usize {
@@ -24833,43 +25029,63 @@ pub(crate) mod tests {
                 "r{i:02}\t0\tchr1\t{pos1}\t60\t100M\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\n"
             ));
         }
-        std::fs::write(&sam_path, sam).unwrap();
-        assert!(Command::new("samtools")
-            .args([
-                "view",
-                "-b",
-                "-o",
-                bam_path.to_str().unwrap(),
-                sam_path.to_str().unwrap()
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("samtools")
-            .args(["index", bam_path.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("samtools")
-            .args([
-                "view",
-                "-C",
-                "-T",
-                ref_fa.to_str().unwrap(),
-                "-O",
-                "cram,seqs_per_slice=8,slices_per_container=4",
-                "-o",
-                cram_path.to_str().unwrap(),
-                bam_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("samtools")
-            .args(["index", cram_path.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
+        let (header, records, repo) =
+            write_test_fasta_bam_from_sam(&ref_fa, &ref_bases, &sam, &bam_path);
+        let parts: Vec<EncodedSingleCramContainer> = records
+            .chunks(8)
+            .map(|chunk| encode_single_cram_container(&header, &repo, chunk))
+            .collect();
+        assert_eq!(parts.len(), 4);
+        let ch_block = parts[0].compression_header_block();
+        for (i, part) in parts.iter().enumerate().skip(1) {
+            assert_eq!(
+                part.compression_header_block(),
+                ch_block,
+                "slice {i} compression header diverged from slice 0"
+            );
+        }
+        let mut merged_body = ch_block.to_vec();
+        let mut landmarks = Vec::with_capacity(parts.len());
+        let mut total_blocks = 1usize;
+        for part in &parts {
+            landmarks.push(merged_body.len());
+            merged_body.extend_from_slice(part.slice_blocks());
+            total_blocks += part.block_count - 1;
+        }
+        let min_start = records
+            .iter()
+            .filter_map(|r| r.alignment_start().map(usize::from))
+            .min()
+            .unwrap();
+        let max_end = records
+            .iter()
+            .filter_map(|r| {
+                let start = usize::from(r.alignment_start()?);
+                let span = r.cigar().alignment_span();
+                Some(start + span - 1)
+            })
+            .max()
+            .unwrap();
+        let total_bases: u64 = records.iter().map(|r| r.sequence().len() as u64).sum();
+        let merged_hdr = write_test_cram_container_header(
+            merged_body.len(),
+            0,
+            i32::try_from(min_start).unwrap(),
+            i32::try_from(max_end - min_start + 1).unwrap(),
+            records.len(),
+            0,
+            total_bases,
+            total_blocks,
+            &landmarks,
+        );
+        let mut cram_bytes = Vec::new();
+        cram_bytes.extend_from_slice(parts[0].header_prefix());
+        cram_bytes.extend_from_slice(&merged_hdr);
+        cram_bytes.extend_from_slice(&merged_body);
+        cram_bytes.extend_from_slice(parts[0].eof_suffix());
+        std::fs::write(&cram_path, cram_bytes).unwrap();
+        let crai = noodles::cram::fs::index(&cram_path).unwrap();
+        noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
 
         let crai = noodles::cram::fs::read_associated_index(&cram_path).unwrap();
         assert!(
@@ -25035,8 +25251,6 @@ pub(crate) mod tests {
 
     #[test]
     fn cram_t1b_filter_before_materialize_bypass_and_dup_telemetry_parity() {
-        use std::process::Command;
-
         let dir = tempfile::tempdir().unwrap();
         let ref_fa = dir.path().join("t1b.fa");
         let bam_path = dir.path().join("t1b.bam");
@@ -25047,21 +25261,10 @@ pub(crate) mod tests {
         let ref_len = (n_slices + 2) * 1_000;
         let motif = b"ACGTACGTACGTTGCATGCATGCA";
         let ref_bases: Vec<u8> = (0..ref_len).map(|i| motif[i % motif.len()]).collect();
-        std::fs::write(
-            &ref_fa,
-            format!(">chr1\n{}\n", std::str::from_utf8(&ref_bases).unwrap()),
-        )
-        .unwrap();
-        assert!(Command::new("samtools")
-            .args(["faidx", ref_fa.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
 
-        // Create `total_cache_slots + 4` slices inside 1-slice-per-container CRAM so
-        // `bypass_cache_on_miss == true` exercises the filter-before-materialize direct path
-        // on every host (where `cram_cache_shards` scales dynamically from 4 to 8).
-        let sam_path = dir.path().join("t1b.sam");
+        // Create `total_cache_slots + 4` slices as independent 1-slice-per-container pure-Rust
+        // noodles containers so `bypass_cache_on_miss == true` exercises the filter-before-
+        // materialize direct path on every host (where `cram_cache_shards` scales from 4 to 8).
         let mut sam = format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:{ref_len}\n");
         let qual = "I".repeat(100);
         for s in 0..n_slices {
@@ -25087,43 +25290,22 @@ pub(crate) mod tests {
                 base_pos + 6
             ));
         }
-        std::fs::write(&sam_path, sam).unwrap();
-        assert!(Command::new("samtools")
-            .args([
-                "view",
-                "-b",
-                "-o",
-                bam_path.to_str().unwrap(),
-                sam_path.to_str().unwrap()
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("samtools")
-            .args(["index", bam_path.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("samtools")
-            .args([
-                "view",
-                "-C",
-                "-T",
-                ref_fa.to_str().unwrap(),
-                "-O",
-                "cram,seqs_per_slice=4,slices_per_container=1",
-                "-o",
-                cram_path.to_str().unwrap(),
-                bam_path.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new("samtools")
-            .args(["index", cram_path.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
+        let (header, records, repo) =
+            write_test_fasta_bam_from_sam(&ref_fa, &ref_bases, &sam, &bam_path);
+        let parts: Vec<EncodedSingleCramContainer> = records
+            .chunks(4)
+            .map(|chunk| encode_single_cram_container(&header, &repo, chunk))
+            .collect();
+        assert_eq!(parts.len(), n_slices);
+        let mut cram_bytes = Vec::new();
+        cram_bytes.extend_from_slice(parts[0].header_prefix());
+        for part in &parts {
+            cram_bytes.extend_from_slice(part.full_container());
+        }
+        cram_bytes.extend_from_slice(parts[0].eof_suffix());
+        std::fs::write(&cram_path, cram_bytes).unwrap();
+        let crai = noodles::cram::fs::index(&cram_path).unwrap();
+        noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
 
         let crai = noodles::cram::fs::read_associated_index(&cram_path).unwrap();
         assert!(
