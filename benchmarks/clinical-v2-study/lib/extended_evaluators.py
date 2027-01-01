@@ -2272,6 +2272,354 @@ def run_native_vardictjava_spot_check(
 
 
 # ---------------------------------------------------------------------------
+# Cross-Platform Concordance, Tumor-Only FFPE Burden & Callable WES BED (R5-R7)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_allele_key(chrom: str, pos1: int, ref: str, alt: str) -> tuple[str, int, str, str]:
+    """Trim redundant suffix/prefix bases from (chrom, pos1, ref, alt) without a FASTA."""
+    r = ref.upper()
+    a = alt.upper()
+    p = int(pos1)
+    while len(r) > 1 and len(a) > 1 and r[-1] == a[-1]:
+        r = r[:-1]
+        a = a[:-1]
+    while len(r) > 1 and len(a) > 1 and r[0] == a[0]:
+        r = r[1:]
+        a = a[1:]
+        p += 1
+    return (chrom, p, r, a)
+
+
+def _classify_small_variant(ref: str, alt: str) -> str:
+    if len(ref) == 1 and len(alt) == 1:
+        return "SNP"
+    if len(ref) != len(alt):
+        return "INDEL"
+    return "MNV"
+
+
+def _extract_normalized_allele_set(
+    vcf_path: Path,
+    bed_ivs: Mapping[str, list[tuple[int, int]]],
+    *,
+    require_pass: bool = True,
+    paired_somatic: bool = False,
+) -> set[tuple[str, int, str, str]]:
+    """Extract normalized small-variant alleles inside `bed_ivs` (padding 0)."""
+    out: set[tuple[str, int, str, str]] = set()
+    if not vcf_path.is_file():
+        return out
+    bed_index = _build_bed_index(bed_ivs)
+    with _open_text_maybe_gz(vcf_path) as fh:
+        for raw in fh:
+            if not raw or raw.startswith("#"):
+                continue
+            cols = raw.rstrip("\r\n").split("\t")
+            if len(cols) < 8:
+                continue
+            if require_pass and cols[6] != "PASS":
+                continue
+            if paired_somatic:
+                info_map = _parse_info_map(cols[7])
+                if info_map.get("STATUS") not in SOMATIC_PASS_STATUSES:
+                    continue
+            chrom = cols[0]
+            try:
+                pos1 = int(cols[1])
+            except ValueError:
+                continue
+            entry = bed_index.get(chrom)
+            if entry is None or not _pos_in_bed_entry(pos1, entry):
+                continue
+            ref = cols[3]
+            for alt in cols[4].split(","):
+                if not alt or alt in (".", "*") or alt.startswith("<") or "[" in alt or "]" in alt:
+                    continue
+                out.add(_normalize_allele_key(chrom, pos1, ref, alt))
+    return out
+
+
+def _filter_allele_class(
+    alleles: set[tuple[str, int, str, str]],
+    vclass: str,
+) -> set[tuple[str, int, str, str]]:
+    if vclass == "ALL":
+        return alleles
+    return {k for k in alleles if _classify_small_variant(k[2], k[3]) == vclass}
+
+
+def _merge_half_open_intervals(ivs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not ivs:
+        return []
+    ordered = sorted(ivs)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s0, e0 in ordered[1:]:
+        ps0, pe0 = merged[-1]
+        if s0 <= pe0:
+            merged[-1] = (ps0, max(pe0, e0))
+        else:
+            merged.append((s0, e0))
+    return merged
+
+
+def _interval_map_bp(iv_map: Mapping[str, list[tuple[int, int]]]) -> int:
+    return sum(e0 - s0 for ivs in iv_map.values() for s0, e0 in ivs)
+
+
+def compute_pairwise_site_concordance(
+    vcf_a: Path | str,
+    vcf_b: Path | str,
+    eval_bed: Path | str,
+    *,
+    truth_vcf: Path | str | None = None,
+    require_pass: bool = True,
+    paired_somatic: bool = False,
+) -> dict[str, Any]:
+    """Compute pairwise normalized-allele all-PASS Site F1 vs optional Truth-Hit F1."""
+    bed_p = Path(eval_bed)
+    bed_ivs = _parse_bed_maybe_gz(bed_p)
+    path_a, path_b = Path(vcf_a), Path(vcf_b)
+    alleles_a = _extract_normalized_allele_set(
+        path_a, bed_ivs, require_pass=require_pass, paired_somatic=paired_somatic
+    )
+    alleles_b = _extract_normalized_allele_set(
+        path_b, bed_ivs, require_pass=require_pass, paired_somatic=paired_somatic
+    )
+    truth_alleles = (
+        _extract_normalized_allele_set(Path(truth_vcf), bed_ivs, require_pass=False, paired_somatic=False)
+        if truth_vcf is not None
+        else None
+    )
+
+    site_concordance: dict[str, dict[str, Any]] = {}
+    truth_hit_concordance: dict[str, dict[str, Any]] | None = {} if truth_alleles is not None else None
+    for vclass in ("ALL", "SNP", "INDEL"):
+        ca = _filter_allele_class(alleles_a, vclass)
+        cb = _filter_allele_class(alleles_b, vclass)
+        shared = len(ca & cb)
+        na, nb = len(ca), len(cb)
+        denom = na + nb
+        union = na + nb - shared
+        site_f1 = round((2.0 * shared) / denom, 6) if denom > 0 else None
+        jaccard = round(shared / union, 6) if union > 0 else None
+        site_concordance[vclass] = {
+            "n_a": na,
+            "n_b": nb,
+            "shared": shared,
+            "a_only": na - shared,
+            "b_only": nb - shared,
+            "site_f1": site_f1,
+            "jaccard": jaccard,
+        }
+        if truth_alleles is not None and truth_hit_concordance is not None:
+            ct = _filter_allele_class(truth_alleles, vclass)
+            ah = ca & ct
+            bh = cb & ct
+            sh_t = len(ah & bh)
+            t_tot = len(ct)
+            t_denom = len(ah) + len(bh)
+            truth_hit_f1 = round((2.0 * sh_t) / t_denom, 6) if t_denom > 0 else None
+            diff = (
+                round(site_f1 - truth_hit_f1, 6)
+                if site_f1 is not None and truth_hit_f1 is not None
+                else None
+            )
+            truth_hit_concordance[vclass] = {
+                "truth_total": t_tot,
+                "a_truth_hits": len(ah),
+                "b_truth_hits": len(bh),
+                "shared_truth": sh_t,
+                "a_recall": round(len(ah) / t_tot, 6) if t_tot > 0 else None,
+                "b_recall": round(len(bh) / t_tot, 6) if t_tot > 0 else None,
+                "truth_hit_f1": truth_hit_f1,
+                "site_minus_truth_hit_f1": diff,
+            }
+
+    return {
+        "evaluator": "pairwise_site_concordance",
+        "vcf_a": str(path_a),
+        "vcf_b": str(path_b),
+        "eval_bed": str(bed_p),
+        "truth_vcf": str(truth_vcf) if truth_vcf is not None else None,
+        "require_pass": bool(require_pass),
+        "paired_somatic": bool(paired_somatic),
+        "callable_bp": _interval_map_bp(bed_ivs),
+        "site_concordance": site_concordance,
+        "truth_hit_concordance": truth_hit_concordance,
+    }
+
+
+def evaluate_ffpe_tumor_only_burden(
+    query_vcf: Path | str,
+    eval_bed: Path | str,
+    *,
+    truth_vcf: Path | str | None = None,
+    wt_blank_vcf: Path | str | None = None,
+    wt_blank_bed: Path | str | None = None,
+    require_pass: bool = True,
+) -> dict[str, Any]:
+    """Pair tumor-only FFPE recall with PASS call burden and optional 0% WT blank FP/Mb."""
+    q_path = Path(query_vcf)
+    bed_p = Path(eval_bed)
+    bed_ivs = _parse_bed_maybe_gz(bed_p)
+    callable_bp = _interval_map_bp(bed_ivs)
+    callable_mb = callable_bp / 1_000_000.0
+
+    q_alleles = _extract_normalized_allele_set(
+        q_path, bed_ivs, require_pass=require_pass, paired_somatic=False
+    )
+    pass_calls: dict[str, int] = {}
+    pass_calls_per_mb: dict[str, float | None] = {}
+    for vclass in ("ALL", "SNP", "INDEL"):
+        cnt = len(_filter_allele_class(q_alleles, vclass))
+        pass_calls[vclass] = cnt
+        pass_calls_per_mb[vclass] = round(cnt / callable_mb, 6) if callable_mb > 0 else None
+
+    truth_recall: dict[str, dict[str, Any]] | None = None
+    if truth_vcf is not None:
+        t_alleles = _extract_normalized_allele_set(
+            Path(truth_vcf), bed_ivs, require_pass=False, paired_somatic=False
+        )
+        truth_recall = {}
+        for vclass in ("ALL", "SNP", "INDEL"):
+            ct = _filter_allele_class(t_alleles, vclass)
+            cq = _filter_allele_class(q_alleles, vclass)
+            tp = len(cq & ct)
+            t_tot = len(ct)
+            truth_recall[vclass] = {
+                "tp": tp,
+                "truth_total": t_tot,
+                "recall": round(tp / t_tot, 6) if t_tot > 0 else None,
+            }
+
+    wt_blank: dict[str, Any] | None = None
+    if wt_blank_vcf is not None:
+        wb_bed_p = Path(wt_blank_bed) if wt_blank_bed is not None else bed_p
+        wb_ivs = _parse_bed_maybe_gz(wb_bed_p)
+        wb_bp = _interval_map_bp(wb_ivs)
+        wb_mb = wb_bp / 1_000_000.0
+        wb_alleles = _extract_normalized_allele_set(
+            Path(wt_blank_vcf), wb_ivs, require_pass=require_pass, paired_somatic=False
+        )
+        fp_all = len(wb_alleles)
+        fp_snp = len(_filter_allele_class(wb_alleles, "SNP"))
+        fp_indel = len(_filter_allele_class(wb_alleles, "INDEL"))
+        wt_blank = {
+            "wt_blank_vcf": str(wt_blank_vcf),
+            "wt_blank_bed": str(wb_bed_p),
+            "callable_bp": wb_bp,
+            "callable_mb": round(wb_mb, 6),
+            "fp_all": fp_all,
+            "fp_snp": fp_snp,
+            "fp_indel": fp_indel,
+            "fp_per_mb_all": round(fp_all / wb_mb, 6) if wb_mb > 0 else None,
+            "fp_per_mb_snp": round(fp_snp / wb_mb, 6) if wb_mb > 0 else None,
+            "fp_per_mb_indel": round(fp_indel / wb_mb, 6) if wb_mb > 0 else None,
+        }
+
+    return {
+        "evaluator": "ffpe_tumor_only_burden",
+        "query_vcf": str(q_path),
+        "eval_bed": str(bed_p),
+        "truth_vcf": str(truth_vcf) if truth_vcf is not None else None,
+        "require_pass": bool(require_pass),
+        "callable_bp": callable_bp,
+        "callable_mb": round(callable_mb, 6),
+        "pass_calls": pass_calls,
+        "pass_calls_per_mb": pass_calls_per_mb,
+        "truth_recall": truth_recall,
+        "wt_blank": wt_blank,
+    }
+
+
+def _collect_callable_intervals_from_lines(
+    lines: Sequence[str] | Any,
+    min_depth: int,
+) -> dict[str, list[tuple[int, int]]]:
+    raw_by_chrom: dict[str, list[tuple[int, int]]] = {}
+    for raw in lines:
+        ln = raw.strip()
+        if not ln or ln.startswith(("#", "track ", "browser ")):
+            continue
+        cols = ln.split("\t")
+        if len(cols) == 3:
+            try:
+                pos1 = int(cols[1])
+                dp = float(cols[2])
+            except ValueError:
+                continue
+            if pos1 >= 1 and dp >= min_depth:
+                raw_by_chrom.setdefault(cols[0], []).append((pos1 - 1, pos1))
+        elif len(cols) >= 4:
+            try:
+                s0 = int(cols[1])
+                e0 = int(cols[2])
+                dp = float(cols[3])
+            except ValueError:
+                continue
+            if e0 > s0 >= 0 and dp >= min_depth:
+                raw_by_chrom.setdefault(cols[0], []).append((s0, e0))
+    return {c: _merge_half_open_intervals(ivs) for c, ivs in raw_by_chrom.items() if ivs}
+
+
+def build_callable_wes_target_bed(
+    depth_source: Path | str,
+    base_bed: Path | str,
+    out_bed: Path | str,
+    *,
+    min_depth: int = 15,
+    samtools_bin: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Intersect empirical >=min_depth coverage intervals strictly with unpadded base_bed."""
+    depth_p = Path(depth_source)
+    base_p = Path(base_bed)
+    out_p = Path(out_bed)
+    base_map = _parse_bed_maybe_gz(base_p)
+    base_bp = _interval_map_bp(base_map)
+
+    if depth_p.suffix.lower() in (".bam", ".cram"):
+        cmd = [samtools_bin or "samtools", "depth", "-a", "-b", str(base_p), str(depth_p)]
+        exec_fn = runner or subprocess.run
+        proc = exec_fn(cmd, capture_output=True, text=True, check=False)
+        if int(proc.returncode) != 0:
+            raise RuntimeError(
+                f"samtools depth failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '')[-500:]}"
+            )
+        cov_map = _collect_callable_intervals_from_lines((proc.stdout or "").splitlines(), min_depth)
+    else:
+        with _open_text_maybe_gz(depth_p) as fh:
+            cov_map = _collect_callable_intervals_from_lines(fh, min_depth)
+
+    callable_map = {
+        c: _merge_half_open_intervals(ivs)
+        for c, ivs in _intersect_interval_maps(base_map, cov_map).items()
+        if ivs
+    }
+    callable_bp = _interval_map_bp(callable_map)
+    n_intervals = sum(len(ivs) for ivs in callable_map.values())
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("w", encoding="utf-8") as fh:
+        for chrom in sorted(callable_map):
+            for s0, e0 in callable_map[chrom]:
+                fh.write(f"{chrom}\t{s0}\t{e0}\n")
+
+    return {
+        "evaluator": "wes_callable_target_bed",
+        "depth_source": str(depth_p),
+        "base_bed": str(base_p),
+        "out_bed": str(out_p),
+        "min_depth": int(min_depth),
+        "base_bed_bp": base_bp,
+        "callable_bed_bp": callable_bp,
+        "callable_fraction": round(callable_bp / base_bp, 6) if base_bp > 0 else None,
+        "n_intervals": n_intervals,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint (`python -m lib.extended_evaluators <subcommand>`)
 # ---------------------------------------------------------------------------
 
@@ -2343,6 +2691,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_jv.add_argument("--out-dir", required=True)
     p_jv.add_argument("--sample-name", default="SAMPLE")
     p_jv.add_argument("--threads", type=int, default=4)
+
+    p_sc = sub.add_parser("site-concordance", help="Compute pairwise normalized-allele Site F1 vs Truth-Hit F1.")
+    p_sc.add_argument("--vcf-a", required=True)
+    p_sc.add_argument("--vcf-b", required=True)
+    p_sc.add_argument("--eval-bed", required=True)
+    p_sc.add_argument("--truth-vcf", default=None)
+    p_sc.add_argument("--paired-somatic", action="store_true")
+    p_sc.add_argument("--out-json", required=True)
+
+    p_ft = sub.add_parser("ffpe-tumor-only", help="Evaluate tumor-only FFPE recall, PASS burden, and WT blank FP/Mb.")
+    p_ft.add_argument("--query-vcf", required=True)
+    p_ft.add_argument("--eval-bed", required=True)
+    p_ft.add_argument("--truth-vcf", default=None)
+    p_ft.add_argument("--wt-blank-vcf", default=None)
+    p_ft.add_argument("--wt-blank-bed", default=None)
+    p_ft.add_argument("--out-json", required=True)
+
+    p_wc = sub.add_parser("wes-callable-bed", help="Build >=min-depth callable WES target BED intersected with base BED.")
+    p_wc.add_argument("--depth-source", required=True)
+    p_wc.add_argument("--base-bed", required=True)
+    p_wc.add_argument("--out-bed", required=True)
+    p_wc.add_argument("--min-depth", type=int, default=15)
+    p_wc.add_argument("--out-json", required=True)
 
     return p
 
@@ -2433,6 +2804,38 @@ def main(argv: Sequence[str] | None = None) -> int:
             sample_name=args.sample_name,
             threads=args.threads,
         )
+    elif args.cmd == "site-concordance":
+        res = compute_pairwise_site_concordance(
+            args.vcf_a,
+            args.vcf_b,
+            args.eval_bed,
+            truth_vcf=args.truth_vcf,
+            paired_somatic=bool(args.paired_somatic),
+        )
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif args.cmd == "ffpe-tumor-only":
+        res = evaluate_ffpe_tumor_only_burden(
+            args.query_vcf,
+            args.eval_bed,
+            truth_vcf=args.truth_vcf,
+            wt_blank_vcf=args.wt_blank_vcf,
+            wt_blank_bed=args.wt_blank_bed,
+        )
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif args.cmd == "wes-callable-bed":
+        res = build_callable_wes_target_bed(
+            args.depth_source,
+            args.base_bed,
+            args.out_bed,
+            min_depth=int(args.min_depth),
+        )
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     else:
         return 2
     print(json.dumps(res, sort_keys=True))
@@ -2455,10 +2858,13 @@ __all__ = [
     "HPC1_1000G_MANIFEST_JSON",
     "MAX_METHYLATION_INTERVAL_BP",
     "MIN_METHYLATION_GAP_BP",
+    "build_callable_wes_target_bed",
     "build_parser",
+    "compute_pairwise_site_concordance",
     "compute_span_matched_paired_significance",
     "compute_tin_degradation_curve",
     "compute_vaf_and_indel_length_bins",
+    "evaluate_ffpe_tumor_only_burden",
     "evaluate_ga4gh_stratifications",
     "evaluate_sv_bnd_stratifications",
     "load_methylation_panel_bed",

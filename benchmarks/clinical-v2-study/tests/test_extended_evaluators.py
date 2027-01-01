@@ -836,3 +836,172 @@ def test_extended_tool_env_and_resolve_truvari_ignore_permission_error(
         pass
 
     assert _resolve_tool("nonexistent_vt_tool_xyz", {"PATH": ""}) == "nonexistent_vt_tool_xyz"
+
+
+def test_compute_pairwise_site_concordance_separates_site_f1_from_truth_hit_f1(
+    tmp_path: Path,
+) -> None:
+    import json
+    from lib.extended_evaluators import compute_pairwise_site_concordance, main as ext_main
+
+    bed = tmp_path / "eval.bed"
+    bed.write_text("chr1\t0\t1000\n", encoding="utf-8")
+
+    # Multiallelic A->C,G, padded indel ACGG->AG vs ACG->A (both normalize to ACG->A),
+    # plus divergent FFPE background calls and filtered LowQual record ignored.
+    vcf_a = tmp_path / "a.vcf"
+    vcf_a.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\t.\tA\tC,G\t50\tPASS\t.\n"
+        "chr1\t200\t.\tACGG\tAG\t50\tPASS\t.\n"
+        "chr1\t300\t.\tC\tT\t50\tPASS\t.\n"
+        "chr1\t350\t.\tG\tA\t10\tLowQual\t.\n",
+        encoding="utf-8",
+    )
+    vcf_b = tmp_path / "b.vcf"
+    vcf_b.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\t.\tA\tC,G\t50\tPASS\t.\n"
+        "chr1\t200\t.\tACG\tA\t50\tPASS\t.\n"
+        "chr1\t400\t.\tT\tA\t50\tPASS\t.\n"
+        "chr1\t450\t.\tGA\tG\t50\tPASS\t.\n",
+        encoding="utf-8",
+    )
+    truth = tmp_path / "truth.vcf"
+    truth.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\t.\tA\tC\t.\t.\t.\n"
+        "chr1\t200\t.\tACG\tA\t.\t.\t.\n",
+        encoding="utf-8",
+    )
+
+    res = compute_pairwise_site_concordance(vcf_a, vcf_b, bed, truth_vcf=truth)
+    assert res["site_concordance"]["ALL"]["n_a"] == 4
+    assert res["site_concordance"]["ALL"]["n_b"] == 5
+    assert res["site_concordance"]["ALL"]["shared"] == 3
+    assert res["site_concordance"]["ALL"]["site_f1"] == round(6.0 / 9.0, 6)
+    assert res["site_concordance"]["SNP"]["shared"] == 2
+    assert res["site_concordance"]["INDEL"]["shared"] == 1
+    assert res["site_concordance"]["INDEL"]["site_f1"] == round(2.0 / 3.0, 6)
+
+    assert res["truth_hit_concordance"]["ALL"]["truth_hit_f1"] == 1.0
+    assert res["truth_hit_concordance"]["SNP"]["truth_hit_f1"] == 1.0
+    assert res["truth_hit_concordance"]["INDEL"]["truth_hit_f1"] == 1.0
+    assert res["truth_hit_concordance"]["ALL"]["site_minus_truth_hit_f1"] < 0.0
+
+    out_json = tmp_path / "conc.json"
+    rc = ext_main(
+        [
+            "site-concordance",
+            "--vcf-a", str(vcf_a),
+            "--vcf-b", str(vcf_b),
+            "--eval-bed", str(bed),
+            "--truth-vcf", str(truth),
+            "--out-json", str(out_json),
+        ]
+    )
+    assert rc == 0
+    cli_doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert cli_doc["truth_hit_concordance"]["ALL"]["truth_hit_f1"] == 1.0
+    assert cli_doc["site_concordance"]["ALL"]["site_f1"] == round(6.0 / 9.0, 6)
+
+
+def test_evaluate_ffpe_tumor_only_burden_with_truth_and_wt_blank(tmp_path: Path) -> None:
+    from lib.extended_evaluators import evaluate_ffpe_tumor_only_burden
+
+    bed = tmp_path / "ffpe.bed"
+    bed.write_text("chr1\t0\t1000000\n", encoding="utf-8")
+
+    query = tmp_path / "ffpe_q.vcf"
+    query.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t10\t.\tA\tG\t50\tPASS\t.\n"
+        "chr1\t20\t.\tCT\tC\t50\tPASS\t.\n"
+        "chr1\t30\t.\tC\tT\t50\tPASS\t.\n"
+        "chr1\t40\t.\tG\tA\t10\tLowQual\t.\n",
+        encoding="utf-8",
+    )
+    truth = tmp_path / "ffpe_t.vcf"
+    truth.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t10\t.\tA\tG\t.\t.\t.\n"
+        "chr1\t20\t.\tCT\tC\t.\t.\t.\n"
+        "chr1\t50\t.\tAT\tA\t.\t.\t.\n",
+        encoding="utf-8",
+    )
+    wt = tmp_path / "wt_blank.vcf"
+    wt.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t100\t.\tC\tT\t50\tPASS\t.\n"
+        "chr1\t200\t.\tGA\tG\t50\tPASS\t.\n"
+        "chr1\t300\t.\tT\tC\t5\tLowQual\t.\n",
+        encoding="utf-8",
+    )
+
+    res = evaluate_ffpe_tumor_only_burden(query, bed, truth_vcf=truth, wt_blank_vcf=wt)
+    assert res["callable_bp"] == 1_000_000
+    assert res["pass_calls"] == {"ALL": 3, "SNP": 2, "INDEL": 1}
+    assert res["pass_calls_per_mb"] == {"ALL": 3.0, "SNP": 2.0, "INDEL": 1.0}
+    assert res["truth_recall"]["SNP"] == {"tp": 1, "truth_total": 1, "recall": 1.0}
+    assert res["truth_recall"]["INDEL"] == {"tp": 1, "truth_total": 2, "recall": 0.5}
+    assert res["wt_blank"]["fp_all"] == 2
+    assert res["wt_blank"]["fp_per_mb_all"] == 2.0
+    assert res["wt_blank"]["fp_per_mb_snp"] == 1.0
+    assert res["wt_blank"]["fp_per_mb_indel"] == 1.0
+
+
+def test_build_callable_wes_target_bed_masks_off_kit_zero_depth_exons(tmp_path: Path) -> None:
+    import subprocess
+    from lib.extended_evaluators import build_callable_wes_target_bed
+
+    base_bed = tmp_path / "cds.bed"
+    base_bed.write_text("chr1\t100\t120\nchr1\t200\t220\n", encoding="utf-8")
+
+    # 1) 3-column samtools depth TSV (1-based positions)
+    depth_lines = (
+        [f"chr1\t{p}\t20" for p in range(101, 111)]
+        + [f"chr1\t{p}\t5" for p in range(111, 121)]
+        + [f"chr1\t{p}\t0" for p in range(201, 221)]
+    )
+    depth_tsv = tmp_path / "depth.tsv"
+    depth_tsv.write_text("\n".join(depth_lines) + "\n", encoding="utf-8")
+    out_3col = tmp_path / "callable_3col.bed"
+    r3 = build_callable_wes_target_bed(depth_tsv, base_bed, out_3col, min_depth=15)
+    assert out_3col.read_text(encoding="utf-8") == "chr1\t100\t110\n"
+    assert r3["base_bed_bp"] == 40
+    assert r3["callable_bed_bp"] == 10
+    assert r3["callable_fraction"] == 0.25
+
+    # 2) 4-column interval depth BED (0-based half-open)
+    depth_bed = tmp_path / "depth4.bed"
+    depth_bed.write_text(
+        "chr1\t100\t110\t20\nchr1\t110\t120\t5\nchr1\t200\t220\t0\n",
+        encoding="utf-8",
+    )
+    out_4col = tmp_path / "callable_4col.bed"
+    r4 = build_callable_wes_target_bed(depth_bed, base_bed, out_4col, min_depth=15)
+    assert out_4col.read_text(encoding="utf-8") == "chr1\t100\t110\n"
+    assert r4["callable_bed_bp"] == 10
+
+    # 3) Mocked CRAM invocation via runner
+    fake_cram = tmp_path / "sample.cram"
+    fake_cram.write_bytes(b"")
+    seen_cmd: list[str] = []
+
+    def _mock_runner(cmd, **kwargs):
+        seen_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(depth_lines) + "\n", stderr="")
+
+    out_cram = tmp_path / "callable_cram.bed"
+    rcram = build_callable_wes_target_bed(
+        fake_cram, base_bed, out_cram, min_depth=15, runner=_mock_runner
+    )
+    assert seen_cmd[:4] == ["samtools", "depth", "-a", "-b"]
+    assert out_cram.read_text(encoding="utf-8") == "chr1\t100\t110\n"
+    assert rcram["callable_fraction"] == 0.25
