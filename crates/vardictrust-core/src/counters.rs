@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Total number of registered work counters.
-pub const NUM_COUNTERS: usize = 17;
+pub const NUM_COUNTERS: usize = 20;
 
 /// Work counter identifiers keyed by engine mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +53,12 @@ pub enum Ctr {
     IndexBytesRead = 15,
     /// Variant description comparisons in `Vars::variant_by_desc` / `update_variant_by_desc`.
     VarDescComparisons = 16,
+    /// CRAM slices decoded (blocks decompressed and records unpacked).
+    CramSlicesDecoded = 17,
+    /// CRAM records rejected before full field materialization on the direct fast path.
+    CramRecordsSkippedPreMaterialize = 18,
+    /// Legacy `sv.rs` remote mate/endpoint re-scans vetoed by the index collapsed-repeat sink guard.
+    SvMateWindowSinkVetoed = 19,
 }
 
 impl Ctr {
@@ -75,6 +81,9 @@ impl Ctr {
         Self::ReaderOpens,
         Self::IndexBytesRead,
         Self::VarDescComparisons,
+        Self::CramSlicesDecoded,
+        Self::CramRecordsSkippedPreMaterialize,
+        Self::SvMateWindowSinkVetoed,
     ];
 
     /// Stable snake_case key used in JSON reports.
@@ -98,6 +107,9 @@ impl Ctr {
             Self::ReaderOpens => "reader_opens",
             Self::IndexBytesRead => "index_bytes_read",
             Self::VarDescComparisons => "var_desc_comparisons",
+            Self::CramSlicesDecoded => "cram_slices_decoded",
+            Self::CramRecordsSkippedPreMaterialize => "cram_records_skipped_pre_materialize",
+            Self::SvMateWindowSinkVetoed => "sv_mate_window_sink_vetoed",
         }
     }
 
@@ -381,7 +393,7 @@ macro_rules! count {
 pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
 
 /// Total number of evidence-limiting `--sv` / auxiliary-tag resource cap categories.
-pub const NUM_SV_EVIDENCE_CAPS: usize = 20;
+pub const NUM_SV_EVIDENCE_CAPS: usize = 21;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -439,6 +451,8 @@ pub enum SvCapCategory {
     /// Tripped collapsed-repeat sink-bin evictions, `MAX_SPAN_WINDOWS` trailing-window drops,
     /// or `sv_collect` oversized/empty read rejections.
     SvCollectorOrSinkEvicted = 19,
+    /// Legacy `sv.rs` remote mate/endpoint re-scans skipped by the index collapsed-repeat sink guard (`Issue #229`, Switch `#64`).
+    SinkGuardLegacyRescanWindows = 20,
 }
 
 impl SvCapCategory {
@@ -464,6 +478,7 @@ impl SvCapCategory {
         Self::SvAlignScoreCapped,
         Self::BamAuxTagOrOeaCapped,
         Self::SvCollectorOrSinkEvicted,
+        Self::SinkGuardLegacyRescanWindows,
     ];
 
     /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
@@ -491,6 +506,7 @@ impl SvCapCategory {
             Self::SvAlignScoreCapped => "sv_align_score_capped",
             Self::BamAuxTagOrOeaCapped => "bam_aux_tag_or_oea_capped",
             Self::SvCollectorOrSinkEvicted => "sv_collector_or_sink_evicted",
+            Self::SinkGuardLegacyRescanWindows => "sink_guard_legacy_rescan_windows",
         }
     }
 
@@ -534,6 +550,9 @@ impl SvCapCategory {
             }
             Self::SvCollectorOrSinkEvicted => {
                 "SINK_TRIPPED_BIN_EVICTED=dynamic/MAX_SPAN_WINDOWS=68/SV_COLLECT_OVERSIZED=4096"
+            }
+            Self::SinkGuardLegacyRescanWindows => {
+                "crai_sv_rescan_hard_skip_slices_1kb=64/bam_pass2_sink=dynamic"
             }
         }
     }
@@ -961,7 +980,7 @@ mod tests {
 
     #[test]
     fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
-        assert_eq!(NUM_SV_EVIDENCE_CAPS, 20);
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 21);
         assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
         assert_eq!(
             SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
@@ -970,6 +989,11 @@ mod tests {
         assert_eq!(SvCapCategory::SvAlignScoreCapped.index(), 17);
         assert_eq!(SvCapCategory::BamAuxTagOrOeaCapped.index(), 18);
         assert_eq!(SvCapCategory::SvCollectorOrSinkEvicted.index(), 19);
+        assert_eq!(SvCapCategory::SinkGuardLegacyRescanWindows.index(), 20);
+        assert_eq!(
+            SvCapCategory::SinkGuardLegacyRescanWindows.name(),
+            "sink_guard_legacy_rescan_windows"
+        );
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);
             assert!(!cat.name().is_empty());

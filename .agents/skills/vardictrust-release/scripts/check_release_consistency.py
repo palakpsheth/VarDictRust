@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (1303 total:
-1000 core lib + 110 corpus_parity + 98 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (1306 total:
+1003 core lib + 110 corpus_parity + 98 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 6 audit integration + 43 CLI bin + 41 CLI integration binary
 tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
 SHA-256 manifests are synchronized for a target release version and phase.
@@ -30,8 +30,8 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
 
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1303,
-    "core_lib": 1000,
+    "total_workspace": 1306,
+    "core_lib": 1003,
     "corpus_parity": 110,
     "engine_behavior": 98,
     "amplicon_stream_mem": 2,
@@ -409,7 +409,7 @@ EXPECTED_CLI_HEADINGS = (
     "7. Performance & Concurrency",
 )
 EXPECTED_CLI_FLAG_COUNT = 98
-EXPECTED_COMPAT_SWITCH_COUNT = 63
+EXPECTED_COMPAT_SWITCH_COUNT = 64
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
@@ -619,9 +619,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         errors,
     )
 
-    # 63-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, Switches 54-56, Switch 57, Switch 58, Switches 59-60, Switches 61-62, & Switch 63 synchronization across docs
+    # 64-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, Switches 54-56, Switch 57, Switch 58, Switches 59-60, Switches 61-62, Switch 63, & Switch 64 synchronization across docs
     stale_switch_tok = (
-        r"(?:`?(?:41|42|48|49|50|51|52|53|54|55|56|58|59|60|61|62)`?|`?(?:43|44|45|46|47)`?)"
+        r"(?:`?(?:41|42|48|49|50|51|52|53|54|55|56|58|59|60|61|62|63)`?|`?(?:43|44|45|46|47)`?)"
     )
     stale_41_switch_re = (
         rf"(?<![=0-9–-]){stale_switch_tok}\s+(?:(?:shipped|independent)\s+)?`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
@@ -629,7 +629,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         rf"|\ball\s+\*{{0,2}}{stale_switch_tok}\*{{0,2}}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy|`?--compat=off`?)"
         rf"|\bactivates\s+{stale_switch_tok}\s+(?:verified|accuracy|correctness)"
         rf"|(?<![=0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
-        rf"|(?<![=0-9–-])(?:1|54|58)\.\.=(?:58|59|60|61|62)\b"
+        rf"|(?<![=0-9–-])(?:1|54|58)\.\.=(?:58|59|60|61|62|63)\b"
     )
     for compat_doc in (
         "ROADMAP.md",
@@ -657,6 +657,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             "hi_check_bounded_by_af",
             "sv_filter_long_unpaired_split_inv",
             "somatic_likely_requires_tumor_af_gt_normal",
+            "sv_rescan_sink_guard",
         ):
             require_regex(
                 repo_root,
@@ -669,7 +670,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             compat_doc,
             stale_41_switch_re,
-            f"{compat_doc} stale 41–56/58–62 CompatProfile switch count (41–56/58–62 forbidden; expected {n_switches})",
+            f"{compat_doc} stale 41–56/58–63 CompatProfile switch count (41–56/58–63 forbidden; expected {n_switches})",
             errors,
         )
     for stale_only_doc in (
@@ -680,7 +681,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             stale_only_doc,
             stale_41_switch_re,
-            f"{stale_only_doc} stale 41–56/58–62 CompatProfile switch count (41–56/58–62 forbidden; expected {n_switches})",
+            f"{stale_only_doc} stale 41–56/58–63 CompatProfile switch count (41–56/58–63 forbidden; expected {n_switches})",
             errors,
         )
     for extra_switch_doc in (
@@ -694,7 +695,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             extra_switch_doc,
             stale_41_switch_re,
-            f"{extra_switch_doc} stale 41–56/58–62 CompatProfile switch count (41–56/58–62 forbidden; expected {n_switches})",
+            f"{extra_switch_doc} stale 41–56/58–63 CompatProfile switch count (41–56/58–63 forbidden; expected {n_switches})",
             errors,
         )
     citation_cff_text = read_text(repo_root, "CITATION.cff", errors)
@@ -740,7 +741,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         repo_root,
         "wiki/Home.md",
         stale_41_switch_re + rf"|\ball\s+{stale_switch_tok}\b",
-        f"wiki/Home.md stale 41–56/58–59 CompatProfile switch count (41–56/58–59 forbidden; expected {n_switches})",
+        f"wiki/Home.md stale 41–56/58–63 CompatProfile switch count (41–56/58–63 forbidden; expected {n_switches})",
         errors,
     )
 
@@ -1422,7 +1423,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 98-flag / 7-group, 63-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 98-flag / 7-group, 64-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
@@ -1830,8 +1831,8 @@ def check_bioconda_meta_surface(
         )
         if bioconda_ver_tuple >= (1, 3, 0):
             # The pinned recipe describes that release: v1.3.0 shipped 56
-            # switches; Switch 57 (Issue #220) starts with v1.3.1; Switches 58–63
-            # (Issues #240, #246, & #231 Parts 1–2) start with v1.4.0.
+            # switches; Switch 57 (Issue #220) starts with v1.3.1; Switches 58–64
+            # (Issues #240, #246, #231 Parts 1–2, & #229) start with v1.4.0.
             expected_sw = (
                 EXPECTED_COMPAT_SWITCH_COUNT
                 if bioconda_ver_tuple >= (1, 4, 0)

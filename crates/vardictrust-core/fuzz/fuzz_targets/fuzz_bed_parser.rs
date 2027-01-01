@@ -86,7 +86,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         *slot = data.get(i % data.len()).copied().unwrap_or(0);
     }
     let mask64 = u64::from_le_bytes(raw_mask);
-    let _ = CompatProfile::from_mask(mask64);
+    let _ = CompatProfile::from_mask(u128::from(mask64));
     let _ = CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
     let _ = CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
 
@@ -292,7 +292,7 @@ fuzz_target!(|data: &[u8]| {
             2 => COMPAT_V1_2,
             3 => COMPAT_V1_3,
             4 => COMPAT_OFF,
-            _ => CompatProfile::from_mask(mask64),
+            _ => CompatProfile::from_mask(u128::from(mask64)),
         };
     }
 

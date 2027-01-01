@@ -11204,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 63);
+        assert_eq!(COMPAT_SWITCH_COUNT, 64);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -15232,11 +15232,105 @@ mod vcf_all_alleles_and_compat_off {
             (fa63, bam63_t, bam63_n)
         };
 
+        // Switch 64 (index 63, `sv_rescan_sink_guard`):
+        // Discordant `svrdup` pair anchored at clean euchromatin chr2:100..200 with mate in
+        // a >=64-slice `.crai` collapsed-repeat sink at chr2:10,200..10,300.
+        let (fa64, cram64) = {
+            let ref64_len = 15_000usize;
+            let motif64 = b"ACGTTGCAAGCTTAGCGATCGATCCGTAAGCT";
+            let ref64: Vec<u8> = (0..ref64_len).map(|k| motif64[k % motif64.len()]).collect();
+            let fa64 = write_multi_contig_fasta(dir.path(), "m_w64_sink", &[("chr2", &ref64)]);
+            let fai64 = fa64.with_extension("fa.fai");
+            let cram64 = dir.path().join("m_w64_sink.cram");
+            let header64 = noodles::sam::Header::builder()
+                .add_reference_sequence(
+                    "chr2",
+                    noodles::sam::header::record::value::Map::<
+                        noodles::sam::header::record::value::map::ReferenceSequence,
+                    >::builder()
+                    .set_length(std::num::NonZeroUsize::new(ref64_len).unwrap())
+                    .build()
+                    .unwrap(),
+                )
+                .build();
+            let cigar64: noodles::sam::alignment::record_buf::Cigar =
+                [noodles::sam::alignment::record::cigar::Op::new(
+                    Kind::Match,
+                    100,
+                )]
+                .into_iter()
+                .collect();
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&fa64).unwrap()),
+                noodles::fasta::fai::fs::read(&fai64).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram64)
+                .unwrap();
+            cw.write_alignment_header(&header64).unwrap();
+            for k in 0..8usize {
+                let rec = noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(format!("w64_r{k}"))
+                    .set_flags(
+                        Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT,
+                    )
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(100 + k).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(cigar64.clone())
+                    .set_sequence(ref64[(99 + k)..(199 + k)].to_vec().into())
+                    .set_quality_scores(vec![35u8; 100].into())
+                    .set_mate_reference_sequence_id(0)
+                    .set_mate_alignment_start(
+                        noodles::core::Position::try_from(10_200usize).unwrap(),
+                    )
+                    .set_template_length(10_200)
+                    .build();
+                cw.write_alignment_record(&header64, &rec).unwrap();
+            }
+            let mate_rec = noodles::sam::alignment::record_buf::RecordBuf::builder()
+                .set_name("w64_mate")
+                .set_flags(Flags::SEGMENTED | Flags::LAST_SEGMENT)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(noodles::core::Position::try_from(10_200usize).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                )
+                .set_cigar(cigar64)
+                .set_sequence(ref64[10_199..10_299].to_vec().into())
+                .set_quality_scores(vec![35u8; 100].into())
+                .build();
+            cw.write_alignment_record(&header64, &mate_rec).unwrap();
+            cw.try_finish(&header64).unwrap();
+            let base_crai = noodles::cram::fs::index(&cram64).unwrap();
+            let mut sink_crai = base_crai.clone();
+            let cont_off = base_crai[0].offset();
+            let base_lm = base_crai[0].landmark();
+            for k in 1..=70u64 {
+                sink_crai.push(noodles::cram::crai::Record::new(
+                    Some(0),
+                    noodles::core::Position::new(10_200),
+                    100,
+                    cont_off,
+                    base_lm.saturating_add(k),
+                    1024,
+                ));
+            }
+            noodles::cram::crai::fs::write(cram64.with_extension("cram.crai"), &sink_crai).unwrap();
+            (fa64, cram64)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 63 switches across the 4 laws!
+        // Exhaustively execute all 64 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
-        let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
+        let full_mask = (1u128 << COMPAT_SWITCH_COUNT) - 1;
 
         for spec in &specs {
             let i = spec.index;
@@ -15938,6 +16032,19 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                63 => Config {
+                    reference: fa64.to_string_lossy().into_owned(),
+                    bam: cram64.to_string_lossy().into_owned(),
+                    sample: "S_W64".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr2:50-350".to_string()),
+                    min_reads: 2,
+                    sv_min_len: 100,
+                    vcf_min_splitreads: 0,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -16344,6 +16451,14 @@ mod vcf_all_alleles_and_compat_off {
                                 && !r.contains("STATUS=LikelySomatic;")
                         })
                     }
+                    63 => {
+                        // Switch 64 vetoes legacy `sv.rs` remote mate-window re-scans targeting a
+                        // >=64-slice `.crai` sink, suppressing the spurious remote `<DUP>`.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
+                            && !var_s.lines().any(|l| l.contains("<dup"))
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -16361,9 +16476,9 @@ mod vcf_all_alleles_and_compat_off {
                     !target_holds(&var_only, &vcf_only),
                     "{sw_label}: Law 2a only_switch(50) without Switch 42 must remain a gated no-op"
                 );
-                let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(1u64 << 41));
+                let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(1u128 << 41));
                 let (var_coupled, vcf_coupled) =
-                    run_pair(CompatProfile::from_mask((1u64 << 41) | (1u64 << 50)));
+                    run_pair(CompatProfile::from_mask((1u128 << 41) | (1u128 << 50)));
                 assert!(
                     !target_holds(&var_prereq, &vcf_prereq)
                         && target_holds(&var_coupled, &vcf_coupled),
@@ -16378,10 +16493,10 @@ mod vcf_all_alleles_and_compat_off {
                     !target_holds(&var_only, &vcf_only),
                     "{sw_label}: Law 2a only_switch(52) without Switches 15+35 must remain non-monotonic"
                 );
-                let prereq_mask = (1u64 << 14) | (1u64 << 34);
+                let prereq_mask = (1u128 << 14) | (1u128 << 34);
                 let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(prereq_mask));
                 let (var_coupled, vcf_coupled) =
-                    run_pair(CompatProfile::from_mask(prereq_mask | (1u64 << 52)));
+                    run_pair(CompatProfile::from_mask(prereq_mask | (1u128 << 52)));
                 assert!(
                     !target_holds(&var_prereq, &vcf_prereq)
                         && target_holds(&var_coupled, &vcf_coupled),
@@ -16414,7 +16529,7 @@ mod vcf_all_alleles_and_compat_off {
                 cfg_loo_chk.compat = loo_i;
                 assert_compat_off_universal_laws(&sw_label, &cfg_loo_chk, &var_loo, &vcf_loo);
                 let closure_loo = CompatProfile::from_mask(
-                    full_mask & !((1u64 << 1) | (1u64 << 19) | (1u64 << 26)),
+                    full_mask & !((1u128 << 1) | (1u128 << 19) | (1u128 << 26)),
                 );
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
@@ -16436,7 +16551,7 @@ mod vcf_all_alleles_and_compat_off {
                 cfg_loo_chk.compat = loo_i;
                 assert_compat_off_universal_laws(&sw_label, &cfg_loo_chk, &var_loo, &vcf_loo);
                 let closure_loo =
-                    CompatProfile::from_mask(full_mask & !((1u64 << 13) | (1u64 << 24)));
+                    CompatProfile::from_mask(full_mask & !((1u128 << 13) | (1u128 << 24)));
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
@@ -16481,7 +16596,7 @@ mod vcf_all_alleles_and_compat_off {
                     COMPAT_SWITCH_COUNT - 1
                 );
                 let closure_loo =
-                    CompatProfile::from_mask(full_mask & !((1u64 << 25) | (1u64 << 29)));
+                    CompatProfile::from_mask(full_mask & !((1u128 << 25) | (1u128 << 29)));
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
@@ -22259,9 +22374,9 @@ mod vcf_all_alleles_and_compat_off {
         );
         let na_v12 = find_na24385_row(vardictrust_core::config::COMPAT_V1_2);
         let na_off = find_na24385_row(COMPAT_OFF);
-        let full_53_mask = (1u64 << vardictrust_core::config::COMPAT_SWITCH_COUNT) - 1;
+        let full_53_mask = (1u128 << vardictrust_core::config::COMPAT_SWITCH_COUNT) - 1;
         let na_no_sw43_sw52 = find_na24385_row(vardictrust_core::config::CompatProfile::from_mask(
-            full_53_mask & !((1u64 << 42) | (1u64 << 51)),
+            full_53_mask & !((1u128 << 42) | (1u128 << 51)),
         ));
         let na_vj_cols: Vec<&str> = na_vj.split('\t').collect();
         let na_sw43_cols: Vec<&str> = na_only_sw43.split('\t').collect();
@@ -28767,8 +28882,8 @@ mod issue231_switches_59_60 {
         );
 
         let pre_sw59_62 = CompatProfile::from_mask(
-            ((1u64 << COMPAT_SWITCH_COUNT) - 1)
-                & !((1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61)),
+            ((1u128 << COMPAT_SWITCH_COUNT) - 1)
+                & !((1u128 << 58) | (1u128 << 59) | (1u128 << 60) | (1u128 << 61)),
         );
 
         for (lbl, fa_p, bam_p, reg) in [

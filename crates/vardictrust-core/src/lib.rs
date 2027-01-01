@@ -11,7 +11,7 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 63 [`config::CompatProfile`] accuracy switches while
+//!   ([`config::CompatTarget::Off`]) enables all 64 [`config::CompatProfile`] accuracy switches while
 //!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) permanently freezes `1..=57` (alongside immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
@@ -21,7 +21,8 @@
 //!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`), `Issue #220`
 //!   (`paired_pstd_respects_vcf_filter`), `Issues #240`/`#246` (`adjust_mnp_sclip_min_span_support`), and `Issue #231`
 //!   Parts 1–2 (`sv_filter_proper_pair_and_dovetail_dup`, `sv_filter_weak_unpaired_split_inv`, `hi_check_bounded_by_af`,
-//!   `sv_filter_long_unpaired_split_inv`) calling/statistical
+//!   `sv_filter_long_unpaired_split_inv`, `somatic_likely_requires_tumor_af_gt_normal`), and `Issue #229`
+//!   (`sv_rescan_sink_guard`) calling/statistical
 //!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
@@ -1488,6 +1489,7 @@ fn parse_colon_bams(spec: &str, empty_err: &str) -> Result<Vec<String>, VardictE
 ///
 /// Multiple `bam_paths` are queried in order and merged before a single
 /// preprocessing pass (the somatic combineAnalysis shape).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_on_records(
     bam_paths: &[String],
@@ -1503,7 +1505,40 @@ fn run_pipeline_on_records(
     seed_max_read_length: i32,
     initial_splice: Option<rustc_hash::FxHashSet<String>>,
 ) -> Result<crate::variations::VariationData, VardictError> {
-    run_pipeline_on_records_ext(
+    run_pipeline_on_records_with_caps(
+        bam_paths,
+        chr,
+        query_start,
+        query_end,
+        ref_region,
+        reference,
+        pileup_region,
+        tail,
+        config,
+        chromosomes_lengths,
+        seed_max_read_length,
+        initial_splice,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline_on_records_with_caps(
+    bam_paths: &[String],
+    chr: &str,
+    query_start: crate::types::Pos0,
+    query_end: crate::types::Pos0,
+    ref_region: Option<&crate::regions::Region>,
+    reference: &mut crate::reference::Reference,
+    pileup_region: &crate::regions::Region,
+    tail: PipelineTail,
+    config: &config::Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    seed_max_read_length: i32,
+    initial_splice: Option<rustc_hash::FxHashSet<String>>,
+    sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+) -> Result<crate::variations::VariationData, VardictError> {
+    run_pipeline_on_records_ext_with_sa(
         bam_paths,
         chr,
         query_start,
@@ -1520,6 +1555,10 @@ fn run_pipeline_on_records(
         None,
         None,
         None,
+        None,
+        None,
+        None,
+        LocalSvPipelineMode::AutoSingle { sv_caps },
         None,
         None,
     )
@@ -1778,56 +1817,6 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal pipeline wrapper forwarding per-tile pre-scan state"
-)]
-fn run_pipeline_on_records_ext(
-    bam_paths: &[String],
-    chr: &str,
-    query_start: crate::types::Pos0,
-    query_end: crate::types::Pos0,
-    ref_region: Option<&crate::regions::Region>,
-    reference: &mut crate::reference::Reference,
-    pileup_region: &crate::regions::Region,
-    tail: PipelineTail,
-    config: &config::Config,
-    chromosomes_lengths: &HashMap<String, usize>,
-    seed_max_read_length: i32,
-    initial_splice: Option<rustc_hash::FxHashSet<String>>,
-    max_rl_steps: &[MaxRlStep],
-    post_pileup_max_read_length: Option<i32>,
-    parent_original_start: Option<crate::types::Pos1>,
-    parent_original_end: Option<crate::types::Pos1>,
-    parent_active_bam_limit: Option<usize>,
-    parent_live_read_counts: Option<(u64, u64)>,
-) -> Result<crate::variations::VariationData, VardictError> {
-    run_pipeline_on_records_ext_with_sa(
-        bam_paths,
-        chr,
-        query_start,
-        query_end,
-        ref_region,
-        reference,
-        pileup_region,
-        tail,
-        config,
-        chromosomes_lengths,
-        seed_max_read_length,
-        initial_splice,
-        max_rl_steps,
-        post_pileup_max_read_length,
-        parent_original_start,
-        parent_original_end,
-        parent_active_bam_limit,
-        parent_live_read_counts,
-        None,
-        LocalSvPipelineMode::AutoSingle { sv_caps: None },
-        None,
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "internal pipeline implementation threading SA:Z split-read candidates and LocalSvContext"
 )]
 fn run_pipeline_on_records_ext_with_sa(
@@ -1878,6 +1867,15 @@ fn run_pipeline_on_records_ext_with_sa(
     let mut ext_local_sv_ctx: Option<&mut crate::sv_local::LocalSvContext> = None;
     let mut sketch_collector: Option<TileSvSketchCollector<'_>> = None;
     let mut sv_color = crate::sv_collect::SampleColor::Tumor;
+    let legacy_sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>> = if local_sv_active
+    {
+        None
+    } else {
+        match &local_sv_mode {
+            LocalSvPipelineMode::AutoSingle { sv_caps } => sv_caps.clone(),
+            _ => None,
+        }
+    };
     let (sv_start, sv_end) = if local_sv_active {
         match local_sv_mode {
             LocalSvPipelineMode::AutoSingle { sv_caps } => {
@@ -2537,6 +2535,7 @@ fn run_pipeline_on_records_ext_with_sa(
                     pileup_region,
                     config,
                     chromosomes_lengths,
+                    legacy_sv_caps.as_deref(),
                 )?;
             }
             crate::realign::adj_snv(reference, chr, config, &mut var_data);
@@ -10205,7 +10204,8 @@ fn run_with_writer_inner<W: EngineWriter>(
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
     let strict_chr_bounds_clone = strict_chr_bounds;
-    let sv_caps_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
+    let sv_caps_worker = ((config.sv_mode.is_new_engine() || config.compat.sv_rescan_sink_guard)
+        && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
     let feed_sv_caps_worker = (((config.sv_mode.is_new_engine() || config.is_long_read_preset())
@@ -11593,9 +11593,10 @@ fn run_amplicon<W: EngineWriter>(
     let first_bam_owned = first_bam.to_string();
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
-    let sv_caps_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let sv_caps_amp_worker =
+        ((config.sv_mode.is_new_engine() || config.compat.sv_rescan_sink_guard) && !config.no_sv)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     let feed_sv_caps_amp_worker =
         (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
             || config.methylation)
@@ -12032,6 +12033,10 @@ fn run_somatic<W: EngineWriter>(
     let sv_caps_som_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let legacy_sv_caps_som_worker =
+        (!config.sv_mode.is_new_engine() && config.compat.sv_rescan_sink_guard && !config.no_sv)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     let feed_sv_caps_som_worker =
         (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
             || config.methylation)
@@ -12522,7 +12527,9 @@ fn run_somatic<W: EngineWriter>(
                             _ => None,
                         },
                     },
-                    None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
+                    None => LocalSvPipelineMode::AutoSingle {
+                        sv_caps: legacy_sv_caps_som_worker.clone(),
+                    },
                 },
                 feed_sv_caps_som_worker.as_ref(),
                 feed_dup_tel_som_worker.as_ref(),
@@ -12615,7 +12622,9 @@ fn run_somatic<W: EngineWriter>(
                             _ => None,
                         },
                     },
-                    None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
+                    None => LocalSvPipelineMode::AutoSingle {
+                        sv_caps: legacy_sv_caps_som_worker.clone(),
+                    },
                 },
                 feed_sv_caps_som_worker.as_ref(),
                 feed_dup_tel_som_worker.as_ref(),
@@ -12815,7 +12824,7 @@ fn run_somatic<W: EngineWriter>(
                         gene: builder_region.gene.clone(),
                         amplicon: builder_region.amplicon.clone(),
                     };
-                    let vd_sub = run_pipeline_on_records(
+                    let vd_sub = run_pipeline_on_records_with_caps(
                         &bam2_bams,
                         &builder_region.chr,
                         sub_reg.start.to_zero_based(),
@@ -12828,6 +12837,9 @@ fn run_somatic<W: EngineWriter>(
                         &chromosomes_lengths_clone,
                         seed_bam2,
                         Some(splice.clone()),
+                        sv_caps_som_worker
+                            .clone()
+                            .or_else(|| legacy_sv_caps_som_worker.clone()),
                     )?;
                     let sub_builder = crate::tovars::ToVarsBuilder::new(
                         &reference,
@@ -12856,7 +12868,7 @@ fn run_somatic<W: EngineWriter>(
                         gene: builder_region.gene.clone(),
                         amplicon: builder_region.amplicon.clone(),
                     };
-                    let vd_sub = run_pipeline_on_records(
+                    let vd_sub = run_pipeline_on_records_with_caps(
                         &bam1_bams,
                         &builder_region.chr,
                         sub_reg.start.to_zero_based(),
@@ -12869,6 +12881,9 @@ fn run_somatic<W: EngineWriter>(
                         &chromosomes_lengths_clone,
                         0,
                         None,
+                        sv_caps_som_worker
+                            .clone()
+                            .or_else(|| legacy_sv_caps_som_worker.clone()),
                     )?;
                     let sub_builder = crate::tovars::ToVarsBuilder::new(
                         &reference,
@@ -12910,7 +12925,7 @@ fn run_somatic<W: EngineWriter>(
                     // `combine_region` (`reference.seed` and `referenceSequences` bounds
                     // scoped to `combine_region`, not the outer tile).
                     let mut pipeline_ref = crate::reference::Reference::new();
-                    let mut var_data = run_pipeline_on_records(
+                    let mut var_data = run_pipeline_on_records_with_caps(
                         &bams_for_combine,
                         &combine_region.chr,
                         crate::types::Pos0(combine_region.start.0.saturating_sub(1)),
@@ -12923,6 +12938,9 @@ fn run_somatic<W: EngineWriter>(
                         &chr_lens_for_combine,
                         *max_rl,
                         Some(splice_set.clone()),
+                        sv_caps_som_worker
+                            .clone()
+                            .or_else(|| legacy_sv_caps_som_worker.clone()),
                     )?;
                     *splice_set = std::mem::take(&mut var_data.splice);
                     *max_rl = (*max_rl).max(var_data.max_read_length);
@@ -14089,7 +14107,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         chromosomes_lengths,
                         0,
                         std::mem::take(&mut splice),
-                        None,
+                        sv_caps.cloned(),
                         None,
                         feed_dup_tel,
                     )?;
@@ -14141,7 +14159,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         chromosomes_lengths,
                         seed_rl,
                         std::mem::take(&mut splice),
-                        None,
+                        sv_caps.cloned(),
                         None,
                         feed_dup_tel,
                     )?;
@@ -14234,7 +14252,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 continue;
             }
             let mut pipeline_ref = crate::reference::Reference::new();
-            let mut var_data = run_pipeline_on_records(
+            let mut var_data = run_pipeline_on_records_with_caps(
                 &bams_for_combine,
                 &amp_reg.chr,
                 amp_reg.start.to_zero_based(),
@@ -14247,6 +14265,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 chromosomes_lengths,
                 *max_rl,
                 Some(splice_set.clone()),
+                sv_caps.cloned(),
             )?;
             *splice_set = std::mem::take(&mut var_data.splice);
             *max_rl = (*max_rl).max(var_data.max_read_length);
@@ -14568,9 +14587,10 @@ fn run_somatic_amplicon<W: EngineWriter>(
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
     let strict_chr_worker = strict_chr_intervals;
-    let sv_caps_som_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let sv_caps_som_amp_worker =
+        ((config.sv_mode.is_new_engine() || config.compat.sv_rescan_sink_guard) && !config.no_sv)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     let feed_sv_caps_som_amp_worker =
         (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
             || config.methylation)

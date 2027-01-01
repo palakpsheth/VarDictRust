@@ -1574,6 +1574,35 @@ const OEA_COMPONENT_GAP_BP: u32 = OEA_ASM_REF_FLANK_BP
     .saturating_mul(2)
     .saturating_add(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
 
+/// Checks whether ANY non-empty path in `bam_paths` (without `:` re-joining, so filenames
+/// containing `:` remain safe) trips the index collapsed-repeat sink guard: `.cram` dispatches to
+/// [`single_bam_trips_crai_sink`] and `.bam` dispatches to [`crate::bam::bam_window_trips_pass2_sink`].
+pub(crate) fn bam_paths_trip_index_sink(
+    bam_paths: &[String],
+    chr: &str,
+    win_start: Pos1,
+    win_end: Pos1,
+    sink_cfg: &SinkGuardConfig,
+    config: &Config,
+) -> bool {
+    if bam_paths.is_empty() || chr.is_empty() || win_end < win_start {
+        return false;
+    }
+    bam_paths
+        .iter()
+        .filter(|s| !s.is_empty())
+        .any(|single_bam| {
+            let path = Path::new(single_bam.as_str());
+            if crate::bam::is_cram_path(path) {
+                single_bam_trips_crai_sink(path, chr, win_start, win_end, sink_cfg, config)
+            } else {
+                crate::bam::bam_window_trips_pass2_sink(
+                    path, chr, win_start, win_end, sink_cfg, config,
+                )
+            }
+        })
+}
+
 /// Checks whether ANY `:`-separated CRAM/BAM in `bam_spec` trips the Pass 2 sink guard:
 /// dispatches `.cram` to [`single_bam_trips_crai_sink`] (shared with Pass 1) and `.bam` to
 /// [`crate::bam::bam_window_trips_pass2_sink`] (Pass-2-only leaf-bin compressed bytes + cached
