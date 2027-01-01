@@ -702,7 +702,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
             expected_def_switches = (
-                "64 switches"
+                "65 switches"
                 if default_ver_tuple >= (1, 4, 0)
                 else (
                     "57 switches"
@@ -838,6 +838,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertNotIn("61 switches", txt131)
             self.assertNotIn("63 switches", txt131)
             self.assertNotIn("64 switches", txt131)
+            self.assertNotIn("65 switches", txt131)
             self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt131)
             self.assertIn("Update vardictrust to 1.3.1", r131.stdout)
 
@@ -859,7 +860,9 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertEqual(r140.returncode, 0, f"prepare_bioconda_pr.sh 1.4.0 failed:\n{r140.stderr}")
             txt140 = tmp_meta.read_text(encoding="utf-8")
             self.assertIn('{% set version = "1.4.0" %}', txt140)
-            self.assertIn("64 switches", txt140)
+            self.assertIn("65 switches", txt140)
+            self.assertIn("--preset wgs|wes|amplicon|ctdna|hifi|ont|ultima", txt140)
+            self.assertNotIn("64 switches", txt140)
             self.assertNotIn("63 switches", txt140)
             self.assertNotIn("61 switches", txt140)
             self.assertNotIn("60 switches", txt140)
@@ -1729,7 +1732,7 @@ class TestRepoAgentSkills(unittest.TestCase):
             mod.check_bioconda_meta_surface(fake_root, "1.3.1", bc_131_errs)
             self.assertEqual(bc_131_errs, [], f"Valid 1.3.1 meta.yaml rejected: {bc_131_errs}")
 
-            valid_140 = valid_131.replace("(57 switches)", "(64 switches)").replace(
+            valid_140 = valid_131.replace("(57 switches)", "(65 switches)").replace(
                 '{% set version = "1.3.1" %}', '{% set version = "1.4.0" %}'
             )
             (bc_dir / "meta.yaml").write_text(valid_140, encoding="utf-8")

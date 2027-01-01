@@ -531,7 +531,7 @@ def detect_compat_target(
     args: tuple[str, ...] | list[str],
     preset_name: str | None = None,
 ) -> str | None:
-    eff_preset = preset_name
+    eff_preset = preset_name.lower() if preset_name is not None else None
     explicit_compat: str | None = None
     i = 0
     n = len(args)
@@ -572,7 +572,7 @@ def detect_noise_mode(
     args: tuple[str, ...] | list[str],
     preset_name: str | None = None,
 ) -> str | None:
-    eff_preset = preset_name
+    eff_preset = preset_name.lower() if preset_name is not None else None
     explicit_mode: str | None = None
     saw_explicit = False
     i = 0
@@ -608,7 +608,7 @@ def detect_noise_mode(
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
     if saw_explicit:
         return explicit_mode
-    if eff_preset in ("hifi", "ont"):
+    if eff_preset in ("hifi", "ont", "ultima"):
         return "filter"
     return None
 
@@ -4429,7 +4429,7 @@ def run_suite_presets(
                 "-R",
                 "chr20:10000001-10000100",
             ],
-            ("Invalid --preset", "hifi", "ont"),
+            ("Invalid --preset", "hifi", "ont", "ultima"),
         ),
         (
             [
@@ -4475,18 +4475,40 @@ def run_suite_presets(
         hg2_bam,
         ["--preset", "hifi", "--noise-model=off", "-R", "chr20:10000001-10010000"],
     )
+    # Header/flag smoke only: scratch/g4 lacks a UG100 BAM, so reuse hg2_bam; real UG100 validation ran on non-holdout P9 C11-D2 HG008 Ultima.
+    ultima_smoke = cache.run_text(
+        "preset_ultima_smoke",
+        p.giab_ref,
+        hg2_bam,
+        ["--preset", "ultima", "-R", "chr20:10000001-10010000"],
+    )
+    ultima_nm_off = cache.run_text(
+        "preset_ultima_nm_off",
+        p.giab_ref,
+        hg2_bam,
+        ["--preset", "ultima", "--noise-model=off", "-R", "chr20:10000001-10010000"],
+    )
     if (
         "##VarDictRustPreset=hifi" not in hifi_smoke
         or "##VarDictRustPreset=ont" not in ont_smoke
+        or "##VarDictRustPreset=ultima" not in ultima_smoke
+        or "##VarDictRustCompat=off" not in ultima_smoke
+        or "##FILTER=<ID=NM5.25," not in ultima_smoke
+        or "##FORMAT=<ID=PS," in ultima_smoke
+        or "##FILTER=<ID=HapBias," in ultima_smoke
         or "##INFO=<ID=ERRP," not in hifi_smoke
         or "##FILTER=<ID=PolymerNoise," not in hifi_smoke
         or "##INFO=<ID=ERRP," not in ont_smoke
         or "##FILTER=<ID=PolymerNoise," not in ont_smoke
+        or "##INFO=<ID=ERRP," not in ultima_smoke
+        or "##FILTER=<ID=PolymerNoise," not in ultima_smoke
         or "##INFO=<ID=ERRP," in hifi_nm_off
         or "##FILTER=<ID=PolymerNoise," in hifi_nm_off
+        or "##INFO=<ID=ERRP," in ultima_nm_off
+        or "##FILTER=<ID=PolymerNoise," in ultima_nm_off
     ):
         raise AssertionError(
-            "Preset hifi/ont default --noise-model or --noise-model=off header check failed"
+            "Preset hifi/ont/ultima default --noise-model or --noise-model=off header check failed"
         )
 
     with metrics_lock:
@@ -4498,7 +4520,7 @@ def run_suite_presets(
             "neg_guards": len(neg_guards),
         }
     print(
-        f"  [PASS Presets] WGS(AR-04 Q20={q20_seen})/WES({len(s4)})/Amplicon/ctDNA(0.5% PASS, +{len(d100_only)} d100->d20)/HiFi/ONT/{len(neg_guards)} negative guards green"
+        f"  [PASS Presets] WGS(AR-04 Q20={q20_seen})/WES({len(s4)})/Amplicon/ctDNA(0.5% PASS, +{len(d100_only)} d100->d20)/HiFi/ONT/Ultima/{len(neg_guards)} negative guards green"
     )
 
 
@@ -11734,7 +11756,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (64 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (65 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -12298,7 +12320,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=64`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=65`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -13443,11 +13465,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 64
+        ab_data["switches"] != 65
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"64-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"65-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")

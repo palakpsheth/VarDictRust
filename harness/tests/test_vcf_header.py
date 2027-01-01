@@ -208,9 +208,9 @@ class TestVcfHeaderParity(unittest.TestCase):
             self.assertFalse(any("OrientationBias" in c[6].split(";") for c in ann_recs))
             self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in ann_hdrs))
 
-        # 4. --preset hifi, --preset ont, and --preset ctdna stamp ##VarDictRustCompat=off & ##VarDictRustPreset=<p>,
+        # 4. --preset hifi, --preset ont, --preset ultima, and --preset ctdna stamp ##VarDictRustCompat=off & ##VarDictRustPreset=<p>,
         # omit static ##FILTER=<ID=NM...> on hifi/ont unless --vcf-max-nm is passed, and emit zero ##VarDictRustUmi
-        for preset in ("hifi", "ont", "ctdna"):
+        for preset in ("hifi", "ont", "ultima", "ctdna"):
             p_hdrs, p_recs = run_vcf(["--preset", preset, "--orientation-bias"])
             assert_nonzero_f1r2_f2r1(p_recs)
             self.assertIn("##VarDictRustCompat=off", p_hdrs)
@@ -221,6 +221,10 @@ class TestVcfHeaderParity(unittest.TestCase):
                     any(h.startswith("##FILTER=<ID=NM") for h in p_hdrs),
                     f"--preset {preset} must omit static ##FILTER=<ID=NM...> when --vcf-max-nm is unset: {p_hdrs}",
                 )
+                self.assertTrue(any(h.startswith("##INFO=<ID=ERRP,") for h in p_hdrs))
+                self.assertTrue(any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in p_hdrs))
+            elif preset == "ultima":
+                self.assertTrue(any(h.startswith("##FILTER=<ID=NM5.25,") for h in p_hdrs))
                 self.assertTrue(any(h.startswith("##INFO=<ID=ERRP,") for h in p_hdrs))
                 self.assertTrue(any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in p_hdrs))
             else:
@@ -539,8 +543,10 @@ class TestVcfHeaderParity(unittest.TestCase):
         self.assertIsNone(detect_noise_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
         self.assertEqual(detect_noise_mode(["--preset", "hifi", "targets.bed"]), "filter")
         self.assertEqual(detect_noise_mode(["--preset=ont", "targets.bed"]), "filter")
+        self.assertEqual(detect_noise_mode(["--preset=ultima", "targets.bed"]), "filter")
         self.assertIsNone(detect_noise_mode(["--preset", "wes", "targets.bed"]))
         self.assertIsNone(detect_noise_mode(["--preset", "hifi", "--noise-model=off", "targets.bed"]))
+        self.assertIsNone(detect_noise_mode(["--preset", "ultima", "--noise-model=off", "targets.bed"]))
         self.assertEqual(detect_noise_mode(["--preset", "hifi", "--noise-model=ANNOTATE"]), "annotate")
         self.assertEqual(
             detect_noise_mode(["--noise-model=annotate", "--noise-model=0.001"]),

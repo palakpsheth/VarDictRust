@@ -714,10 +714,10 @@ fn assert_bcf2_meth_invariants(line: &str, ref_missing: bool, alt_missing: bool)
 fn exercise_sv_sa_chaining(payload: &[u8], repeat_ref: &[u8], compat: CompatProfile) {
     let b0 = payload.first().copied().unwrap_or(0);
     let b1 = payload.get(1).copied().unwrap_or(0);
-    let mut cfg = Config::from_preset(if (b0 & 1) == 0 {
-        WorkflowPreset::Hifi
-    } else {
-        WorkflowPreset::Ont
+    let mut cfg = Config::from_preset(match b0 % 3 {
+        0 => WorkflowPreset::Hifi,
+        1 => WorkflowPreset::Ont,
+        _ => WorkflowPreset::Ultima,
     });
     cfg.compat = compat;
     cfg.sv_min_len = if (b0 & 2) == 0 { 100 } else { 1000 };
@@ -1039,10 +1039,10 @@ fn exercise_complex_ref_and_pileup_seam(
         ..Default::default()
     };
     if !pileup_mode && !somatic && compat != COMPAT_VARDICTJAVA_1_8_3 && (p_flags & 1) != 0 {
-        cfg.preset = Some(if (p_flags & 4) == 0 {
-            WorkflowPreset::Hifi
-        } else {
-            WorkflowPreset::Ont
+        cfg.preset = Some(match (p_flags >> 2) % 3 {
+            0 => WorkflowPreset::Hifi,
+            1 => WorkflowPreset::Ont,
+            _ => WorkflowPreset::Ultima,
         });
     }
     if !pileup_mode && (ctrl & 128) != 0 {

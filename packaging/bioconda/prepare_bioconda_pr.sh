@@ -110,7 +110,7 @@ replacements = [
 
 if ver_tuple >= (1, 2, 0):
     n_switches = (
-        64
+        65
         if ver_tuple >= (1, 4, 0)
         else (
             57
@@ -119,6 +119,11 @@ if ver_tuple >= (1, 2, 0):
         )
     )
     compat_targets = "--compat=v1.1|v1.2|v1.3|off" if ver_tuple >= (1, 3, 0) else "--compat=v1.1|v1.2|off"
+    preset_list = (
+        "--preset wgs|wes|amplicon|ctdna|hifi|ont|ultima"
+        if ver_tuple >= (1, 4, 0)
+        else "--preset wgs|wes|amplicon|ctdna|hifi|ont"
+    )
     v12_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"
@@ -129,7 +134,7 @@ if ver_tuple >= (1, 2, 0):
         f"    ({compat_targets}) correctness, SV, SAM =/X (--eqx), and\n"
         "    fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop fixes\n"
         f"    ({n_switches} switches), short- and long-read workflow presets\n"
-        "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --hotspot rescue,\n"
+        f"    ({preset_list}), --hotspot rescue,\n"
         "    --orientation-bias FFPE/8-oxoG filtering, --noise-model polymer-stutter\n"
         "    filtering, --methylation cis-CpG annotation, --amplicon-single-primer\n"
         "    support, and 18/18 var2vcf post-filtering including --vcf-all-alleles\n"

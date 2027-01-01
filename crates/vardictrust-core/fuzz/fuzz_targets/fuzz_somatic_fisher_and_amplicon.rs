@@ -1443,6 +1443,7 @@ fuzz_target!(|data: &[u8]| {
         base_cfg.preset = match cur.u8() % 4 {
             1 => Some(WorkflowPreset::Hifi),
             2 => Some(WorkflowPreset::Ont),
+            3 => Some(WorkflowPreset::Ultima),
             _ => None,
         };
     }
