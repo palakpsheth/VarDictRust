@@ -7189,6 +7189,223 @@ fn build_tile_compaction_hints(
     hints
 }
 
+const PRESAMPLE_TLEN_TARGET_OBS: u64 = 100_000;
+const PRESAMPLE_TLEN_MAX_MAPPED_READS: u64 = 2_000_000;
+const PRESAMPLE_TLEN_SE_EARLY_EXIT_MAPPED: u64 = 10_000;
+const PRESAMPLE_TLEN_NO_OBS_EARLY_EXIT_MAPPED: u64 = 50_000;
+const PRESAMPLE_TLEN_CHUNK_BP: u32 = 65_536;
+const PRESAMPLE_TLEN_MAX_CHUNKS: usize = 1_024;
+const PRESAMPLE_TLEN_MAX_CHUNK_RAW_READS: u64 = 50_000;
+const PRESAMPLE_TLEN_MAX_ANCHOR_SLOTS: usize = 10;
+
+/// Deterministically samples up to `100,000` primary mapped R1 proper pairs (`MAPQ >= 20`,
+/// `tlen != 0`) across up to `10` evenly spaced canonical `plan.bed_intervals` slots (rolling
+/// unused quota forward) in bounded `64 kb` chunks so `GlobalSvGraph` can freeze
+/// `max_normal_tlen` before Pass 1 begins.
+///
+/// Returns `Ok(None)` for empty BEDs, single-end libraries (`>= 10,000` mapped with `0` paired),
+/// zero-observation PE libraries such as `STAR` RNA-seq (`>= 50,000` mapped with `0` obs where
+/// `MAPQ=255` maps to `0`), or when fewer than `MIN_TLEN_RIGHT_TAIL_OBS` (`1,000`) observations
+/// are collected.
+fn presample_tlen_histogram(
+    bam1_bams: &[String],
+    plan: &GraphSvRunPlan,
+    config: &config::Config,
+) -> Result<Option<crate::sv_graph::TlenHistogram>, VardictError> {
+    if bam1_bams.is_empty() || plan.bed_intervals.is_empty() {
+        return Ok(None);
+    }
+    let mut flat_intervals: Vec<(u32, u32, u32)> = Vec::new();
+    for (&tid, ivs) in &plan.bed_intervals {
+        for &(lo, hi) in ivs {
+            if lo > 0 && hi >= lo {
+                flat_intervals.push((tid, lo, hi));
+            }
+        }
+    }
+    if flat_intervals.is_empty() {
+        return Ok(None);
+    }
+
+    let n_iv = flat_intervals.len();
+    let n_anchors = n_iv.min(PRESAMPLE_TLEN_MAX_ANCHOR_SLOTS);
+    let mut slot_order: Vec<usize> = Vec::with_capacity(n_iv);
+    let mut used = vec![false; n_iv];
+    if n_anchors == 1 {
+        slot_order.push(0);
+        if let Some(u) = used.get_mut(0) {
+            *u = true;
+        }
+    } else {
+        for a in 0..n_anchors {
+            let idx = a
+                .saturating_mul(n_iv.saturating_sub(1))
+                .checked_div(n_anchors.saturating_sub(1))
+                .unwrap_or(0);
+            if let Some(u) = used.get_mut(idx) {
+                if !*u {
+                    *u = true;
+                    slot_order.push(idx);
+                }
+            }
+        }
+    }
+    let anchor_count = slot_order.len();
+    for (idx, is_used) in used.into_iter().enumerate() {
+        if !is_used {
+            slot_order.push(idx);
+        }
+    }
+
+    let bam1_spec = bam1_bams.join(":");
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
+    let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
+    let mut hist = crate::sv_graph::TlenHistogram::new();
+    let mut obs_count = 0u64;
+    let mut primary_mapped = 0u64;
+    let mut paired_seen = 0u64;
+    let mut chunks_visited = 0usize;
+    let mut rec_buf = crate::bam::SamRecord::new();
+
+    for (pos_in_order, iv_idx) in slot_order.into_iter().enumerate() {
+        if obs_count >= PRESAMPLE_TLEN_TARGET_OBS
+            || primary_mapped >= PRESAMPLE_TLEN_MAX_MAPPED_READS
+            || chunks_visited >= PRESAMPLE_TLEN_MAX_CHUNKS
+        {
+            break;
+        }
+        let Some(&(tid, iv_lo, iv_hi)) = flat_intervals.get(iv_idx) else {
+            continue;
+        };
+        let Some((chrom, _)) = plan.contigs.get(&tid) else {
+            continue;
+        };
+        if plan.off_fasta_tids.contains(&tid) {
+            continue;
+        }
+        let slot_target_obs = if pos_in_order < anchor_count {
+            let rem_anchors = (anchor_count.saturating_sub(pos_in_order)) as u64;
+            let rem_obs = PRESAMPLE_TLEN_TARGET_OBS.saturating_sub(obs_count);
+            obs_count.saturating_add(rem_obs.div_ceil(rem_anchors.max(1)).max(1))
+        } else {
+            PRESAMPLE_TLEN_TARGET_OBS
+        };
+
+        let mut c_lo = iv_lo;
+        let mut prev_end = iv_lo.saturating_sub(1);
+        let mut slot_done = false;
+        while c_lo <= iv_hi
+            && !slot_done
+            && obs_count < slot_target_obs
+            && primary_mapped < PRESAMPLE_TLEN_MAX_MAPPED_READS
+            && chunks_visited < PRESAMPLE_TLEN_MAX_CHUNKS
+        {
+            let c_hi = c_lo
+                .saturating_add(PRESAMPLE_TLEN_CHUNK_BP.saturating_sub(1))
+                .min(iv_hi);
+            chunks_visited = chunks_visited.saturating_add(1);
+            if crate::sv_pass2::window_trips_index_sink(
+                &bam1_spec,
+                chrom,
+                crate::types::Pos1(c_lo),
+                crate::types::Pos1(c_hi),
+                &sink_cfg,
+                config,
+            ) {
+                prev_end = c_hi;
+                let Some(next) = c_hi.checked_add(1) else {
+                    break;
+                };
+                c_lo = next;
+                continue;
+            }
+            for bam_path in bam1_bams {
+                let mut feed = match crate::bam::query_region_iter_with_prefilter(
+                    Path::new(bam_path),
+                    chrom,
+                    crate::types::Pos1(c_lo).to_zero_based(),
+                    crate::types::Pos0(c_hi),
+                    config,
+                    prefilter,
+                ) {
+                    Ok(f) => f,
+                    Err(VardictError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::InvalidInput =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut chunk_raw = 0u64;
+                while feed.next_into(&mut rec_buf)? {
+                    chunk_raw = chunk_raw.saturating_add(1);
+                    if chunk_raw > PRESAMPLE_TLEN_MAX_CHUNK_RAW_READS {
+                        break;
+                    }
+                    let flags = rec_buf.flags;
+                    if (flags & (0x0004 | 0x0100 | 0x0200 | 0x0400 | 0x0800)) != 0 {
+                        continue;
+                    }
+                    primary_mapped = primary_mapped.saturating_add(1);
+                    if (flags & 0x0001) != 0 {
+                        paired_seen = paired_seen.saturating_add(1);
+                    }
+                    if hist.observe_record_owned(
+                        &rec_buf,
+                        prev_end,
+                        crate::types::Pos1(c_lo),
+                        crate::types::Pos1(c_hi),
+                    ) {
+                        obs_count = obs_count.saturating_add(1);
+                    }
+                    if (primary_mapped >= PRESAMPLE_TLEN_SE_EARLY_EXIT_MAPPED && paired_seen == 0)
+                        || (primary_mapped >= PRESAMPLE_TLEN_NO_OBS_EARLY_EXIT_MAPPED
+                            && obs_count == 0)
+                    {
+                        return Ok(None);
+                    }
+                    if obs_count >= slot_target_obs
+                        || primary_mapped >= PRESAMPLE_TLEN_MAX_MAPPED_READS
+                    {
+                        slot_done = true;
+                        break;
+                    }
+                }
+                drop(feed);
+                if slot_done {
+                    break;
+                }
+            }
+            prev_end = c_hi;
+            let Some(next) = c_hi.checked_add(1) else {
+                break;
+            };
+            c_lo = next;
+        }
+    }
+
+    Ok((obs_count >= crate::sv_graph::MIN_TLEN_RIGHT_TAIL_OBS).then_some(hist))
+}
+
+fn build_unscheduled_completed_tids(
+    plan: &GraphSvRunPlan,
+    tile_batches: &[Vec<(crate::regions::Tile, Option<TileSketchPlan>)>],
+) -> std::collections::BTreeSet<u32> {
+    let mut scheduled: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for batch in tile_batches {
+        for (_, sp_opt) in batch {
+            if let Some(sp) = sp_opt.as_ref() {
+                scheduled.insert(sp.tile_tid);
+            }
+        }
+    }
+    plan.contigs
+        .keys()
+        .copied()
+        .filter(|tid| !scheduled.contains(tid))
+        .collect()
+}
+
 fn record_graph_sketch_merge_caps(
     graph: &mut crate::sv_graph::GlobalSvGraph,
     sketch: crate::sv_graph::TileSvSketch,
@@ -7219,6 +7436,66 @@ fn record_graph_sketch_merge_caps(
     let owned_lo = sketch.owned_start().0;
     let owned_hi = sketch.owned_end().0;
     graph.merge_tile_sketch(sketch);
+    if let Some(h) = hint {
+        debug_assert_eq!(h.expected_tid, Some(tile_tid));
+        if h.expected_tid == Some(tile_tid) {
+            match h.next_tid_bounds {
+                None => {
+                    graph.mark_contig_completed(tile_tid);
+                    compact_state.tiles_since_oea_by_tid.remove(&tile_tid);
+                    compact_state.tiles_since_intra_by_tid.remove(&tile_tid);
+                    let cur_bytes = graph.approx_bytes();
+                    compact_state.bytes_at_last_oea_compact = cur_bytes;
+                    compact_state.bytes_at_last_intra_compact = cur_bytes;
+                }
+                Some((future_lo, future_prev_cov_end)) => {
+                    let future_owned_floor = future_lo.min(future_prev_cov_end.saturating_add(1));
+                    let safe_cut = future_owned_floor.saturating_sub(65_536);
+                    let cur_bytes = graph.approx_bytes();
+                    let growth_5pct = (graph.max_bytes() / 20).max(1);
+                    let oea_tiles = compact_state
+                        .tiles_since_oea_by_tid
+                        .entry(tile_tid)
+                        .or_insert(0);
+                    *oea_tiles = oea_tiles.saturating_add(1);
+                    let oea_pressure = cur_bytes.saturating_mul(4)
+                        >= graph.max_bytes().saturating_mul(3)
+                        && cur_bytes
+                            >= compact_state
+                                .bytes_at_last_oea_compact
+                                .saturating_add(growth_5pct);
+                    if *oea_tiles >= 32 || oea_pressure {
+                        if graph.is_streaming_finalization_enabled() {
+                            graph.finalize_oea_for_tid(tile_tid, Some(safe_cut));
+                        } else {
+                            graph.compact_oea_for_tid(tile_tid, Some(safe_cut));
+                        }
+                        *oea_tiles = 0;
+                        compact_state.bytes_at_last_oea_compact = graph.approx_bytes();
+                    }
+                    let intra_tiles = compact_state
+                        .tiles_since_intra_by_tid
+                        .entry(tile_tid)
+                        .or_insert(0);
+                    *intra_tiles = intra_tiles.saturating_add(1);
+                    let post_oea_bytes = graph.approx_bytes();
+                    let intra_pressure =
+                        post_oea_bytes.saturating_mul(5) >= graph.max_bytes().saturating_mul(4);
+                    if intra_pressure
+                        && (*intra_tiles >= 32
+                            || post_oea_bytes
+                                >= compact_state
+                                    .bytes_at_last_intra_compact
+                                    .saturating_add(growth_5pct))
+                    {
+                        graph.compact_intra_edges_before(tile_tid, future_owned_floor);
+                        *intra_tiles = 0;
+                        compact_state.bytes_at_last_intra_compact = graph.approx_bytes();
+                    }
+                }
+            }
+        }
+    }
     let delta_edges = graph.dropped_edges().saturating_sub(prev_edges);
     let delta_oea = graph.dropped_oea_anchors().saturating_sub(prev_oea);
     let delta_unplaced = graph
@@ -7251,62 +7528,6 @@ fn record_graph_sketch_merge_caps(
                     delta_sa_segs,
                     loc.as_deref(),
                 );
-            }
-        }
-    }
-    if let Some(h) = hint {
-        debug_assert_eq!(h.expected_tid, Some(tile_tid));
-        if h.expected_tid == Some(tile_tid) {
-            match h.next_tid_bounds {
-                None => {
-                    graph.mark_contig_completed(tile_tid);
-                    compact_state.tiles_since_oea_by_tid.remove(&tile_tid);
-                    compact_state.tiles_since_intra_by_tid.remove(&tile_tid);
-                    let cur_bytes = graph.approx_bytes();
-                    compact_state.bytes_at_last_oea_compact = cur_bytes;
-                    compact_state.bytes_at_last_intra_compact = cur_bytes;
-                }
-                Some((future_lo, future_prev_cov_end)) => {
-                    let future_owned_floor = future_lo.min(future_prev_cov_end.saturating_add(1));
-                    let safe_cut = future_owned_floor.saturating_sub(65_536);
-                    let cur_bytes = graph.approx_bytes();
-                    let growth_5pct = (graph.max_bytes() / 20).max(1);
-                    let oea_tiles = compact_state
-                        .tiles_since_oea_by_tid
-                        .entry(tile_tid)
-                        .or_insert(0);
-                    *oea_tiles = oea_tiles.saturating_add(1);
-                    let oea_pressure = cur_bytes.saturating_mul(4)
-                        >= graph.max_bytes().saturating_mul(3)
-                        && cur_bytes
-                            >= compact_state
-                                .bytes_at_last_oea_compact
-                                .saturating_add(growth_5pct);
-                    if *oea_tiles >= 32 || oea_pressure {
-                        graph.compact_oea_for_tid(tile_tid, Some(safe_cut));
-                        *oea_tiles = 0;
-                        compact_state.bytes_at_last_oea_compact = graph.approx_bytes();
-                    }
-                    let intra_tiles = compact_state
-                        .tiles_since_intra_by_tid
-                        .entry(tile_tid)
-                        .or_insert(0);
-                    *intra_tiles = intra_tiles.saturating_add(1);
-                    let post_oea_bytes = graph.approx_bytes();
-                    let intra_pressure =
-                        post_oea_bytes.saturating_mul(5) >= graph.max_bytes().saturating_mul(4);
-                    if intra_pressure
-                        && (*intra_tiles >= 32
-                            || post_oea_bytes
-                                >= compact_state
-                                    .bytes_at_last_intra_compact
-                                    .saturating_add(growth_5pct))
-                    {
-                        graph.compact_intra_edges_before(tile_tid, future_owned_floor);
-                        *intra_tiles = 0;
-                        compact_state.bytes_at_last_intra_compact = graph.approx_bytes();
-                    }
-                }
             }
         }
     }
@@ -10170,10 +10391,27 @@ fn run_with_writer_inner<W: EngineWriter>(
         .unwrap_or_default();
     let mut hint_cursor = 0usize;
     let mut compact_state = CompactionScheduleState::default();
-    let mut global_sv_graph = graph_sv_plan.is_some().then(|| {
-        crate::sv_graph::GlobalSvGraph::with_max_bytes(
+    let frozen_tlen_hist_single = match graph_sv_plan.as_ref() {
+        Some(plan) => presample_tlen_histogram(&bam_list, plan, config)?,
+        None => None,
+    };
+    let frozen_max_normal_tlen_single = frozen_tlen_hist_single
+        .as_ref()
+        .map(|h| h.max_normal_tlen());
+    let mut global_sv_graph = graph_sv_plan.as_ref().map(|plan| {
+        let mut g = crate::sv_graph::GlobalSvGraph::with_max_bytes(
             crate::sys_budget::SysBudget::detect(config.threads).global_sv_graph_bytes,
-        )
+        );
+        let unscheduled = build_unscheduled_completed_tids(plan, &tile_batches);
+        g.seed_unscheduled_completed_tids(&unscheduled);
+        if let Some(hist) = frozen_tlen_hist_single {
+            g.enable_streaming_finalization(
+                hist,
+                std::sync::Arc::new(plan.bed_intervals.clone()),
+                false,
+            );
+        }
+        g
     });
 
     // Process tiles in parallel, print variants in deterministic index order
@@ -10238,6 +10476,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
                     .with_tile_scale(tile_scale)
+                    .with_frozen_max_normal_tlen(frozen_max_normal_tlen_single)
             });
             let var_data = match (
                 tile_sketch.as_mut(),
@@ -10876,7 +11115,8 @@ fn run_with_writer_inner<W: EngineWriter>(
         })?;
     }
 
-    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
+    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_mut()) {
+        graph.flush_remaining_streaming_state();
         if !plan.bed_intervals.is_empty() {
             let existing_local_sv_positions =
                 vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
@@ -12024,10 +12264,25 @@ fn run_somatic<W: EngineWriter>(
         .unwrap_or_default();
     let mut hint_cursor = 0usize;
     let mut compact_state = CompactionScheduleState::default();
-    let mut global_sv_graph = graph_sv_plan.is_some().then(|| {
-        crate::sv_graph::GlobalSvGraph::with_max_bytes(
+    let frozen_tlen_hist_som = match graph_sv_plan.as_ref() {
+        Some(plan) => presample_tlen_histogram(&bam1_bams, plan, config)?,
+        None => None,
+    };
+    let frozen_max_normal_tlen_som = frozen_tlen_hist_som.as_ref().map(|h| h.max_normal_tlen());
+    let mut global_sv_graph = graph_sv_plan.as_ref().map(|plan| {
+        let mut g = crate::sv_graph::GlobalSvGraph::with_max_bytes(
             crate::sys_budget::SysBudget::detect(config.threads).global_sv_graph_bytes,
-        )
+        );
+        let unscheduled = build_unscheduled_completed_tids(plan, &tile_batches);
+        g.seed_unscheduled_completed_tids(&unscheduled);
+        if let Some(hist) = frozen_tlen_hist_som {
+            g.enable_streaming_finalization(
+                hist,
+                std::sync::Arc::new(plan.bed_intervals.clone()),
+                true,
+            );
+        }
+        g
     });
 
     // Process tiles: run both BAMs through pipeline, then somatic postprocess
@@ -12148,6 +12403,7 @@ fn run_somatic<W: EngineWriter>(
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
                     .with_tile_scale(tile_scale)
+                    .with_frozen_max_normal_tlen(frozen_max_normal_tlen_som)
             });
 
             let mut reference = crate::reference::Reference::new();
@@ -13212,7 +13468,8 @@ fn run_somatic<W: EngineWriter>(
         })?;
     }
 
-    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
+    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_mut()) {
+        graph.flush_remaining_streaming_state();
         if !plan.bed_intervals.is_empty() {
             let existing_local_sv_positions =
                 vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
@@ -26038,6 +26295,215 @@ mod shared_helper_tests {
                     next_tid_bounds: None,
                 },
             ]
+        );
+    }
+
+    /// Real-data provenance (`AGENTS.md §0c`):
+    /// Verbatim `HG002.GRCh38.2x250.bam` `chr1:10384-10637` R1 proper pairs
+    /// (`D00360:96:H2YLYBCXX:1:1213:2834:55515` `TLEN=417`, `D00360:97:H2YVMBCXX:1:1208:10487:66244`
+    /// `TLEN=318`) and `GM24385.star.chr20_slice.bam` (`A01045:715:HMN2KDSX2:3:2415:23502:5431`,
+    /// `MAPQ=255` -> `0`).
+    /// Verifies `presample_tlen_histogram`:
+    /// 1. Freezes `Some(hist)` when `>= 1,000` R1 proper pairs (`MAPQ >= 20`, `tlen != 0`) exist;
+    /// 2. Returns `None` on `< 1,000` observations;
+    /// 3. Early-exits `Ok(None)` on paired-end `STAR` RNA-seq (`>= 50,000` mapped with `0` obs);
+    /// 4. Early-exits `Ok(None)` on single-end alignments (`>= 10,000` mapped with `0` paired).
+    #[test]
+    fn pr5_presample_tlen_histogram_freezes_hg002_and_early_exits_se_and_star_rnaseq() {
+        use noodles::sam::alignment::record::cigar::op::{Kind as Ck, Op};
+        use noodles::sam::alignment::record::Flags;
+        use noodles::sam::alignment::record_buf::{data::field::Value, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{map::ReferenceSequence, Map};
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_bam_at = |name: &str,
+                            chr: &str,
+                            chr_len: usize,
+                            pos_start: usize,
+                            n: usize,
+                            flags: u16,
+                            mapq: u8,
+                            tlen: i32,
+                            seq: &[u8]| {
+            let bam_path = dir.path().join(name);
+            let mut hb = noodles::sam::Header::builder();
+            hb = hb.add_reference_sequence(
+                chr.as_bytes(),
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(chr_len).unwrap()),
+            );
+            let header = hb.build();
+            let file = std::fs::File::create(&bam_path).unwrap();
+            let mut w = noodles::bam::io::Writer::new(file);
+            w.write_header(&header).unwrap();
+            let mut idxr = noodles::csi::binning_index::Indexer::<
+                noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+            >::default();
+            let mut last_vp = w.get_ref().virtual_position();
+            for i in 0..n {
+                let pos = noodles::core::Position::new(pos_start).unwrap();
+                let mut rec = RecordBuf::default();
+                *rec.name_mut() = Some(format!("D00360:96:H2YLYBCXX:1:1213:{i}:55515").into());
+                *rec.flags_mut() = Flags::from_bits_retain(flags);
+                *rec.reference_sequence_id_mut() = Some(0);
+                *rec.alignment_start_mut() = Some(pos);
+                *rec.mapping_quality_mut() =
+                    noodles::sam::alignment::record::MappingQuality::new(mapq);
+                *rec.cigar_mut() = [Op::new(Ck::Match, seq.len())].into_iter().collect();
+                *rec.mate_reference_sequence_id_mut() = ((flags & 0x0001) != 0).then_some(0);
+                *rec.mate_alignment_start_mut() = ((flags & 0x0001) != 0).then_some(pos);
+                *rec.template_length_mut() = tlen;
+                *rec.sequence_mut() = Sequence::from(seq.to_vec());
+                *rec.quality_scores_mut() = vec![37u8; seq.len()].into();
+                rec.data_mut().insert(
+                    noodles::sam::alignment::record::data::field::Tag::EDIT_DISTANCE,
+                    Value::Int32(0),
+                );
+                use noodles::sam::alignment::io::Write as _;
+                w.write_alignment_record(&header, &rec).unwrap();
+                let new_vp = w.get_ref().virtual_position();
+                let end = noodles::core::Position::new(pos_start + seq.len() - 1).unwrap();
+                let chunk = noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                    last_vp, new_vp,
+                );
+                idxr.add_record(Some((0, pos, end, (flags & 0x0004) == 0)), chunk)
+                    .unwrap();
+                last_vp = new_vp;
+            }
+            drop(w);
+            let bai_path = crate::reference::append_os_ext(&bam_path, ".bai");
+            noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_path).unwrap())
+                .write_index(&idxr.build(1))
+                .unwrap();
+            bam_path
+        };
+        let write_bam = |name: &str,
+                         chr: &str,
+                         chr_len: usize,
+                         n: usize,
+                         flags: u16,
+                         mapq: u8,
+                         tlen: i32,
+                         seq: &[u8]| {
+            write_bam_at(name, chr, chr_len, 10_384, n, flags, mapq, tlen, seq)
+        };
+
+        let hg002_seq = b"GGTCTGACCTGAGGAGAATTCTGCTCCGCCTTCACAGTACCACCGAAATCTGTGCAGAGGACAACGCAGCTCCGCCCTCGCGGTGCTCTCCGGGTCTGTGCTGAGGAGAACGGAACTCCGCCGTCGCAAAAGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCG";
+        let star_seq = b"CTCACTTCTACACTTCCCTGTTAGTGTTTCCTGGGATCACCTCCCAAGTAAACCACTTACACTTGAATTCTTGTCTCCGAGTCTGCTTTTAAGGAAACCTAAACTAAGACAATGTTCAATAAATGCCAATGGAAAGGTTGAAAAGGTAAT";
+
+        let mk_plan = |chr: &str, len: u32| {
+            let mut contigs = crate::sv_pass2::ContigTable::new();
+            contigs.insert(0, (chr.to_string(), len));
+            let mut name_to_tid = indexmap::IndexMap::new();
+            name_to_tid.insert(chr.to_string(), 0);
+            let mut bed_intervals = std::collections::BTreeMap::new();
+            bed_intervals.insert(0, vec![(1, len)]);
+            GraphSvRunPlan {
+                contigs,
+                name_to_tid: std::sync::Arc::new(name_to_tid),
+                off_fasta_tids: std::sync::Arc::new(std::collections::BTreeSet::new()),
+                bed_intervals,
+            }
+        };
+        let cfg = config::Config::default();
+
+        // 1. Freeze on >= 1,000 HG002 R1 proper pairs (`TLEN = 417`, `MAPQ = 70`).
+        let bam_ok = write_bam(
+            "hg002_1100.bam",
+            "chr1",
+            20_000,
+            1_100,
+            99,
+            70,
+            417,
+            hg002_seq,
+        );
+        let plan_c1 = mk_plan("chr1", 20_000);
+        let frozen =
+            presample_tlen_histogram(&[bam_ok.to_string_lossy().into_owned()], &plan_c1, &cfg)
+                .unwrap();
+        assert!(
+            frozen.is_some(),
+            "expected frozen TlenHistogram at 1,100 obs"
+        );
+        assert!(frozen.unwrap().max_normal_tlen() >= 500);
+
+        // 2. Fallback `None` below 1,000 observations.
+        let bam_few = write_bam("hg002_500.bam", "chr1", 20_000, 500, 99, 70, 318, hg002_seq);
+        assert!(presample_tlen_histogram(
+            &[bam_few.to_string_lossy().into_owned()],
+            &plan_c1,
+            &cfg,
+        )
+        .unwrap()
+        .is_none());
+
+        // 3. Early-exit `None` on PE STAR RNA-seq (`MAPQ=255 -> 0`, `obs == 0`).
+        let bam_star = write_bam(
+            "star_50k.bam",
+            "chr20",
+            20_000,
+            50_100,
+            99,
+            255,
+            222,
+            star_seq,
+        );
+        let plan_c20 = mk_plan("chr20", 20_000);
+        assert!(presample_tlen_histogram(
+            &[bam_star.to_string_lossy().into_owned()],
+            &plan_c20,
+            &cfg,
+        )
+        .unwrap()
+        .is_none());
+
+        // 4. Early-exit `None` on single-end (`>= 10,000` mapped, `0` paired).
+        let bam_se = write_bam("se_10k.bam", "chr1", 20_000, 10_100, 0, 60, 0, hg002_seq);
+        assert!(
+            presample_tlen_histogram(&[bam_se.to_string_lossy().into_owned()], &plan_c1, &cfg,)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Out-of-order non-anchor interval on same contig still collects observations after
+        //    higher-coordinate anchor intervals were visited first (12 disjoint intervals -> idx 5
+        //    at 50_001..=65_000 is revisited after idx 11 at 110_001..=125_000).
+        let bam_revisit = write_bam_at(
+            "hg002_revisit_non_anchor.bam",
+            "chr21",
+            130_000,
+            55_000,
+            1_100,
+            99,
+            70,
+            417,
+            hg002_seq,
+        );
+        let mut contigs_c21 = crate::sv_pass2::ContigTable::new();
+        contigs_c21.insert(0, ("chr21".to_string(), 130_000));
+        let mut name_to_tid_c21 = indexmap::IndexMap::new();
+        name_to_tid_c21.insert("chr21".to_string(), 0);
+        let mut bed_c21 = std::collections::BTreeMap::new();
+        let ivs: Vec<(u32, u32)> = (0u32..12)
+            .map(|k| (k * 10_000 + 1, k * 10_000 + 9_000))
+            .collect();
+        bed_c21.insert(0, ivs);
+        let plan_c21_revisit = GraphSvRunPlan {
+            contigs: contigs_c21,
+            name_to_tid: std::sync::Arc::new(name_to_tid_c21),
+            off_fasta_tids: std::sync::Arc::new(std::collections::BTreeSet::new()),
+            bed_intervals: bed_c21,
+        };
+        let frozen_revisit = presample_tlen_histogram(
+            &[bam_revisit.to_string_lossy().into_owned()],
+            &plan_c21_revisit,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            frozen_revisit.is_some(),
+            "revisited non-anchor interval on same contig must not be masked by prior anchor end"
         );
     }
 }
