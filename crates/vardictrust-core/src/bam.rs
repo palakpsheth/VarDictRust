@@ -47,6 +47,27 @@ struct ConsensusBaseTags {
 #[derive(Debug, Default)]
 pub struct ConsensusBaseScratch(Option<Box<ConsensusBaseTags>>);
 
+impl ConsensusBaseScratch {
+    #[inline]
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        let Some(b) = self.0.as_ref() else {
+            return 0;
+        };
+        std::mem::size_of::<ConsensusBaseTags>()
+            .saturating_add(
+                b.ad.capacity()
+                    .saturating_add(b.bd.capacity())
+                    .saturating_add(b.ae.capacity())
+                    .saturating_add(b.be.capacity())
+                    .saturating_add(b.cd.capacity())
+                    .saturating_add(b.ce.capacity())
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(b.ac.capacity())
+            .saturating_add(b.bc.capacity())
+    }
+}
+
 impl Clone for ConsensusBaseScratch {
     fn clone(&self) -> Self {
         let Some(src) = self.0.as_ref().filter(|b| b.present_mask != 0) else {
@@ -3233,7 +3254,7 @@ fn fasta_fai_path(fasta_path: &Path) -> PathBuf {
 }
 
 #[inline]
-fn is_cram_path(path: &Path) -> bool {
+pub(crate) fn is_cram_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cram"))
 }
@@ -4643,6 +4664,48 @@ type PathSlot = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<SharedBamM
 type BamReaderPoolMap = ReaderPoolMap<SharedBamMeta, RawBamReader>;
 type BamMetaTlsSlots = [Option<(u64, std::sync::Arc<SharedBamMeta>)>; 2];
 
+const PASS2_BAI_SINK_CACHE_SHARDS: usize = 16;
+const PASS2_BAI_SINK_CACHE_SLOTS_PER_SHARD: usize = 64;
+/// Normalized `16 kb` leaf-bin compressed-byte threshold (`16 MiB`) triggering a bounded low-MAPQ probe.
+const PASS2_BAI_SINK_PROBE_BYTES_16K: u64 = 16 * 1024 * 1024;
+/// Normalized `16 kb` leaf-bin compressed-byte threshold (`32 MiB`) activating the NovoAlign satellite
+/// clause (`frac_mq_lt40 >= 0.20`, catching pericentromeres while sparing high-MAPQ clinical amplicons).
+const PASS2_BAI_SINK_SAT_BYTES_16K: u64 = 32 * 1024 * 1024;
+/// Minimum `MAPQ < 40` fraction (`0.20`) tripping the `>= 32 MiB` satellite sink clause.
+const PASS2_BAI_SINK_SAT_MIN_FRAC_MQ_LT40: f64 = 0.20;
+/// Minimum probed reads (`512`) required before a `16 kb` leaf-bin probe can trip the Pass-2 BAI/CSI sink guard.
+const PASS2_BAI_PROBE_MIN_READS: u32 = 512;
+/// Maximum reads (`4,096`) decoded when probing a `>= 16 MiB` `16 kb` leaf bin.
+const PASS2_BAI_PROBE_MAX_READS: u32 = 4_096;
+/// Maximum raw records (`8x` probed cap) scanned when probing a `>= 16 MiB` `16 kb` leaf bin
+/// so duplicate/secondary-dominated bins stay strictly bounded.
+const PASS2_BAI_PROBE_MAX_RAW_READS: u32 = PASS2_BAI_PROBE_MAX_READS.saturating_mul(8);
+/// BAI maximum reference coordinate (`2^29 = 536,870,912 bp`).
+const BAI_MAX_REF_POS_U64: u64 = 536_870_912;
+
+/// Cached raw low-MAPQ probe counts `(probed, mq_le5, mq_lt40)` per `(bam_id, ref_id, leaf_bin)`
+/// so threshold evaluation never aliases across differing `SinkGuardConfig` callers.
+type Pass2BaiSinkCacheShard = LruCacheShard<(u32, u32, u32), PASS2_BAI_SINK_CACHE_SLOTS_PER_SHARD>;
+
+static PASS2_BAI_SINK_CACHE: std::sync::OnceLock<
+    [std::sync::Mutex<Pass2BaiSinkCacheShard>; PASS2_BAI_SINK_CACHE_SHARDS],
+> = std::sync::OnceLock::new();
+
+#[inline]
+fn pass2_bai_sink_cache(
+) -> &'static [std::sync::Mutex<Pass2BaiSinkCacheShard>; PASS2_BAI_SINK_CACHE_SHARDS] {
+    PASS2_BAI_SINK_CACHE
+        .get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(LruCacheShard::default())))
+}
+
+#[inline]
+fn pass2_bai_sink_shard_idx(meta_id: u64, ref_bin_key: u64) -> usize {
+    let mixed = meta_id
+        .wrapping_mul(PCG_MULT_64)
+        .wrapping_add(ref_bin_key.wrapping_mul(GOLDEN_RATIO_64));
+    ((mixed >> 56) as usize) & (PASS2_BAI_SINK_CACHE_SHARDS - 1)
+}
+
 static META_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, PathSlot>>> =
     std::sync::OnceLock::new();
 
@@ -4680,6 +4743,14 @@ pub fn clear_bam_caches() {
         map.clear();
     }
     if let Some(shards) = BGZF_BLOCK_CACHE.get() {
+        for shard in shards {
+            shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_production();
+        }
+    }
+    if let Some(shards) = PASS2_BAI_SINK_CACHE.get() {
         for shard in shards {
             shard
                 .lock()
@@ -4978,6 +5049,227 @@ fn acquire_bam_meta_and_reader(
     let file = std::fs::File::open(path).map_err(crate::types::VardictError::Io)?;
     let reader = noodles::bam::io::Reader::from(CachedBgzfReader::new(file, meta.id));
     Ok((cur_epoch, meta, reader))
+}
+
+/// Acquires cached [`SharedBamMeta`] (sharing `acquire_bam_meta_and_reader`'s exact
+/// `BAM_CACHE_EPOCH` TOCTOU guards) and immediately returns the opened reader FD to the
+/// per-thread pool so metadata-only queries never leak or waste descriptors.
+fn acquire_bam_meta_only(
+    path: &Path,
+) -> Result<std::sync::Arc<SharedBamMeta>, crate::types::VardictError> {
+    let cur_epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(meta) = lookup_bam_meta_tls(path, cur_epoch) {
+        return Ok(meta);
+    }
+    let (epoch, meta, reader) = acquire_bam_meta_and_reader(path)?;
+    return_pooled_reader(path, epoch, std::sync::Arc::clone(&meta), reader);
+    Ok(meta)
+}
+
+fn merged_compressed_span_bytes(
+    chunks: &[noodles::csi::binning_index::index::reference_sequence::bin::Chunk],
+) -> u64 {
+    let mut spans: Vec<(u64, u64)> = chunks
+        .iter()
+        .filter_map(|c| {
+            let s = c.start().compressed();
+            let e = c.end().compressed();
+            (e >= s).then_some((s, e))
+        })
+        .collect();
+    if spans.is_empty() {
+        return 0;
+    }
+    spans.sort_unstable();
+    let mut total = 0u64;
+    let mut iter = spans.into_iter();
+    let Some((mut cur_s, mut cur_e)) = iter.next() else {
+        return 0;
+    };
+    for (s, e) in iter {
+        if s <= cur_e.saturating_add(65_536) {
+            cur_e = cur_e.max(e);
+        } else {
+            total = total.saturating_add(cur_e.saturating_sub(cur_s).saturating_add(65_536));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    total.saturating_add(cur_e.saturating_sub(cur_s).saturating_add(65_536))
+}
+
+/// Pass-2-only BAI/CSI leaf-bin compressed-byte density + cached low-MAPQ probe sink guard.
+///
+/// Leaves Pass 1 (`sv_pass2::single_bam_trips_crai_sink`) strictly CRAM-only.
+/// Measures compressed bytes strictly from leaf-level index bins normalized to `16 kb`
+/// (avoiding coarse parent-bin pollution), probes with `BamPreFilter::none()` keeping
+/// placed-unmapped (`0x4`, `MAPQ=0`) reads, and caches verdicts per `(meta_id, ref_id, leaf_bin)`
+/// in [`PASS2_BAI_SINK_CACHE`]. Returns `false` on any index/probe error so corrupt BAMs fail
+/// loudly during normal read streaming.
+pub(crate) fn bam_window_trips_pass2_sink(
+    bam_path: &Path,
+    chr: &str,
+    win_start: Pos1,
+    win_end: Pos1,
+    sink_cfg: &crate::sv_sink::SinkGuardConfig,
+    config: &crate::config::Config,
+) -> bool {
+    if is_cram_path(bam_path) || chr.is_empty() || win_end < win_start {
+        return false;
+    }
+    let Ok(meta) = acquire_bam_meta_only(bam_path) else {
+        return false;
+    };
+    let Some((ref_id, _, ref_seq_hdr)) = meta.header.reference_sequences().get_full(chr.as_bytes())
+    else {
+        return false;
+    };
+    let Ok(ref_id_u32) = u32::try_from(ref_id) else {
+        return false;
+    };
+    let contig_len_u64 = ref_seq_hdr.length().get() as u64;
+    use noodles::csi::BinningIndex as _;
+    let (is_bai, min_shift, depth, leaf_bins_opt) = match &meta.index {
+        noodles::bam::Index::Bai(bai) => (
+            true,
+            14u8,
+            5u8,
+            bai.reference_sequences().get(ref_id).map(|rs| rs.bins()),
+        ),
+        noodles::bam::Index::Csi(csi) => (
+            false,
+            csi.min_shift(),
+            csi.depth(),
+            csi.reference_sequences().get(ref_id).map(|rs| rs.bins()),
+        ),
+    };
+    let Some(bins) = leaf_bins_opt else {
+        return false;
+    };
+    if !(14..=30).contains(&min_shift) || depth > 10 {
+        return false;
+    }
+    let shift_u32 = u32::from(min_shift);
+    let leaf_base = ((1u64 << (3u32.saturating_mul(u32::from(depth)))) - 1) / 7;
+    let bin_span = 1u64 << shift_u32;
+    let max_pos = if is_bai {
+        contig_len_u64.min(i32::MAX as u64).min(BAI_MAX_REF_POS_U64)
+    } else {
+        contig_len_u64.min(i32::MAX as u64)
+    };
+    let norm_shift = u32::from(min_shift.saturating_sub(14));
+    let min_frac_le5 = if sink_cfg.crai_probe_min_frac_mq_le5.is_finite() {
+        sink_cfg.crai_probe_min_frac_mq_le5.clamp(0.0, 1.0)
+    } else {
+        crate::sv_sink::DEFAULT_SINK_GUARD_CONFIG.crai_probe_min_frac_mq_le5
+    };
+
+    let b_start = u64::from(win_start.0.saturating_sub(1)) >> shift_u32;
+    let b_end = u64::from(win_end.0.saturating_sub(1)) >> shift_u32;
+    let cache = pass2_bai_sink_cache();
+
+    for b in b_start..=b_end {
+        let Ok(leaf_id) = usize::try_from(leaf_base.saturating_add(b)) else {
+            continue;
+        };
+        let Some(bin) = bins.get(&leaf_id) else {
+            continue;
+        };
+        let raw_bytes = merged_compressed_span_bytes(bin.chunks());
+        let bytes_16k = raw_bytes >> norm_shift;
+        if bytes_16k < PASS2_BAI_SINK_PROBE_BYTES_16K {
+            continue;
+        }
+        let eval_tripped = |probed: u32, mq_le5: u32, mq_lt40: u32| -> bool {
+            probed >= PASS2_BAI_PROBE_MIN_READS
+                && ((f64::from(mq_le5) / f64::from(probed)) >= min_frac_le5
+                    || (bytes_16k >= PASS2_BAI_SINK_SAT_BYTES_16K
+                        && (f64::from(mq_lt40) / f64::from(probed))
+                            >= PASS2_BAI_SINK_SAT_MIN_FRAC_MQ_LT40))
+        };
+        let ref_bin_key = (u64::from(ref_id_u32) << 32) | (b & 0xFFFF_FFFF);
+        let cache_key = (meta.id, ref_bin_key);
+        let shard_idx = pass2_bai_sink_shard_idx(meta.id, ref_bin_key);
+        if let Some(shard) = cache.get(shard_idx) {
+            if let Some((probed, mq_le5, mq_lt40)) = shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(cache_key)
+            {
+                if eval_tripped(probed, mq_le5, mq_lt40) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        let bin_lo_u64 = b.saturating_mul(bin_span).saturating_add(1);
+        let bin_hi_u64 = b.saturating_add(1).saturating_mul(bin_span).min(max_pos);
+        if bin_lo_u64 > bin_hi_u64 {
+            if let Some(shard) = cache.get(shard_idx) {
+                shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, (0, 0, 0));
+            }
+            continue;
+        }
+        let (Ok(bin_lo), Ok(bin_hi)) = (u32::try_from(bin_lo_u64), u32::try_from(bin_hi_u64))
+        else {
+            continue;
+        };
+        // Use `BamPreFilter::none()` so `-Q` never masks `MAPQ <= 5` reads, and count
+        // placed-unmapped (`0x4`) reads as effective `MAPQ = 0` to catch NovoAlign pericentromeres.
+        let Ok(mut feed) = query_region_iter_with_prefilter(
+            bam_path,
+            chr,
+            Pos1(bin_lo).to_zero_based(),
+            Pos0(bin_hi),
+            config,
+            BamPreFilter::none(),
+        ) else {
+            return false;
+        };
+        let mut rec = SamRecord::new();
+        let mut probed = 0u32;
+        let mut raw_seen = 0u32;
+        let mut mq_le5 = 0u32;
+        let mut mq_lt40 = 0u32;
+        while probed < PASS2_BAI_PROBE_MAX_READS && raw_seen < PASS2_BAI_PROBE_MAX_RAW_READS {
+            let Ok(has_next) = feed.next_into(&mut rec) else {
+                return false;
+            };
+            if !has_next {
+                break;
+            }
+            raw_seen = raw_seen.saturating_add(1);
+            if (rec.flags & (0x0100 | 0x0200 | 0x0400)) != 0 {
+                continue;
+            }
+            probed = probed.saturating_add(1);
+            let mq = if (rec.flags & 0x0004) != 0 {
+                0u8
+            } else {
+                rec.mapping_quality.filter(|&m| m != u8::MAX).unwrap_or(0)
+            };
+            if mq <= 5 {
+                mq_le5 = mq_le5.saturating_add(1);
+            }
+            if mq < 40 {
+                mq_lt40 = mq_lt40.saturating_add(1);
+            }
+        }
+        let tripped = eval_tripped(probed, mq_le5, mq_lt40);
+        if let Some(shard) = cache.get(shard_idx) {
+            shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, (probed, mq_le5, mq_lt40));
+        }
+        if tripped {
+            return true;
+        }
+    }
+    false
 }
 
 /// Reads reference sequence lengths (`SN` -> `LN`) from a BAM/CRAM header,
@@ -6002,6 +6294,7 @@ struct SharedFastaRepo {
     budget_cvar: std::sync::Condvar,
     adapter_pool: std::sync::Mutex<Vec<PreallocatedFastaAdapter>>,
     registry: std::sync::Mutex<FastaRegistryState>,
+    active_unplaced_scanners: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     load_count: std::sync::atomic::AtomicUsize,
 }
@@ -6027,6 +6320,7 @@ impl SharedFastaRepo {
             budget_cvar: std::sync::Condvar::new(),
             adapter_pool: std::sync::Mutex::new(vec![adapter]),
             registry: std::sync::Mutex::new(FastaRegistryState::new(budget_bytes)),
+            active_unplaced_scanners: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             load_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -6175,23 +6469,26 @@ impl SharedFastaRepo {
         }
     }
 
-    fn reclaim_delegated_bytes(self: &std::sync::Arc<Self>, owner_contig: &[u8]) {
+    fn reclaim_delegated_bytes(self: &std::sync::Arc<Self>, owner_contig: &[u8]) -> bool {
         let owner_slot = {
-            let mut state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(owner_slot) = state.slots.get(owner_contig).cloned() else {
-                return;
-            };
-            let delegated = owner_slot
-                .delegated_bytes
-                .swap(0, std::sync::atomic::Ordering::Relaxed);
-            if delegated == 0 {
-                return;
-            }
-            if owner_slot
-                .counted_in_registry
-                .load(std::sync::atomic::Ordering::Acquire)
+            let state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if owner_contig.is_empty()
+                && self
+                    .active_unplaced_scanners
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != 0
             {
-                state.resident_bytes = state.resident_bytes.saturating_sub(delegated);
+                return false;
+            }
+            let Some(owner_slot) = state.slots.get(owner_contig).cloned() else {
+                return false;
+            };
+            if owner_slot
+                .delegated_bytes
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                return false;
             }
             owner_slot
         };
@@ -6205,8 +6502,39 @@ impl SharedFastaRepo {
             if loaded.seq.is_some() {
                 let _ = fresh_repo.get(&owner_slot.name);
             }
-            *loaded.repo.lock().unwrap_or_else(|e| e.into_inner()) = fresh_repo;
+            let mut guard = loaded.repo.lock().unwrap_or_else(|e| e.into_inner());
+            if owner_contig.is_empty()
+                && self
+                    .active_unplaced_scanners
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != 0
+            {
+                return false;
+            }
+            *guard = fresh_repo;
         }
+        let mut state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if owner_contig.is_empty()
+            && self
+                .active_unplaced_scanners
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+        {
+            return false;
+        }
+        let delegated = owner_slot
+            .delegated_bytes
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        if delegated == 0 {
+            return false;
+        }
+        if owner_slot
+            .counted_in_registry
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            state.resident_bytes = state.resident_bytes.saturating_sub(delegated);
+        }
+        true
     }
 
     fn warm_contig_slot(self: &std::sync::Arc<Self>, contig: &[u8]) -> std::sync::Arc<ContigSlot> {
@@ -10247,8 +10575,15 @@ fn scan_cram_unplaced_unmapped(
     struct DelegatedFastaCleanupGuard<'a>(&'a std::sync::Arc<SharedFastaRepo>);
     impl Drop for DelegatedFastaCleanupGuard<'_> {
         fn drop(&mut self) {
-            self.0.reclaim_delegated_bytes(b"");
-            self.0.evict_unpinned();
+            if self
+                .0
+                .active_unplaced_scanners
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+                && self.0.reclaim_delegated_bytes(b"")
+            {
+                self.0.evict_unpinned();
+            }
         }
     }
 
@@ -10258,8 +10593,11 @@ fn scan_cram_unplaced_unmapped(
     }
 
     let pool_epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    let (delegating_repo, _) = meta.fasta_repo.warm_contig(b"");
+    meta.fasta_repo
+        .active_unplaced_scanners
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let _cleanup = DelegatedFastaCleanupGuard(&meta.fasta_repo);
+    let (delegating_repo, _) = meta.fasta_repo.warm_contig(b"");
 
     for &container_offset in meta.indexed_crai.unplaced_offsets() {
         if *records_visited >= budget.max_records_visited
@@ -22753,5 +23091,216 @@ pub(crate) mod tests {
             UnplacedScanBudget::for_max_read_len(200_000).max_read_len,
             65_536
         );
+    }
+
+    /// Real-data provenance (`AGENTS.md §0c`):
+    /// Uses verbatim `HG002.GRCh38.2x250.bam` (`chr1:10499`, `MAPQ=70` and `chr1:1134010`,
+    /// placed-unmapped `0x4`) and `SRR6109255.tp53_raw.bam` (`chr17:7660812`, `MAPQ=40`) read
+    /// sequences to verify `bam_window_trips_pass2_sink`:
+    /// 1. `< 16 MiB` leaf bin fast-paths `false`;
+    /// 2. `>= 16 MiB` with `>= 5%` `MAPQ <= 5` (including `0x4` placed-unmapped!) trips `true`,
+    ///    even when `config.map_qual = Some(20)` (`BamPreFilter::none()` bypasses `-Q`);
+    /// 3. `>= 32 MiB` with `0%` `MQ<=5` and `>= 20%` `MQ<40` (NovoAlign satellite clause) trips `true`;
+    /// 4. `>= 32 MiB` high-MAPQ `SRR6109255` amplicon (`MAPQ=40`, `0%` `<40`) stays `false`;
+    /// 5. Cached `16 kb`-bin verdict survives and `clear_bam_caches()` evicts production entries.
+    #[test]
+    fn pr5_bam_window_trips_pass2_sink_leaf_bin_bai_csi_probe_and_cache() {
+        use noodles::csi::binning_index::index::reference_sequence::{
+            bin::Chunk, index::LinearIndex, Bin,
+        };
+        use noodles::csi::binning_index::index::ReferenceSequence as CsiRefSeq;
+        use noodles::sam::alignment::record::cigar::op::{Kind as Ck, Op};
+        use noodles::sam::alignment::record::Flags;
+        use noodles::sam::alignment::record_buf::{RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{map::ReferenceSequence, Map};
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hg002_seq = b"GGTCTGACCTGAGGAGAATTCTGCTCCGCCTTCACAGTACCACCGAAATCTGTGCAGAGGACAACGCAGCTCCGCCCTCGCGGTGCTCTCCGGGTCTGTGCTGAGGAGAACGGAACTCCGCCGTCGCAAAAGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCG";
+        let oea_seq = b"CGGGAGGCGGAGCTTGCAGTGAGCCGAGATGGGGCCAATGCACTCCAGCCTGGGCAACAGAGCAAGACTCCGTCTCAAAAAAAAAAAAAAAGAAATACAGGCCCCCGGCAACCACTGCTGTCCCACCACCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCGCACACCCCGCCCCCTCCCCCCCACCCTTCCCCCCCCCCACCCGCCGACCCAACCCTGCCCCAAACACATAAACCC";
+        let amp_seq = b"AATACTGAGGAAATTTTCCTCAGTATTAGTTTCAGAATAGATCGGAAGAGCACACGTCTGAACTCCAGTCACTACAAGATCTCGTATGCCGTCTTCTGCTTGAAAAAAAAAAAAAAAAAAAAAAAAAAAAGATAATAGTAGAAAAAAAAAAAGACAAAGAGAAACAATACAAGACTAGCGAAAGAAAAAAGAACAAAGATGAGCATAGGAGACAAGAAGAGTGAAAAATAAATGTAGGAGAGGAAAGTGAATAAAAAAGATACGACAAGAGTTATATAGAACAAACTAC";
+
+        let build_case = |name: &str,
+                          n_high: usize,
+                          n_unmap: usize,
+                          n_mq30: usize,
+                          seq_hi: &[u8],
+                          mq_hi: u8,
+                          fake_end_cpos: u64,
+                          write_csi: bool| {
+            let bam_path = dir.path().join(name);
+            let mut hb = noodles::sam::Header::builder();
+            hb = hb.add_reference_sequence(
+                b"chr1",
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(65_536).unwrap()),
+            );
+            let header = hb.build();
+            let file = std::fs::File::create(&bam_path).unwrap();
+            let mut w = noodles::bam::io::Writer::new(file);
+            w.write_header(&header).unwrap();
+            let start_vp = w.get_ref().virtual_position();
+            let pos = noodles::core::Position::new(1_000).unwrap();
+            let total = n_high + n_unmap + n_mq30;
+            for i in 0..total {
+                let mut rec = RecordBuf::default();
+                *rec.name_mut() = Some(format!("D00360:96:H2YLYBCXX:1:1213:{i}:1").into());
+                *rec.reference_sequence_id_mut() = Some(0);
+                *rec.alignment_start_mut() = Some(pos);
+                let (flags, mq, seq) = if i < n_high {
+                    (99u16, mq_hi, seq_hi)
+                } else if i < n_high + n_unmap {
+                    (101u16, 0u8, oea_seq.as_slice())
+                } else {
+                    (99u16, 30u8, seq_hi)
+                };
+                *rec.flags_mut() = Flags::from_bits_retain(flags);
+                *rec.mapping_quality_mut() =
+                    noodles::sam::alignment::record::MappingQuality::new(mq);
+                if (flags & 0x0004) == 0 {
+                    *rec.cigar_mut() = [Op::new(Ck::Match, seq.len())].into_iter().collect();
+                }
+                *rec.sequence_mut() = Sequence::from(seq.to_vec());
+                *rec.quality_scores_mut() = vec![35u8; seq.len()].into();
+                use noodles::sam::alignment::io::Write as _;
+                w.write_alignment_record(&header, &rec).unwrap();
+            }
+            let end_vp = w.get_ref().virtual_position();
+            drop(w);
+
+            // Leaf bin 0 for depth 5 => bin_id = ((1<<15)-1)/7 = 4681.
+            let real_chunk = Chunk::new(start_vp, end_vp);
+            let mut chunks = vec![real_chunk];
+            if fake_end_cpos > end_vp.compressed() {
+                let s =
+                    noodles::bgzf::VirtualPosition::try_from((end_vp.compressed() + 131_072, 0))
+                        .unwrap();
+                let e = noodles::bgzf::VirtualPosition::try_from((fake_end_cpos, 0)).unwrap();
+                chunks.push(Chunk::new(s, e));
+            }
+            let mut bins = indexmap::IndexMap::new();
+            bins.insert(4681usize, Bin::new(chunks));
+            if write_csi {
+                let ref_seq = CsiRefSeq::new(bins, indexmap::IndexMap::new(), None);
+                let csi_idx: noodles::csi::Index = noodles::csi::binning_index::Index::builder()
+                    .set_min_shift(14)
+                    .set_depth(5)
+                    .set_reference_sequences(vec![ref_seq])
+                    .build();
+                let csi_path = crate::reference::append_os_ext(&bam_path, ".csi");
+                noodles::csi::io::Writer::new(std::fs::File::create(csi_path).unwrap())
+                    .write_index(&csi_idx)
+                    .unwrap();
+            } else {
+                let ref_seq = CsiRefSeq::new(bins, LinearIndex::from(vec![start_vp]), None);
+                let bai_idx: noodles::bam::bai::Index =
+                    noodles::csi::binning_index::Index::builder()
+                        .set_min_shift(14)
+                        .set_depth(5)
+                        .set_reference_sequences(vec![ref_seq])
+                        .build();
+                let bai_path = crate::reference::append_os_ext(&bam_path, ".bai");
+                noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_path).unwrap())
+                    .write_index(&bai_idx)
+                    .unwrap();
+            }
+            bam_path
+        };
+
+        let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
+        let cfg_q20 = crate::config::Config {
+            map_qual: Some(20),
+            ..crate::config::Config::default()
+        };
+
+        // 1. `< 16 MiB` fast-path false even with 100% unmapped reads.
+        let small = build_case("small.bam", 0, 600, 0, hg002_seq, 70, 0, false);
+        assert!(!bam_window_trips_pass2_sink(
+            &small,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_q20
+        ));
+
+        // 2. `>= 16 MiB` with 6% placed-unmapped `0x4` (`MAPQ=0`) trips true despite `-Q 20`.
+        let low_mq_bai = build_case(
+            "low_mq_bai.bam",
+            564,
+            36,
+            0,
+            hg002_seq,
+            70,
+            18 * 1024 * 1024,
+            false,
+        );
+        assert!(bam_window_trips_pass2_sink(
+            &low_mq_bai,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_q20
+        ));
+        // Second call hits cache cleanly.
+        assert!(bam_window_trips_pass2_sink(
+            &low_mq_bai,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_q20
+        ));
+
+        // 3. `>= 32 MiB` CSI NovoAlign satellite clause (`0%` `MQ<=5`, `25%` `MQ=30 < 40`) trips true.
+        let sat_csi = build_case(
+            "sat_csi.bam",
+            450,
+            0,
+            150,
+            hg002_seq,
+            70,
+            34 * 1024 * 1024,
+            true,
+        );
+        assert!(bam_window_trips_pass2_sink(
+            &sat_csi,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_q20
+        ));
+
+        // 4. `>= 32 MiB` high-MAPQ `SRR6109255` amplicon (`MAPQ=40`, `0%` `<40`) stays false.
+        let amp_hi = build_case(
+            "amp_hi.bam",
+            600,
+            0,
+            0,
+            amp_seq,
+            40,
+            34 * 1024 * 1024,
+            false,
+        );
+        assert!(!bam_window_trips_pass2_sink(
+            &amp_hi,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_q20
+        ));
+
+        // 5. `clear_bam_caches()` runs cleanly without panicking and resets production cache.
+        clear_bam_caches();
+        assert!(!bam_window_trips_pass2_sink(
+            &amp_hi,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_q20
+        ));
     }
 }
