@@ -300,7 +300,7 @@ const SAM_FLAG_QCFAIL: u16 = 0x0200;
 const SAM_FLAG_DUP: u16 = 0x0400;
 const SAM_FLAG_SUPPLEMENTARY: u16 = 0x0800;
 const REJECT_NON_PRIMARY_OR_UNMAPPED_MASK: u16 =
-    SAM_FLAG_UNMAPPED | SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL | SAM_FLAG_DUP;
+    SAM_FLAG_UNMAPPED | SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL;
 
 const BTREE_NODE_OVERHEAD_BYTES: usize = crate::sv::SV_BTREE_NODE_OVERHEAD_BYTES;
 const FXHASH_SLOT_BYTES: usize = 16;
@@ -623,14 +623,30 @@ impl TlenHistogram {
         owned_start: Pos1,
         owned_end: Pos1,
     ) -> bool {
+        self.observe_record_owned_with_dup(record, prev_covered_end, owned_start, owned_end, true)
+    }
+
+    #[inline]
+    pub(crate) fn observe_record_owned_with_dup(
+        &mut self,
+        record: &SamRecord,
+        prev_covered_end: u32,
+        owned_start: Pos1,
+        owned_end: Pos1,
+        reject_dup: bool,
+    ) -> bool {
         let required_flags = SAM_FLAG_PAIRED | SAM_FLAG_PROPER_PAIR | SAM_FLAG_READ1;
-        let forbidden_flags = SAM_FLAG_UNMAPPED
+        let base_forbidden = SAM_FLAG_UNMAPPED
             | SAM_FLAG_MATE_UNMAPPED
             | SAM_FLAG_READ2
             | SAM_FLAG_SECONDARY
             | SAM_FLAG_QCFAIL
-            | SAM_FLAG_DUP
             | SAM_FLAG_SUPPLEMENTARY;
+        let forbidden_flags = if reject_dup {
+            base_forbidden | SAM_FLAG_DUP
+        } else {
+            base_forbidden
+        };
         if (record.flags & required_flags) != required_flags
             || (record.flags & forbidden_flags) != 0
         {
@@ -1109,6 +1125,7 @@ pub struct TileSvSketch {
     unplaced_seen: BTreeSet<u64>,
     off_fasta_skipped_by_tid: BTreeMap<u32, u64>,
     has_paired_reads: bool,
+    reject_dup: bool,
     edges_overflowed: bool,
     oea_overflowed: bool,
     max_edges: usize,
@@ -1140,6 +1157,7 @@ impl TileSvSketch {
             unplaced_seen: BTreeSet::new(),
             off_fasta_skipped_by_tid: BTreeMap::new(),
             has_paired_reads: false,
+            reject_dup: true,
             edges_overflowed: false,
             oea_overflowed: false,
             max_edges: MAX_TILE_EDGES,
@@ -1149,6 +1167,15 @@ impl TileSvSketch {
             dropped_oea_anchors: 0,
             dropped_sa_segments: 0,
         }
+    }
+
+    /// Configures whether PCR/optical duplicate reads (`FLAG & 0x400`) are rejected
+    /// during Pass 1 graph sketching and `TlenHistogram` accumulation (default: `true`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_reject_dup(mut self, reject_dup: bool) -> Self {
+        self.reject_dup = reject_dup;
+        self
     }
 
     /// Sets the pre-Pass-1 frozen `max_normal_tlen` upper bound so intra-chromosomal `+-` pairs
@@ -1407,9 +1434,14 @@ impl TileSvSketch {
         let Some(aln_start) = record.alignment_start else {
             return;
         };
+        let reject_mask = if self.reject_dup {
+            REJECT_NON_PRIMARY_OR_UNMAPPED_MASK | SAM_FLAG_DUP
+        } else {
+            REJECT_NON_PRIMARY_OR_UNMAPPED_MASK
+        };
         if aln_start.0 == 0
             || u64::from(aln_start.0) > i32::MAX as u64
-            || (record.flags & REJECT_NON_PRIMARY_OR_UNMAPPED_MASK) != 0
+            || (record.flags & reject_mask) != 0
             || record.name.is_empty()
         {
             return;
@@ -1448,11 +1480,12 @@ impl TileSvSketch {
         // Only accumulate insert-size baseline from primary case/Tumor alignments (or single-sample,
         // where `is_tumor == true`) so matched-normal depth variations never shift single-vs-paired clustering.
         if is_tumor && self.frozen_max_normal_tlen.is_none() {
-            let _ = self.tlen_hist.observe_record_owned(
+            let _ = self.tlen_hist.observe_record_owned_with_dup(
                 record,
                 self.prev_covered_end,
                 self.owned_start,
                 self.owned_end,
+                self.reject_dup,
             );
         }
 
@@ -8922,5 +8955,41 @@ mod tests {
         g_tight.merge_tile_sketch(sk_tight);
         g_tight.finalize_oea_for_tid(0, Some(2_500));
         assert!(g_tight.approx_bytes() <= g_tight.max_bytes());
+    }
+
+    #[test]
+    fn gap_b_tlen_and_sketch_respect_reject_dup() {
+        let mut proper_dup = SamRecord::new();
+        proper_dup.name = b"dup_proper".to_vec();
+        proper_dup.flags = 0x0001 | 0x0002 | 0x0040 | SAM_FLAG_DUP;
+        proper_dup.reference_name = Some("chr1".into());
+        proper_dup.mate_reference_name = Some("chr1".into());
+        proper_dup.alignment_start = Some(Pos1(1_000));
+        proper_dup.mate_alignment_start = Some(Pos1(1_250));
+        proper_dup.template_length = 350;
+        proper_dup.mapping_quality = Some(60);
+        proper_dup.cigar = vec![(100, CigarKind::Match)];
+        proper_dup.sequence = vec![b'A'; 100];
+
+        let mut h_rej = TlenHistogram::new();
+        assert!(!h_rej.observe_record_owned_with_dup(&proper_dup, 0, Pos1(1), Pos1(5_000), true));
+        assert_eq!(h_rej.bins().iter().sum::<u64>(), 0);
+        let mut h_keep = TlenHistogram::new();
+        assert!(h_keep.observe_record_owned_with_dup(&proper_dup, 0, Pos1(1), Pos1(5_000), false));
+        assert_eq!(h_keep.bins().iter().sum::<u64>(), 1);
+
+        let mut disc_dup = proper_dup;
+        disc_dup.name = b"dup_disc".to_vec();
+        disc_dup.flags = 0x0001 | 0x0040 | SAM_FLAG_DUP;
+        disc_dup.mate_alignment_start = Some(Pos1(9_000));
+        disc_dup.template_length = 8_100;
+        let off = BTreeSet::new();
+        let mut sk_rej = TileSvSketch::new(0, Pos1(1), Pos1(50_000)).with_reject_dup(true);
+        sk_rej.observe_record_with_off_fasta(&disc_dup, true, false, false, &off, |_| Some(0));
+        assert!(sk_rej.edges.is_empty());
+
+        let mut sk_keep = TileSvSketch::new(0, Pos1(1), Pos1(50_000)).with_reject_dup(false);
+        sk_keep.observe_record_with_off_fasta(&disc_dup, true, false, false, &off, |_| Some(0));
+        assert!(!sk_keep.edges.is_empty());
     }
 }

@@ -3164,6 +3164,7 @@ impl IndexedSamReader {
                                     interval,
                                     BamPreFilter::none(),
                                     &mut cigar_scratch,
+                                    None,
                                 ) {
                                     Ok(Some(_)) => {
                                         return Some(SamRecord::from_alignment_record(
@@ -3225,6 +3226,7 @@ impl IndexedSamReader {
                         decode_methylation: false,
                         last_sa_tag_dropped: false,
                         last_mm_ml_tag_dropped: false,
+                        dup_tel: FeedDupTelemetry::disabled(),
                     },
                     sam: SamRecord::new(),
                 };
@@ -5187,7 +5189,13 @@ pub(crate) fn bam_window_trips_pass2_sink(
                         && (f64::from(mq_lt40) / f64::from(probed))
                             >= PASS2_BAI_SINK_SAT_MIN_FRAC_MQ_LT40))
         };
-        let ref_bin_key = (u64::from(ref_id_u32) << 32) | (b & 0xFFFF_FFFF);
+        if ref_id_u32 >= (1u32 << 31) {
+            continue;
+        }
+        let reject_dup = (config.flag_filter & 0x0400) != 0;
+        // Bit 63 is free because BAM `n_ref <= i32::MAX` (`ref_id_u32 < 2^31`).
+        let ref_bin_key =
+            (u64::from(reject_dup) << 63) | (u64::from(ref_id_u32) << 32) | (b & 0xFFFF_FFFF);
         let cache_key = (meta.id, ref_bin_key);
         let shard_idx = pass2_bai_sink_shard_idx(meta.id, ref_bin_key);
         if let Some(shard) = cache.get(shard_idx) {
@@ -5234,6 +5242,11 @@ pub(crate) fn bam_window_trips_pass2_sink(
         let mut raw_seen = 0u32;
         let mut mq_le5 = 0u32;
         let mut mq_lt40 = 0u32;
+        let probe_reject_mask = if reject_dup {
+            0x0100 | 0x0200 | 0x0400
+        } else {
+            0x0100 | 0x0200
+        };
         while probed < PASS2_BAI_PROBE_MAX_READS && raw_seen < PASS2_BAI_PROBE_MAX_RAW_READS {
             let Ok(has_next) = feed.next_into(&mut rec) else {
                 return false;
@@ -5242,7 +5255,7 @@ pub(crate) fn bam_window_trips_pass2_sink(
                 break;
             }
             raw_seen = raw_seen.saturating_add(1);
-            if (rec.flags & (0x0100 | 0x0200 | 0x0400)) != 0 {
+            if (rec.flags & probe_reject_mask) != 0 {
                 continue;
             }
             probed = probed.saturating_add(1);
@@ -5345,6 +5358,10 @@ fn bam_alignment_end(
 /// `flag_mask` and bypass `min_mapq` when `allow_placed_oea` is enabled.
 pub const MAX_PLACED_OEA_SEQ_LEN: usize = 2_048;
 
+/// SAM flag mask (`0x4 | 0x100 | 0x800`) excluding unmapped, secondary, and supplementary
+/// records from feed-level primary-mapped upstream-duplicate telemetry.
+const NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK: u16 = 0x0004 | 0x0100 | 0x0800;
+
 /// Returns `true` iff `flags` encodes a primary paired-end unmapped read with a mapped mate.
 ///
 /// Excludes mate-unmapped (`0x8`), secondary (`0x100`), QC-fail (`0x200`), PCR/optical
@@ -5353,7 +5370,16 @@ pub const MAX_PLACED_OEA_SEQ_LEN: usize = 2_048;
 #[inline]
 #[must_use]
 pub const fn is_placed_oea_flags(flags: u16) -> bool {
-    (flags & 0x1) != 0 && (flags & 0x4) != 0 && (flags & (0x8 | 0xF00)) == 0
+    is_placed_oea_flags_with_dup(flags, true)
+}
+
+/// Variant of [`is_placed_oea_flags`] allowing callers to retain `0x400`-flagged placed OEA
+/// records when `reject_dup == false` (e.g., `-F 0x104` / `-F 0` / `--preset amplicon`).
+#[inline]
+#[must_use]
+pub(crate) const fn is_placed_oea_flags_with_dup(flags: u16, reject_dup: bool) -> bool {
+    let forbidden = if reject_dup { 0x8 | 0xF00 } else { 0x8 | 0xB00 };
+    (flags & 0x1) != 0 && (flags & 0x4) != 0 && (flags & forbidden) == 0
 }
 
 #[inline]
@@ -5363,8 +5389,9 @@ const fn is_valid_placed_oea_core(
     pos_1based: Option<usize>,
     seq_len: usize,
     seq_is_star: bool,
+    reject_dup: bool,
 ) -> bool {
-    if !is_placed_oea_flags(flags) || !is_placed_on_ref || seq_is_star {
+    if !is_placed_oea_flags_with_dup(flags, reject_dup) || !is_placed_on_ref || seq_is_star {
         return false;
     }
     if seq_len == 0 || seq_len > MAX_PLACED_OEA_SEQ_LEN {
@@ -5475,8 +5502,16 @@ impl BamPreFilter {
         if self.reject_empty_seq && (seq_len == 0 || seq_is_star) {
             return false;
         }
+        let reject_dup = (self.flag_mask & 0x0400) != 0;
         let oea_bypass = self.allow_placed_oea
-            && is_valid_placed_oea_core(flags, is_placed_on_ref, pos_1based, seq_len, seq_is_star);
+            && is_valid_placed_oea_core(
+                flags,
+                is_placed_on_ref,
+                pos_1based,
+                seq_len,
+                seq_is_star,
+                reject_dup,
+            );
         let eff_flag_mask = if oea_bypass {
             self.flag_mask & !0x0004
         } else {
@@ -5493,6 +5528,57 @@ impl BamPreFilter {
             }
         }
         true
+    }
+
+    #[inline]
+    fn is_filtered_solely_by_dup_no_mapq(
+        &self,
+        flags: u16,
+        is_placed_on_ref: bool,
+        pos_1based: Option<usize>,
+        seq_len: usize,
+        seq_is_star: bool,
+    ) -> bool {
+        (self.flag_mask & 0x0400) != 0
+            && (flags & 0x0400) != 0
+            && (flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+            && Self {
+                flag_mask: self.flag_mask & !0x0400,
+                min_mapq: None,
+                ..*self
+            }
+            .matches_fields(
+                flags,
+                is_placed_on_ref,
+                pos_1based,
+                255,
+                seq_len,
+                seq_is_star,
+            )
+    }
+
+    #[inline]
+    fn is_primary_passed_no_mapq(
+        &self,
+        flags: u16,
+        is_placed_on_ref: bool,
+        pos_1based: Option<usize>,
+        seq_len: usize,
+        seq_is_star: bool,
+    ) -> bool {
+        (flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+            && Self {
+                min_mapq: None,
+                ..*self
+            }
+            .matches_fields(
+                flags,
+                is_placed_on_ref,
+                pos_1based,
+                255,
+                seq_len,
+                seq_is_star,
+            )
     }
 
     /// Evaluates raw `noodles::bam::Record` `FLAG`, `MAPQ`, and `l_seq` header fields.
@@ -5548,6 +5634,58 @@ pub struct BamFeed {
     sam: SamRecord,
 }
 
+#[derive(Debug, Default)]
+struct FeedDupTelemetry {
+    enabled: bool,
+    spans: Vec<(u32, Pos1, Pos1)>,
+    dup_filtered: u64,
+    primary_passed: u64,
+}
+
+impl FeedDupTelemetry {
+    #[inline]
+    const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            spans: Vec::new(),
+            dup_filtered: 0,
+            primary_passed: 0,
+        }
+    }
+
+    #[inline]
+    fn enable(&mut self, spans: Option<&[(u32, Pos1, Pos1)]>) {
+        self.enabled = true;
+        self.spans.clear();
+        if let Some(s) = spans {
+            self.spans.extend_from_slice(s);
+        }
+    }
+
+    #[inline]
+    fn in_span(
+        &self,
+        start: Option<noodles::core::Position>,
+        end: Option<noodles::core::Position>,
+    ) -> bool {
+        if self.spans.is_empty() {
+            return true;
+        }
+        let (Some(st), Some(en)) = (start, end) else {
+            return false;
+        };
+        let Ok(s) = u32::try_from(usize::from(st)) else {
+            return false;
+        };
+        let Ok(e) = u32::try_from(usize::from(en)) else {
+            return false;
+        };
+        self.spans
+            .iter()
+            .any(|&(prev_end, lo, hi)| s > prev_end && s <= hi.0 && e >= lo.0)
+    }
+}
+
 struct BamFeedInner {
     epoch: u64,
     meta: std::sync::Arc<SharedBamMeta>,
@@ -5571,6 +5709,7 @@ struct BamFeedInner {
     ml_buf: Vec<u8>,
     last_sa_tag_dropped: bool,
     last_mm_ml_tag_dropped: bool,
+    dup_tel: FeedDupTelemetry,
 }
 
 impl Drop for BamFeedInner {
@@ -5643,6 +5782,7 @@ fn intersects_record(
     region_interval: noodles::core::region::Interval,
     prefilter: BamPreFilter,
     cigar_scratch: &mut Vec<(u32, CigarKind)>,
+    dup_tel: Option<&mut FeedDupTelemetry>,
 ) -> Result<Option<BamSpanBounds>, std::io::Error> {
     let Some(id) = record.reference_sequence_id().transpose()? else {
         return Ok(None);
@@ -5730,6 +5870,27 @@ fn intersects_record(
     };
 
     if !keep {
+        if let Some(tel) = dup_tel {
+            if tel.enabled {
+                let flags = record.flags().bits();
+                if (flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                    && tel.in_span(bounds.0, bounds.1)
+                {
+                    let pos_1based = bounds.0.map(usize::from);
+                    let seq_len = record.sequence().len();
+                    if prefilter
+                        .is_filtered_solely_by_dup_no_mapq(flags, true, pos_1based, seq_len, false)
+                    {
+                        tel.dup_filtered = tel.dup_filtered.saturating_add(1);
+                    } else if prefilter.min_mapq.is_some()
+                        && prefilter
+                            .is_primary_passed_no_mapq(flags, true, pos_1based, seq_len, false)
+                    {
+                        tel.primary_passed = tel.primary_passed.saturating_add(1);
+                    }
+                }
+            }
+        }
         return Ok(None);
     }
 
@@ -5780,6 +5941,7 @@ impl BamFeedInner {
                             self.interval,
                             self.prefilter,
                             &mut self.cigar_scratch,
+                            self.dup_tel.enabled.then_some(&mut self.dup_tel),
                         ) {
                             Ok(Some((alignment_start, alignment_end))) => {
                                 let (sa_dropped, mm_ml_dropped) = out.fill_from_bam_feed_record(
@@ -5799,6 +5961,13 @@ impl BamFeedInner {
                                 );
                                 self.last_sa_tag_dropped = sa_dropped;
                                 self.last_mm_ml_tag_dropped = mm_ml_dropped;
+                                if self.dup_tel.enabled
+                                    && (out.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                                    && self.dup_tel.in_span(alignment_start, alignment_end)
+                                {
+                                    self.dup_tel.primary_passed =
+                                        self.dup_tel.primary_passed.saturating_add(1);
+                                }
                                 return Ok(true);
                             }
                             Ok(None) => continue,
@@ -5832,6 +6001,21 @@ impl BamFeed {
     #[inline]
     pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
         self.inner.last_mm_ml_tag_dropped
+    }
+
+    #[inline]
+    pub(crate) fn enable_dup_telemetry(&mut self, spans: Option<&[(u32, Pos1, Pos1)]>) {
+        self.inner.dup_tel.enable(spans);
+    }
+
+    #[inline]
+    pub(crate) const fn upstream_dup_filtered_count(&self) -> u64 {
+        self.inner.dup_tel.dup_filtered
+    }
+
+    #[inline]
+    pub(crate) const fn primary_yielded_count(&self) -> u64 {
+        self.inner.dup_tel.primary_passed
     }
 
     /// Streaming hot path: refill `out` with the next record (`Ok(false)` at
@@ -9994,6 +10178,7 @@ struct CramFeedInner {
     decode_methylation: bool,
     last_sa_tag_dropped: bool,
     last_mm_ml_tag_dropped: bool,
+    dup_tel: FeedDupTelemetry,
 }
 
 impl Drop for CramFeedInner {
@@ -10015,20 +10200,60 @@ impl CramFeedInner {
                             break;
                         }
                     }
-                    if cram_record_intersects(rec, self.reference_sequence_id, self.interval)
-                        && self.prefilter.matches_cached_cram(rec)
-                    {
-                        crate::count!(CramRecordsYielded);
-                        let prev_ref_name = out.reference_name.take();
-                        let prev_mate_ref_name = out.mate_reference_name.take();
-                        out.clone_from_record(&rec.sam);
-                        out.reference_name = prev_ref_name;
-                        out.mate_reference_name = prev_mate_ref_name;
-                        copy_opt_arc_str(&mut out.reference_name, &rec.reference_name);
-                        copy_opt_arc_str(&mut out.mate_reference_name, &rec.mate_reference_name);
-                        self.last_sa_tag_dropped = rec.sa_tag_dropped;
-                        self.last_mm_ml_tag_dropped = rec.mm_ml_tag_dropped;
-                        return Ok(true);
+                    if cram_record_intersects(rec, self.reference_sequence_id, self.interval) {
+                        if self.prefilter.matches_cached_cram(rec) {
+                            crate::count!(CramRecordsYielded);
+                            let prev_ref_name = out.reference_name.take();
+                            let prev_mate_ref_name = out.mate_reference_name.take();
+                            out.clone_from_record(&rec.sam);
+                            out.reference_name = prev_ref_name;
+                            out.mate_reference_name = prev_mate_ref_name;
+                            copy_opt_arc_str(&mut out.reference_name, &rec.reference_name);
+                            copy_opt_arc_str(
+                                &mut out.mate_reference_name,
+                                &rec.mate_reference_name,
+                            );
+                            self.last_sa_tag_dropped = rec.sa_tag_dropped;
+                            self.last_mm_ml_tag_dropped = rec.mm_ml_tag_dropped;
+                            if self.dup_tel.enabled
+                                && (rec.sam.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                                && self.dup_tel.in_span(rec.alignment_start, rec.alignment_end)
+                            {
+                                self.dup_tel.primary_passed =
+                                    self.dup_tel.primary_passed.saturating_add(1);
+                            }
+                            return Ok(true);
+                        }
+                        if self.dup_tel.enabled
+                            && (rec.sam.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
+                            && self.dup_tel.in_span(rec.alignment_start, rec.alignment_end)
+                        {
+                            let is_placed = rec.reference_sequence_id.is_some();
+                            let pos_1based = rec.alignment_start.map(usize::from);
+                            let seq_len = rec.sam.sequence.len();
+                            let seq_is_star = rec.sam.sequence.as_slice() == b"*";
+                            if self.prefilter.is_filtered_solely_by_dup_no_mapq(
+                                rec.sam.flags,
+                                is_placed,
+                                pos_1based,
+                                seq_len,
+                                seq_is_star,
+                            ) {
+                                self.dup_tel.dup_filtered =
+                                    self.dup_tel.dup_filtered.saturating_add(1);
+                            } else if self.prefilter.min_mapq.is_some()
+                                && self.prefilter.is_primary_passed_no_mapq(
+                                    rec.sam.flags,
+                                    is_placed,
+                                    pos_1based,
+                                    seq_len,
+                                    seq_is_star,
+                                )
+                            {
+                                self.dup_tel.primary_passed =
+                                    self.dup_tel.primary_passed.saturating_add(1);
+                            }
+                        }
                     }
                 }
                 self.current_block = None;
@@ -10074,6 +10299,7 @@ impl CramFeed {
                 decode_methylation: false,
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
+                dup_tel: FeedDupTelemetry::disabled(),
             },
             sam: SamRecord::new(),
         }
@@ -10094,6 +10320,21 @@ impl CramFeed {
     #[inline]
     pub(crate) const fn last_mm_ml_tag_dropped(&self) -> bool {
         self.inner.last_mm_ml_tag_dropped
+    }
+
+    #[inline]
+    pub(crate) fn enable_dup_telemetry(&mut self, spans: Option<&[(u32, Pos1, Pos1)]>) {
+        self.inner.dup_tel.enable(spans);
+    }
+
+    #[inline]
+    pub(crate) const fn upstream_dup_filtered_count(&self) -> u64 {
+        self.inner.dup_tel.dup_filtered
+    }
+
+    #[inline]
+    pub(crate) const fn primary_yielded_count(&self) -> u64 {
+        self.inner.dup_tel.primary_passed
     }
 
     pub fn next_into(&mut self, out: &mut SamRecord) -> Result<bool, crate::types::VardictError> {
@@ -10155,6 +10396,36 @@ impl RecordFeed {
         match self {
             RecordFeed::Bam(feed) => feed.last_mm_ml_tag_dropped(),
             RecordFeed::Cram(feed) => feed.last_mm_ml_tag_dropped(),
+        }
+    }
+
+    /// Enables owned-span-gated primary-mapped (`!(0x4|0x100|0x800)`) upstream-duplicate
+    /// telemetry (`--stats-json`), evaluated independently of `min_mapq`.
+    #[inline]
+    pub(crate) fn enable_dup_telemetry(&mut self, spans: Option<&[(u32, Pos1, Pos1)]>) {
+        match self {
+            RecordFeed::Bam(feed) => feed.enable_dup_telemetry(spans),
+            RecordFeed::Cram(feed) => feed.enable_dup_telemetry(spans),
+        }
+    }
+
+    /// Number of intersecting primary-mapped (`!(0x4|0x100|0x800)`) records dropped solely
+    /// because `0x400` was set in both the record's flags and the feed's `-F` flag mask.
+    #[inline]
+    pub(crate) const fn upstream_dup_filtered_count(&self) -> u64 {
+        match self {
+            RecordFeed::Bam(feed) => feed.upstream_dup_filtered_count(),
+            RecordFeed::Cram(feed) => feed.upstream_dup_filtered_count(),
+        }
+    }
+
+    /// Number of intersecting primary-mapped (`!(0x4|0x100|0x800)`) records that passed the feed's
+    /// pre-filter and were yielded.
+    #[inline]
+    pub(crate) const fn primary_yielded_count(&self) -> u64 {
+        match self {
+            RecordFeed::Bam(feed) => feed.primary_yielded_count(),
+            RecordFeed::Cram(feed) => feed.primary_yielded_count(),
         }
     }
 
@@ -10284,6 +10555,7 @@ pub fn query_region_iter_with_prefilter(
                 decode_methylation: config.methylation,
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
+                dup_tel: FeedDupTelemetry::disabled(),
             },
             sam: SamRecord::new(),
         })))
@@ -10320,6 +10592,7 @@ pub fn query_region_iter_with_prefilter(
                     ml_buf: Vec::new(),
                     last_sa_tag_dropped: false,
                     last_mm_ml_tag_dropped: false,
+                    dup_tel: FeedDupTelemetry::disabled(),
                 },
                 sam: SamRecord::new(),
             })));
@@ -10377,6 +10650,7 @@ pub fn query_region_iter_with_prefilter(
                 ml_buf: Vec::new(),
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
+                dup_tel: FeedDupTelemetry::disabled(),
             },
             sam: SamRecord::new(),
         })))
@@ -10441,6 +10715,7 @@ fn scan_bam_unplaced_unmapped(
     path: &Path,
     needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
     budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
     records_visited: &mut usize,
     retained_bytes: &mut usize,
     oversized_reads_skipped: &mut u64,
@@ -10464,6 +10739,11 @@ fn scan_bam_unplaced_unmapped(
         .map_err(crate::types::VardictError::Io)?;
 
     let mut placed_skipped = 0usize;
+    let unplaced_reject_mask = if (config.flag_filter & 0x0400) != 0 {
+        0x0700
+    } else {
+        0x0300
+    };
     while *records_visited < budget.max_records_visited
         && retained.len() < budget.max_retained_reads
     {
@@ -10486,7 +10766,7 @@ fn scan_bam_unplaced_unmapped(
 
         *records_visited = records_visited.saturating_add(1);
         let flags = record.flags().bits();
-        if (flags & 0x0004) == 0 || (flags & 0x0700) != 0 {
+        if (flags & 0x0004) == 0 || (flags & unplaced_reject_mask) != 0 {
             continue;
         }
         let seq_len = record.sequence().len();
@@ -10693,7 +10973,12 @@ fn scan_cram_unplaced_unmapped(
                         cur_visited = cur_visited.saturating_add(1);
 
                         let flags = record.flags()?.bits();
-                        if (flags & 0x0004) == 0 || (flags & 0x0700) != 0 {
+                        let unplaced_reject_mask = if (config.flag_filter & 0x0400) != 0 {
+                            0x0700
+                        } else {
+                            0x0300
+                        };
+                        if (flags & 0x0004) == 0 || (flags & unplaced_reject_mask) != 0 {
                             continue;
                         }
                         let raw_seq = record.sequence();
@@ -10898,6 +11183,7 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_telemetry(
                 path,
                 needed_qname_hashes,
                 budget,
+                config,
                 &mut records_visited,
                 &mut retained_bytes,
                 &mut oversized_reads_skipped,
@@ -23301,6 +23587,149 @@ pub(crate) mod tests {
             Pos1(1_500),
             &sink_cfg,
             &cfg_q20
+        ));
+    }
+
+    #[test]
+    fn gap_b_dup_flag_and_oea_with_dup_consistency() {
+        assert!(!is_placed_oea_flags_with_dup(
+            0x0001 | 0x0004 | 0x0400,
+            true
+        ));
+        assert!(is_placed_oea_flags_with_dup(
+            0x0001 | 0x0004 | 0x0400,
+            false
+        ));
+        assert!(!is_placed_oea_flags_with_dup(
+            0x0001 | 0x0004 | 0x0100,
+            false
+        ));
+        assert!(!is_placed_oea_flags_with_dup(
+            0x0001 | 0x0004 | 0x0800,
+            false
+        ));
+
+        let cfg_504 = Config {
+            flag_filter: 0x504,
+            samfilter_raw: "0x504".to_string(),
+            map_qual: Some(10),
+            ..Config::default()
+        };
+        let cfg_104 = Config {
+            flag_filter: 0x104,
+            samfilter_raw: "0x104".to_string(),
+            map_qual: Some(10),
+            ..Config::default()
+        };
+        let pf_504 = BamPreFilter::from_config(&cfg_504).with_allow_placed_oea(true);
+        let pf_104 = BamPreFilter::from_config(&cfg_104).with_allow_placed_oea(true);
+        let oea_dup = 0x0001 | 0x0004 | 0x0040 | 0x0400;
+        assert!(!pf_504.matches_fields(oea_dup, true, Some(100), 0, 100, false));
+        assert!(pf_104.matches_fields(oea_dup, true, Some(100), 0, 100, false));
+
+        // Verify bit-63 cache-key separation in `bam_window_trips_pass2_sink` between -F 0x504
+        // (ignores 0x400 MQ=0 reads -> false) and -F 0x104 (counts 0x400 MQ=0 reads -> true).
+        use noodles::core::Position;
+        use noodles::csi::binning_index::index::reference_sequence::{bin::Chunk, Bin};
+        use noodles::csi::binning_index::index::ReferenceSequence as CsiRefSeq;
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{map::ReferenceSequence as RefSeqMap, Map};
+        use std::num::NonZeroUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = dir.path().join("sink_bit63.bam");
+        let hdr = noodles::sam::Header::builder()
+            .set_header(
+                Map::<noodles::sam::header::record::value::map::Header>::builder()
+                    .insert(
+                        noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                        "coordinate",
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .add_reference_sequence(
+                "chr1",
+                Map::<RefSeqMap>::new(NonZeroUsize::new(10_000).unwrap()),
+            )
+            .build();
+        let seq = vec![b'A'; 100];
+        let qual = vec![30u8; 100];
+        let pos1k = Position::new(1_000).unwrap();
+        let mut w = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+        w.write_header(&hdr).unwrap();
+        let start_vp = w.get_ref().virtual_position();
+        for i in 0..600u32 {
+            let rec = RecordBuf::builder()
+                .set_name(format!("dup_mq0_{i}"))
+                .set_flags(Flags::from(99u16 | 0x0400))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos1k)
+                .set_mapping_quality(MappingQuality::new(0).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos1k)
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 100)]))
+                .set_sequence(Sequence::from(seq.clone()))
+                .set_quality_scores(QualityScores::from(qual.clone()))
+                .build();
+            w.write_alignment_record(&hdr, &rec).unwrap();
+        }
+        let end_vp = w.get_ref().virtual_position();
+        drop(w);
+        let fake_s =
+            noodles::bgzf::VirtualPosition::try_from((end_vp.compressed() + 131_072, 0)).unwrap();
+        let fake_e = noodles::bgzf::VirtualPosition::try_from((20 * 1024 * 1024, 0)).unwrap();
+        let mut bins = indexmap::IndexMap::new();
+        bins.insert(
+            4681usize,
+            Bin::new(vec![
+                Chunk::new(start_vp, end_vp),
+                Chunk::new(fake_s, fake_e),
+            ]),
+        );
+        let ref_seq = CsiRefSeq::new(
+            bins,
+            noodles::csi::binning_index::index::reference_sequence::index::LinearIndex::from(vec![
+                start_vp,
+            ]),
+            None,
+        );
+        let bai_idx: noodles::bam::bai::Index = noodles::csi::binning_index::Index::builder()
+            .set_min_shift(14)
+            .set_depth(5)
+            .set_reference_sequences(vec![ref_seq])
+            .build();
+        noodles::bam::bai::io::Writer::new(
+            std::fs::File::create(crate::reference::append_os_ext(&bam_path, ".bai")).unwrap(),
+        )
+        .write_index(&bai_idx)
+        .unwrap();
+        let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
+        assert!(!bam_window_trips_pass2_sink(
+            &bam_path,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_504
+        ));
+        assert!(bam_window_trips_pass2_sink(
+            &bam_path,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_104
+        ));
+        assert!(!bam_window_trips_pass2_sink(
+            &bam_path,
+            "chr1",
+            Pos1(1_000),
+            Pos1(1_500),
+            &sink_cfg,
+            &cfg_504
         ));
     }
 }

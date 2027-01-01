@@ -155,8 +155,10 @@ const LARGE_DEL_COALESCE_GAP_DIV: u32 = crate::sv::LARGE_DEL_COALESCE_GAP_DIV as
 const MAX_LARGE_DEL_COALESCE_GAP_BP: u32 = crate::sv::MAX_LARGE_DEL_COALESCE_GAP_BP as u32;
 /// Maximum internal query scar bases (`100 bp`) permitted inside a coalesced deletion component.
 const MAX_COALESCED_DEL_INTERNAL_QSPAN_BP: usize = 100;
-/// SAM flag mask (`0x4 | 0x100 | 0x200 | 0x400`) rejecting unmapped, secondary, QC-fail, and PCR-dup reads.
-const REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200 | 0x0400;
+/// SAM flag mask (`0x4 | 0x100 | 0x200`) rejecting unmapped, secondary, and QC-fail reads.
+const REJECT_UNMAPPED_NONPRIMARY_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200;
+/// SAM duplicate flag (`0x400`), rejected when [`LongReadCollectorConfig::reject_dup`] is `true`.
+const SAM_FLAG_DUP: u16 = 0x0400;
 
 /// Struct footprint of [`LongReadCluster`] inside [`LongReadSvCollector`]'s `Vec` buffer.
 const CLUSTER_BASE_OVERHEAD_BYTES: usize = std::mem::size_of::<LongReadCluster>();
@@ -3459,6 +3461,10 @@ fn canonical_cluster_sort_key(c: &LongReadCluster) -> (Pos1, Pos1, LongReadSvKin
 /// Groups alleles by `(kind, pos_tol_bp, len_ratio >= min_len_ratio)` while tracking full
 /// deduplicated Tumor/Normal support counts and downsampling retained POA sequences to `<= 24` per cluster.
 ///
+/// Note: this standalone batch helper retains at most [`MAX_LONG_READ_CLUSTERS`] (`1,024`)
+/// clusters; the production [`LongReadSvCollector`] scales `config.max_clusters` dynamically
+/// (`1..=HARD_MAX_LONG_READ_CLUSTERS`) and records drops in `sv_obs_dropped_cluster_cap`.
+///
 /// # Errors
 /// Returns [`VardictError::Parse`] if `min_len_ratio` is not in `(0.0, 1.0]`.
 pub fn cluster_long_read_sv_obs(
@@ -3668,7 +3674,7 @@ pub struct LongReadCollectorConfig {
     /// Whether supplementary (`0x800`) split alignments contribute inline CIGAR `>= 30 bp` indels
     /// (deduplicated by `qname_hash` per cluster; never counted twice in 1-D `read_spans`).
     pub allow_supplementary_cigar: bool,
-    /// Maximum SV allele clusters retained per tile (`1..=MAX_LONG_READ_CLUSTERS`, default: `1,024`).
+    /// Maximum SV allele clusters retained per tile (`1..=HARD_MAX_LONG_READ_CLUSTERS`, default: `1,024`).
     pub max_clusters: usize,
     /// Maximum accounted heap bytes across the tile (`1..=MAX_LONG_READ_TILE_BYTES`, default: `16 MiB`).
     pub max_tile_bytes: usize,
@@ -3676,6 +3682,10 @@ pub struct LongReadCollectorConfig {
     pub max_spans: usize,
     /// Fixed 64-bit deterministic hash reservoir seed.
     pub reservoir_seed: u64,
+    /// Whether to reject PCR/optical duplicate reads (`FLAG & 0x400`, default: `true`).
+    /// Pipeline callers set `(config.flag_filter & 0x400) != 0` so `-F 0x104` / `-F 0`
+    /// rescue `0x400`-marked alignments consistently on long-read POA paths.
+    pub reject_dup: bool,
 }
 
 /// Default `M0`-calibrated [`LongReadCollectorConfig`].
@@ -3692,6 +3702,7 @@ pub const DEFAULT_LONG_READ_COLLECTOR_CONFIG: LongReadCollectorConfig = LongRead
     max_tile_bytes: MAX_LONG_READ_TILE_BYTES,
     max_spans: MAX_LONG_READ_TILE_SPANS,
     reservoir_seed: DEFAULT_RESERVOIR_SEED,
+    reject_dup: true,
 };
 
 impl Default for LongReadCollectorConfig {
@@ -3760,7 +3771,7 @@ impl LongReadCollectorConfig {
 pub enum LongReadObserveOutcome {
     /// Accepted mapping; `sv_events_recorded` inline `>= 30 bp` SV observations fell in tile bounds.
     Accepted { sv_events_recorded: u32 },
-    /// Rejected due to SAM flags (`0x4`/`0x100`/`0x200`/`0x400`, or `0x800` when disabled).
+    /// Rejected due to SAM flags (`0x4`/`0x100`/`0x200`, `0x400` when `reject_dup == true`, or `0x800` when disabled).
     FilteredFlagsOrUnmapped,
     /// Rejected because `mapq < config.min_mapq`.
     FilteredLowMapq,
@@ -4508,7 +4519,12 @@ impl LongReadSvCollector {
     ) -> LongReadObserveOutcome {
         self.stats.records_observed = self.stats.records_observed.saturating_add(1);
 
-        if (read.flags & REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK) != 0 {
+        let reject_mask = if self.config.reject_dup {
+            REJECT_UNMAPPED_NONPRIMARY_QC_MASK | SAM_FLAG_DUP
+        } else {
+            REJECT_UNMAPPED_NONPRIMARY_QC_MASK
+        };
+        if (read.flags & reject_mask) != 0 {
             self.stats.records_filtered_or_outside =
                 self.stats.records_filtered_or_outside.saturating_add(1);
             return LongReadObserveOutcome::FilteredFlagsOrUnmapped;
@@ -6209,6 +6225,20 @@ mod tests {
         dup_rec.flags = 0x0400;
         assert_eq!(
             col.observe_sam_record(&dup_rec, SampleColor::Tumor),
+            LongReadObserveOutcome::FilteredFlagsOrUnmapped
+        );
+        let mut col_keep_dup = LongReadSvCollector::new(
+            "chr1",
+            Pos1(1),
+            Pos1(50_000),
+            LongReadCollectorConfig {
+                reject_dup: false,
+                ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
+            },
+        )
+        .expect("keep-dup long-read collector");
+        assert_ne!(
+            col_keep_dup.observe_sam_record(&dup_rec, SampleColor::Tumor),
             LongReadObserveOutcome::FilteredFlagsOrUnmapped
         );
 

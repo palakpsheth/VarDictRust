@@ -3524,13 +3524,12 @@ fn find_sv_paths(
                 backed_inv_anchors.insert((p5_adj.min(bp), p5_adj.max(bp)));
             }
             let p5_cov = var_data.ref_coverage.get(&p5_adj).copied().unwrap_or(0);
-            var_data
-                .ref_coverage
-                .insert(p5_adj, p5_cov.saturating_add(cnt5));
-            let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
-            let p5_cov_updated = var_data.ref_coverage.get(&p5_adj).copied().unwrap_or(0);
-            if p5_cov_updated < bp_cov {
-                var_data.ref_coverage.insert(p5_adj, bp_cov);
+            if !sc5v_variation.long_unpaired_split_inv || p5_cov == 0 {
+                let p5_cov_updated = p5_cov.saturating_add(cnt5);
+                let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
+                var_data
+                    .ref_coverage
+                    .insert(p5_adj, p5_cov_updated.max(bp_cov));
             }
         }
     }
@@ -3892,13 +3891,12 @@ fn find_sv_paths(
             }
 
             let p3_cov = var_data.ref_coverage.get(&p3_adj).copied().unwrap_or(0);
-            var_data
-                .ref_coverage
-                .insert(p3_adj, p3_cov.saturating_add(cnt3));
-            let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
-            let p3_cov_updated = var_data.ref_coverage.get(&p3_adj).copied().unwrap_or(0);
-            if p3_cov_updated < bp_cov {
-                var_data.ref_coverage.insert(p3_adj, bp_cov);
+            if !sc3v_variation.long_unpaired_split_inv || p3_cov == 0 {
+                let p3_cov_updated = p3_cov.saturating_add(cnt3);
+                let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
+                var_data
+                    .ref_coverage
+                    .insert(p3_adj, p3_cov_updated.max(bp_cov));
             }
         }
     }

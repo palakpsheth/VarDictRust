@@ -30,7 +30,7 @@ use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use rayon::prelude::*;
 
 use crate::bam::{
-    cram_slice_density_in_window, is_placed_oea_flags, mate_reference_is_equal,
+    cram_slice_density_in_window, is_placed_oea_flags_with_dup, mate_reference_is_equal,
     pin_cram_contig_for_spec, query_region_iter_with_prefilter, query_unplaced_unmapped_bounded,
     query_unplaced_unmapped_bounded_with_telemetry, split_colon_bam_paths, BamPreFilter, SamRecord,
     UnplacedOeaRead, UnplacedScanBudget,
@@ -443,7 +443,7 @@ const SAM_FLAG_SECONDARY: u16 = 0x0100;
 const SAM_FLAG_QCFAIL: u16 = 0x0200;
 const SAM_FLAG_DUP: u16 = 0x0400;
 const SAM_FLAG_SUPPLEMENTARY: u16 = 0x0800;
-const REJECT_RECORD_MASK: u16 = SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL | SAM_FLAG_DUP;
+const REJECT_RECORD_MASK: u16 = SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL;
 
 const DEFAULT_MISSING_PHRED: f64 = crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
 const MIN_CLIP_VOTE_MAPQ: u8 = 10;
@@ -1719,12 +1719,21 @@ fn ref_base_in_slice(ref_seq: &[u8], ref_start: Pos1, pos: Pos1) -> u8 {
 }
 
 #[inline]
-fn validate_pass2_streamed_record(rec: &SamRecord, include_placed_oea: bool) -> Option<Pos1> {
-    if (rec.flags & REJECT_RECORD_MASK) != 0 {
+fn validate_pass2_streamed_record(
+    rec: &SamRecord,
+    include_placed_oea: bool,
+    reject_dup: bool,
+) -> Option<Pos1> {
+    let reject_mask = if reject_dup {
+        REJECT_RECORD_MASK | SAM_FLAG_DUP
+    } else {
+        REJECT_RECORD_MASK
+    };
+    if (rec.flags & reject_mask) != 0 {
         return None;
     }
     if (rec.flags & SAM_FLAG_UNMAPPED) != 0 {
-        if !include_placed_oea || !is_placed_oea_flags(rec.flags) {
+        if !include_placed_oea || !is_placed_oea_flags_with_dup(rec.flags, reject_dup) {
             return None;
         }
     }
@@ -1770,6 +1779,7 @@ fn stream_window_records_with_fallback(
     if sub_paths.is_empty() {
         return Ok(false);
     }
+    let reject_dup = (config.flag_filter & u32::from(SAM_FLAG_DUP)) != 0;
     let prefilter = BamPreFilter::from_config(config).with_allow_placed_oea(include_placed_oea);
     let anchor_reach = anchor_pos.0.saturating_add(16);
     let fb_lo = anchor_pos
@@ -1805,7 +1815,8 @@ fn stream_window_records_with_fallback(
         let mut rec_buf = SamRecord::new();
         while feed.next_into(&mut rec_buf)? {
             let rec_sa_dropped = feed.last_sa_tag_dropped();
-            let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
+            let Some(aln_start) =
+                validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
             else {
                 continue;
             };
@@ -1841,7 +1852,8 @@ fn stream_window_records_with_fallback(
             )?;
             while fb_feed.next_into(&mut rec_buf)? {
                 let rec_sa_dropped = fb_feed.last_sa_tag_dropped();
-                let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
+                let Some(aln_start) =
+                    validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
                 else {
                     continue;
                 };
@@ -2077,6 +2089,7 @@ fn stream_window_records_cached(
     if !sub_paths.is_empty()
         && !window_trips_index_sink(bam_spec, chr, win_start, slab_end, sink_cfg, config)
     {
+        let reject_dup = (config.flag_filter & u32::from(SAM_FLAG_DUP)) != 0;
         let prefilter = BamPreFilter::from_config(config).with_allow_placed_oea(include_placed_oea);
         let num_subs = sub_paths.len();
         let base_sub_cap = scan_cap / num_subs;
@@ -2114,7 +2127,8 @@ fn stream_window_records_cached(
                     }
                 }
                 let sa_tag_dropped = feed.last_sa_tag_dropped();
-                let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
+                let Some(aln_start) =
+                    validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
                 else {
                     continue;
                 };
@@ -19318,5 +19332,31 @@ mod tests {
             out1, out4,
             "-th 1 and -th 4 Pass 2 output must be identical"
         );
+    }
+
+    #[test]
+    fn gap_b_validate_pass2_streamed_record_respects_reject_dup() {
+        let mut mapped_dup = SamRecord::new();
+        mapped_dup.flags = 99 | SAM_FLAG_DUP;
+        mapped_dup.alignment_start = Some(Pos1(100));
+        mapped_dup.sequence = b"ACGTACGTAC".to_vec();
+        mapped_dup.quality_scores = vec![30; 10];
+        assert_eq!(
+            validate_pass2_streamed_record(&mapped_dup, false, true),
+            None
+        );
+        assert_eq!(
+            validate_pass2_streamed_record(&mapped_dup, false, false),
+            Some(Pos1(100))
+        );
+
+        let mut oea_dup = mapped_dup;
+        oea_dup.flags = 0x0001 | 0x0004 | 0x0040 | SAM_FLAG_DUP;
+        assert_eq!(validate_pass2_streamed_record(&oea_dup, true, true), None);
+        assert_eq!(
+            validate_pass2_streamed_record(&oea_dup, true, false),
+            Some(Pos1(100))
+        );
+        assert_eq!(validate_pass2_streamed_record(&oea_dup, false, false), None);
     }
 }
