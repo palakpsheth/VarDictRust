@@ -726,7 +726,7 @@ def download_and_markdup_item(
         raise RuntimeError(f"Failed to acquire source for {item['id']}")
 
     in_is_cram = src_local.suffix == ".cram" or (gdrive_rel and str(gdrive_rel).endswith(".cram"))
-    ref_opt = f"-T {shlex.quote(str(ref_fa))}" if in_is_cram else ""
+    ref_opt = f"--reference {shlex.quote(str(ref_fa))}" if in_is_cram else ""
 
     if not skip_markdup and skip_if_already_marked:
         pre_dup = int(
