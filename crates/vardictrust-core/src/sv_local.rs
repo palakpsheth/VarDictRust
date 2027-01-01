@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 
-use crate::bam::{is_placed_oea_flags, mate_reference_is_equal, SamRecord};
+use crate::bam::{is_placed_oea_flags_with_dup, mate_reference_is_equal, SamRecord};
 use crate::config::Config;
 use crate::counters::{SvCapCategory, SvCapTelemetry};
 use crate::javamap::JavaHashMap;
@@ -377,6 +377,7 @@ fn build_long_read_collector(
         max_clusters: DEFAULT_LONG_READ_COLLECTOR_CONFIG
             .max_clusters
             .saturating_mul(tile_scale),
+        reject_dup: (config.flag_filter & 0x0400) != 0,
         ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
     };
     LongReadSvCollector::new(chr, tile_start, tile_end, lr_cfg)
@@ -416,6 +417,7 @@ pub(crate) fn new_local_sv_context(
         min_indel_bp: LOCAL_SV_COLLECT_MIN_INDEL_BP,
         allow_placed_oea: true,
         min_mapq,
+        reject_dup: (config.flag_filter & 0x0400) != 0,
         ..CollectorConfig::default()
     };
     let collector = LocalSvCollector::new(chr, tile_start, tile_end, collector_cfg)?;
@@ -535,7 +537,12 @@ pub(crate) fn observe_record_for_local_sv(
     if record.sequence.is_empty() || record.sequence.as_slice() == b"*" {
         return;
     }
-    if (record.flags & (0x0100 | 0x0200 | 0x0400)) != 0 {
+    let reject_mask = if (config.flag_filter & 0x0400) != 0 {
+        0x0100 | 0x0200 | 0x0400
+    } else {
+        0x0100 | 0x0200
+    };
+    if (record.flags & reject_mask) != 0 {
         return;
     }
     if config.skip_secondary_and_supplementary() && (record.flags & 0x0800) != 0 {
@@ -547,7 +554,7 @@ pub(crate) fn observe_record_for_local_sv(
         if config.is_long_read_preset() {
             return;
         }
-        if !is_placed_oea_flags(record.flags) {
+        if !is_placed_oea_flags_with_dup(record.flags, (config.flag_filter & 0x0400) != 0) {
             return;
         }
         let oea_flag_mask = config.flag_filter & !0x0004;

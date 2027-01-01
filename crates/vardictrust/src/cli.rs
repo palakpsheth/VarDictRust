@@ -959,7 +959,7 @@ pub struct Cli {
     #[arg(long = "csi", help_heading = "Core Inputs & Outputs")]
     pub index_csi: bool,
 
-    /// Write run telemetry (mode, threads, regions_count, tiles_count, elapsed_ms, peak_rss_kb, exceptions_caught) as JSON to PATH
+    /// Write run telemetry (mode, threads, regions_count, tiles_count, elapsed_ms, peak_rss_kb, exceptions_caught, upstream_dup_reads_filtered, upstream_dup_rate) as JSON to PATH
     #[arg(
         long = "stats-json",
         value_name = "PATH",
@@ -1435,7 +1435,7 @@ pub struct Cli {
     )]
     pub out_mapq: Vec<f64>,
 
-    /// SAM flag filter. [default: 0x504]
+    /// SAM flag filter. [default: 0x504; 0x104 under --preset amplicon]
     #[arg(
         short = 'F',
         num_args = 1,
@@ -1834,7 +1834,7 @@ impl Cli {
             .flag_filter
             .first()
             .map(|s| s.as_str())
-            .unwrap_or("0x504");
+            .unwrap_or(base.samfilter_raw.as_str());
         let decoded_flag =
             vardictrust_core::config::java_integer_decode(flag_filter_raw).map_err(|e| {
                 vardictrust_core::types::VardictError::Parse(format!(
@@ -5858,6 +5858,27 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(refgene_cols.col_gene, Some(12));
+
+        let amp_default = parse_res(&[
+            "-G", "r.fa", "-b", "a.bam", "--preset", "amplicon", "amp.bed",
+        ])
+        .unwrap();
+        assert_eq!(amp_default.flag_filter, 0x104);
+        assert_eq!(amp_default.samfilter_raw, "0x104");
+
+        let amp_explicit_504 = parse_res(&[
+            "-G", "r.fa", "-b", "a.bam", "--preset", "amplicon", "-F", "0x504", "amp.bed",
+        ])
+        .unwrap();
+        assert_eq!(amp_explicit_504.flag_filter, 0x504);
+        assert_eq!(amp_explicit_504.samfilter_raw, "0x504");
+
+        let amp_explicit_0 = parse_res(&[
+            "-G", "r.fa", "-b", "a.bam", "--preset", "amplicon", "-F", "0", "amp.bed",
+        ])
+        .unwrap();
+        assert_eq!(amp_explicit_0.flag_filter, 0);
+        assert_eq!(amp_explicit_0.samfilter_raw, "0");
 
         let redundant_bed_cols = parse_res(&[
             "-G",

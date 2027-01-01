@@ -30,8 +30,8 @@
 //! Not yet wired into the `lib.rs` calling loop (wired in PR 2b behind `--sv=local`).
 
 use crate::bam::{
-    is_placed_oea_flags, mate_reference_is_equal, query_region_iter_with_prefilter, BamPreFilter,
-    SamRecord, MAX_PLACED_OEA_SEQ_LEN,
+    is_placed_oea_flags_with_dup, mate_reference_is_equal, query_region_iter_with_prefilter,
+    BamPreFilter, SamRecord, MAX_PLACED_OEA_SEQ_LEN,
 };
 use crate::config::Config;
 use crate::sv_kmer::{scan_read_kmer_jumps, QualSlice, RefKmerIndex, DEFAULT_MIN_BASE_Q};
@@ -97,7 +97,8 @@ pub const OEA_QNAME_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const DOMAIN_PRIORITY: u64 = 0x9e37_79b9_7f4a_7c15;
 const DOMAIN_TIE: u64 = 0x517c_c1b7_2722_0a95;
-const REJECT_NON_PRIMARY_DUP_QC_MASK: u16 = 0x0100 | 0x0200 | 0x0400;
+const REJECT_NON_PRIMARY_QC_MASK: u16 = 0x0100 | 0x0200;
+const SAM_FLAG_DUP: u16 = 0x0400;
 const BTREE_ENTRY_OVERHEAD_BYTES: usize = crate::sv::SV_BTREE_NODE_OVERHEAD_BYTES;
 const WINDOW_CUTOFF_ENTRY_BYTES: usize = 64;
 const OEA_DEDUP_ENTRY_BYTES: usize = 32;
@@ -220,7 +221,7 @@ pub enum ObserveOutcome {
     DuplicateOea,
     /// Valid read was downsampled out by its stratum's deterministic hash priority reservoir.
     EvictedByReservoir { stratum: ReadStratum },
-    /// Rejected due to SAM flags (`0x100`/`0x200`/`0x400`, or `0x4` when `allow_placed_oea == false` or non-OEA unmapped).
+    /// Rejected due to SAM flags (`0x100`/`0x200`, `0x400` when `reject_dup == true`, or `0x4` when `allow_placed_oea == false` or non-OEA unmapped).
     FilteredFlagsOrUnmapped,
     /// Mapped read rejected because `mapq < config.min_mapq`.
     FilteredLowMapq,
@@ -273,6 +274,10 @@ pub struct CollectorConfig {
     /// applied exclusively to placed one-end-anchored (`0x4`, mate mapped) reads so large-insertion
     /// OEA anchors spanning `> window_halo_bp` from a window seam remain visible to assembly.
     pub oea_window_halo_bp: Option<u32>,
+    /// Whether to reject PCR/optical duplicate reads (`FLAG & 0x400`, default: `true`).
+    /// Pipeline callers set `(config.flag_filter & 0x400) != 0` so `-F 0x104` / `-F 0` /
+    /// `--preset amplicon` rescue `0x400`-marked alignments consistently across SNV and SV paths.
+    pub reject_dup: bool,
 }
 
 impl Default for CollectorConfig {
@@ -294,6 +299,7 @@ impl Default for CollectorConfig {
             reservoir_seed: DEFAULT_RESERVOIR_SEED,
             max_window_wt_bytes: None,
             oea_window_halo_bp: None,
+            reject_dup: true,
         }
     }
 }
@@ -1592,7 +1598,12 @@ impl LocalSvCollector {
             return ObserveOutcome::RejectedInvalidCoordsOrCigar;
         }
 
-        if (read.flags & REJECT_NON_PRIMARY_DUP_QC_MASK) != 0 {
+        let reject_mask = if self.config.reject_dup {
+            REJECT_NON_PRIMARY_QC_MASK | SAM_FLAG_DUP
+        } else {
+            REJECT_NON_PRIMARY_QC_MASK
+        };
+        if (read.flags & reject_mask) != 0 {
             self.stats.rejected_filtered_or_outside =
                 self.stats.rejected_filtered_or_outside.saturating_add(1);
             return ObserveOutcome::FilteredFlagsOrUnmapped;
@@ -1601,7 +1612,9 @@ impl LocalSvCollector {
         let is_unmapped = (read.flags & 0x0004) != 0;
         let is_placed_oea = if is_unmapped {
             read.mapq = 0;
-            if !self.config.allow_placed_oea || !is_placed_oea_flags(read.flags) {
+            if !self.config.allow_placed_oea
+                || !is_placed_oea_flags_with_dup(read.flags, self.config.reject_dup)
+            {
                 self.stats.rejected_filtered_or_outside =
                     self.stats.rejected_filtered_or_outside.saturating_add(1);
                 return ObserveOutcome::FilteredFlagsOrUnmapped;
@@ -6090,5 +6103,68 @@ mod tests {
         let (oea_wins, oea_len, _) =
             col.overlapping_windows_for_span_with_trunc(Pos1(650), Pos1(750), &[], true);
         assert_eq!(&oea_wins[..oea_len], &[0, 1]);
+    }
+
+    #[test]
+    fn gap_b_reject_dup_controls_mapped_and_placed_oea() {
+        const SEQ_101: &[u8] = b"AAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTG";
+        const QUAL_101: &[u8] = b"AEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEAEEEEEEEEEEAAAAA";
+        const CIG_101M: &[(u32, CigarKind)] = &[(101, CigarKind::Match)];
+
+        let run_pair = |reject_dup: bool| -> (ObserveOutcome, ObserveOutcome) {
+            let mut col = LocalSvCollector::new(
+                "chr1",
+                Pos1(1),
+                Pos1(2_048),
+                CollectorConfig {
+                    allow_placed_oea: true,
+                    reject_dup,
+                    ..CollectorConfig::default()
+                },
+            )
+            .expect("collector");
+            let mapped = col.observe_read(
+                BorrowedSvRead {
+                    qname: b"dup_mapped",
+                    flags: 99 | 0x0400,
+                    pos: Pos1(100),
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: CIG_101M,
+                    seq: SEQ_101,
+                    qual: QualSlice::Phred33(QUAL_101),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+            let oea = col.observe_read(
+                BorrowedSvRead {
+                    qname: b"dup_oea",
+                    flags: 0x0001 | 0x0004 | 0x0040 | 0x0400,
+                    pos: Pos1(100),
+                    mapq: 0,
+                    mate_mapq: Some(60),
+                    cigar: &[],
+                    seq: SEQ_101,
+                    qual: QualSlice::Phred33(QUAL_101),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: None,
+                    color: SampleColor::Tumor,
+                },
+                None,
+            );
+            (mapped, oea)
+        };
+
+        let (m_rej, o_rej) = run_pair(true);
+        assert_eq!(m_rej, ObserveOutcome::FilteredFlagsOrUnmapped);
+        assert_eq!(o_rej, ObserveOutcome::FilteredFlagsOrUnmapped);
+        let (m_keep, o_keep) = run_pair(false);
+        assert_ne!(m_keep, ObserveOutcome::FilteredFlagsOrUnmapped);
+        assert_ne!(o_keep, ObserveOutcome::FilteredFlagsOrUnmapped);
     }
 }

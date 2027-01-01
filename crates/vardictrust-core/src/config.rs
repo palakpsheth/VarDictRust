@@ -1948,6 +1948,8 @@ impl Config {
             }
             WorkflowPreset::Amplicon => {
                 cfg.amplicon = Some("10:0.95".to_string());
+                cfg.flag_filter = 0x104;
+                cfg.samfilter_raw = "0x104".to_string();
                 cfg.vcf_af = Some(VcfThreshold::new(0.01));
                 cfg.vcf_min_depth = Some(VcfThreshold::new(50));
                 cfg.vcf_min_vd = Some(VcfThreshold::new(5));
@@ -4157,11 +4159,15 @@ mod tests {
         assert_eq!(wes.vcf_min_vd, Some(VcfThreshold::new(4)));
         assert_eq!(wes.vcf_qmean, None);
         assert_eq!(wes.vcf_mapq, Some(VcfThreshold::new(20.0)));
+        assert_eq!(wes.flag_filter, 0x504);
+        assert_eq!(wes.samfilter_raw, "0x504");
 
         let amp = Config::from_preset(WorkflowPreset::Amplicon);
         assert_eq!(amp.column_for_chromosome, None);
         assert_eq!(amp.amplicon.as_deref(), Some("10:0.95"));
         assert!(!amp.dedup);
+        assert_eq!(amp.flag_filter, 0x104);
+        assert_eq!(amp.samfilter_raw, "0x104");
         assert!((amp.freq - 0.01).abs() < f64::EPSILON);
         assert!((amp.af_threshold - 0.01).abs() < f64::EPSILON);
         assert_eq!(amp.min_reads, 2);
@@ -4172,6 +4178,8 @@ mod tests {
         assert_eq!(amp.vcf_mapq, Some(VcfThreshold::new(20.0)));
 
         let ctdna = Config::from_preset(WorkflowPreset::Ctdna);
+        assert_eq!(ctdna.flag_filter, 0x504);
+        assert_eq!(ctdna.samfilter_raw, "0x504");
         assert_eq!(ctdna.column_for_chromosome, Some(0));
         assert!((ctdna.freq - 0.001).abs() < f64::EPSILON);
         assert!((ctdna.af_threshold - 0.001).abs() < f64::EPSILON);

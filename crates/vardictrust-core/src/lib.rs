@@ -1822,6 +1822,7 @@ fn run_pipeline_on_records_ext(
         None,
         LocalSvPipelineMode::AutoSingle { sv_caps: None },
         None,
+        None,
     )
 }
 
@@ -1851,6 +1852,7 @@ fn run_pipeline_on_records_ext_with_sa(
     out_sa_candidates: Option<&mut Vec<crate::sv::SaSvCandidate>>,
     local_sv_mode: LocalSvPipelineMode<'_>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<crate::variations::VariationData, VardictError> {
     // Task 4 (streaming feed): one lazy pass per BAM, BAM1-then-BAM2, through
     // a single sequential preprocessor into a single CigarParser. Records are
@@ -1952,15 +1954,30 @@ fn run_pipeline_on_records_ext_with_sa(
     let main_q_end_1 = query_end.0;
 
     let mut feeds = Vec::with_capacity(bam_paths.len());
+    let dup_tel_spans_owned: Option<Vec<(u32, crate::types::Pos1, crate::types::Pos1)>> =
+        feed_dup_tel.map(|_| {
+            if let Some(sk_col) = sketch_collector.as_ref() {
+                sk_col.spans.to_vec()
+            } else {
+                let prev_end = parent_original_start
+                    .filter(|orig_s| pileup_region.start > *orig_s)
+                    .map_or(0, |_| pileup_region.start.0.saturating_sub(1));
+                vec![(prev_end, pileup_region.start, pileup_region.end)]
+            }
+        });
     for path in bam_paths {
-        feeds.push(crate::bam::query_region_iter_with_prefilter(
+        let mut feed = crate::bam::query_region_iter_with_prefilter(
             Path::new(path),
             chr,
             query_start,
             query_end,
             config,
             prefilter,
-        )?);
+        )?;
+        if let Some(ref spans) = dup_tel_spans_owned {
+            feed.enable_dup_telemetry(Some(spans.as_slice()));
+        }
+        feeds.push(feed);
     }
 
     if let Some(ref_region) = ref_region {
@@ -2420,6 +2437,13 @@ fn run_pipeline_on_records_ext_with_sa(
             }
         }
 
+        // Aggregate primary-feed upstream 0x400 duplicate counters once per drained feed.
+        if let Some(dup_tel) = feed_dup_tel {
+            dup_tel.record(
+                feed.upstream_dup_filtered_count(),
+                feed.primary_yielded_count(),
+            );
+        }
         // Ports RecordPreprocessor.java:57-64 (`if (record == null)` advances at most one reader).
         // On split tiles (`parent_active_bam_limit.is_some()`), the parent-region pre-scan has
         // already computed the active reader limit across the full parent region (`AR-9`).
@@ -7118,10 +7142,54 @@ impl CallingMode {
 }
 
 #[derive(Default)]
+struct UpstreamDupTelemetry {
+    upstream_dup_reads_filtered: std::sync::atomic::AtomicU64,
+    primary_reads_passed_prefilter: std::sync::atomic::AtomicU64,
+}
+
+impl UpstreamDupTelemetry {
+    #[inline]
+    fn record(&self, dup_filtered: u64, passed: u64) {
+        if dup_filtered > 0 {
+            self.upstream_dup_reads_filtered
+                .fetch_add(dup_filtered, std::sync::atomic::Ordering::Relaxed);
+        }
+        if passed > 0 {
+            self.primary_reads_passed_prefilter
+                .fetch_add(passed, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (u64, f64) {
+        let dup = self
+            .upstream_dup_reads_filtered
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let passed = self
+            .primary_reads_passed_prefilter
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let total = dup.saturating_add(passed);
+        let rate = if total == 0 {
+            0.0
+        } else {
+            let raw = (dup as f64) / (total as f64);
+            let r = crate::types::round_half_even_compat(raw, 6, true);
+            if r == 0.0 {
+                0.0
+            } else {
+                r
+            }
+        };
+        (dup, rate)
+    }
+}
+
+#[derive(Default)]
 struct RunTelemetryCounters {
     regions_count: std::sync::atomic::AtomicUsize,
     tiles_count: std::sync::atomic::AtomicUsize,
     sv_caps: std::sync::Arc<crate::counters::SvCapTelemetry>,
+    upstream_dup: std::sync::Arc<UpstreamDupTelemetry>,
 }
 
 fn write_sv_cap_warning_to_stderr(sv_caps: &crate::counters::SvCapTelemetry) {
@@ -7259,6 +7327,12 @@ fn presample_tlen_histogram(
 
     let bam1_spec = bam1_bams.join(":");
     let prefilter = crate::bam::BamPreFilter::from_config(config);
+    let reject_dup = (config.flag_filter & 0x0400) != 0;
+    let skip_mask = if reject_dup {
+        0x0004 | 0x0100 | 0x0200 | 0x0400 | 0x0800
+    } else {
+        0x0004 | 0x0100 | 0x0200 | 0x0800
+    };
     let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
     let mut hist = crate::sv_graph::TlenHistogram::new();
     let mut obs_count = 0u64;
@@ -7343,18 +7417,19 @@ fn presample_tlen_histogram(
                         break;
                     }
                     let flags = rec_buf.flags;
-                    if (flags & (0x0004 | 0x0100 | 0x0200 | 0x0400 | 0x0800)) != 0 {
+                    if (flags & skip_mask) != 0 {
                         continue;
                     }
                     primary_mapped = primary_mapped.saturating_add(1);
                     if (flags & 0x0001) != 0 {
                         paired_seen = paired_seen.saturating_add(1);
                     }
-                    if hist.observe_record_owned(
+                    if hist.observe_record_owned_with_dup(
                         &rec_buf,
                         prev_end,
                         crate::types::Pos1(c_lo),
                         crate::types::Pos1(c_hi),
+                        reject_dup,
                     ) {
                         obs_count = obs_count.saturating_add(1);
                     }
@@ -8708,11 +8783,13 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
             let exceptions_caught = effective
                 .exception_counter
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let (upstream_dup_reads_filtered, upstream_dup_rate) =
+                telemetry.upstream_dup.snapshot();
             let json = if (effective.sv_mode.is_new_engine() && !effective.no_sv)
                 || telemetry.sv_caps.any_triggered()
             {
                 format!(
-                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"sv_caps\": {}\n}}\n",
+                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"upstream_dup_reads_filtered\": {},\n  \"upstream_dup_rate\": {},\n  \"sv_caps\": {}\n}}\n",
                     mode.as_str(),
                     effective.threads,
                     regions_count,
@@ -8720,11 +8797,13 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
                     elapsed_ms,
                     peak_rss_kb,
                     exceptions_caught,
+                    upstream_dup_reads_filtered,
+                    upstream_dup_rate,
                     telemetry.sv_caps.to_json_indented("  "),
                 )
             } else {
                 format!(
-                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {}\n}}\n",
+                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"upstream_dup_reads_filtered\": {},\n  \"upstream_dup_rate\": {}\n}}\n",
                     mode.as_str(),
                     effective.threads,
                     regions_count,
@@ -8732,6 +8811,8 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
                     elapsed_ms,
                     peak_rss_kb,
                     exceptions_caught,
+                    upstream_dup_reads_filtered,
+                    upstream_dup_rate,
                 )
             };
             pending.commit(json.as_bytes())
@@ -10132,6 +10213,7 @@ fn run_with_writer_inner<W: EngineWriter>(
         || config.methylation)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let feed_dup_tel_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
 
     enum SimpleTileOutput {
         UnSplitVarBlock(String),
@@ -10477,6 +10559,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                     .with_prev_covered_end(p.prev_covered_end)
                     .with_tile_scale(tile_scale)
                     .with_frozen_max_normal_tlen(frozen_max_normal_tlen_single)
+                    .with_reject_dup((config_clone.flag_filter & 0x0400) != 0)
             });
             let var_data = match (
                 tile_sketch.as_mut(),
@@ -10519,6 +10602,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                             sv_caps: sv_caps_worker.clone(),
                         },
                         feed_sv_caps_worker.as_ref(),
+                        feed_dup_tel_worker.as_ref(),
                     )?
                 }
                 _ => run_pipeline_on_records_ext_with_sa(
@@ -10549,6 +10633,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         sv_caps: sv_caps_worker.clone(),
                     },
                     feed_sv_caps_worker.as_ref(),
+                    feed_dup_tel_worker.as_ref(),
                 )?,
             };
 
@@ -11177,6 +11262,7 @@ fn process_amplicon_region(
         seed_splice,
         None,
         None,
+        None,
     )
 }
 
@@ -11189,6 +11275,7 @@ fn process_amplicon_region_with_caps(
     seed_splice: rustc_hash::FxHashSet<String>,
     sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<AmpliconRegionResult, VardictError> {
     let bam_list = parse_colon_bams(bam, "No BAM files specified")?;
     process_amplicon_region_bams_with_caps(
@@ -11200,26 +11287,7 @@ fn process_amplicon_region_with_caps(
         seed_splice,
         sv_caps,
         feed_sv_caps,
-    )
-}
-
-fn process_amplicon_region_bams(
-    bam_list: &[String],
-    region: &crate::regions::Region,
-    config: &config::Config,
-    chromosomes_lengths: &HashMap<String, usize>,
-    seed_max_read_length: i32,
-    seed_splice: rustc_hash::FxHashSet<String>,
-) -> Result<AmpliconRegionResult, VardictError> {
-    process_amplicon_region_bams_with_caps(
-        bam_list,
-        region,
-        config,
-        chromosomes_lengths,
-        seed_max_read_length,
-        seed_splice,
-        None,
-        None,
+        feed_dup_tel,
     )
 }
 
@@ -11232,6 +11300,7 @@ fn process_amplicon_region_bams_with_caps(
     seed_splice: rustc_hash::FxHashSet<String>,
     sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<AmpliconRegionResult, VardictError> {
     // Ports AmpliconMode.java:61, 98 + SamView.java:20-21: query exact [region.start, region.end]
     // without a 500 bp halo so multi-BAM reader cutoffs and `-t` dedup match VarDictJava.
@@ -11258,6 +11327,7 @@ fn process_amplicon_region_bams_with_caps(
         None,
         LocalSvPipelineMode::AutoSingle { sv_caps },
         feed_sv_caps,
+        feed_dup_tel,
     )?;
 
     // Variant calling over the insert region (amplicon insert bounds)
@@ -11531,6 +11601,7 @@ fn run_amplicon<W: EngineWriter>(
             || config.methylation)
             .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
             .flatten();
+    let feed_dup_tel_amp_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
 
     // H5: Process independent amplicon segments in parallel via `run_parallel_for_bam_weighted`,
     // streaming results into the consumer in exact BED segment order.
@@ -11561,6 +11632,7 @@ fn run_amplicon<W: EngineWriter>(
                         std::mem::take(&mut splice),
                         sv_caps_amp_worker.clone(),
                         feed_sv_caps_amp_worker.as_ref(),
+                        feed_dup_tel_amp_worker.as_ref(),
                     )?;
                     vars_per_amplicon.push(aligned);
                     splice = next_splice;
@@ -11965,6 +12037,7 @@ fn run_somatic<W: EngineWriter>(
             || config.methylation)
             .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
             .flatten();
+    let feed_dup_tel_som_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
 
     enum SomaticTileOutput {
         UnSplitVarBlock(String),
@@ -12404,6 +12477,7 @@ fn run_somatic<W: EngineWriter>(
                     .with_prev_covered_end(p.prev_covered_end)
                     .with_tile_scale(tile_scale)
                     .with_frozen_max_normal_tlen(frozen_max_normal_tlen_som)
+                    .with_reject_dup((config_clone.flag_filter & 0x0400) != 0)
             });
 
             let mut reference = crate::reference::Reference::new();
@@ -12451,6 +12525,7 @@ fn run_somatic<W: EngineWriter>(
                     None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
                 },
                 feed_sv_caps_som_worker.as_ref(),
+                feed_dup_tel_som_worker.as_ref(),
             )?;
 
             let max_read_length_bam1 = var_data1.max_read_length;
@@ -12543,6 +12618,7 @@ fn run_somatic<W: EngineWriter>(
                     None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
                 },
                 feed_sv_caps_som_worker.as_ref(),
+                feed_dup_tel_som_worker.as_ref(),
             )?;
 
             // Use max of both BAMs' maxReadLength (SomaticPostProcessModule.java:64)
@@ -13704,6 +13780,7 @@ fn compute_somatic_amplicon_segment_variants(
         strict_chr_bounds,
         None,
         None,
+        None,
     )
 }
 
@@ -13716,6 +13793,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
     strict_chr_bounds: Option<&[(i32, i32)]>,
     sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<
     (
         crate::regions::Region,
@@ -13806,6 +13884,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         sketch: None,
                     },
                     feed_sv_caps,
+                    feed_dup_tel,
                 )?;
                 let builder_region = if let Some(ref amp) = region.amplicon {
                     crate::regions::Region {
@@ -13869,6 +13948,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         sketch: None,
                     },
                     feed_sv_caps,
+                    feed_dup_tel,
                 )?;
                 let max_rl2 = var_data2.max_read_length;
                 combined_max_rl = combined_max_rl.max(max_rl2);
@@ -14002,13 +14082,16 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         region.start.0,
                         region.end.0,
                     );
-                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams_with_caps(
                         bam1_bams,
                         region,
                         config,
                         chromosomes_lengths,
                         0,
                         std::mem::take(&mut splice),
+                        None,
+                        None,
+                        feed_dup_tel,
                     )?;
                     max_rl_per_amplicon.push(max_rl);
                     combined_max_rl = combined_max_rl.max(max_rl);
@@ -14051,13 +14134,16 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         region.end.0,
                     );
                     let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
-                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams_with_caps(
                         bam2_bams,
                         region,
                         config,
                         chromosomes_lengths,
                         seed_rl,
                         std::mem::take(&mut splice),
+                        None,
+                        None,
+                        feed_dup_tel,
                     )?;
                     combined_max_rl = combined_max_rl.max(max_rl);
                     vars_per_amplicon_bam2.push(aligned);
@@ -14490,6 +14576,7 @@ fn run_somatic_amplicon<W: EngineWriter>(
             || config.methylation)
             .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
             .flatten();
+    let feed_dup_tel_som_amp_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
     #[cfg(test)]
     let cram_probe_slot = TEST_CRAM_TH1_PROBE_SLOT.with(|s| s.borrow().clone());
 
@@ -14529,6 +14616,7 @@ fn run_somatic_amplicon<W: EngineWriter>(
                         chr_strict_slice,
                         sv_caps_som_amp_worker.as_ref(),
                         feed_sv_caps_som_amp_worker.as_ref(),
+                        feed_dup_tel_som_amp_worker.as_ref(),
                     )?;
                 if config_clone.emit_intermediate {
                     let block = format_unsplit_somatic_var_block(
@@ -26505,5 +26593,259 @@ mod shared_helper_tests {
             frozen_revisit.is_some(),
             "revisited non-anchor interval on same contig must not be masked by prior anchor end"
         );
+    }
+
+    #[test]
+    fn gap_d_stats_json_upstream_dup_bam_eq_cram_and_sv_mode_invariant() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{map::ReferenceSequence, Map};
+        use noodles::sam::Header;
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let ref_len = ref_seq.len();
+        let ref_fa = dir.path().join("gap_d.fa");
+        let ref_fai = dir.path().join("gap_d.fa.fai");
+        std::fs::write(
+            &ref_fa,
+            format!(">chr1\n{}\n", std::str::from_utf8(ref_seq).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr1\t{ref_len}\t6\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let coord_hd = Map::<noodles::sam::header::record::value::map::Header>::builder()
+            .insert(
+                noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate",
+            )
+            .build()
+            .unwrap();
+        let header = Header::builder()
+            .set_header(coord_hd)
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(ref_len).unwrap()),
+            )
+            .build();
+        let read_seq = &ref_seq[10..60];
+        let read_qual = vec![30u8; read_seq.len()];
+        let mk_read = |name: &str, flags: u16, pos: usize, mapq: u8| -> RecordBuf {
+            let p = Position::new(pos).unwrap();
+            RecordBuf::builder()
+                .set_name(name)
+                .set_flags(Flags::from(flags))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(p)
+                .set_mapping_quality(MappingQuality::new(mapq).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(p)
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, read_seq.len())]))
+                .set_sequence(Sequence::from(read_seq.to_vec()))
+                .set_quality_scores(QualityScores::from(read_qual.clone()))
+                .build()
+        };
+        let recs = vec![
+            mk_read("p_keep_1", 99, 11, 60),
+            mk_read("p_keep_2", 163, 11, 60),
+            // Primary low-MAPQ non-dup (MAPQ=5 < -Q 10): must count identically in Legacy & Full.
+            mk_read("p_keep_lowmq", 99, 11, 5),
+            mk_read("p_dup_1", 99 | 0x0400, 11, 60),
+            // Primary low-MAPQ dup (MAPQ=5 < -Q 10): must count identically in Legacy & Full.
+            mk_read("p_dup_lowmq", 163 | 0x0400, 11, 5),
+            // Primary QC-fail+dup: counted under -F 0x504, excluded under -F 0x704.
+            mk_read("p_dup_qcfail", 99 | 0x0200 | 0x0400, 11, 60),
+            mk_read("supp_keep", 99 | 0x0800, 11, 60),
+            mk_read("supp_dup", 99 | 0x0800 | 0x0400, 11, 60),
+            mk_read("sec_dup", 99 | 0x0100 | 0x0400, 11, 60),
+            // Straddles a split-tile seam at 100 (90..=139): must be counted ONCE across tiles.
+            mk_read("p_keep_seam", 99, 90, 60),
+        ];
+
+        let bam_path = dir.path().join("gap_d.bam");
+        let cram_path = dir.path().join("gap_d.cram");
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&header).unwrap();
+            for rec in &recs {
+                bw.write_alignment_record(&header, rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &recs {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+        }
+
+        let parse_dup = |json: &str| -> (u64, String) {
+            let mut cnt = None;
+            let mut rate = None;
+            for line in json.lines() {
+                let t = line.trim().trim_end_matches(',');
+                if let Some(v) = t.strip_prefix("\"upstream_dup_reads_filtered\": ") {
+                    cnt = Some(v.parse::<u64>().unwrap());
+                } else if let Some(v) = t.strip_prefix("\"upstream_dup_rate\": ") {
+                    rate = Some(v.to_string());
+                }
+            }
+            (cnt.expect("dup count"), rate.expect("dup rate"))
+        };
+
+        let mut results = Vec::new();
+        for (lbl, input, flag_filter, samfilter_raw, sv_mode, tile_size) in [
+            (
+                "bam_504_leg",
+                &bam_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "cram_504_leg",
+                &cram_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "bam_504_full",
+                &bam_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Full,
+                None,
+            ),
+            (
+                "cram_504_full",
+                &cram_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Full,
+                None,
+            ),
+            (
+                "bam_504_tiled",
+                &bam_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Legacy,
+                Some(100),
+            ),
+            (
+                "cram_504_tiled",
+                &cram_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Full,
+                Some(100),
+            ),
+            (
+                "bam_704_leg",
+                &bam_path,
+                0x704u32,
+                "0x704",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "cram_704_full",
+                &cram_path,
+                0x704u32,
+                "0x704",
+                config::SvMode::Full,
+                None,
+            ),
+            (
+                "bam_104_leg",
+                &bam_path,
+                0x104u32,
+                "0x104",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "cram_104_leg",
+                &cram_path,
+                0x104u32,
+                "0x104",
+                config::SvMode::Legacy,
+                None,
+            ),
+        ] {
+            let stats_p = dir.path().join(format!("{lbl}.json"));
+            let out_p = dir.path().join(format!("{lbl}.vcf"));
+            let cfg = config::Config {
+                bam: input.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                region: Some("chr1:1-180".to_string()),
+                output_path: Some(out_p.to_string_lossy().into_owned()),
+                stats_json_path: Some(stats_p.to_string_lossy().into_owned()),
+                flag_filter,
+                samfilter_raw: samfilter_raw.to_string(),
+                map_qual: Some(10),
+                sv_mode,
+                tile_size,
+                compat: config::COMPAT_OFF,
+                threads: 1,
+                ..Default::default()
+            };
+            run(&cfg).unwrap();
+            let text = std::fs::read_to_string(&stats_p).unwrap();
+            results.push((lbl, parse_dup(&text)));
+        }
+        // Under -F 0x504: 3 primary 0x400 dup reads / (3 dup + 4 primary kept) = 0.428571 (incl. MAPQ=5 & QC-fail+dup, seam once).
+        for (lbl, (cnt, rate)) in &results[..6] {
+            assert_eq!(*cnt, 3, "{lbl} expected 3 primary dup reads filtered");
+            assert_eq!(rate, "0.428571", "{lbl} expected rate 0.428571");
+        }
+        // Under -F 0x704: 0x200+0x400 read rejected by 0x200 too -> 2 / (2 + 4) = 0.333333.
+        for (lbl, (cnt, rate)) in &results[6..8] {
+            assert_eq!(
+                *cnt, 2,
+                "{lbl} expected 2 primary dup reads filtered under -F 0x704"
+            );
+            assert_eq!(
+                rate, "0.333333",
+                "{lbl} expected rate 0.333333 under -F 0x704"
+            );
+        }
+        for (lbl, (cnt, rate)) in &results[8..] {
+            assert_eq!(
+                *cnt, 0,
+                "{lbl} expected 0 dup reads filtered under -F 0x104"
+            );
+            assert_eq!(rate, "0", "{lbl} expected rate 0 under -F 0x104");
+        }
     }
 }

@@ -29264,6 +29264,136 @@ mod issue231_sw61_sw62_fixtures {
             );
         }
     }
+
+    #[test]
+    fn issue234_suppressed_long_unpaired_split_inv_does_not_inflate_dp() {
+        let dir = TempDir::new().expect("tempdir");
+        let fa_hg8 =
+            write_multi_contig_fasta(dir.path(), "i234_hg008", &[("chr21", SW62_HG008_REF)]);
+        // Real HG008 clipped tumor reads swap p3=780 / bp=164 to internal anchor p3_adj=165 (VD=6).
+        // Add 3 ref + 3 SNV reads centered across 165 (pos 90, 151M -> 90..=240, PMEAN=75) in Tumor
+        // and 6 ref reads in Normal so Tumor DP=6 is observable directly at the exact anchor.
+        let mut t_reads: Vec<RawReadTuple> = SW62_HG008_T_CLIP.to_vec();
+        let ref_slice = &SW62_HG008_REF[89..240];
+        let mut snv_seq = ref_slice.to_vec();
+        snv_seq[75] = if ref_slice[75] == b'A' { b'G' } else { b'A' };
+        let qual = vec![b'F'; ref_slice.len()];
+        let ref_seq_s: &'static [u8] = Box::leak(ref_slice.to_vec().into_boxed_slice());
+        let snv_seq_s: &'static [u8] = Box::leak(snv_seq.into_boxed_slice());
+        let qual_s: &'static [u8] = Box::leak(qual.into_boxed_slice());
+        static CIG_151M: &[(usize, Kind)] = &[(151, Kind::Match)];
+        let mut n_reads: Vec<RawReadTuple> = SW62_HG008_N_REF.to_vec();
+        for (i, fl) in [(1, 99u16), (2, 163u16), (3, 99u16)] {
+            let rn_r: &'static str = Box::leak(format!("t_ref_{i}").into_boxed_str());
+            let rn_s: &'static str = Box::leak(format!("t_snv_{i}").into_boxed_str());
+            let rn_nr1: &'static str = Box::leak(format!("n_ref_a_{i}").into_boxed_str());
+            let rn_nr2: &'static str = Box::leak(format!("n_ref_b_{i}").into_boxed_str());
+            t_reads.push((
+                rn_r, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+            t_reads.push((
+                rn_s, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, snv_seq_s, qual_s,
+            ));
+            n_reads.push((
+                rn_nr1, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+            n_reads.push((
+                rn_nr2, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+        }
+        let b_t = dir.path().join("i234_t.bam");
+        let b_n = dir.path().join("i234_n.bam");
+        write_raw_tuple_bam(&b_t, "chr21", SW62_HG008_REF.len(), &t_reads, false);
+        write_raw_tuple_bam(&b_n, "chr21", SW62_HG008_REF.len(), &n_reads, false);
+        let mk = |compat: CompatProfile| Config {
+            reference: fa_hg8.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", b_t.display(), b_n.display()),
+            sample: "T|N".to_string(),
+            sample_explicit: true,
+            region: Some("chr21:1-902".to_string()),
+            sv_min_len: 250,
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat,
+            ..Config::default()
+        };
+        let extract_tumor_dp = |vcf: &str, pos: &str| -> u32 {
+            let row = extract_variants(vcf)
+                .into_iter()
+                .find(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() > 9 && c[1] == pos && c[3].len() == 1 && c[4].len() == 1
+                })
+                .unwrap_or_else(|| panic!("expected SNV at {pos} in:\n{vcf}"));
+            let cols: Vec<&str> = row.split('\t').collect();
+            let fk: Vec<&str> = cols[8].split(':').collect();
+            let fv: Vec<&str> = cols[9].split(':').collect();
+            let di = fk.iter().position(|k| *k == "DP").expect("DP key");
+            fv[di].parse::<u32>().expect("DP int")
+        };
+        let has_inv = |vcf: &str| {
+            extract_variants(vcf)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("SVTYPE=INV"))
+        };
+        let vcf_off = run_core_vcf(&mk(COMPAT_OFF)).expect("i234 COMPAT_OFF");
+        let vcf_v13 = run_core_vcf(&mk(COMPAT_V1_3)).expect("i234 COMPAT_V1_3");
+        let dp_off = extract_tumor_dp(&vcf_off, "165");
+        let dp_v13 = extract_tumor_dp(&vcf_v13, "165");
+        assert!(
+            !has_inv(&vcf_off),
+            "solo Tumor long unpaired INV must be suppressed under COMPAT_OFF"
+        );
+        assert!(
+            has_inv(&vcf_v13),
+            "frozen COMPAT_V1_3 must retain solo Tumor long unpaired INV"
+        );
+        assert!(
+            dp_off < dp_v13,
+            "COMPAT_OFF DP ({dp_off}) must not be inflated by suppressed long_unpaired_split_inv (COMPAT_V1_3 DP={dp_v13})"
+        );
+        assert_eq!(
+            dp_off, 6,
+            "only the 6 covering reads should contribute to DP at 165"
+        );
+
+        // Paired Germline long <INV> with p3_cov > 0: STATUS=Germline persists and Tumor SNV keeps DP=6.
+        let mut n_clip_reads: Vec<RawReadTuple> = SW62_HG008_N_CLIP.to_vec();
+        for (i, fl) in [(1, 99u16), (2, 163u16), (3, 99u16)] {
+            let rn_nr1: &'static str = Box::leak(format!("ng_ref_a_{i}").into_boxed_str());
+            let rn_nr2: &'static str = Box::leak(format!("ng_ref_b_{i}").into_boxed_str());
+            n_clip_reads.push((
+                rn_nr1, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+            n_clip_reads.push((
+                rn_nr2, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+        }
+        let b_n_clip = dir.path().join("i234_n_clip.bam");
+        write_raw_tuple_bam(
+            &b_n_clip,
+            "chr21",
+            SW62_HG008_REF.len(),
+            &n_clip_reads,
+            false,
+        );
+        let vcf_germ = run_core_vcf(&Config {
+            bam: format!("{}|{}", b_t.display(), b_n_clip.display()),
+            ..mk(COMPAT_OFF)
+        })
+        .expect("i234 paired Germline COMPAT_OFF");
+        assert!(
+            extract_variants(&vcf_germ)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Germline;")),
+            "paired Germline INV with p3_cov > 0 must persist under COMPAT_OFF, got:\n{vcf_germ}"
+        );
+        assert_eq!(
+            extract_tumor_dp(&vcf_germ, "165"),
+            6,
+            "paired Germline long_unpaired_split_inv must not inflate Tumor SNV DP at 165"
+        );
+    }
 }
 
 /// Real-data provenance:
@@ -34362,7 +34492,7 @@ fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
             !stats_leg.contains("sv_caps"),
             "{legacy_mode} --stats-json MUST NOT contain sv_caps:\n{stats_leg}"
         );
-        let expected_legacy_json = "{\n  \"mode\": \"Simple\",\n  \"threads\": 2,\n  \"regions_count\": 4,\n  \"tiles_count\": 4,\n  \"elapsed_ms\": 0,\n  \"peak_rss_kb\": 0,\n  \"exceptions_caught\": 0\n}";
+        let expected_legacy_json = "{\n  \"mode\": \"Simple\",\n  \"threads\": 2,\n  \"regions_count\": 4,\n  \"tiles_count\": 4,\n  \"elapsed_ms\": 0,\n  \"peak_rss_kb\": 0,\n  \"exceptions_caught\": 0,\n  \"upstream_dup_reads_filtered\": 0,\n  \"upstream_dup_rate\": 0\n}";
         assert_eq!(
             normalize_timing_and_rss(&stats_leg),
             expected_legacy_json,
