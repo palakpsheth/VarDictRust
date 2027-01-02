@@ -90,9 +90,9 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
     let _ = CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
     let _ = CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
 
-    // Exercise `None` + all 6 `--preset {wgs,wes,amplicon,ctdna,hifi,ont}` modes (`% 7`)
+    // Exercise `None` + all 7 `--preset {wgs,wes,amplicon,ctdna,hifi,ont,ultima}` modes (`% 8`)
     // plus explicit `-r` / `-q` floor relaxation.
-    let preset_choices: [Option<WorkflowPreset>; 7] = [
+    let preset_choices: [Option<WorkflowPreset>; 8] = [
         None,
         Some(WorkflowPreset::Wgs),
         Some(WorkflowPreset::Wes),
@@ -100,6 +100,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         Some(WorkflowPreset::Ctdna),
         Some(WorkflowPreset::Hifi),
         Some(WorkflowPreset::Ont),
+        Some(WorkflowPreset::Ultima),
     ];
     let maybe_preset = preset_choices[usize::from(data[0]) % preset_choices.len()];
     let mut preset_cfg = match maybe_preset {
@@ -186,6 +187,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             ("ctdna", Some(WorkflowPreset::Ctdna)),
             ("hifi", Some(WorkflowPreset::Hifi)),
             ("ont", Some(WorkflowPreset::Ont)),
+            ("ultima", Some(WorkflowPreset::Ultima)),
             ("invalid_preset", None),
         ] {
             match (parse_workflow_preset(tok), expected) {
@@ -261,7 +263,7 @@ fuzz_target!(|data: &[u8]| {
 
     fuzz_cli_and_preset_config(data);
 
-    let preset_choices: [Option<WorkflowPreset>; 7] = [
+    let preset_choices: [Option<WorkflowPreset>; 8] = [
         None,
         Some(WorkflowPreset::Wgs),
         Some(WorkflowPreset::Wes),
@@ -269,6 +271,7 @@ fuzz_target!(|data: &[u8]| {
         Some(WorkflowPreset::Ctdna),
         Some(WorkflowPreset::Hifi),
         Some(WorkflowPreset::Ont),
+        Some(WorkflowPreset::Ultima),
     ];
     let selected_preset = preset_choices[usize::from(data[0]) % preset_choices.len()];
     let mut config = match selected_preset {

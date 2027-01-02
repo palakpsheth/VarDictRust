@@ -341,49 +341,49 @@ pub fn beta_binom_upper_tail(k: i32, n: i32, mu: f64, rho: f64) -> f64 {
     (1.0 - regularized_incomplete_beta(((k64 as f64) - 0.5) / nf, a, b)).clamp(0.0, 1.0)
 }
 
-/// Returns `true` iff `(ref_allele, var_allele)` is a pure repeat-unit insertion or deletion
-/// whose inserted/deleted sequence has length `k * msint` (`k >= 1`) and exact period `msint`.
-///
-/// Guarantees `ERRP = 0.0` (100% immunity) on all SNVs, MNVs, complex `delins`, symbolic SVs,
-/// breakends, dot alleles, and non-repeat multi-bp indels (*EGFR* exon 19 deletions, *BRCA1/2*).
+#[derive(Clone, Copy)]
+struct PureRepeatIndelInfo {
+    is_del: bool,
+    is_gc_monomer: bool,
+    is_single_bp: bool,
+}
+
 #[inline]
-pub fn is_pure_repeat_indel(ref_allele: &str, var_allele: &str, msint: i32) -> bool {
-    let Ok(unit) = usize::try_from(msint) else {
-        return false;
-    };
+fn classify_pure_repeat_indel(
+    ref_allele: &str,
+    var_allele: &str,
+    msint: i32,
+    strict_acgt: bool,
+) -> Option<PureRepeatIndelInfo> {
+    let unit = usize::try_from(msint).ok()?;
     if unit == 0
         || ref_allele.is_empty()
         || var_allele.is_empty()
+        || (strict_acgt && ref_allele == ".")
         || ref_allele == "0"
         || var_allele == "."
         || var_allele == "0"
     {
-        return false;
+        return None;
     }
     let rb = ref_allele.as_bytes();
     let ab = var_allele.as_bytes();
-    if rb
-        .iter()
-        .chain(ab.iter())
-        .any(|&b| matches!(b, b'<' | b'>' | b'[' | b']' | b','))
-    {
-        return false;
+    if rb.iter().chain(ab.iter()).any(|&b| {
+        matches!(b, b'<' | b'>' | b'[' | b']' | b',') || (strict_acgt && matches!(b, b'*' | b'.'))
+    }) {
+        return None;
     }
     let len_diff = rb.len().abs_diff(ab.len());
     if len_diff == 0 || !len_diff.is_multiple_of(unit) {
-        return false;
+        return None;
     }
 
     let min_len = rb.len().min(ab.len());
     let mut pre = 0usize;
     while pre < min_len {
-        let Some(&r_ch) = rb.get(pre) else {
-            break;
-        };
-        let Some(&a_ch) = ab.get(pre) else {
-            break;
-        };
-        if !r_ch.eq_ignore_ascii_case(&a_ch) {
+        let r_ch = rb.get(pre)?;
+        let a_ch = ab.get(pre)?;
+        if !r_ch.eq_ignore_ascii_case(a_ch) {
             break;
         }
         pre += 1;
@@ -399,29 +399,52 @@ pub fn is_pure_repeat_indel(ref_allele: &str, var_allele: &str, msint: i32) -> b
         }
     }
 
-    let indel_seq = if r_rem.is_empty() && !a_rem.is_empty() {
-        a_rem
+    let (is_del, indel_seq) = if r_rem.is_empty() && !a_rem.is_empty() {
+        (false, a_rem)
     } else if a_rem.is_empty() && !r_rem.is_empty() {
-        r_rem
+        (true, r_rem)
     } else {
-        return false;
+        return None;
     };
     if indel_seq.len() != len_diff {
-        return false;
+        return None;
     }
 
+    if strict_acgt
+        && !indel_seq
+            .iter()
+            .all(|&b| matches!(b, b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't'))
+    {
+        return None;
+    }
     for i in unit..indel_seq.len() {
-        let Some(&ch) = indel_seq.get(i) else {
-            return false;
-        };
-        let Some(&motif_ch) = indel_seq.get(i % unit) else {
-            return false;
-        };
-        if !ch.eq_ignore_ascii_case(&motif_ch) {
-            return false;
+        let ch = indel_seq.get(i)?;
+        let motif_ch = indel_seq.get(i % unit)?;
+        if !ch.eq_ignore_ascii_case(motif_ch) {
+            return None;
         }
     }
-    true
+    let is_single_bp = indel_seq.len() == 1;
+    let is_gc_monomer = unit == 1
+        && is_single_bp
+        && indel_seq
+            .first()
+            .is_some_and(|&b| matches!(b, b'C' | b'c' | b'G' | b'g'));
+    Some(PureRepeatIndelInfo {
+        is_del,
+        is_gc_monomer,
+        is_single_bp,
+    })
+}
+
+/// Returns `true` iff `(ref_allele, var_allele)` is a pure repeat-unit insertion or deletion
+/// whose inserted/deleted sequence has length `k * msint` (`k >= 1`) and exact period `msint`.
+///
+/// Guarantees `ERRP = 0.0` (100% immunity) on all SNVs, MNVs, complex `delins`, symbolic SVs,
+/// breakends, dot alleles, and non-repeat multi-bp indels (*EGFR* exon 19 deletions, *BRCA1/2*).
+#[inline]
+pub fn is_pure_repeat_indel(ref_allele: &str, var_allele: &str, msint: i32) -> bool {
+    classify_pure_repeat_indel(ref_allele, var_allele, msint, true).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -429,6 +452,7 @@ enum NoiseModality {
     ShortRead,
     Hifi,
     Ont,
+    Ultima,
 }
 
 #[inline]
@@ -436,6 +460,7 @@ const fn classify_modality(preset: Option<WorkflowPreset>) -> NoiseModality {
     match preset {
         Some(WorkflowPreset::Hifi) => NoiseModality::Hifi,
         Some(WorkflowPreset::Ont) => NoiseModality::Ont,
+        Some(WorkflowPreset::Ultima) => NoiseModality::Ultima,
         None
         | Some(
             WorkflowPreset::Wgs
@@ -446,6 +471,30 @@ const fn classify_modality(preset: Option<WorkflowPreset>) -> NoiseModality {
     }
 }
 
+/// Evaluates Beta-Binomial polymer-stutter `ERRP` and `PolymerNoise` filtering.
+///
+/// `M-DOCUMENTED-MAGIC`: Homopolymer/repeat-unit slippage priors (`Issue #232`, `Switch #65`,
+/// `homopolymer_indel_noise_model`), empirically calibrated on 14 non-holdout sequencing cohorts
+/// (`C15-D2` HG003 HiFi, `HPC-8c` HG004 HiFi, `C15-D3` HG008 HiFi somatic, `HPC-8b` HCC1395 HiFi
+/// somatic, `C11-D2` HG008 Ultima UG100 somatic, `C03-D1` HG008 Illumina somatic, `C16-D2` HG008
+/// ONT somatic, `HPC-9a` HCC1395 ONT somatic, and 6 GIAB RWD HiFi/ONT slices):
+/// - **Min `MSI` gates (stratified, using variant's `own_msi` when present):** `ShortRead = 6.0`;
+///   `Hifi` 1-bp GC DEL `3.0`, 1-bp AT DEL `4.0`, INS/multi-bp/STR `5.0`; `Ont` 1-bp DEL `3.0`,
+///   INS/multi-bp/STR `4.0`; `Ultima` 1-bp DEL `2.0`, 1-bp INS `3.0`, multi-bp/STR `4.0`.
+/// - **Slippage curves (uncapped `msi_r`, bounded by physical saturation caps):**
+///   - `ShortRead`: `10^((is_1bp_del ? -4.50 : -4.90) + 0.24 * msi_r).min(0.08)`, `rho = 0.002`
+///     (`0.004` when `has_normal_slip`; slightly lowers tail below the mean where `ERRP > 0.9`).
+///   - `Hifi`: `1-bp DEL` `10^(-2.20 + 0.14 * msi_r + (GC ? 0.20 : 0.0)).min(0.20)`, `rho = 0.018`;
+///     `INS/multi-bp/STR` `10^(-3.10 + 0.15 * msi_r).min(0.15)`, `rho = 0.015`.
+///   - `Ont`: `1-bp DEL` `10^(-1.90 + 0.12 * msi_r).min(0.30)`; `INS/multi-bp/STR`
+///     `10^(-2.05 + 0.12 * msi_r).min(0.25)`; `rho = 0.030`.
+///   - `Ultima`: `1-bp DEL` `10^(-1.95 + 0.12 * msi_r).min(0.25)`, `rho = 0.020`;
+///     `INS/multi-bp/STR` `10^(-2.60 + 0.14 * msi_r).min(0.18)`, `rho = 0.015`.
+/// - **Paired normal prior:** requires `vd2 >= 1 && dp2 >= 10` (`has_normal_slip` requires
+///   `nr >= 0.005` so shallow/trace tumor-in-normal reads cannot inflate VAF ceilings).
+/// - **Somatic vs germline VAF ceilings:** `ShortRead` `0.20` (`has_normal_slip`) / `0.10`;
+///   `Hifi` `0.35` / `0.245`; `Ultima` `0.30` / `0.20` (`0.10` when `!use_stratified`);
+///   `Ont` `0.65` with clean-normal clonal `vd >= 7 && bi_af >= 0.23` escape.
 #[inline]
 #[expect(
     clippy::too_many_arguments,
@@ -460,6 +509,7 @@ fn evaluate_polymer_noise_core(
     frequency: f64,
     msi: f64,
     msint: i32,
+    own_msi: Option<(f64, i32)>,
     mean_quality: f64,
     mean_mapping_quality: f64,
     duplex_cnt: u32,
@@ -475,21 +525,66 @@ fn evaluate_polymer_noise_core(
             fires: false,
         };
     };
-    if alt_is_dot || !is_pure_repeat_indel(ref_allele, var_allele, msint) {
+    let use_stratified = config.compat.homopolymer_indel_noise_model;
+    let (eff_msi, eff_msint) = if use_stratified {
+        own_msi.unwrap_or((msi, msint))
+    } else {
+        (msi, msint)
+    };
+    let Some(indel_info) = (!alt_is_dot)
+        .then(|| classify_pure_repeat_indel(ref_allele, var_allele, eff_msint, use_stratified))
+        .flatten()
+    else {
         return PolymerNoiseMetrics {
             errp_r: 0.0,
             fires: false,
         };
-    }
+    };
 
     let exact_tie = config.compat.exact_binary_half_even;
     let modality = classify_modality(config.preset);
-    let min_msi = match modality {
-        NoiseModality::ShortRead => 6.0,
-        NoiseModality::Hifi => 5.0,
-        NoiseModality::Ont => 4.0,
+
+    let msi_r = round_half_even_compat(eff_msi, 3, exact_tie);
+    let is_1bp_del = eff_msint == 1 && indel_info.is_del && indel_info.is_single_bp;
+    let is_1bp_ins = eff_msint == 1 && !indel_info.is_del && indel_info.is_single_bp;
+    let is_gc_del = is_1bp_del && indel_info.is_gc_monomer;
+
+    let min_msi = if use_stratified {
+        match modality {
+            NoiseModality::ShortRead => 6.0,
+            NoiseModality::Hifi => {
+                if is_gc_del {
+                    3.0
+                } else if is_1bp_del {
+                    4.0
+                } else {
+                    5.0
+                }
+            }
+            NoiseModality::Ont => {
+                if is_1bp_del {
+                    3.0
+                } else {
+                    4.0
+                }
+            }
+            NoiseModality::Ultima => {
+                if is_1bp_del {
+                    2.0
+                } else if is_1bp_ins {
+                    3.0
+                } else {
+                    4.0
+                }
+            }
+        }
+    } else {
+        match modality {
+            NoiseModality::ShortRead | NoiseModality::Ultima => 6.0,
+            NoiseModality::Hifi => 5.0,
+            NoiseModality::Ont => 4.0,
+        }
     };
-    let msi_r = round_half_even_compat(msi, 3, exact_tie);
     if !msi_r.is_finite() || msi_r < min_msi {
         return PolymerNoiseMetrics {
             errp_r: 0.0,
@@ -510,31 +605,85 @@ fn evaluate_polymer_noise_core(
         60.0
     };
     let p_q = 10.0_f64.powf(-q_clamped / 10.0) + 0.15 * 10.0_f64.powf(-mq_clamped / 10.0);
-    let msi_cap = msi_r.min(14.0);
+    let normal_rate = if use_stratified {
+        paired_normal_vd_dp
+            .filter(|&(vd2, dp2)| vd2 >= 1 && dp2 >= 10)
+            .map(|(vd2, dp2)| (f64::from(vd2) + 0.5) / (f64::from(dp2.max(vd2)) + 2.0))
+    } else if matches!(modality, NoiseModality::Ont) {
+        paired_normal_vd_dp
+            .filter(|&(vd2, _)| vd2 >= 1)
+            .map(|(vd2, dp2)| (f64::from(vd2) + 0.5) / (f64::from(dp2.max(vd2).max(1)) + 2.0))
+    } else {
+        None
+    };
+    let has_normal_slip = normal_rate.is_some_and(|nr| nr >= 0.005);
 
-    let (mu, rho) = match modality {
-        NoiseModality::ShortRead => {
-            let p_slip = (10.0_f64.powf(-4.90 + 0.24 * msi_cap)).min(0.025);
-            (p_slip + 0.5 * p_q, 0.002)
-        }
-        NoiseModality::Hifi => {
-            let p_slip = (10.0_f64.powf(-3.10 + 0.15 * msi_cap)).min(0.065);
-            (p_slip + 0.25 * p_q, 0.015)
-        }
-        NoiseModality::Ont => {
-            let mut p_slip = (10.0_f64.powf(-2.05 + 0.12 * msi_cap)).min(0.22);
-            if let Some((vd2, dp2)) = paired_normal_vd_dp {
-                if vd2 >= 1 {
-                    let normal_rate =
-                        (f64::from(vd2) + 0.5) / (f64::from(dp2.max(vd2).max(1)) + 2.0);
-                    if normal_rate > p_slip {
-                        p_slip = normal_rate;
-                    }
+    // Non-finite `msi_r` returned above; huge finite `msi_r` saturates via IEEE-754 `.min(cap)`.
+    let (mut p_slip, rho, q_weight) = if use_stratified {
+        match modality {
+            NoiseModality::ShortRead => {
+                let intercept = if is_1bp_del { -4.50 } else { -4.90 };
+                (
+                    (10.0_f64.powf(intercept + 0.24 * msi_r)).min(0.08),
+                    if has_normal_slip { 0.004 } else { 0.002 },
+                    0.5,
+                )
+            }
+            NoiseModality::Hifi => {
+                if is_1bp_del {
+                    let gc_shift = if indel_info.is_gc_monomer { 0.20 } else { 0.0 };
+                    (
+                        (10.0_f64.powf(-2.20 + 0.14 * msi_r + gc_shift)).min(0.20),
+                        0.018,
+                        0.25,
+                    )
+                } else {
+                    ((10.0_f64.powf(-3.10 + 0.15 * msi_r)).min(0.15), 0.015, 0.25)
                 }
             }
-            (p_slip + 0.5 * p_q, 0.030)
+            NoiseModality::Ont => {
+                let p = if is_1bp_del {
+                    (10.0_f64.powf(-1.90 + 0.12 * msi_r)).min(0.30)
+                } else {
+                    (10.0_f64.powf(-2.05 + 0.12 * msi_r)).min(0.25)
+                };
+                (p, 0.030, 0.5)
+            }
+            NoiseModality::Ultima => {
+                if is_1bp_del {
+                    ((10.0_f64.powf(-1.95 + 0.12 * msi_r)).min(0.25), 0.020, 0.5)
+                } else {
+                    ((10.0_f64.powf(-2.60 + 0.14 * msi_r)).min(0.18), 0.015, 0.5)
+                }
+            }
+        }
+    } else {
+        // Frozen `v1.1`/`v1.2`/`v1.3` behavior (`!compat.homopolymer_indel_noise_model`).
+        let msi_cap = msi_r.min(14.0);
+        match modality {
+            NoiseModality::ShortRead | NoiseModality::Ultima => (
+                (10.0_f64.powf(-4.90 + 0.24 * msi_cap)).min(0.025),
+                0.002,
+                0.5,
+            ),
+            NoiseModality::Hifi => (
+                (10.0_f64.powf(-3.10 + 0.15 * msi_cap)).min(0.065),
+                0.015,
+                0.25,
+            ),
+            NoiseModality::Ont => (
+                (10.0_f64.powf(-2.05 + 0.12 * msi_cap)).min(0.22),
+                0.030,
+                0.5,
+            ),
         }
     };
+    if let Some(nr) = normal_rate {
+        if !use_stratified || has_normal_slip {
+            p_slip = p_slip.max(nr);
+        }
+    }
+    let mu = p_slip + q_weight * p_q;
 
     let vd_eff = vd.max(0);
     let dp_eff = dp.max(vd_eff).max(1);
@@ -553,8 +702,31 @@ fn evaluate_polymer_noise_core(
 
     let af_r = round_half_even_compat(frequency, 4, exact_tie);
     let vaf_below_ceiling = match modality {
-        NoiseModality::ShortRead => af_r < 0.10,
-        NoiseModality::Hifi => af_r < 0.245,
+        NoiseModality::ShortRead => {
+            af_r < if use_stratified && has_normal_slip {
+                0.20
+            } else {
+                0.10
+            }
+        }
+        NoiseModality::Hifi => {
+            af_r < if use_stratified && has_normal_slip {
+                0.35
+            } else {
+                0.245
+            }
+        }
+        NoiseModality::Ultima => {
+            af_r < if use_stratified {
+                if has_normal_slip {
+                    0.30
+                } else {
+                    0.20
+                }
+            } else {
+                0.10
+            }
+        }
         NoiseModality::Ont => {
             if af_r >= 0.65 {
                 false
@@ -592,6 +764,7 @@ pub fn evaluate_polymer_noise(
         variant.frequency,
         variant.msi,
         variant.msint,
+        variant.own_msi,
         variant.mean_quality,
         variant.mean_mapping_quality,
         variant.duplex_cnt,
@@ -630,6 +803,7 @@ pub fn evaluate_paired_polymer_noise(
         v1.frequency,
         end_var.msi,
         end_var.msint,
+        end_var.own_msi,
         v1.mean_quality,
         v1.mean_mapping_quality,
         v1.duplex_cnt,
@@ -644,7 +818,7 @@ pub fn evaluate_paired_polymer_noise(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+    use crate::config::{CompatProfile, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
     use std::time::Instant;
 
     fn mk_indel_var(
@@ -1141,6 +1315,475 @@ mod tests {
             )
             .fires,
             "tumor bi_af=0.21875 < 0.23 must still fire PolymerNoise"
+        );
+    }
+
+    /// Real-data provenance (`Issue #232`, `Switch #65`):
+    /// - `C15-D2` HG003 HiFi `chr20:277012 TC>T` (`MSI=4`, `VD=4/35`) and `chr20:304096 AG>A`
+    ///   (`MSI=3`, GC monomer `G`, `VD=4/38`) fire `PolymerNoise`, whereas `MSI=3` A/T DEL and
+    ///   `MSI=4` INS stay `ERRP=0.0`.
+    /// - `C15-D2` / `HG002` `chr20:10153762 AAAAG>A` (`AF=0.2462 >= 0.245`) stays `PASS`.
+    /// - Paired somatic normal-rate prior (`vd2 >= 1`) fires on `Hifi`, `Ultima`, and `ShortRead`
+    ///   shared slippage while protecting clean-normal (`vd2=0`) and high-AF somatic TPs.
+    /// - Uncapped `msi` progresses monotonically (`MSI=20 > MSI=14`) and saturates cleanly at
+    ///   `MSI=100_000.0` without `NaN` or overflow.
+    /// - Frozen `COMPAT_V1_3` (`!homopolymer_indel_noise_model`) preserves exact legacy `v1.3` output.
+    #[test]
+    fn issue_232_homopolymer_stratified_model_ultima_and_frozen_isolation() {
+        use crate::config::COMPAT_V1_3;
+
+        // 1. HiFi Del/Ins + GC asymmetry
+        let hifi_cfg = Config::from_preset(WorkflowPreset::Hifi);
+        let h3_del_msi4 = mk_indel_var("TC", "T", 4, 31, 35, 4.0, 1, 40.0, 60.0);
+        let m_d4 = evaluate_polymer_noise(&h3_del_msi4, &hifi_cfg, false);
+        assert!(m_d4.fires && m_d4.errp_r >= 0.005, "got {m_d4:?}");
+
+        let h3_gc_msi3 = mk_indel_var("AG", "A", 4, 34, 38, 3.0, 1, 40.0, 60.0);
+        let m_gc3 = evaluate_polymer_noise(&h3_gc_msi3, &hifi_cfg, false);
+        assert!(m_gc3.fires && m_gc3.errp_r >= 0.005, "got {m_gc3:?}");
+
+        let at_del_msi3 = mk_indel_var("CA", "C", 4, 34, 38, 3.0, 1, 40.0, 60.0);
+        assert_eq!(
+            evaluate_polymer_noise(&at_del_msi3, &hifi_cfg, false).errp_r,
+            0.0
+        );
+
+        let ins_msi4 = mk_indel_var("T", "TC", 4, 31, 35, 4.0, 1, 40.0, 60.0);
+        assert_eq!(
+            evaluate_polymer_noise(&ins_msi4, &hifi_cfg, false).errp_r,
+            0.0
+        );
+
+        let hg2_tp = mk_indel_var("AAAAG", "A", 16, 49, 65, 18.0, 4, 36.7, 60.0);
+        assert!(!evaluate_polymer_noise(&hg2_tp, &hifi_cfg, false).fires);
+
+        // 2. Frozen `COMPAT_V1_3` isolation: `MSI=4` HiFi DEL must stay ERRP=0.0 / !fires
+        let mut hifi_v13 = hifi_cfg.clone();
+        hifi_v13.compat = COMPAT_V1_3;
+        assert_eq!(
+            evaluate_polymer_noise(&h3_del_msi4, &hifi_v13, false),
+            PolymerNoiseMetrics {
+                errp_r: 0.0,
+                fires: false
+            }
+        );
+
+        // 3. Paired somatic normal-rate prior for Hifi, Ultima, and ShortRead
+        let mut hifi_paired = hifi_cfg.clone();
+        hifi_paired.bam = "t.bam|n.bam".to_string();
+        let hifi_t_slip = mk_indel_var("CT", "C", 18, 42, 60, 6.0, 1, 35.0, 60.0); // AF=0.30
+        let hifi_n_slip = mk_indel_var("CT", "C", 10, 40, 50, 6.0, 1, 35.0, 60.0); // ~0.20
+        assert!(
+            evaluate_paired_polymer_noise(
+                &hifi_t_slip,
+                &hifi_n_slip,
+                &hifi_t_slip,
+                "C",
+                "LikelySomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .fires
+        );
+        let hifi_n_clean = mk_indel_var("CT", "C", 0, 50, 50, 6.0, 1, 35.0, 60.0);
+        assert!(
+            !evaluate_paired_polymer_noise(
+                &hifi_t_slip,
+                &hifi_n_clean,
+                &hifi_t_slip,
+                "C",
+                "StrongSomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .fires
+        );
+        let hifi_t_high = mk_indel_var("CT", "C", 45, 15, 60, 6.0, 1, 35.0, 60.0); // AF=0.75
+        let hifi_n_low = mk_indel_var("CT", "C", 2, 48, 50, 6.0, 1, 35.0, 60.0);
+        assert!(
+            !evaluate_paired_polymer_noise(
+                &hifi_t_high,
+                &hifi_n_low,
+                &hifi_t_high,
+                "C",
+                "LikelySomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .fires
+        );
+
+        let mut ultima_paired = Config::from_preset(WorkflowPreset::Ultima);
+        ultima_paired.bam = "t.bam|n.bam".to_string();
+        let u_del_msi2 = mk_indel_var("CT", "C", 8, 92, 100, 2.0, 1, 30.0, 60.0);
+        let u_n_slip = mk_indel_var("CT", "C", 5, 95, 100, 2.0, 1, 30.0, 60.0);
+        assert!(
+            evaluate_paired_polymer_noise(
+                &u_del_msi2,
+                &u_n_slip,
+                &u_del_msi2,
+                "C",
+                "LikelySomatic",
+                false,
+                false,
+                &ultima_paired,
+            )
+            .fires
+        );
+        let u_ins_msi2 = mk_indel_var("C", "CT", 8, 92, 100, 2.0, 1, 30.0, 60.0);
+        assert_eq!(
+            evaluate_polymer_noise(&u_ins_msi2, &ultima_paired, false).errp_r,
+            0.0
+        );
+        let u_ins_msi3 = mk_indel_var("C", "CT", 3, 97, 100, 3.0, 1, 30.0, 60.0);
+        assert!(evaluate_polymer_noise(&u_ins_msi3, &ultima_paired, false).fires);
+        let u_egfr = mk_indel_var("GGAATTAAGAGAAGCA", "G", 5, 95, 100, 8.0, 1, 35.0, 60.0);
+        assert_eq!(
+            evaluate_polymer_noise(&u_egfr, &ultima_paired, false).errp_r,
+            0.0
+        );
+        let mut u_hot = u_del_msi2.clone();
+        u_hot.is_hotspot = true;
+        assert!(!evaluate_polymer_noise(&u_hot, &ultima_paired, false).fires);
+        let mut u_dup = u_del_msi2.clone();
+        u_dup.duplex_cnt = 1;
+        assert!(!evaluate_polymer_noise(&u_dup, &ultima_paired, false).fires);
+
+        let mut sr_paired = Config {
+            compat: COMPAT_OFF,
+            preset: Some(WorkflowPreset::Wgs),
+            bam: "t.bam|n.bam".to_string(),
+            noise_model: Some(NoiseModelConfig::default()),
+            ..Config::default()
+        };
+        let sr_t = mk_indel_var("AT", "A", 14, 86, 100, 10.0, 1, 35.0, 60.0); // AF=0.14
+        let sr_n = mk_indel_var("AT", "A", 6, 94, 100, 10.0, 1, 35.0, 60.0);
+        assert!(
+            evaluate_paired_polymer_noise(
+                &sr_t,
+                &sr_n,
+                &sr_t,
+                "A",
+                "LikelySomatic",
+                false,
+                false,
+                &sr_paired,
+            )
+            .fires
+        );
+        sr_paired.compat = COMPAT_V1_3;
+        assert!(
+            !evaluate_paired_polymer_noise(
+                &sr_t,
+                &sr_n,
+                &sr_t,
+                "A",
+                "LikelySomatic",
+                false,
+                false,
+                &sr_paired,
+            )
+            .fires,
+            "frozen COMPAT_V1_3 ShortRead must keep legacy 0.10 ceiling and no normal prior"
+        );
+
+        // 4. Uncapped MSI progression beyond legacy `min(14.0)` cliff & huge-MSI saturation without NaN/Inf
+        sr_paired.compat = COMPAT_OFF;
+        let sr_msi14 = mk_indel_var("C", "CA", 8, 92, 100, 14.0, 1, 35.0, 60.0);
+        let sr_msi20 = mk_indel_var("C", "CA", 8, 92, 100, 20.0, 1, 35.0, 60.0);
+        let sr_msi_huge = mk_indel_var("C", "CA", 8, 92, 100, 100_000.0, 1, 35.0, 60.0);
+        let e14 = evaluate_polymer_noise(&sr_msi14, &sr_paired, false).errp_r;
+        let e20 = evaluate_polymer_noise(&sr_msi20, &sr_paired, false).errp_r;
+        let ehuge = evaluate_polymer_noise(&sr_msi_huge, &sr_paired, false).errp_r;
+        assert!(
+            e20 > e14,
+            "expected uncapped MSI=20 ({e20}) > MSI=14 ({e14})"
+        );
+        assert!(
+            ehuge.is_finite() && ehuge >= e20 && ehuge < 1.0,
+            "huge MSI must saturate cleanly without NaN/Inf, got {ehuge}"
+        );
+
+        // 5. Frozen `COMPAT_V1_3` isolation for `--preset ultima` (no Switch #65 bypass).
+        let mut ultima_v13 = Config::from_preset(WorkflowPreset::Ultima);
+        ultima_v13.compat = COMPAT_V1_3;
+        assert_eq!(
+            evaluate_polymer_noise(&u_del_msi2, &ultima_v13, false),
+            PolymerNoiseMetrics {
+                errp_r: 0.0,
+                fires: false
+            },
+            "--preset ultima --compat=v1.3 must stay on frozen legacy ShortRead gate"
+        );
+        let mut ultima_no65 = Config::from_preset(WorkflowPreset::Ultima);
+        ultima_no65.compat = CompatProfile::without_switch(64).expect("without_switch(64)");
+        assert_eq!(
+            evaluate_polymer_noise(&u_del_msi2, &ultima_no65, false).errp_r,
+            0.0,
+            "without_switch(64) must disable Ultima stratified MSI=2 gate"
+        );
+
+        // 6. Non-homopolymer flanking-repeat `tmsi` immunity (`own_msi` vs `msi`).
+        let mut adj_rep = mk_indel_var("AC", "A", 4, 34, 38, 4.0, 1, 40.0, 60.0);
+        adj_rep.own_msi = Some((1.0, 1));
+        assert_eq!(
+            evaluate_polymer_noise(&adj_rep, &hifi_cfg, false).errp_r,
+            0.0,
+            "HiFi non-homopolymer C DEL next to AAAA must use own_msi=1"
+        );
+        assert_eq!(
+            evaluate_polymer_noise(&adj_rep, &ultima_paired, false).errp_r,
+            0.0,
+            "Ultima non-homopolymer C DEL next to AAAA must use own_msi=1"
+        );
+
+        // 7. Multi-bp monomer deletion (`k=3`, `TAAA>T`, `msint=1`) routes to STR/multi-bp bucket.
+        let multi_bp_mono = mk_indel_var("TAAA", "T", 4, 31, 35, 4.0, 1, 40.0, 60.0);
+        assert_eq!(
+            evaluate_polymer_noise(&multi_bp_mono, &hifi_cfg, false).errp_r,
+            0.0,
+            "HiFi 3-bp monomer deletion at MSI=4 must route to STR min_msi=5"
+        );
+
+        // 8. Shallow-normal (`dp2 < 10`) and trace TiN (`nr < 0.005`) guards.
+        let shallow_n0 = mk_indel_var("CT", "C", 1, 0, 0, 6.0, 1, 35.0, 60.0);
+        let shallow_n5 = mk_indel_var("CT", "C", 1, 4, 5, 6.0, 1, 35.0, 60.0);
+        assert!(
+            !evaluate_paired_polymer_noise(
+                &hifi_t_slip,
+                &shallow_n0,
+                &hifi_t_slip,
+                "C",
+                "LikelySomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .fires,
+            "shallow normal dp2=0 must not trigger paired normal prior"
+        );
+        assert!(
+            !evaluate_paired_polymer_noise(
+                &hifi_t_slip,
+                &shallow_n5,
+                &hifi_t_slip,
+                "C",
+                "LikelySomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .fires,
+            "shallow normal dp2=5 must not trigger paired normal prior"
+        );
+        let sr_t15 = mk_indel_var("AT", "A", 15, 85, 100, 14.0, 1, 35.0, 60.0); // AF=0.15
+        let sr_n_tin = mk_indel_var("AT", "A", 1, 499, 500, 14.0, 1, 35.0, 60.0); // nr=0.003 < 0.005
+        assert!(
+            !evaluate_paired_polymer_noise(
+                &sr_t15,
+                &sr_n_tin,
+                &sr_t15,
+                "A",
+                "LikelySomatic",
+                false,
+                false,
+                &sr_paired,
+            )
+            .fires,
+            "trace TiN vd2=1/500 (nr=0.003) must not lift ShortRead VAF ceiling above 0.10"
+        );
+
+        // 9. Edge cases: NaN/Inf/negative MSI, lowercase GC, invalid bases, Ont DEL MSI=3, Ultima STR MSI=3 vs 4.
+        for bad_msi in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0] {
+            let v_bad = mk_indel_var("GC", "G", 4, 31, 35, bad_msi, 1, 35.0, 60.0);
+            assert_eq!(evaluate_polymer_noise(&v_bad, &hifi_cfg, false).errp_r, 0.0);
+        }
+        assert!(
+            evaluate_polymer_noise(
+                &mk_indel_var("ag", "a", 4, 34, 38, 3.0, 1, 40.0, 60.0),
+                &hifi_cfg,
+                false
+            )
+            .fires
+        );
+        for (r, a) in [("TN", "T"), ("A", "A*"), ("A", "A."), (".", ".A")] {
+            assert!(!is_pure_repeat_indel(r, a, 1), "must reject ({r}, {a})");
+        }
+        let ont_cfg = Config::from_preset(WorkflowPreset::Ont);
+        assert!(
+            evaluate_polymer_noise(
+                &mk_indel_var("CA", "C", 4, 36, 40, 3.0, 1, 20.0, 60.0),
+                &ont_cfg,
+                false
+            )
+            .fires
+        );
+        assert_eq!(
+            evaluate_polymer_noise(
+                &mk_indel_var("C", "CA", 4, 36, 40, 3.0, 1, 20.0, 60.0),
+                &ont_cfg,
+                false
+            )
+            .errp_r,
+            0.0
+        );
+        assert_eq!(
+            evaluate_polymer_noise(
+                &mk_indel_var("CAT", "C", 4, 96, 100, 3.0, 2, 30.0, 60.0),
+                &ultima_paired,
+                false
+            )
+            .errp_r,
+            0.0
+        );
+        assert!(
+            evaluate_polymer_noise(
+                &mk_indel_var("CAT", "C", 3, 97, 100, 4.0, 2, 30.0, 60.0),
+                &ultima_paired,
+                false
+            )
+            .fires
+        );
+
+        // 10. Non-ACGT frozen-tier parity, trace TiN `p_slip` non-lift, exact `dp2=10`/`nr=0.005`
+        //     boundaries, `own_msi=NaN`, and paired `end_var.own_msi` precedence.
+        let mut sr_v13 = Config::from_preset(WorkflowPreset::Wgs);
+        sr_v13.compat = COMPAT_V1_3;
+        sr_v13.noise_model = Some(NoiseModelConfig {
+            max_errp: 0.005,
+            annotate_only: false,
+        });
+        let gn_del = mk_indel_var("GN", "G", 1, 99, 100, 6.0, 1, 35.0, 60.0);
+        assert!(
+            evaluate_polymer_noise(&gn_del, &sr_v13, false).errp_r > 0.0,
+            "frozen v1.3 must keep legacy non-ACGT evaluation for GN>G"
+        );
+        assert_eq!(
+            evaluate_polymer_noise(&gn_del, &sr_paired, false).errp_r,
+            0.0,
+            "Switch 65 must reject non-ACGT GN>G"
+        );
+
+        let sr_t1_msi6 = mk_indel_var("AT", "A", 1, 99, 100, 6.0, 1, 35.0, 60.0);
+        let sr_n_zero500 = mk_indel_var("AT", "A", 0, 500, 500, 6.0, 1, 35.0, 60.0);
+        let sr_n_tin500 = mk_indel_var("AT", "A", 1, 499, 500, 6.0, 1, 35.0, 60.0);
+        let errp_zero = evaluate_paired_polymer_noise(
+            &sr_t1_msi6,
+            &sr_n_zero500,
+            &sr_t1_msi6,
+            "A",
+            "LikelySomatic",
+            false,
+            false,
+            &sr_paired,
+        )
+        .errp_r;
+        let errp_tin = evaluate_paired_polymer_noise(
+            &sr_t1_msi6,
+            &sr_n_tin500,
+            &sr_t1_msi6,
+            "A",
+            "LikelySomatic",
+            false,
+            false,
+            &sr_paired,
+        )
+        .errp_r;
+        assert_eq!(
+            errp_tin, errp_zero,
+            "trace TiN vd2=1/500 (nr=0.003 < 0.005) must not lift ShortRead p_slip"
+        );
+
+        let sr_n_dp10 = mk_indel_var("AT", "A", 1, 9, 10, 6.0, 1, 35.0, 60.0);
+        let errp_dp10 = evaluate_paired_polymer_noise(
+            &sr_t1_msi6,
+            &sr_n_dp10,
+            &sr_t1_msi6,
+            "A",
+            "LikelySomatic",
+            false,
+            false,
+            &sr_paired,
+        )
+        .errp_r;
+        assert!(
+            errp_dp10 > errp_zero,
+            "exact dp2=10 (vd2=1, nr=0.125) must activate paired normal prior"
+        );
+
+        let sr_n_298 = mk_indel_var("AT", "A", 1, 297, 298, 6.0, 1, 35.0, 60.0); // nr = 1.5/300 = 0.005
+        let sr_n_299 = mk_indel_var("AT", "A", 1, 298, 299, 6.0, 1, 35.0, 60.0); // nr = 1.5/301 < 0.005
+        let errp_298 = evaluate_paired_polymer_noise(
+            &sr_t1_msi6,
+            &sr_n_298,
+            &sr_t1_msi6,
+            "A",
+            "LikelySomatic",
+            false,
+            false,
+            &sr_paired,
+        )
+        .errp_r;
+        let errp_299 = evaluate_paired_polymer_noise(
+            &sr_t1_msi6,
+            &sr_n_299,
+            &sr_t1_msi6,
+            "A",
+            "LikelySomatic",
+            false,
+            false,
+            &sr_paired,
+        )
+        .errp_r;
+        assert!(
+            errp_298 > errp_zero && errp_299 == errp_zero,
+            "exact nr=0.005 (dp2=298) must activate while dp2=299 must not: 298={errp_298}, 299={errp_299}, base={errp_zero}"
+        );
+
+        let mut nan_own = mk_indel_var("GC", "G", 4, 31, 35, 6.0, 1, 35.0, 60.0);
+        nan_own.own_msi = Some((f64::NAN, 1));
+        assert_eq!(
+            evaluate_polymer_noise(&nan_own, &hifi_cfg, false).errp_r,
+            0.0
+        );
+
+        let mut v1_own6 = mk_indel_var("AC", "A", 4, 34, 38, 6.0, 1, 40.0, 60.0);
+        v1_own6.own_msi = Some((6.0, 1));
+        let mut end_own1 = mk_indel_var("AC", "A", 4, 34, 38, 6.0, 1, 40.0, 60.0);
+        end_own1.own_msi = Some((1.0, 1));
+        let n_clean = mk_indel_var("AC", "A", 0, 40, 40, 6.0, 1, 40.0, 60.0);
+        assert_eq!(
+            evaluate_paired_polymer_noise(
+                &v1_own6,
+                &n_clean,
+                &end_own1,
+                "A",
+                "LikelySomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .errp_r,
+            0.0,
+            "paired evaluation must use end_var.own_msi (1.0) over v1.own_msi (6.0)"
+        );
+        assert!(
+            evaluate_paired_polymer_noise(
+                &end_own1,
+                &n_clean,
+                &v1_own6,
+                "A",
+                "LikelySomatic",
+                false,
+                false,
+                &hifi_paired,
+            )
+            .errp_r
+                > 0.0,
+            "paired evaluation must use end_var.own_msi (6.0) over v1.own_msi (1.0)"
         );
     }
 }

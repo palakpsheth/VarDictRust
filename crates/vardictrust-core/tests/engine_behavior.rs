@@ -11204,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 64);
+        assert_eq!(COMPAT_SWITCH_COUNT, 65);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -15326,8 +15326,66 @@ mod vcf_all_alleles_and_compat_off {
             (fa64, cram64)
         };
 
+        // Switch 65 (index 64, `homopolymer_indel_noise_model`):
+        // Short-read `MSI=10` 1-bp GC monomer DEL (`GC>G`, `VD=3/60`, `AF=0.05`) with
+        // `noise_model=0.005` and `preset: None` (so all 4 matrix laws can toggle `compat`
+        // including `COMPAT_VARDICTJAVA_1_8_3`): legacy `v1.3` yields `ERRP~0.0028 < 0.005`
+        // (`PASS`) while Switch 65 yields `ERRP~0.0186 >= 0.005` (`PolymerNoise`).
+        // HiFi `MSI=3..4` GC/AT DEL asymmetry is covered in `noise::tests` and live `P10a` checks.
+        let (fa65, bam65) = {
+            let mut ref65: Vec<u8> = b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGGATTTTTGCTAGCTAGCGATCGTTAGCATCGTAGCGATCGTAGCTAGCGATCGTTAGCATCGATCGTAGC".to_vec();
+            // Guarantee a clean 10-bp `CCCCCCCCCC` homopolymer flanked by non-C bases (`GCCCCCCCCCCA` at 0-based 64..76).
+            ref65[64..76].copy_from_slice(b"GCCCCCCCCCCA");
+            let fa65 = write_multi_contig_fasta(dir.path(), "m_w65_hpdel", &[("chr20", &ref65)]);
+            let mut recs = Vec::with_capacity(60);
+            let cigar_ref = [(ref65.len(), Kind::Match)];
+            let cigar_del = [
+                (65usize, Kind::Match),
+                (1usize, Kind::Deletion),
+                (ref65.len() - 66, Kind::Match),
+            ];
+            let mut del_seq = Vec::with_capacity(ref65.len() - 1);
+            del_seq.extend_from_slice(&ref65[..65]);
+            del_seq.extend_from_slice(&ref65[66..]);
+            for k in 0..60usize {
+                let is_del = k < 3;
+                let ops: &[(usize, Kind)] = if is_del { &cigar_del } else { &cigar_ref };
+                let cigar: noodles::sam::alignment::record_buf::Cigar = ops
+                    .iter()
+                    .map(|&(len, kind)| noodles::sam::alignment::record::cigar::Op::new(kind, len))
+                    .collect();
+                let seq = if is_del {
+                    del_seq.clone()
+                } else {
+                    ref65.clone()
+                };
+                let qual_len = seq.len();
+                let rec = noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(format!("w65_{k}"))
+                    .set_flags(if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    })
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(1usize).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(cigar)
+                    .set_sequence(seq.into())
+                    .set_quality_scores(vec![40u8; qual_len].into())
+                    .build();
+                recs.push(rec);
+            }
+            let bam65 = dir.path().join("m_w65_hpdel.bam");
+            write_multi_contig_bam(&bam65, &[("chr20", ref65.len())], recs)
+                .expect("write m_w65_hpdel.bam");
+            (fa65, bam65)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 64 switches across the 4 laws!
+        // Exhaustively execute all 65 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u128 << COMPAT_SWITCH_COUNT) - 1;
@@ -16045,6 +16103,19 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                64 => Config {
+                    reference: fa65.to_string_lossy().into_owned(),
+                    bam: bam65.to_string_lossy().into_owned(),
+                    sample: "S_W65".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr20:50-85".to_string()),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    min_reads: 2,
+                    realign: 0,
+                    noise_model: Some(vardictrust_core::noise::NoiseModelConfig::default()),
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -16458,6 +16529,20 @@ mod vcf_all_alleles_and_compat_off {
                             .iter()
                             .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
                             && !var_s.lines().any(|l| l.contains("<dup"))
+                    }
+                    64 => {
+                        // Switch 65 applies homopolymer-stratified `PolymerNoise` on `MSI=10`
+                        // short-read 1-bp monomer DEL (`GC>G`, `VD=3/60`, `AF=0.05`), where
+                        // legacy `v1.3` yields `ERRP~0.0028 < 0.005` while Switch 65 yields
+                        // `ERRP~0.0186 >= 0.005`.
+                        rows.iter().any(|r| {
+                            let cols: Vec<&str> = r.split('\t').collect();
+                            cols.len() >= 8
+                                && cols[0] == "chr20"
+                                && cols[3] == "GC"
+                                && cols[4] == "G"
+                                && cols[6].split(';').any(|f| f == "PolymerNoise")
+                        })
                     }
                     _ => unreachable!(),
                 }
@@ -21099,6 +21184,259 @@ mod vcf_all_alleles_and_compat_off {
                 && h01_row.ends_with(":8903002"),
             "Issue #197: Diploid GT Lock must resolve single-haplotype HP=2 skew (AF=0.8125, ah2=13, ah1=0, rh1=3) to phased GT=0|1 with PS=8903002, got: {h01_row}"
         );
+    }
+
+    /// Synthetic end-to-end fixture calibrated to `C11-D2` UG100 flow-homopolymer parameters
+    /// (`Issue #232`): validates `--preset ultima` (`##VarDictRustCompat=off`,
+    /// `##VarDictRustPreset=ultima`, `##FILTER=<ID=NM5.25,`, absence of `FORMAT/PS`/`HapBias`),
+    /// default `--noise-model=0.005` 1-bp homopolymer DEL `PolymerNoise` filtering, non-homopolymer
+    /// flanking-repeat `tmsi` immunity (`own_msi=1`), exact `ERRP=0` SNV immunity,
+    /// `--noise-model=annotate`, `--noise-model=off`, `Tiled == Untiled`, and `BAM == CRAM` parity.
+    #[test]
+    fn preset_ultima_tiled_cram_and_noise_model_off_e2e() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        // 160 bp synthetic reference with a clean `CC` (`MSI=2`) homopolymer at 0-based 70..72,
+        // a clean SNV site at 0-based 40 (`A -> G`), and a non-homopolymer `C` right after `AAAA`
+        // at 0-based 105..113 (`GAAAACGT`). Stagger 140 bp read starts across 1..=15 so PSTD=1.
+        let mut ref_seq: Vec<u8> = b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGTAGTATGGCCATAGTAGCGATCGTTAGCATCGTAGCGATCGTAGCTAGCGATCGTTAGCATCGATCGTAGCATCGTAAGCGATCCGTTAGCATCGATC".to_vec();
+        ref_seq[40] = b'A';
+        ref_seq[69..73].copy_from_slice(b"GCCA");
+        ref_seq[105..113].copy_from_slice(b"GAAAACGT");
+        let fa_path = write_multi_contig_fasta(dir.path(), "ultima_e2e", &[("chr1", &ref_seq)]);
+        let mut snv_ref = ref_seq.clone();
+        snv_ref[40] = b'G';
+        let read_span = 140usize;
+        let mut recs = Vec::with_capacity(50);
+        for k in 0..50usize {
+            let start0 = k % 15; // 0-based 0..=14; covers 14..=140 (all 3 sites: 40, 70, 110)
+            let end0 = start0 + read_span;
+            let flags = if k % 2 == 1 {
+                Flags::REVERSE_COMPLEMENTED
+            } else {
+                Flags::empty()
+            };
+            let (name, cigar_ops, seq, q, nm): (String, Vec<(usize, Kind)>, Vec<u8>, u8, i32) =
+                if k < 4 {
+                    let left_m = 70 - start0;
+                    let right_m = end0 - 71;
+                    let mut dseq = Vec::with_capacity(read_span - 1);
+                    dseq.extend_from_slice(&ref_seq[start0..70]);
+                    dseq.extend_from_slice(&ref_seq[71..end0]);
+                    (
+                        format!("ult_del_{k}"),
+                        vec![
+                            (left_m, Kind::Match),
+                            (1usize, Kind::Deletion),
+                            (right_m, Kind::Match),
+                        ],
+                        dseq,
+                        30,
+                        1,
+                    )
+                } else if k < 10 {
+                    (
+                        format!("ult_snv_{k}"),
+                        vec![(read_span, Kind::Match)],
+                        snv_ref[start0..end0].to_vec(),
+                        35,
+                        1,
+                    )
+                } else if k < 14 {
+                    let left_m = 110 - start0;
+                    let right_m = end0 - 111;
+                    let mut dseq = Vec::with_capacity(read_span - 1);
+                    dseq.extend_from_slice(&ref_seq[start0..110]);
+                    dseq.extend_from_slice(&ref_seq[111..end0]);
+                    (
+                        format!("ult_adj_{k}"),
+                        vec![
+                            (left_m, Kind::Match),
+                            (1usize, Kind::Deletion),
+                            (right_m, Kind::Match),
+                        ],
+                        dseq,
+                        35,
+                        1,
+                    )
+                } else {
+                    (
+                        format!("ult_ref_{k}"),
+                        vec![(read_span, Kind::Match)],
+                        ref_seq[start0..end0].to_vec(),
+                        35,
+                        0,
+                    )
+                };
+            let cigar: noodles::sam::alignment::record_buf::Cigar = cigar_ops
+                .into_iter()
+                .map(|(len, kind)| noodles::sam::alignment::record::cigar::Op::new(kind, len))
+                .collect();
+            let qual_len = seq.len();
+            let mut data = noodles::sam::alignment::record_buf::Data::default();
+            data.insert(
+                noodles::sam::alignment::record::data::field::Tag::EDIT_DISTANCE,
+                noodles::sam::alignment::record_buf::data::field::Value::from(nm),
+            );
+            recs.push(
+                noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(name)
+                    .set_flags(flags)
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(start0 + 1).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(cigar)
+                    .set_sequence(seq.into())
+                    .set_quality_scores(vec![q; qual_len].into())
+                    .set_data(data)
+                    .build(),
+            );
+        }
+        let bam_path = dir.path().join("ultima_e2e.bam");
+        let cram_path = dir.path().join("ultima_e2e.cram");
+        write_multi_contig_bam(&bam_path, &[("chr1", ref_seq.len())], recs.clone())
+            .expect("write ultima BAM");
+        let ref_str = ref_seq.clone();
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence(
+                "chr1",
+                noodles::sam::header::record::value::Map::<
+                    noodles::sam::header::record::value::map::ReferenceSequence,
+                >::new(std::num::NonZeroUsize::new(ref_seq.len()).unwrap()),
+            )
+            .build();
+        let repo = noodles::fasta::Repository::new(vec![noodles::fasta::Record::new(
+            noodles::fasta::record::Definition::new("chr1", None),
+            noodles::fasta::record::Sequence::from(ref_str),
+        )]);
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &recs {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+        }
+        let crai = noodles::cram::fs::index(&cram_path).unwrap();
+        noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+
+        let mut cfg = Config::from_preset(WorkflowPreset::Ultima);
+        cfg.reference = fa_path.to_string_lossy().into_owned();
+        cfg.bam = bam_path.to_string_lossy().into_owned();
+        cfg.sample = "ULTIMA_S".to_string();
+        cfg.sample_explicit = true;
+        cfg.region = Some("chr1:30-125".to_string());
+        cfg.realign = 0;
+
+        let vcf_bam = run_core_vcf(&cfg).expect("ultima BAM");
+        let mut cfg_tiled = cfg.clone();
+        cfg_tiled.tile_size = Some(25);
+        let vcf_tiled = run_core_vcf(&cfg_tiled).expect("ultima tiled");
+        let mut cfg_cram = cfg.clone();
+        cfg_cram.bam = cram_path.to_string_lossy().into_owned();
+        let vcf_cram = run_core_vcf(&cfg_cram).expect("ultima CRAM");
+
+        assert!(vcf_bam.contains("##VarDictRustCompat=off\n"));
+        assert!(vcf_bam.contains("##VarDictRustPreset=ultima\n"));
+        assert!(vcf_bam.contains("##FILTER=<ID=NM5.25,"));
+        assert!(vcf_bam.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(vcf_bam.contains("##FILTER=<ID=PolymerNoise,"));
+        assert!(!vcf_bam.contains("##FORMAT=<ID=PS,"));
+        assert!(!vcf_bam.contains("##FILTER=<ID=HapBias,"));
+        assert_eq!(
+            extract_variants(&vcf_bam),
+            extract_variants(&vcf_tiled),
+            "Tiled == Untiled required for --preset ultima"
+        );
+        assert_eq!(
+            extract_variants(&vcf_bam),
+            extract_variants(&vcf_cram),
+            "BAM == CRAM required for --preset ultima"
+        );
+
+        let info_val = |row: &str, key: &str| -> String {
+            row.split('\t')
+                .nth(7)
+                .unwrap()
+                .split(';')
+                .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+                .unwrap_or("")
+                .to_string()
+        };
+        let rows = extract_variants(&vcf_bam);
+        let snv_row = rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t41\t.\tA\tG\t"))
+            .expect("SNV row at chr1:41");
+        assert_eq!(snv_row.split('\t').nth(6).unwrap(), "PASS");
+        assert_eq!(info_val(snv_row, "ERRP"), "0");
+
+        let del_row = rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t70\t.\tGC\tG\t"))
+            .expect("1-bp flow-homopolymer DEL row at chr1:70");
+        assert_eq!(
+            del_row.split('\t').nth(6).unwrap(),
+            "PolymerNoise",
+            "Ultima MSI=2 1-bp DEL must trigger exact PolymerNoise: {del_row}"
+        );
+        let del_errp: f64 = info_val(del_row, "ERRP").parse().expect("del ERRP float");
+        assert!(
+            del_errp >= 0.005,
+            "expected DEL ERRP >= 0.005, got {del_errp}"
+        );
+
+        // Non-homopolymer C DEL immediately 3' of AAAA (`INFO/MSI=4` from flanking `tmsi`,
+        // `own_msi=1`): must stay PASS with exact `ERRP=0`.
+        let adj_row = rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t110\t.\tAC\tA\t"))
+            .expect("non-homopolymer flanking-repeat DEL row at chr1:110");
+        assert_eq!(
+            adj_row.split('\t').nth(6).unwrap(),
+            "PASS",
+            "non-homopolymer DEL next to AAAA must stay PASS: {adj_row}"
+        );
+        assert_eq!(
+            info_val(adj_row, "ERRP"),
+            "0",
+            "non-homopolymer DEL next to AAAA must emit exact ERRP=0: {adj_row}"
+        );
+
+        // `--noise-model=annotate`: emits ERRP >= 0.005 while keeping FILTER=PASS.
+        let mut cfg_ann = cfg.clone();
+        cfg_ann.noise_model = Some(vardictrust_core::noise::NoiseModelConfig::annotate());
+        let vcf_ann = run_core_vcf(&cfg_ann).expect("ultima noise_model=annotate");
+        assert!(vcf_ann.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(!vcf_ann.contains("ID=PolymerNoise,"));
+        let ann_rows = extract_variants(&vcf_ann);
+        let ann_del = ann_rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t70\t.\tGC\tG\t"))
+            .expect("annotate DEL row");
+        assert_eq!(ann_del.split('\t').nth(6).unwrap(), "PASS");
+        let ann_errp: f64 = info_val(ann_del, "ERRP").parse().expect("ann ERRP float");
+        assert!(ann_errp >= 0.005);
+
+        let mut cfg_off = cfg.clone();
+        cfg_off.noise_model = None;
+        let vcf_off = run_core_vcf(&cfg_off).expect("ultima noise_model=off");
+        assert!(!vcf_off.contains("ID=ERRP,"));
+        assert!(!vcf_off.contains("ID=PolymerNoise,"));
+        assert!(!vcf_off.contains(";ERRP="));
+        let off_rows = extract_variants(&vcf_off);
+        let off_del = off_rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t70\t.\tGC\tG\t"))
+            .expect("noise_model=off DEL row");
+        assert_eq!(off_del.split('\t').nth(6).unwrap(), "PASS");
     }
 
     /// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969`

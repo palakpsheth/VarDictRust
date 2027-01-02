@@ -303,7 +303,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "        --preset)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"wgs wes amplicon ctdna hifi ont\" -- \"${{val}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"wgs wes amplicon ctdna hifi ont ultima\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -381,7 +381,7 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
             "{_alternative \"keywords:hotspot mode:(builtin builtin-solid builtin-heme off)\" \"files:hotspot file:_files\"}"
         }
         "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off)",
-        "preset" => "(wgs wes amplicon ctdna hifi ont)",
+        "preset" => "(wgs wes amplicon ctdna hifi ont ultima)",
         "orientation_bias" => "(0.10\\:0.80\\:0.01 learn annotate off)",
         "noise_model" => "(0.005 annotate off)",
         "sv" => "(local graph full off)",
@@ -516,7 +516,7 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
             "compat" => line.push_str(
                 " -f -a 'vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off'",
             ),
-            "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont'"),
+            "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont ultima'"),
             "orientation_bias" => line.push_str(" -f -a '0.10:0.80:0.01 learn annotate off'"),
             "noise_model" => line.push_str(" -f -a '0.005 annotate off'"),
             "sv" => line.push_str(" -f -a 'local graph full off'"),
@@ -663,7 +663,7 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         out,
         "{}",
         escape_roff(
-            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; opt-in --sv=local|graph|full (with --compat=off) emits ##VarDictRustSv=mode=local|graph|full; long-read --preset hifi|ont emits phased FORMAT/GT with FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias."
+            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; opt-in --sv=local|graph|full (with --compat=off) emits ##VarDictRustSv=mode=local|graph|full; --preset ultima enables flow-homopolymer-stratified --noise-model=0.005 (keeping --vcf-max-nm 5.25); long-read --preset hifi|ont enable --noise-model=0.005 and emit phased FORMAT/GT with FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias."
         )
     )?;
     writeln!(out, ".PP")?;
@@ -845,8 +845,8 @@ mod tests {
             "manpage missing --orientation-bias, --noise-model, --methylation, --hotspot, or --sv"
         );
         assert!(
-            man_txt.contains("63 CompatProfile"),
-            "manpage missing 63 CompatProfile switch count"
+            man_txt.contains("65 CompatProfile"),
+            "manpage missing 65 CompatProfile switch count"
         );
     }
 }

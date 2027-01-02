@@ -1296,6 +1296,9 @@ pub struct Variant {
     pub msi: f64,
     /// Microsatellite unit length in bp.
     pub msint: i32,
+    /// Variant's own repeat-unit `(msi, msint)` before flanking-repeat `tmsi` overwrite
+    /// (`Issue #232` Switch `#65` homopolymer noise model; `INFO/MSI` stays unchanged).
+    pub own_msi: Option<(f64, i32)>,
     /// Average mismatches for reads with variant.
     pub nm: f64,
     /// Number of high-quality reads with variant.
@@ -1746,6 +1749,7 @@ impl Variant {
             shift3: 0,
             msi: 0.0,
             msint: 0,
+            own_msi: None,
             nm: 0.0,
             hicnt: 0,
             hicov: 0,
@@ -1810,6 +1814,7 @@ impl Variant {
             shift3: 0,
             msi: 0.0,
             msint: 0,
+            own_msi: None,
             nm: 0.0,
             hicnt: 0,
             hicov: 0,

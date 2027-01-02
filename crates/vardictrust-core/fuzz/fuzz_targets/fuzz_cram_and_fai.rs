@@ -791,6 +791,7 @@ fn exercise_alignment_and_runner(
         config.preset = match sub_mode & 3 {
             1 => Some(WorkflowPreset::Hifi),
             2 => Some(WorkflowPreset::Ont),
+            3 => Some(WorkflowPreset::Ultima),
             _ => None,
         };
     }

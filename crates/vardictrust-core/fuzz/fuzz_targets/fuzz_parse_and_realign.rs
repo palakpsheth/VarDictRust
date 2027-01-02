@@ -665,10 +665,10 @@ fn exercise_long_read_overhang_and_ext_feed(base_cfg: &Config, payload: &[u8], c
         return;
     }
 
-    let preset = if (ctrl_byte & 1) == 0 {
-        WorkflowPreset::Hifi
-    } else {
-        WorkflowPreset::Ont
+    let preset = match ctrl_byte % 3 {
+        0 => WorkflowPreset::Hifi,
+        1 => WorkflowPreset::Ont,
+        _ => WorkflowPreset::Ultima,
     };
     let mut untiled_cfg = Config::from_preset(preset);
     untiled_cfg.reference = cached_fa.to_string_lossy().into_owned();
@@ -1144,6 +1144,7 @@ fuzz_target!(|data: &[u8]| {
         config.preset = match (mode_bits >> 3) & 3 {
             1 => Some(WorkflowPreset::Hifi),
             2 => Some(WorkflowPreset::Ont),
+            3 => Some(WorkflowPreset::Ultima),
             _ => None,
         };
     }

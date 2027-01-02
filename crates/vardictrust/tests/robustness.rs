@@ -10836,6 +10836,7 @@ fn workflow_presets_cli_end_to_end() {
             "ctdna",
             "hifi",
             "ont",
+            "ultima",
             "orientation-bias",
             "noise-model",
             "methylation",

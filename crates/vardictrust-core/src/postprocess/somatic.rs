@@ -261,6 +261,7 @@ fn build_somatic_pileup_ref_row(
             tumor.shift3 = r2.shift3;
             tumor.msi = r2.msi;
             tumor.msint = r2.msint;
+            tumor.own_msi = r2.own_msi;
             tumor.left_seq = r2.left_seq.clone();
             tumor.right_seq = r2.right_seq.clone();
             Some(SomaticVariant {
@@ -1457,6 +1458,7 @@ fn calling_for_one_sample(
             tumor.shift3 = v.shift3;
             tumor.msi = v.msi;
             tumor.msint = v.msint;
+            tumor.own_msi = v.own_msi;
             tumor.left_seq = v.left_seq.clone();
             tumor.right_seq = v.right_seq.clone();
             tumor.debug.clone_from(&v.debug);
@@ -1906,6 +1908,7 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             var_for_print.shift3 = v2var_out.shift3;
             var_for_print.msi = v2var_out.msi;
             var_for_print.msint = v2var_out.msint;
+            var_for_print.own_msi = v2var_out.own_msi;
             var_for_print.left_seq = v2var_out.left_seq.clone();
             var_for_print.right_seq = v2var_out.right_seq.clone();
             var_for_print.debug.clone_from(&v2var_out.debug);
@@ -2570,6 +2573,7 @@ fn print_variations_from_second_sample(
                 t.shift3 = v2var.shift3;
                 t.msi = v2var.msi;
                 t.msint = v2var.msint;
+                t.own_msi = v2var.own_msi;
                 t.left_seq = v2var.left_seq.clone();
                 t.right_seq = v2var.right_seq.clone();
                 t.debug.clone_from(&v2var.debug);
@@ -2631,6 +2635,7 @@ fn print_variations_from_second_sample(
                 var_for_print.shift3 = v2var.shift3;
                 var_for_print.msi = v2var.msi;
                 var_for_print.msint = v2var.msint;
+                var_for_print.own_msi = v2var.own_msi;
                 var_for_print.left_seq = v2var.left_seq.clone();
                 var_for_print.right_seq = v2var.right_seq.clone();
                 var_for_print.debug.clone_from(&v2var.debug);
@@ -4679,10 +4684,15 @@ mod tests {
                 is_hotspot,
                 weak_unpaired_split_inv,
                 long_unpaired_split_inv,
+                own_msi,
                 complex_ref_meta: _,
             } = a;
             assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
             assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
+            assert_eq!(
+                own_msi.map(|(m, u)| (m.to_bits(), u)),
+                b.own_msi.map(|(m, u)| (m.to_bits(), u))
+            );
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);

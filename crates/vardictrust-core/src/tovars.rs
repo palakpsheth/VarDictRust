@@ -1564,7 +1564,7 @@ impl<'a> ToVarsBuilder<'a> {
         dellen: i32,
         leftseq: &mut String,
         tseq: &mut String,
-    ) -> (f64, i32, i32) {
+    ) -> (f64, i32, i32, f64, i32) {
         self.join_ref_into(
             leftseq,
             std::cmp::max(position.saturating_sub(70), 1),
@@ -1583,16 +1583,24 @@ impl<'a> ToVarsBuilder<'a> {
         let tseq2 = tseq_bytes.get(dellen_usize..).unwrap_or(&[]);
 
         let (mut msi, shift3, mut msint_len) = find_msi_metrics(tseq1, tseq2, leftseq.as_bytes());
+        let mut own_msi = msi;
+        let own_msint_len = msint_len;
         let (tmsi, _, tmsint_len) = find_msi_metrics(leftseq.as_bytes(), tseq2, &[]);
         if msi < tmsi {
             msi = tmsi;
             msint_len = tmsint_len;
         }
-        if dellen > 0 && msi <= (shift3 as f64) / (dellen as f64) {
-            msi = (shift3 as f64) / (dellen as f64);
+        if dellen > 0 {
+            let shift_ratio = (shift3 as f64) / (dellen as f64);
+            if msi <= shift_ratio {
+                msi = shift_ratio;
+            }
+            if own_msi <= shift_ratio {
+                own_msi = shift_ratio;
+            }
         }
 
-        (msi, shift3, msint_len)
+        (msi, shift3, msint_len, own_msi, own_msint_len)
     }
 
     fn proceed_vref_is_insertion(
@@ -1601,7 +1609,7 @@ impl<'a> ToVarsBuilder<'a> {
         vn: &str,
         leftseq: &mut String,
         tseq2: &mut String,
-    ) -> (f64, i32, i32) {
+    ) -> (f64, i32, i32, f64, i32) {
         let tseq1 = vn.strip_prefix('+').unwrap_or(vn);
         self.join_ref_into(
             leftseq,
@@ -1621,16 +1629,24 @@ impl<'a> ToVarsBuilder<'a> {
 
         let (mut msi, shift3, mut msint_len) =
             find_msi_metrics(tseq1.as_bytes(), tseq2.as_bytes(), leftseq.as_bytes());
+        let mut own_msi = msi;
+        let own_msint_len = msint_len;
         let (tmsi, _, tmsint_len) = find_msi_metrics(leftseq.as_bytes(), tseq2.as_bytes(), &[]);
         if msi < tmsi {
             msi = tmsi;
             msint_len = tmsint_len;
         }
-        if !tseq1.is_empty() && msi <= (shift3 as f64) / (tseq1.len() as f64) {
-            msi = (shift3 as f64) / (tseq1.len() as f64);
+        if !tseq1.is_empty() {
+            let shift_ratio = (shift3 as f64) / (tseq1.len() as f64);
+            if msi <= shift_ratio {
+                msi = shift_ratio;
+            }
+            if own_msi <= shift_ratio {
+                own_msi = shift_ratio;
+            }
         }
 
-        (msi, shift3, msint_len)
+        (msi, shift3, msint_len, own_msi, own_msint_len)
     }
 
     fn build_variant_from_cnt(
@@ -2559,6 +2575,7 @@ impl<'a> ToVarsBuilder<'a> {
                 let mut shift3 = 0;
                 let mut msi = 0.0;
                 let mut msint_len = 0;
+                let mut own_msi: Option<(f64, i32)> = None;
 
                 let mut start_position = position;
                 let mut canonical_symbolic_sv_locked = false;
@@ -2570,12 +2587,16 @@ impl<'a> ToVarsBuilder<'a> {
                         && !description_string.contains("<dup")
                         && !description_string.contains("<ins")
                     {
-                        (msi, shift3, msint_len) = self.proceed_vref_is_insertion(
+                        let (m, s, ml, o_msi, o_msint) = self.proceed_vref_is_insertion(
                             position,
                             description_string,
                             scratch1,
                             scratch2,
                         );
+                        msi = m;
+                        shift3 = s;
+                        msint_len = ml;
+                        own_msi = Some((o_msi, o_msint));
                     }
                     let shift_ins_alleles = self.config.three_prime
                         && self.config.compat.shift3_3prime_alleles
@@ -2731,12 +2752,16 @@ impl<'a> ToVarsBuilder<'a> {
                             description_string.clone()
                         };
 
-                        (msi, shift3, msint_len) = self.proceed_vref_is_deletion(
+                        let (m, s, ml, o_msi, o_msint) = self.proceed_vref_is_deletion(
                             position,
                             deletion_length,
                             scratch1,
                             scratch2,
                         );
+                        msi = m;
+                        shift3 = s;
+                        msint_len = ml;
+                        own_msi = Some((o_msi, o_msint));
 
                         let parse_neg_inv = canonical_sv_vcf_anchoring || sv_respect_min_len;
                         if get_inv_num_compat(description_string, parse_neg_inv).is_some() {
@@ -3353,6 +3378,12 @@ impl<'a> ToVarsBuilder<'a> {
                 }
                 vref.msi = round_half_even_compat(msi, 3, exact_binary_half_even);
                 vref.msint = msint_len;
+                vref.own_msi = own_msi.map(|(o_msi, o_msint)| {
+                    (
+                        round_half_even_compat(o_msi, 3, exact_binary_half_even),
+                        o_msint,
+                    )
+                });
                 vref.shift3 = shift3;
                 vref.start_pos = start_position;
                 vref.end_pos = end_position;
@@ -3590,6 +3621,7 @@ impl<'a> ToVarsBuilder<'a> {
         vref.dom_ps = dom_ps;
         vref.msi = 0.0;
         vref.msint = 0;
+        vref.own_msi = None;
         if !vref.bias.contains(';') {
             vref.bias.push_str(";0");
         }

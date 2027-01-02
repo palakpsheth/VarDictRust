@@ -407,6 +407,7 @@ def gate1_compat_off_and_presets() -> str:
         ("wes", "somatic", fa_hg19, hcc_pair, bed_wes4, "chrX:7811670-7811868", "--csi", ["--fisher"]),
         ("amplicon", "amplicon", fa_hg19, os.path.join(vj_bams, "Colo829-18_S3-sort.bam"), os.path.join(slices_dir, "s6.bed"), "chr1:933867-934466", "--csi", []),
         ("ctdna", "simple", fa_b37, na_bam, bed_wgs, "1:246981051-246981611", "--tbi", []),
+        ("ultima", "simple", fa_b37, na_bam, bed_wgs, "1:246981051-246981611", "--tbi", []),
     ]
     for pname, pkind, fa, bam, bed_p, qreg, idx_flag, pextra in preset_checks:
         pgz = os.path.join(tmp, f"preset_{pname}.vcf.gz")
