@@ -57,6 +57,61 @@ struct PosPileSlot {
     is_duplex: bool,
 }
 
+/// Minimum raw CIGAR insertion length (`50 bp`) rescued from an unmatched `-u` forward-mate
+/// overlap tail when `--sv=local|graph|full` is active (`PR-G`).
+const OVERLAP_U_SV_INDEL_RESCUE_MIN_BP: usize = 50;
+
+/// Maximum coordinate shift (`50 bp`) tolerated when matching a repeat-shifted reverse-mate
+/// insertion against a deferred `-u` forward-mate insertion (`PR-G`).
+const OVERLAP_U_SV_MATE_POS_TOL_BP: u32 = 50;
+
+struct DeferredOverlapSvIns {
+    pos: i32,
+    desc: String,
+    tp: i32,
+    tmpq: f64,
+    mq: f64,
+    nm: f64,
+    orient: crate::variations::ReadOrientation,
+    tags: crate::variations::util::ReadLocusTags,
+    platform: Option<crate::hybrid::PlatformTag>,
+    mapq_u8: u8,
+    needs_ref_cov: bool,
+}
+
+fn core_ins_seq_bytes(desc: &str) -> &[u8] {
+    let body = desc.strip_prefix('+').unwrap_or(desc);
+    body.split('&').next().unwrap_or(body).as_bytes()
+}
+
+fn is_cyclic_rotation(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n == 0 || n != b.len() {
+        return false;
+    }
+    for shift in 1..n {
+        if (0..n).all(|i| a.get((i + shift) % n) == b.get(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn deferred_sv_ins_matches_rev(d_pos: i32, d_desc: &str, r_pos: i32, r_desc: &str) -> bool {
+    if r_pos == d_pos && r_desc == d_desc {
+        return true;
+    }
+    if r_pos.abs_diff(d_pos) > OVERLAP_U_SV_MATE_POS_TOL_BP {
+        return false;
+    }
+    let d_core = core_ins_seq_bytes(d_desc);
+    let r_core = core_ins_seq_bytes(r_desc);
+    if d_core.is_empty() || d_core.len() != r_core.len() {
+        return false;
+    }
+    d_core == r_core || (d_core.len() <= 2_048 && is_cyclic_rotation(d_core, r_core))
+}
+
 struct PendingOverlapMate {
     qname: Vec<u8>,
     is_skipped_fwd: bool,
@@ -65,6 +120,10 @@ struct PendingOverlapMate {
     snvs: Vec<(i32, u8)>,
     descs: Vec<(i32, bool, usize, usize)>,
     desc_buf: String,
+    deferred_sv_ins: Vec<DeferredOverlapSvIns>,
+    /// Quality-agnostic `>= 50 bp` reverse-mate insertions used to suppress double-counting
+    /// even when the reverse mate's insertion falls below `config.base_qual`.
+    rev_sv_ins: Vec<(i32, String)>,
 }
 
 impl PendingOverlapMate {
@@ -77,6 +136,8 @@ impl PendingOverlapMate {
             snvs: Vec::new(),
             descs: Vec::new(),
             desc_buf: String::new(),
+            deferred_sv_ins: Vec::new(),
+            rev_sv_ins: Vec::new(),
         }
     }
 
@@ -86,6 +147,8 @@ impl PendingOverlapMate {
         self.snvs.clear();
         self.descs.clear();
         self.desc_buf.clear();
+        self.deferred_sv_ins.clear();
+        self.rev_sv_ins.clear();
     }
 }
 
@@ -409,8 +472,10 @@ pub struct CigarParser<'a> {
     scratch_overlap_snv: Vec<(i32, u8, i8)>,
     scratch_clean_snv: Vec<(i32, u8)>,
     /// Per-read scratch `(pos, is_insertion, lo, hi)` slices into `scratch_overlap_desc_buf`.
-    pub scratch_overlap_desc: Vec<(i32, bool, usize, usize)>,
-    pub scratch_overlap_desc_buf: String,
+    scratch_overlap_desc: Vec<(i32, bool, usize, usize)>,
+    scratch_overlap_desc_buf: String,
+    scratch_deferred_sv_ins: Vec<DeferredOverlapSvIns>,
+    scratch_rev_sv_ins: Vec<(i32, String)>,
     seam_lo: u32,
     seam_hi: u32,
     seam_loaded_len: usize,
@@ -728,6 +793,8 @@ impl<'a> CigarParser<'a> {
             scratch_clean_snv: Vec::new(),
             scratch_overlap_desc: Vec::new(),
             scratch_overlap_desc_buf: String::new(),
+            scratch_deferred_sv_ins: Vec::new(),
+            scratch_rev_sv_ins: Vec::new(),
             seam_lo: 1,
             seam_hi: 0,
             seam_loaded_len: 0,
@@ -913,10 +980,14 @@ impl<'a> CigarParser<'a> {
     /// identical `QNAME`s or mate coordinates from an earlier BAM cannot pair with or
     /// poison eviction watermarks in a subsequent BAM.
     pub(crate) fn reset_for_next_bam(&mut self) {
+        let mut drained: Vec<DeferredOverlapSvIns> = Vec::new();
         if !self.pending_overlap_mates.is_empty() {
             let pool = &mut self.overlap_mate_pool;
             for (_, bucket) in self.pending_overlap_mates.drain() {
                 for mut mate in bucket {
+                    if !mate.deferred_sv_ins.is_empty() {
+                        drained.append(&mut mate.deferred_sv_ins);
+                    }
                     if pool.len() < MAX_PENDING_OVERLAP_MATES {
                         mate.clear();
                         pool.push(mate);
@@ -928,6 +999,7 @@ impl<'a> CigarParser<'a> {
         self.min_pending_expected_mate_pos = i32::MAX;
         self.max_pending_expected_mate_pos = i32::MIN;
         self.evict_watermark = MAX_PENDING_OVERLAP_MATES;
+        self.flush_deferred_overlap_sv_ins_sorted(drained, true);
     }
 
     #[inline]
@@ -1606,6 +1678,8 @@ impl<'a> CigarParser<'a> {
             self.scratch_clean_snv.clear();
             self.scratch_overlap_desc.clear();
             self.scratch_overlap_desc_buf.clear();
+            self.scratch_deferred_sv_ins.clear();
+            self.scratch_rev_sv_ins.clear();
         }
 
         let mut buf_s = std::mem::take(&mut self.scratch_s);
@@ -2744,6 +2818,8 @@ impl<'a> CigarParser<'a> {
         if (allow_u_rebalance || track_paired_rev)
             && (!self.scratch_overlap_snv.is_empty()
                 || !self.scratch_overlap_desc.is_empty()
+                || !self.scratch_deferred_sv_ins.is_empty()
+                || !self.scratch_rev_sv_ins.is_empty()
                 || (!self.pending_overlap_mates.is_empty()
                     && self.pending_overlap_mates.contains_key(&pair_key)))
         {
@@ -3273,11 +3349,120 @@ impl<'a> CigarParser<'a> {
         self.scratch_overlap_desc.push((pos, is_insertion, lo, hi));
     }
 
+    fn apply_deferred_overlap_sv_ins(&mut self, d: DeferredOverlapSvIns, ensure_ref_cov: bool) {
+        if ensure_ref_cov && d.needs_ref_cov {
+            inc_cnt(&mut self.ref_coverage, d.pos, 1);
+            self.record_hybrid_ref(d.pos, 1);
+        }
+        increment(
+            &mut self.position_to_insertion_count,
+            d.pos,
+            d.desc.as_str(),
+        );
+        let hv = get_variation(&mut self.insertion_variants, d.pos, d.desc.as_str());
+        hv.inc_dir(false);
+        crate::variations::util::inc_orientation(hv, d.orient);
+        crate::variations::util::apply_locus_tags(hv, d.tags);
+        hv.cnt = hv.cnt.saturating_add(1);
+        if !hv.pstd && hv.pp != 0 && d.tp != hv.pp {
+            hv.pstd = true;
+        }
+        if !hv.qstd && hv.pq != 0.0 && d.tmpq != hv.pq {
+            hv.qstd = true;
+        }
+        hv.push_pos_qual(d.tp as f64, d.tmpq);
+        hv.mqmean += d.mq;
+        hv.pp = d.tp;
+        hv.pq = d.tmpq;
+        if d.tmpq >= self.config.base_qual {
+            hv.hicnt = hv.hicnt.saturating_add(1);
+        } else {
+            hv.locnt = hv.locnt.saturating_add(1);
+        }
+        hv.nm += d.nm;
+        if let (Some(tbl), Some(tag)) = (&mut self.hybrid_pileup, d.platform) {
+            tbl.record_alt(true, d.pos, d.desc.as_str(), tag, d.mapq_u8);
+        }
+    }
+
+    fn flush_deferred_overlap_sv_ins_sorted(
+        &mut self,
+        mut items: Vec<DeferredOverlapSvIns>,
+        ensure_ref_cov: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        items.sort_by(|a, b| {
+            (
+                (
+                    a.pos,
+                    a.desc.as_str(),
+                    a.tp,
+                    a.tmpq.to_bits(),
+                    a.mq.to_bits(),
+                    a.nm.to_bits(),
+                    a.mapq_u8,
+                ),
+                (
+                    a.orient as u8,
+                    a.tags.hp,
+                    a.tags.ps,
+                    a.tags.meth_sum,
+                    a.tags.meth_cnt,
+                    a.platform.map(crate::hybrid::PlatformTag::idx),
+                ),
+            )
+                .cmp(&(
+                    (
+                        b.pos,
+                        b.desc.as_str(),
+                        b.tp,
+                        b.tmpq.to_bits(),
+                        b.mq.to_bits(),
+                        b.nm.to_bits(),
+                        b.mapq_u8,
+                    ),
+                    (
+                        b.orient as u8,
+                        b.tags.hp,
+                        b.tags.ps,
+                        b.tags.meth_sum,
+                        b.tags.meth_cnt,
+                        b.platform.map(crate::hybrid::PlatformTag::idx),
+                    ),
+                ))
+        });
+        for d in items {
+            self.apply_deferred_overlap_sv_ins(d, ensure_ref_cov);
+        }
+    }
+
+    fn finish_pending_overlap_sv_indels(&mut self) {
+        if self.pending_overlap_mates.is_empty() {
+            return;
+        }
+        let mut drained: Vec<DeferredOverlapSvIns> = Vec::new();
+        for (_, mut bucket) in self.pending_overlap_mates.drain() {
+            for mut mate in bucket.drain(..) {
+                if !mate.deferred_sv_ins.is_empty() {
+                    drained.append(&mut mate.deferred_sv_ins);
+                }
+            }
+        }
+        self.pending_overlap_count = 0;
+        self.min_pending_expected_mate_pos = i32::MAX;
+        self.max_pending_expected_mate_pos = i32::MIN;
+        self.evict_watermark = MAX_PENDING_OVERLAP_MATES;
+        self.flush_deferred_overlap_sv_ins_sorted(drained, true);
+    }
+
     fn evict_stale_pending_overlap_mates(&mut self, cur_read_start: i32) {
         let pool = &mut self.overlap_mate_pool;
         let count = &mut self.pending_overlap_count;
         let mut new_min = i32::MAX;
         let mut new_max = i32::MIN;
+        let mut evicted_sv_ins: Vec<DeferredOverlapSvIns> = Vec::new();
         self.pending_overlap_mates.retain(|_, bucket| {
             let mut idx = 0usize;
             while idx < bucket.len() {
@@ -3287,6 +3472,9 @@ impl<'a> CigarParser<'a> {
                 if m_exp < cur_read_start {
                     let mut evicted = bucket.swap_remove(idx);
                     *count = count.saturating_sub(1);
+                    if !evicted.deferred_sv_ins.is_empty() {
+                        evicted_sv_ins.append(&mut evicted.deferred_sv_ins);
+                    }
                     if pool.len() < MAX_PENDING_OVERLAP_MATES {
                         evicted.clear();
                         pool.push(evicted);
@@ -3309,6 +3497,7 @@ impl<'a> CigarParser<'a> {
             .pending_overlap_count
             .saturating_mul(2)
             .max(MAX_PENDING_OVERLAP_MATES);
+        self.flush_deferred_overlap_sv_ins_sorted(evicted_sv_ins, true);
     }
 
     fn commit_read_overlap_observations(
@@ -3459,6 +3648,31 @@ impl<'a> CigarParser<'a> {
                 }
             }
 
+            let fwd_deferred = if !is_skipped_fwd {
+                std::mem::take(&mut mate.deferred_sv_ins)
+            } else {
+                std::mem::take(&mut self.scratch_deferred_sv_ins)
+            };
+            if !fwd_deferred.is_empty() {
+                let rev_sv_ins = if !is_skipped_fwd {
+                    std::mem::take(&mut self.scratch_rev_sv_ins)
+                } else {
+                    std::mem::take(&mut mate.rev_sv_ins)
+                };
+                for d in fwd_deferred {
+                    if !rev_sv_ins.iter().any(|(r_pos, r_desc)| {
+                        deferred_sv_ins_matches_rev(d.pos, d.desc.as_str(), *r_pos, r_desc.as_str())
+                    }) {
+                        self.apply_deferred_overlap_sv_ins(d, false);
+                    }
+                }
+                if !is_skipped_fwd {
+                    self.scratch_rev_sv_ins = rev_sv_ins;
+                } else {
+                    mate.rev_sv_ins = rev_sv_ins;
+                }
+            }
+
             if self.overlap_mate_pool.len() < MAX_PENDING_OVERLAP_MATES {
                 mate.clear();
                 self.overlap_mate_pool.push(mate);
@@ -3466,6 +3680,8 @@ impl<'a> CigarParser<'a> {
             self.scratch_clean_snv.clear();
             self.scratch_overlap_desc.clear();
             self.scratch_overlap_desc_buf.clear();
+            self.scratch_deferred_sv_ins.clear();
+            self.scratch_rev_sv_ins.clear();
             return;
         }
 
@@ -3473,7 +3689,10 @@ impl<'a> CigarParser<'a> {
             .alignment_start
             .map_or(0, |p| i32::try_from(p.0).unwrap_or(i32::MAX));
         if mate_alignment_start >= read_start
-            && (!self.scratch_clean_snv.is_empty() || !self.scratch_overlap_desc.is_empty())
+            && (!self.scratch_clean_snv.is_empty()
+                || !self.scratch_overlap_desc.is_empty()
+                || !self.scratch_deferred_sv_ins.is_empty()
+                || !self.scratch_rev_sv_ins.is_empty())
         {
             let mut mate = self
                 .overlap_mate_pool
@@ -3491,6 +3710,8 @@ impl<'a> CigarParser<'a> {
             std::mem::swap(&mut mate.snvs, &mut self.scratch_clean_snv);
             std::mem::swap(&mut mate.descs, &mut self.scratch_overlap_desc);
             std::mem::swap(&mut mate.desc_buf, &mut self.scratch_overlap_desc_buf);
+            std::mem::swap(&mut mate.deferred_sv_ins, &mut self.scratch_deferred_sv_ins);
+            std::mem::swap(&mut mate.rev_sv_ins, &mut self.scratch_rev_sv_ins);
             self.pending_overlap_mates
                 .entry(pair_key)
                 .or_default()
@@ -3503,9 +3724,13 @@ impl<'a> CigarParser<'a> {
                 self.max_pending_expected_mate_pos = mate_alignment_start;
             }
         } else {
+            let orphan_sv_ins = std::mem::take(&mut self.scratch_deferred_sv_ins);
+            self.flush_deferred_overlap_sv_ins_sorted(orphan_sv_ins, true);
             self.scratch_clean_snv.clear();
             self.scratch_overlap_desc.clear();
             self.scratch_overlap_desc_buf.clear();
+            self.scratch_deferred_sv_ins.clear();
+            self.scratch_rev_sv_ins.clear();
         }
     }
 
@@ -4112,6 +4337,55 @@ impl<'a> CigarParser<'a> {
                 if tmpq >= self.config.base_qual {
                     self.record_overlap_desc(insertion_position, true, ss.as_str());
                 }
+                if self.config.sv_mode.is_new_engine()
+                    && !self.config.no_sv
+                    && (cigar_element_len as usize) >= OVERLAP_U_SV_INDEL_RESCUE_MIN_BP
+                    && tmpq >= self.config.base_qual
+                    && insertion_position >= region_start
+                    && insertion_position <= region_end
+                {
+                    let index_of_insertion_in_query_sequence = (*read_pos_inc as i64)
+                        - 1
+                        - (i64::from(*start) - 1 - i64::from(insertion_position));
+                    let anchor_q = usize::try_from(index_of_insertion_in_query_sequence.max(0))
+                        .unwrap_or(*read_pos_inc)
+                        .min(*read_pos_inc);
+                    let ins_end_excl = read_pos_inc
+                        .saturating_add(cigar_element_len as usize)
+                        .saturating_add(multoffp)
+                        .saturating_add(*offset as usize);
+                    let ins_q_end = ins_end_excl.saturating_sub(1).max(anchor_q);
+                    let ins_orient = classify_span_orientation(
+                        record,
+                        self.config,
+                        phys_orient,
+                        lead_drained,
+                        anchor_q,
+                        ins_q_end,
+                    );
+                    let ins_tags = self.read_locus_tags(insertion_position, Some(record));
+                    let rpe = i32::try_from(*read_pos_exc).unwrap_or(i32::MAX);
+                    let dist_from_end = read_len_match_ins.saturating_sub(rpe);
+                    let tp_raw = if rpe < dist_from_end {
+                        rpe.saturating_add(1)
+                    } else {
+                        dist_from_end
+                    };
+                    let tp = clamp_tp_unanchored_splice(tp_raw, rpe, &self.scratch_unanchored_n);
+                    self.scratch_deferred_sv_ins.push(DeferredOverlapSvIns {
+                        pos: insertion_position,
+                        desc: ss.clone(),
+                        tp,
+                        tmpq,
+                        mq: record.mapping_quality.unwrap_or(0) as f64,
+                        nm: adjusted_nm.wrapping_sub(nmoff) as f64,
+                        orient: ins_orient,
+                        tags: ins_tags,
+                        platform: self.cur_read_platform,
+                        mapq_u8: self.cur_read_mapq,
+                        needs_ref_cov: insertion_position >= mate_alignment_start,
+                    });
+                }
                 let index_of_insertion_in_query_sequence = (*read_pos_inc as i64)
                     - 1
                     - (i64::from(*start) - 1 - i64::from(insertion_position));
@@ -4209,6 +4483,14 @@ impl<'a> CigarParser<'a> {
                 self.record_hybrid_alt(true, insertion_position, ss.as_str());
                 if track_paired_rev && tmpq >= self.config.base_qual {
                     self.record_overlap_desc(insertion_position, true, ss.as_str());
+                }
+                if track_paired_rev
+                    && self.config.sv_mode.is_new_engine()
+                    && !self.config.no_sv
+                    && (cigar_element_len as usize) >= OVERLAP_U_SV_INDEL_RESCUE_MIN_BP
+                {
+                    self.scratch_rev_sv_ins
+                        .push((insertion_position, ss.clone()));
                 }
 
                 if insertion_position > position {
@@ -5068,6 +5350,7 @@ impl<'a> CigarParser<'a> {
     #[must_use]
     pub fn into_variation_data_unrebalanced(mut self) -> VariationData {
         self.finish_ref_coverage();
+        self.finish_pending_overlap_sv_indels();
         let duprate = match (self.config.compat.live_duprate, self.live_read_counts) {
             (true, Some((live_total, live_dup))) => {
                 if self.svflag {
@@ -14333,5 +14616,322 @@ mod tests {
                 "{mode} with no_sv=true must not activate new-engine svfdup gate"
             );
         }
+    }
+
+    /// Real-data provenance: mirrors `HG002.GRCh38.2x250.bam` `chr21:17432509`
+    /// (`D00360:97:H2YVMBCXX:1:2210:17516:26337`, `163`, `142M61I46M1S`, `PNEXT=17432500`,
+    /// paired with soft-clipped reverse mate `83`, `8S242M` at `17432500`).
+    #[test]
+    fn overlap_u_rescues_unmatched_ge_50bp_fwd_insertion_without_double_counting() {
+        let mut ref_seq = vec![b'A'; 400];
+        // Make bases non-homopolymer around insertion anchor (pos 142) to prevent left-shift ambiguity.
+        for (i, b) in ref_seq.iter_mut().enumerate() {
+            *b = match i % 4 {
+                0 => b'A',
+                1 => b'C',
+                2 => b'G',
+                _ => b'T',
+            };
+        }
+        let mut reference = crate::reference::Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr21".to_string(),
+                sequence_start: 1,
+                sequence_end: 400,
+            });
+        reference
+            .reference_sequences
+            .insert("chr21".to_string(), ref_seq.clone());
+        reference.region_sequences.push(ref_seq.clone());
+        let region = Region {
+            chr: "chr21".to_string(),
+            start: Pos1(1),
+            end: Pos1(400),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let ins_61: Vec<u8> =
+            b"GAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAG".to_vec();
+        assert_eq!(ins_61.len(), 61);
+        let ins_20: Vec<u8> = ins_61[..20].to_vec();
+
+        let mk_fwd_ins = |name: &[u8], ins: &[u8], rev_pos: u32| {
+            let mut seq = Vec::new();
+            seq.extend_from_slice(&ref_seq[10..150]); // 140M starting at pos 11 -> covers 11..=150
+            seq.extend_from_slice(ins);
+            seq.extend_from_slice(&ref_seq[150..200]); // 50M covering 151..=200
+            let qlen = seq.len();
+            SamRecord {
+                name: name.to_vec(),
+                flags: 163, // paired, proper, mate rev, R2
+                reference_name: Some("chr21".to_string()),
+                alignment_start: Some(Pos1(11)),
+                alignment_end: Some(Pos1(200)),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (140, CigarKind::Match),
+                    (ins.len() as u32, CigarKind::Insertion),
+                    (50, CigarKind::Match),
+                ],
+                sequence: seq,
+                quality_scores: vec![b'I'; qlen],
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(rev_pos)),
+                template_length: 250,
+                nm: Some(0),
+                mq: Some(60),
+                ..SamRecord::default()
+            }
+        };
+        let mk_rev_clip = |name: &[u8], rev_pos: u32| {
+            let mut seq = vec![b'C'; 8]; // 8S soft-clipped overhang
+            let m_start0 = (rev_pos - 1) as usize;
+            seq.extend_from_slice(&ref_seq[m_start0..m_start0 + 140]);
+            let qlen = seq.len();
+            SamRecord {
+                name: name.to_vec(),
+                flags: 83, // paired, proper, rev, R1
+                reference_name: Some("chr21".to_string()),
+                alignment_start: Some(Pos1(rev_pos)),
+                alignment_end: Some(Pos1(rev_pos + 139)),
+                mapping_quality: Some(60),
+                cigar: vec![(8, CigarKind::SoftClip), (140, CigarKind::Match)],
+                sequence: seq,
+                quality_scores: vec![b'I'; qlen],
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(11)),
+                template_length: -250,
+                nm: Some(0),
+                mq: Some(60),
+                ..SamRecord::default()
+            }
+        };
+        let mk_rev_with_ins = |name: &[u8], ins: &[u8], rev_pos: u32| {
+            let m_start0 = (rev_pos - 1) as usize;
+            let left_m = (151 - rev_pos) as usize;
+            let mut seq = Vec::new();
+            seq.extend_from_slice(&ref_seq[m_start0..m_start0 + left_m]);
+            seq.extend_from_slice(ins);
+            seq.extend_from_slice(&ref_seq[150..220]);
+            let qlen = seq.len();
+            SamRecord {
+                name: name.to_vec(),
+                flags: 83,
+                reference_name: Some("chr21".to_string()),
+                alignment_start: Some(Pos1(rev_pos)),
+                alignment_end: Some(Pos1(220)),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (left_m as u32, CigarKind::Match),
+                    (ins.len() as u32, CigarKind::Insertion),
+                    (70, CigarKind::Match),
+                ],
+                sequence: seq,
+                quality_scores: vec![b'I'; qlen],
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(11)),
+                template_length: -250,
+                nm: Some(0),
+                mq: Some(60),
+                ..SamRecord::default()
+            }
+        };
+
+        let ins_key = format!("+{}", std::str::from_utf8(&ins_61).unwrap());
+        let ins_20_key = format!("+{}", std::str::from_utf8(&ins_20).unwrap());
+        let mut cfg = Config {
+            compat: crate::config::COMPAT_OFF,
+            sv_mode: crate::config::SvMode::Local,
+            unique_mode_alignment_enabled: true,
+            ..Config::default()
+        };
+
+        // 1. Unmatched 61I forward mate + soft-clipped reverse mate -> rescued (cnt==1, fwd==1, rev==0).
+        let mut p1 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p1.parse_cigar(&mk_fwd_ins(b"q_unmatched", &ins_61, 120))
+            .unwrap();
+        let cov_before_rev = p1.ref_coverage.get(&150).copied().unwrap_or(0);
+        p1.parse_cigar(&mk_rev_clip(b"q_unmatched", 120)).unwrap();
+        let cov_after_rev = p1.ref_coverage.get(&150).copied().unwrap_or(0);
+        let vd1 = p1.into_variation_data();
+        let v1 = vd1
+            .insertion_variants
+            .get(&150)
+            .and_then(|vm| vm.map.get(&ins_key))
+            .expect("unmatched >=50bp fwd insertion must be rescued under -u");
+        assert_eq!((v1.cnt, v1.fwd, v1.rev), (1, 1, 0));
+        assert_eq!(
+            cov_after_rev,
+            cov_before_rev + 1,
+            "rescue must not double-count ref_coverage"
+        );
+
+        // 2. Both mates carry 61I -> cnt==1 (NO double counting), balanced strand from Switch #34.
+        let mut p2 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p2.parse_cigar(&mk_fwd_ins(b"q_both", &ins_61, 120))
+            .unwrap();
+        p2.parse_cigar(&mk_rev_with_ins(b"q_both", &ins_61, 120))
+            .unwrap();
+        let vd2 = p2.into_variation_data();
+        let v2 = vd2
+            .insertion_variants
+            .get(&150)
+            .and_then(|vm| vm.map.get(&ins_key))
+            .expect("paired 61I must exist");
+        assert_eq!(
+            v2.cnt, 1,
+            "matched reverse >=50bp insertion must prevent double count"
+        );
+
+        // 3. <50bp (20I) unmatched forward mate -> NOT rescued.
+        let mut p3 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p3.parse_cigar(&mk_fwd_ins(b"q_short", &ins_20, 120))
+            .unwrap();
+        p3.parse_cigar(&mk_rev_clip(b"q_short", 120)).unwrap();
+        let vd3 = p3.into_variation_data();
+        assert!(
+            vd3.insertion_variants
+                .get(&150)
+                .and_then(|vm| vm.map.get(&ins_20_key))
+                .is_none(),
+            "<50bp insertion must NOT be rescued under -u"
+        );
+
+        // 4. Filtered/missing reverse mate flushed in into_variation_data_unrebalanced -> rescued
+        //    with ref_coverage incremented so VD <= DP.
+        let mut p4 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p4.parse_cigar(&mk_fwd_ins(b"q_orphan", &ins_61, 120))
+            .unwrap();
+        let vd4 = p4.into_variation_data_unrebalanced();
+        let v4 = vd4
+            .insertion_variants
+            .get(&150)
+            .and_then(|vm| vm.map.get(&ins_key))
+            .expect("orphan >=50bp fwd insertion must flush at end of tile");
+        assert_eq!((v4.cnt, v4.fwd, v4.rev), (1, 1, 0));
+        assert!(
+            vd4.ref_coverage.get(&150).copied().unwrap_or(0) >= 1,
+            "orphan rescue must keep ref_coverage >= VD"
+        );
+
+        // 5. --sv=off -> NOT rescued (preserves non-SV -u behavior).
+        cfg.sv_mode = crate::config::SvMode::Off;
+        let mut p5 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p5.parse_cigar(&mk_fwd_ins(b"q_sv_off", &ins_61, 120))
+            .unwrap();
+        p5.parse_cigar(&mk_rev_clip(b"q_sv_off", 120)).unwrap();
+        let vd5 = p5.into_variation_data();
+        assert!(
+            vd5.insertion_variants
+                .get(&150)
+                .and_then(|vm| vm.map.get(&ins_key))
+                .is_none(),
+            "--sv=off must NOT rescue unmatched fwd insertion under -u"
+        );
+
+        // 6. Low-quality reverse mate carrying the same 61I MUST suppress forward rescue (no double count).
+        cfg.sv_mode = crate::config::SvMode::Local;
+        let mut rev_lq = mk_rev_with_ins(b"q_lq_rev", &ins_61, 120);
+        rev_lq.quality_scores = vec![b'!'; rev_lq.sequence.len()]; // Phred 0 < base_qual 22.5
+        let mut p6 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p6.parse_cigar(&mk_fwd_ins(b"q_lq_rev", &ins_61, 120))
+            .unwrap();
+        p6.parse_cigar(&rev_lq).unwrap();
+        let vd6 = p6.into_variation_data();
+        let v6 = vd6
+            .insertion_variants
+            .get(&150)
+            .and_then(|vm| vm.map.get(&ins_key))
+            .expect("LQ rev 61I must still be present");
+        assert_eq!(
+            v6.cnt, 1,
+            "LQ rev >=50bp insertion must suppress fwd rescue"
+        );
+
+        // 7. Distinct nearby 61I insertion at pos 170 on reverse mate must NOT suppress pos 150.
+        let mut distinct_61 = ins_61.clone();
+        distinct_61[0] = b'C';
+        let distinct_key = format!("+{}", std::str::from_utf8(&distinct_61).unwrap());
+        let mut rev_distinct = mk_rev_with_ins(b"q_distinct", &distinct_61, 120);
+        // Move insertion +20 bp right (from pos 150 to pos 170).
+        let mut dseq = Vec::new();
+        dseq.extend_from_slice(&ref_seq[119..170]);
+        dseq.extend_from_slice(&distinct_61);
+        dseq.extend_from_slice(&ref_seq[170..220]);
+        rev_distinct.quality_scores = vec![b'I'; dseq.len()];
+        rev_distinct.sequence = dseq;
+        rev_distinct.cigar = vec![
+            (51, CigarKind::Match),
+            (distinct_61.len() as u32, CigarKind::Insertion),
+            (50, CigarKind::Match),
+        ];
+        let mut p7 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p7.parse_cigar(&mk_fwd_ins(b"q_distinct", &ins_61, 120))
+            .unwrap();
+        p7.parse_cigar(&rev_distinct).unwrap();
+        let vd7 = p7.into_variation_data();
+        assert_eq!(
+            vd7.insertion_variants
+                .get(&150)
+                .and_then(|vm| vm.map.get(&ins_key))
+                .map(|v| v.cnt),
+            Some(1),
+            "distinct rev insertion 20bp away must not suppress fwd pos 150"
+        );
+        assert_eq!(
+            vd7.insertion_variants
+                .get(&170)
+                .and_then(|vm| vm.map.get(&distinct_key))
+                .map(|v| v.cnt),
+            Some(1)
+        );
+
+        // 8. reset_for_next_bam() flushes pending deferred insertions across multi-BAM streams.
+        let mut p8 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p8.parse_cigar(&mk_fwd_ins(b"q_reset", &ins_61, 120))
+            .unwrap();
+        p8.reset_for_next_bam();
+        let vd8 = p8.into_variation_data_unrebalanced();
+        assert_eq!(
+            vd8.insertion_variants
+                .get(&150)
+                .and_then(|vm| vm.map.get(&ins_key))
+                .map(|v| v.cnt),
+            Some(1),
+            "reset_for_next_bam must flush pending deferred >=50bp insertions"
+        );
+
+        // 9. evict_stale_pending_overlap_mates() flushes pending deferred insertions.
+        let mut p9 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 260);
+        p9.parse_cigar(&mk_fwd_ins(b"q_evict", &ins_61, 120))
+            .unwrap();
+        p9.evict_stale_pending_overlap_mates(200);
+        let vd9 = p9.into_variation_data_unrebalanced();
+        assert_eq!(
+            vd9.insertion_variants
+                .get(&150)
+                .and_then(|vm| vm.map.get(&ins_key))
+                .map(|v| v.cnt),
+            Some(1),
+            "evict_stale_pending_overlap_mates must flush pending deferred >=50bp insertions"
+        );
+
+        // 10. Repeat-shifted identical insertion (cyclic rotation) on reverse mate suppresses double count.
+        let mut rot_61 = ins_61[3..].to_vec();
+        rot_61.extend_from_slice(&ins_61[..3]);
+        assert!(deferred_sv_ins_matches_rev(
+            150,
+            &ins_key,
+            153,
+            &format!("+{}", std::str::from_utf8(&rot_61).unwrap())
+        ));
+        assert!(!deferred_sv_ins_matches_rev(
+            150,
+            &ins_key,
+            170,
+            &distinct_key
+        ));
     }
 }
