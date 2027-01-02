@@ -851,6 +851,7 @@ def upload_small_outputs(ds: str, claim_id: str) -> None:
     pairs = [
         (run_root / "calls" / ds, f"{GDRIVE_ROOT}/runs/{ENGINE_TAG}/calls/{ds}"),
         (run_root / "stats" / ds, f"{GDRIVE_ROOT}/runs/{ENGINE_TAG}/stats/{ds}"),
+        (run_root / "soc" / ds, f"{GDRIVE_ROOT}/runs/{ENGINE_TAG}/soc/{ds}"),
     ]
     for loc, rem in pairs:
         if loc.is_dir():

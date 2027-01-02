@@ -285,10 +285,10 @@ fi
 # Install isolated SoC + conveyor aligner tools -> /scratch/conda-soc (never disturbs /scratch/conda)
 if [[ ! -x /scratch/conda-soc/bin/gatk ]]; then
   /scratch/bin/micromamba create -y -p /scratch/conda-soc -c conda-forge -c bioconda \
-    python=3.10 gatk4 lofreq filt3r msisensor-pro bwa sra-tools hisat2
+    python=3.10 gatk4 lofreq filt3r msisensor-pro ont-modkit bwa sra-tools hisat2
 fi
 mkdir -p /scratch/vt_bin
-for tool in gatk lofreq filt3r msisensor-pro bwa fasterq-dump sam-dump hisat2; do
+for tool in gatk lofreq filt3r msisensor-pro modkit bwa fasterq-dump sam-dump hisat2; do
   cat > "/scratch/vt_bin/${tool}" <<WRAP
 #!/usr/bin/env bash
 export PATH="/scratch/conda-soc/bin:\${PATH}"
