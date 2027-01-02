@@ -634,6 +634,7 @@ pub(crate) fn single_allele_bucket_key(
     )
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn single_allele_bucket_key_for_variant(
     v: &crate::variations::Variant,
@@ -714,7 +715,7 @@ pub(crate) fn select_vcf_rows<T, K: Ord>(
 }
 
 #[inline]
-fn explicit_sv_buckets_enabled(config: &config::Config, multi_sv_enabled: bool) -> bool {
+pub(crate) fn explicit_sv_buckets_enabled(config: &config::Config, multi_sv_enabled: bool) -> bool {
     multi_sv_enabled && config.sv_mode.is_new_engine() && !config.no_sv
 }
 

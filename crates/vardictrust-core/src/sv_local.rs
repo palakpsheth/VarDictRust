@@ -730,7 +730,17 @@ fn lookup_pileup_ref_fwd_rev(
         .non_insertion_variants
         .get(&plant_pos)
         .and_then(|vm| vm.map.get(key))?;
-    (rv.cnt > 0).then_some((rv.fwd.max(0), rv.rev.max(0)))
+    if rv.cnt <= 0 {
+        return None;
+    }
+    let mut fwd = rv.fwd.max(0);
+    let mut rev = rv.rev.max(0);
+    if !var_data.overlap_strand_rebalanced && rv.overlap_agreed_pairs >= 2 && rev > 0 {
+        let shift = (rv.overlap_agreed_pairs.min(rev as u32) / 2) as i32;
+        rev = rev.saturating_sub(shift);
+        fwd = fwd.saturating_add(shift);
+    }
+    Some((fwd, rev))
 }
 
 #[inline]
@@ -775,6 +785,19 @@ fn is_unilateral_homopolymer_slippage_fp(
     // Use raw pileup ref counts directly without subtracting `mapped_alt_cnt` (conservative:
     // avoids distorting Fisher strand bias when alt reads were assembled/soft-clipped).
     let (ref_fwd, ref_rev) = match pileup_ref_fwd_rev {
+        Some((pf, pr)) if config.unique_mode_alignment_enabled => {
+            let (pf, pr) = (pf.max(0), pr.max(0));
+            let (sf, sr) = (scored_ref_var.fwd.max(0), scored_ref_var.rev.max(0));
+            let pileup_opp = if alt_rev == 0 { pr } else { pf };
+            let scored_opp = if alt_rev == 0 { sr } else { sf };
+            // Keep one coherent `(fwd, rev)` source tuple rather than elementwise `max`
+            // so Fisher's exact test total is never artificially inflated under `-u`.
+            if scored_opp > pileup_opp {
+                (sf, sr)
+            } else {
+                (pf, pr)
+            }
+        }
         Some((pf, pr)) => (pf.max(0), pr.max(0)),
         None => (scored_ref_var.fwd.max(0), scored_ref_var.rev.max(0)),
     };
@@ -3408,6 +3431,104 @@ fn estimate_read_var_offset(read: &CollectedSvRead, event: &AlignedSvEvent) -> i
     i32::try_from(raw).unwrap_or(FALLBACK_READ_VAR_OFFSET)
 }
 
+type PairedMateKey = (SampleColor, u64, Option<crate::hybrid::PlatformTag>);
+type PairedMateSlots = (Option<usize>, Option<usize>);
+type PairedMateRank = (u8, i32, u8, u8, bool, Reverse<usize>);
+
+#[inline]
+fn paired_mate_rank(
+    idx: usize,
+    r: &CollectedSvRead,
+    sc: &ReadHaplotypeScore,
+    used_rc: bool,
+    prefer_rev: bool,
+) -> PairedMateRank {
+    let is_decisive: u8 = u8::from(sc.class != ReadSupportClass::Ambiguous);
+    let (class_tie, strength_margin): (u8, i32) = match sc.class {
+        ReadSupportClass::Alt => (2, sc.alt_margin),
+        ReadSupportClass::Ref => (1, sc.alt_margin.saturating_neg()),
+        ReadSupportClass::Ambiguous => (0, sc.alt_margin.saturating_abs()),
+    };
+    let eff_rev = if r.is_placed_oea() {
+        used_rc
+    } else {
+        r.is_rev()
+    };
+    let effective_mq = if r.is_placed_oea() {
+        r.mate_mapq().unwrap_or(0)
+    } else {
+        r.mapq()
+    };
+    (
+        is_decisive,
+        strength_margin,
+        class_tie,
+        effective_mq,
+        eff_rev == prefer_rev,
+        Reverse(idx),
+    )
+}
+
+/// Deduplicates overlapping paired-end `R1` (`0x40`) + `R2` (`0x80`) mates under `-u`
+/// (`unique_mode_alignment_enabled`) after competitive read assignment so `sv_local` never
+/// double-counts overlapping `2x250` fragments against `-u`-deduplicated `DP` (`PR-G`).
+///
+/// Only collapses matched non-supplementary `(R1, R2)` pairs sharing `(color, qname_hash,
+/// platform)` when both mates carry a score. Ranks mates by `(is_decisive, strength_margin,
+/// class_tie, effective_mq, eff_rev == prefer_rev, Reverse(idx))` using a deterministic 50:50
+/// `(qname_hash & 1)` tie-breaker matching Switch #34.
+fn dedup_paired_mates_in_read_scores(
+    ordered_reads: &[&CollectedSvRead],
+    read_scores: &mut [Option<(ReadHaplotypeScore, bool)>],
+) {
+    let mut pairs: BTreeMap<PairedMateKey, PairedMateSlots> = BTreeMap::new();
+    for (idx, (&r, score_opt)) in ordered_reads.iter().zip(read_scores.iter()).enumerate() {
+        if score_opt.is_none()
+            || (r.flags() & 0x0001) == 0
+            || (r.flags() & 0x0800) != 0
+            || r.qname_hash() == 0
+        {
+            continue;
+        }
+        let mate_bit = r.flags() & 0x00C0;
+        let entry = pairs
+            .entry((r.color(), r.qname_hash(), r.platform()))
+            .or_insert((None, None));
+        if mate_bit == 0x0040 {
+            if entry.0.is_none() {
+                entry.0 = Some(idx);
+            }
+        } else if mate_bit == 0x0080 && entry.1.is_none() {
+            entry.1 = Some(idx);
+        }
+    }
+
+    for ((_, qname_hash, _), (r1_opt, r2_opt)) in pairs {
+        let (Some(i1), Some(i2)) = (r1_opt, r2_opt) else {
+            continue;
+        };
+        let (Some(&r1), Some(&r2)) = (ordered_reads.get(i1), ordered_reads.get(i2)) else {
+            continue;
+        };
+        let (Some(Some((sc1, rc1))), Some(Some((sc2, rc2)))) =
+            (read_scores.get(i1).copied(), read_scores.get(i2).copied())
+        else {
+            continue;
+        };
+        let prefer_rev = (qname_hash & 1) != 0;
+        let drop_idx = if paired_mate_rank(i1, r1, &sc1, rc1, prefer_rev)
+            >= paired_mate_rank(i2, r2, &sc2, rc2, prefer_rev)
+        {
+            i2
+        } else {
+            i1
+        };
+        if let Some(slot) = read_scores.get_mut(drop_idx) {
+            *slot = None;
+        }
+    }
+}
+
 fn aggregate_normal_only_support(
     ordered_reads: &[&CollectedSvRead],
     read_scores: &[Option<(ReadHaplotypeScore, bool)>],
@@ -4957,23 +5078,65 @@ fn discover_candidates_with_poa(
                 mut support,
                 mut read_scores,
                 recount_indices,
+                hp_ref,
                 ..
             } in window_scored
             {
                 if suppress_emit {
                     continue;
                 }
-                let tumor_confirmed = support.passes_margin_gate
-                    && support.alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS;
-                let confirmed_normal_opt = if is_somatic
-                    && support.normal_alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS
-                {
-                    let ns =
-                        aggregate_normal_only_support(&active_ordered, &read_scores, &score_cfg);
-                    ns.passes_margin_gate.then_some(ns.median_alt_margin)
-                } else {
-                    None
-                };
+                let (strict_dedup_opt, tumor_confirmed, confirmed_normal_opt) =
+                    if config.unique_mode_alignment_enabled {
+                        let mut strict_dedup = read_scores.clone();
+                        dedup_paired_mates_in_read_scores(&active_ordered, &mut strict_dedup);
+                        let strict_sup =
+                            aggregate_haplotype_support(&score_reads, &strict_dedup, &score_cfg);
+                        let strict_norm_opt = if is_somatic
+                            && strict_sup.normal_alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS
+                        {
+                            Some(aggregate_normal_only_support(
+                                &active_ordered,
+                                &strict_dedup,
+                                &score_cfg,
+                            ))
+                        } else {
+                            None
+                        };
+                        if !strict_sup.passes_margin_gate
+                            && !strict_norm_opt
+                                .as_ref()
+                                .is_some_and(|ns| ns.passes_margin_gate)
+                        {
+                            continue;
+                        }
+                        let t_conf = strict_sup.passes_margin_gate
+                            && strict_sup.alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS;
+                        let n_conf = strict_norm_opt
+                            .as_ref()
+                            .filter(|ns| {
+                                ns.passes_margin_gate
+                                    && strict_sup.normal_alt_vd
+                                        >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS
+                            })
+                            .map(|ns| ns.median_alt_margin);
+                        (Some((strict_dedup, strict_sup)), t_conf, n_conf)
+                    } else {
+                        let t_conf = support.passes_margin_gate
+                            && support.alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS;
+                        let n_conf = if is_somatic
+                            && support.normal_alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS
+                        {
+                            let ns = aggregate_normal_only_support(
+                                &active_ordered,
+                                &read_scores,
+                                &score_cfg,
+                            );
+                            ns.passes_margin_gate.then_some(ns.median_alt_margin)
+                        } else {
+                            None
+                        };
+                        (None, t_conf, n_conf)
+                    };
                 let mut any_recounted = false;
                 if (tumor_confirmed || confirmed_normal_opt.is_some())
                     && !recount_indices.is_empty()
@@ -4995,7 +5158,32 @@ fn discover_candidates_with_poa(
                         }
                     }
                 }
-                if any_recounted {
+                if let Some((strict_dedup, strict_sup)) = strict_dedup_opt {
+                    if any_recounted {
+                        dedup_paired_mates_in_read_scores(&active_ordered, &mut read_scores);
+                        support =
+                            aggregate_haplotype_support(&score_reads, &read_scores, &score_cfg);
+                        if strict_sup.passes_margin_gate {
+                            support.passes_margin_gate = true;
+                            support.median_alt_margin =
+                                support.median_alt_margin.max(strict_sup.median_alt_margin);
+                        }
+                    } else {
+                        read_scores = strict_dedup;
+                        support = strict_sup;
+                    }
+                    if let Some((ref hp_ref_seq, hp_ref_start)) = hp_ref {
+                        if is_unspanned_hp_for_scores(
+                            &event,
+                            hp_ref_seq,
+                            hp_ref_start,
+                            &active_ordered,
+                            &read_scores,
+                        ) {
+                            continue;
+                        }
+                    }
+                } else if any_recounted {
                     let prev_passes = support.passes_margin_gate;
                     let prev_med = support.median_alt_margin;
                     support = aggregate_haplotype_support(&score_reads, &read_scores, &score_cfg);
@@ -5050,25 +5238,48 @@ fn discover_candidates_with_poa(
             );
 
             // Evaluate strict `>= 12`-margin confirmation per candidate BEFORE short-overhang recounting.
-            let mut strict_confirmations: Vec<(HaplotypeSupport, bool, Option<f64>, bool)> =
+            type CachedReadScores = Vec<Option<(ReadHaplotypeScore, bool)>>;
+            type StrictConfirmation = (
+                HaplotypeSupport,
+                bool,
+                Option<f64>,
+                bool,
+                Option<CachedReadScores>,
+            );
+            let mut strict_confirmations: Vec<StrictConfirmation> =
                 Vec::with_capacity(window_scored.len());
             let mut recount_by_read: Vec<Vec<usize>> = Vec::new();
             let mut any_confirmed_has_recount = false;
             for (c_idx, cand) in window_scored.iter().enumerate() {
                 if cand.suppress_emit {
-                    strict_confirmations.push((HaplotypeSupport::default(), false, None, false));
+                    strict_confirmations.push((
+                        HaplotypeSupport::default(),
+                        false,
+                        None,
+                        false,
+                        None,
+                    ));
                     continue;
                 }
-                let sup = aggregate_haplotype_support(&score_reads, &cand.read_scores, &score_cfg);
-                let norm_sup_opt = if is_somatic && sup.normal_alt_vd >= min_reads_u32 {
-                    Some(aggregate_normal_only_support(
-                        &active_ordered,
-                        &cand.read_scores,
-                        &score_cfg,
-                    ))
+                let cached_dedup = if config.unique_mode_alignment_enabled {
+                    let mut dedup_scores = cand.read_scores.clone();
+                    dedup_paired_mates_in_read_scores(&active_ordered, &mut dedup_scores);
+                    Some(dedup_scores)
                 } else {
                     None
                 };
+                let eff_scores = cached_dedup.as_deref().unwrap_or(&cand.read_scores);
+                let sup = aggregate_haplotype_support(&score_reads, eff_scores, &score_cfg);
+                let norm_sup_opt =
+                    if is_somatic && sup.normal_alt_vd >= LOCAL_SV_RECOUNT_MIN_HIGH_MARGIN_READS {
+                        Some(aggregate_normal_only_support(
+                            &active_ordered,
+                            eff_scores,
+                            &score_cfg,
+                        ))
+                    } else {
+                        None
+                    };
                 let passes_after = sup.passes_margin_gate
                     || norm_sup_opt
                         .as_ref()
@@ -5106,7 +5317,13 @@ fn discover_candidates_with_poa(
                         }
                     }
                 }
-                strict_confirmations.push((sup, tumor_conf, norm_conf_med, passes_after));
+                strict_confirmations.push((
+                    sup,
+                    tumor_conf,
+                    norm_conf_med,
+                    passes_after,
+                    cached_dedup,
+                ));
             }
 
             if any_confirmed_has_recount {
@@ -5184,15 +5401,22 @@ fn discover_candidates_with_poa(
                     key,
                     event,
                     suppress_emit,
-                    read_scores,
+                    mut read_scores,
                     hp_ref,
                     ..
                 },
-                (strict_sup, _, norm_conf_med, passes_after),
+                (strict_sup, _, norm_conf_med, passes_after, cached_dedup),
             ) in window_scored.into_iter().zip(strict_confirmations)
             {
                 if suppress_emit || !passes_after {
                     continue;
+                }
+                if config.unique_mode_alignment_enabled {
+                    if any_confirmed_has_recount {
+                        dedup_paired_mates_in_read_scores(&active_ordered, &mut read_scores);
+                    } else if let Some(dedup_scores) = cached_dedup {
+                        read_scores = dedup_scores;
+                    }
                 }
                 if let Some((ref hp_ref_seq, hp_ref_start)) = hp_ref {
                     if is_unspanned_hp_for_scores(
@@ -17527,5 +17751,370 @@ mod tests {
         let wpc = winner.tumor_accum.plat_counts.as_deref().unwrap();
         assert_eq!(wpc.vd[crate::hybrid::PlatformTag::Ilmn.idx()], 10);
         assert_eq!(wpc.vd[crate::hybrid::PlatformTag::Hifi.idx()], 4);
+    }
+
+    #[test]
+    fn dedup_paired_mates_in_read_scores_prevents_overlap_double_count_and_balances_strands() {
+        let mk_read = |qname: &[u8], flags: u16, pos: u32, mapq: u8| -> CollectedSvRead {
+            let mut col = LocalSvCollector::new(
+                "chr21",
+                Pos1(1),
+                Pos1(5000),
+                CollectorConfig {
+                    allow_placed_oea: true,
+                    ..CollectorConfig::default()
+                },
+            )
+            .expect("collector");
+            let seq = vec![b'A'; 100];
+            let qual = vec![b'I'; 100];
+            let cigar = if (flags & 0x0004) != 0 {
+                vec![]
+            } else {
+                vec![(100u32, CigarKind::Match)]
+            };
+            let _ = col.observe_read(
+                crate::sv_collect::BorrowedSvRead {
+                    qname,
+                    flags,
+                    pos: Pos1(pos),
+                    mapq,
+                    mate_mapq: Some(60),
+                    cigar: &cigar,
+                    seq: &seq,
+                    qual: QualSlice::Phred33(&qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                    platform: None,
+                },
+                None,
+            );
+            let retained = col
+                .windows()
+                .values()
+                .flat_map(|w| w.sv_reads().chain(w.wt_reads()))
+                .next()
+                .expect("retained read")
+                .clone();
+            retained
+        };
+        let mk_score = |class: ReadSupportClass, margin: i32, used_rc: bool| {
+            Some((
+                ReadHaplotypeScore {
+                    ref_score: 100,
+                    alt_score: 100 + margin,
+                    alt_margin: margin,
+                    class,
+                },
+                used_rc,
+            ))
+        };
+
+        // 1. (Alt, Alt) higher alt_margin wins; disagreeing (Alt, Ref) ranks by strength_margin
+        //    so strong Ref (-45) beats noisy Alt (+14) while strong Alt (+50) beats weak Ref (-12),
+        //    and tied |margin| prefers Alt (incl. placed OEA).
+        let r1_hi = mk_read(b"pair_margin", 99, 100, 60);
+        let r2_lo = mk_read(b"pair_margin", 147, 150, 60);
+        let r1_alt = mk_read(b"pair_alt_ref", 99, 200, 60);
+        let r2_ref = mk_read(b"pair_alt_ref", 147, 220, 60);
+        let r1_noisy_alt = mk_read(b"pair_noisy_alt", 99, 240, 60);
+        let r2_strong_ref = mk_read(b"pair_noisy_alt", 147, 250, 60);
+        let r1_strong_alt = mk_read(b"pair_strong_alt", 99, 260, 60);
+        let r2_weak_ref = mk_read(b"pair_strong_alt", 147, 270, 60);
+        let r1_oea = mk_read(b"pair_oea", 0x0045, 300, 0);
+        let r2_anc = mk_read(b"pair_oea", 147, 300, 60);
+        // 2. (Ref, Ref) collapses to 1 Ref.
+        let r1_rr = mk_read(b"pair_rr", 99, 400, 60);
+        let r2_rr = mk_read(b"pair_rr", 147, 410, 60);
+        // 3. Unpaired reads, distinct QNAMEs, and same-mate-bit pairs never collapse.
+        let u1 = mk_read(b"unpaired_q", 0, 500, 60);
+        let u2 = mk_read(b"unpaired_q", 0, 500, 60);
+        let s1 = mk_read(b"same_mate_bit", 99, 600, 60);
+        let s2 = mk_read(b"same_mate_bit", 99, 600, 60);
+
+        let ordered = vec![
+            &r1_hi,
+            &r2_lo,
+            &r1_alt,
+            &r2_ref,
+            &r1_noisy_alt,
+            &r2_strong_ref,
+            &r1_strong_alt,
+            &r2_weak_ref,
+            &r1_oea,
+            &r2_anc,
+            &r1_rr,
+            &r2_rr,
+            &u1,
+            &u2,
+            &s1,
+            &s2,
+        ];
+        let mut scores = vec![
+            mk_score(ReadSupportClass::Alt, 25, false),
+            mk_score(ReadSupportClass::Alt, 15, true),
+            mk_score(ReadSupportClass::Alt, 20, false),
+            mk_score(ReadSupportClass::Ref, -20, true),
+            mk_score(ReadSupportClass::Alt, 14, false),
+            mk_score(ReadSupportClass::Ref, -45, true),
+            mk_score(ReadSupportClass::Alt, 50, false),
+            mk_score(ReadSupportClass::Ref, -12, true),
+            mk_score(ReadSupportClass::Alt, 18, false),
+            mk_score(ReadSupportClass::Ref, -18, true),
+            mk_score(ReadSupportClass::Ref, -15, false),
+            mk_score(ReadSupportClass::Ref, -15, true),
+            mk_score(ReadSupportClass::Alt, 20, false),
+            mk_score(ReadSupportClass::Alt, 20, false),
+            mk_score(ReadSupportClass::Alt, 20, false),
+            mk_score(ReadSupportClass::Alt, 20, false),
+        ];
+        dedup_paired_mates_in_read_scores(&ordered, &mut scores);
+        assert!(scores[0].is_some() && scores[1].is_none());
+        assert!(scores[2].is_some() && scores[3].is_none());
+        assert!(
+            scores[4].is_none() && scores[5].is_some(),
+            "strong Ref (-45) must beat noisy Alt (+14)"
+        );
+        assert!(
+            scores[6].is_some() && scores[7].is_none(),
+            "strong Alt (+50) must beat weak Ref (-12)"
+        );
+        assert!(scores[8].is_some() && scores[9].is_none());
+        assert_eq!(
+            usize::from(scores[10].is_some()) + usize::from(scores[11].is_some()),
+            1
+        );
+        assert!(scores[12].is_some() && scores[13].is_some());
+        assert!(scores[14].is_some() && scores[15].is_some());
+
+        // 4. Tied (Alt, Alt) breaks deterministically across both strands via (qname_hash & 1).
+        let mut kept_fwd = 0usize;
+        let mut kept_rev = 0usize;
+        for i in 0..32u32 {
+            let q = format!("tie_pair_{i}");
+            let a = mk_read(q.as_bytes(), 99, 100, 60);
+            let b = mk_read(q.as_bytes(), 147, 110, 60);
+            let ord = vec![&a, &b];
+            let mut sc = vec![
+                mk_score(ReadSupportClass::Alt, 20, false),
+                mk_score(ReadSupportClass::Alt, 20, true),
+            ];
+            dedup_paired_mates_in_read_scores(&ord, &mut sc);
+            assert_eq!(
+                usize::from(sc[0].is_some()) + usize::from(sc[1].is_some()),
+                1
+            );
+            if sc[0].is_some() {
+                kept_fwd += 1;
+            } else {
+                kept_rev += 1;
+            }
+        }
+        assert!(
+            kept_fwd > 0 && kept_rev > 0,
+            "tie-break must balance fwd={kept_fwd} vs rev={kept_rev}"
+        );
+    }
+
+    #[test]
+    fn unilateral_hp_lookup_and_filter_rebalance_under_unique_mode() {
+        let mut ref_hp10 = vec![b'C'; 120];
+        ref_hp10[60..70].fill(b'T');
+        let mut ref_obj10 = make_in_memory_reference("chr1", Pos1(1), &ref_hp10);
+
+        // 1. Pre-rebalance projection in `lookup_pileup_ref_fwd_rev` without double-shifting.
+        let mut vd = VariationData::new();
+        let rv = get_variation(&mut vd.non_insertion_variants, 60, "C");
+        rv.cnt = 12;
+        rv.fwd = 1;
+        rv.rev = 11;
+        rv.overlap_agreed_pairs = 6;
+        assert_eq!(
+            lookup_pileup_ref_fwd_rev(&vd, 60, &ref_obj10, "chr1"),
+            Some((4, 8)),
+            "un-rebalanced VariationData must project overlap_agreed_pairs / 2 onto fwd"
+        );
+        vd.finalize_overlap_strand_rebalance();
+        assert_eq!(
+            lookup_pileup_ref_fwd_rev(&vd, 60, &ref_obj10, "chr1"),
+            Some((4, 8)),
+            "rebalanced VariationData must not double-shift overlap_agreed_pairs"
+        );
+
+        // 2. Under `-u`, `is_unilateral_homopolymer_slippage_fp` selects the coherent
+        //    `scored_ref_var` `(fwd, rev)` tuple when its opposite-strand ref support exceeds
+        //    `pileup_ref_fwd_rev`, so `-u`-skipped forward ref reads do not blind the filter.
+        let mut var = Variation::new();
+        var.fwd = 0;
+        var.rev = 5;
+        var.cnt = 5;
+        let mut ref_var = Variation::new();
+        ref_var.fwd = 4;
+        ref_var.rev = 8;
+        ref_var.cnt = 12;
+        let cand = DiscoveredCandidate {
+            event: AlignedSvEvent {
+                pos: Pos1(60),
+                ref_allele: b"C".to_vec(),
+                alt_allele: b"CTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT".to_vec(),
+                kind: SvEventKind::Insertion,
+                sv_len: 50,
+                edit_distance: 50,
+                score: 100,
+            },
+            support: HaplotypeSupport::default(),
+            tumor_accum: SampleAltAccum {
+                variation: var,
+                ..SampleAltAccum::default()
+            },
+            normal_accum: SampleAltAccum::default(),
+            tumor_ref_var: ref_var,
+            normal_ref_var: Variation::new(),
+            tumor_sv_seen: 0,
+            tumor_sv_retained: 0,
+            normal_sv_seen: 0,
+            normal_sv_retained: 0,
+            wt_downsampled: false,
+            from_long_read_poa: false,
+            poa_cluster_anchor_pos: None,
+            poa_ref_window: None,
+        };
+        let cfg_nou = Config {
+            unique_mode_alignment_enabled: false,
+            ..Config::default()
+        };
+        let cfg_u = Config {
+            unique_mode_alignment_enabled: true,
+            ..Config::default()
+        };
+        assert!(
+            !is_unilateral_homopolymer_slippage_fp(
+                &cand,
+                &cand.tumor_accum,
+                &cand.tumor_ref_var,
+                Some((1, 11)),
+                &mut ref_obj10,
+                "chr1",
+                120,
+                &cfg_nou,
+            )
+            .unwrap(),
+            "without -u, pileup_ref_fwd_rev stays authoritative"
+        );
+        assert!(
+            is_unilateral_homopolymer_slippage_fp(
+                &cand,
+                &cand.tumor_accum,
+                &cand.tumor_ref_var,
+                Some((1, 11)),
+                &mut ref_obj10,
+                "chr1",
+                120,
+                &cfg_u,
+            )
+            .unwrap(),
+            "with -u, scored_ref_var.fwd restores opposite-strand ref support"
+        );
+    }
+
+    #[test]
+    fn post_competition_mate_dedup_prevents_split_pair_leakage() {
+        let mk_read = |qname: &[u8], flags: u16, pos: u32| -> CollectedSvRead {
+            let mut col =
+                LocalSvCollector::new("chr21", Pos1(1), Pos1(5000), CollectorConfig::default())
+                    .expect("collector");
+            let seq = vec![b'A'; 100];
+            let qual = vec![b'I'; 100];
+            let cigar = vec![(100u32, CigarKind::Match)];
+            let _ = col.observe_read(
+                crate::sv_collect::BorrowedSvRead {
+                    qname,
+                    flags,
+                    pos: Pos1(pos),
+                    mapq: 60,
+                    mate_mapq: Some(60),
+                    cigar: &cigar,
+                    seq: &seq,
+                    qual: QualSlice::Phred33(&qual),
+                    sa_present: false,
+                    inter_chrom_mate: false,
+                    nm: Some(0),
+                    color: SampleColor::Tumor,
+                    platform: None,
+                },
+                None,
+            );
+            let retained = col
+                .windows()
+                .values()
+                .flat_map(|w| w.sv_reads().chain(w.wt_reads()))
+                .next()
+                .expect("retained read")
+                .clone();
+            retained
+        };
+        let mk_sc = |margin: i32| {
+            Some((
+                ReadHaplotypeScore {
+                    ref_score: 100,
+                    alt_score: 100 + margin,
+                    alt_margin: margin,
+                    class: ReadSupportClass::Alt,
+                },
+                false,
+            ))
+        };
+        let r1 = mk_read(b"shared_pair", 99, 100);
+        let r2 = mk_read(b"shared_pair", 147, 150);
+        let ordered = vec![&r1, &r2];
+        let mk_event = |pos: u32, len: usize| AlignedSvEvent {
+            pos: Pos1(pos),
+            ref_allele: b"A".to_vec(),
+            alt_allele: std::iter::once(b'A')
+                .chain(std::iter::repeat_n(b'C', len))
+                .collect(),
+            kind: SvEventKind::Insertion,
+            sv_len: len as i32,
+            edit_distance: len as u32,
+            score: 100,
+        };
+        let mut cands = vec![
+            ScoredWindowCandidate {
+                key: (Pos1(100), b"A".to_vec(), vec![b'C'; 51]),
+                event: mk_event(100, 50),
+                contig_min_support: 5,
+                suppress_emit: false,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![mk_sc(40), mk_sc(35)],
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+            ScoredWindowCandidate {
+                key: (Pos1(100), b"A".to_vec(), vec![b'C'; 56]),
+                event: mk_event(100, 55),
+                contig_min_support: 2,
+                suppress_emit: false,
+                support: HaplotypeSupport::default(),
+                read_scores: vec![mk_sc(20), mk_sc(25)],
+                recount_indices: Vec::new(),
+                hp_ref: None,
+            },
+        ];
+        // Compete on raw un-deduped reads first, then collapse paired mates per winner.
+        let _ = compete_window_scored_reads(&mut cands, ordered.len(), 12);
+        dedup_paired_mates_in_read_scores(&ordered, &mut cands[0].read_scores);
+        dedup_paired_mates_in_read_scores(&ordered, &mut cands[1].read_scores);
+        let kept0 = cands[0].read_scores.iter().filter(|s| s.is_some()).count();
+        let kept1 = cands[1].read_scores.iter().filter(|s| s.is_some()).count();
+        assert_eq!(
+            kept0, 1,
+            "winning candidate must collapse overlapping pair to 1"
+        );
+        assert_eq!(
+            kept1, 0,
+            "losing candidate must not retain the dropped opposite mate"
+        );
     }
 }

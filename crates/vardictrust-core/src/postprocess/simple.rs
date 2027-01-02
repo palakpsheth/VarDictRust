@@ -512,13 +512,16 @@ fn simple_post_process_core<'a>(
         let exact_tie = config.compat.exact_binary_half_even;
         let multi_sv =
             config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
+        let explicit_sv = crate::explicit_sv_buckets_enabled(config, multi_sv);
         let prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
         vrefs = crate::select_vcf_rows(
             vrefs,
             exact_tie,
             prefer_nonref_zero,
             |(_, v)| v,
-            |(_, v)| crate::single_allele_bucket_key_for_variant(v, multi_sv),
+            |(_, v)| {
+                crate::single_allele_bucket_key_for_variant_with_explicit(v, multi_sv, explicit_sv)
+            },
         );
     }
 
@@ -2023,5 +2026,50 @@ mod tests {
         assert!(!super::super::variant_owns_new_sv_metadata(&del29));
         assert!(!super::super::variant_owns_new_sv_metadata(&mnv35));
         assert!(super::super::variant_owns_new_sv_metadata(&del30));
+    }
+
+    #[test]
+    fn simple_explicit_sv_buckets_preserve_co_anchored_sv_under_compat_off() {
+        let mut ins_50 = "A".to_string();
+        ins_50.push_str(&"C".repeat(50));
+        let mut ins_62 = "A".to_string();
+        ins_62.push_str(&"G".repeat(62));
+        let v_short = mk_variant(150, 150, "A", "AT", 0.50);
+        let v_sv50 = mk_variant(150, 150, "A", &ins_50, 0.15);
+        let v_sv62 = mk_variant(150, 150, "A", &ins_62, 0.10);
+
+        let exact_tie = false;
+        let run_select = |cfg: &Config| {
+            let multi_sv =
+                cfg.compat.canonical_sv_vcf_anchoring || cfg.compat.standard_dup_symbolic_alt;
+            let explicit_sv = crate::explicit_sv_buckets_enabled(cfg, multi_sv);
+            crate::select_vcf_rows(
+                vec![
+                    (0usize, v_short.clone()),
+                    (1, v_sv50.clone()),
+                    (2, v_sv62.clone()),
+                ],
+                exact_tie,
+                false,
+                |(_, v)| v,
+                |(_, v)| {
+                    crate::single_allele_bucket_key_for_variant_with_explicit(
+                        v,
+                        multi_sv,
+                        explicit_sv,
+                    )
+                },
+            )
+        };
+
+        let mut cfg_local = Config::default();
+        cfg_local.compat = crate::config::COMPAT_OFF;
+        cfg_local.sv_mode = crate::config::SvMode::Local;
+        assert_eq!(run_select(&cfg_local).len(), 3);
+
+        let cfg_vj = Config::default();
+        let out_vj = run_select(&cfg_vj);
+        assert_eq!(out_vj.len(), 1);
+        assert_eq!(out_vj[0].1.var_allele, "AT");
     }
 }
