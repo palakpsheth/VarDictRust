@@ -31,9 +31,9 @@ use rayon::prelude::*;
 
 use crate::bam::{
     cram_slice_density_in_window, is_placed_oea_flags_with_dup, mate_reference_is_equal,
-    pin_cram_contig_for_spec, query_region_iter_with_prefilter, query_unplaced_unmapped_bounded,
-    query_unplaced_unmapped_bounded_with_telemetry, split_colon_bam_paths, BamPreFilter, SamRecord,
-    UnplacedOeaRead, UnplacedScanBudget,
+    pin_cram_contig_for_spec, query_region_iter_with_prefilter,
+    query_unplaced_unmapped_bounded_for_side_with_telemetry, split_colon_bam_paths, BamPreFilter,
+    SamRecord, UnplacedOeaRead, UnplacedScanBudget,
 };
 use crate::config::{
     validate_vcf_nonneg_float_token, validate_vcf_nonneg_i32_token, validate_vcf_pval_token,
@@ -248,6 +248,8 @@ pub struct Pass2BndBreakend {
     pub status: String,
     /// Non-negative VCF `QUAL` score (`floor(log2(vd) * round(mean_qual, 1))`, `>= 0.0`).
     pub qual: f64,
+    /// Per-platform Tumor/single-sample supporting and local site counts (`Some` when `config.hybrid_active()`).
+    pub plat_stats: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl Pass2BndBreakend {
@@ -1788,8 +1790,40 @@ fn validate_pass2_streamed_record(
 /// `[anchor_pos - fallback_radius, anchor_pos + fallback_radius]` (clamped to
 /// `[win_start, win_end]`, up to `sub_cap` new records), lazily materializing `seen_records` to
 /// deduplicate already-visited records by `(qname_hash, flags, aln_start)`.
+#[inline]
+fn pass2_side_paths<'a>(config: &'a Config, is_bam2: bool, bam_spec: &'a str) -> Vec<&'a str> {
+    let tagged = if is_bam2 {
+        &config.hybrid_bam2_inputs
+    } else {
+        &config.hybrid_bam1_inputs
+    };
+    if !tagged.is_empty() {
+        tagged.iter().map(|t| t.path.as_str()).collect()
+    } else {
+        split_colon_bam_paths(bam_spec)
+    }
+}
+
+#[inline]
+fn resolve_pass2_platform_binding(
+    is_bam2: bool,
+    sub_idx: usize,
+    config: &Config,
+) -> Option<crate::hybrid::BamPlatformBinding> {
+    if !config.hybrid_active() {
+        return None;
+    }
+    config
+        .hybrid_plan
+        .as_ref()?
+        .binding(is_bam2, sub_idx)
+        .cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_window_records_with_fallback(
     bam_spec: &str,
+    is_bam2: bool,
     chr: &str,
     win_start: Pos1,
     win_end: Pos1,
@@ -1804,7 +1838,7 @@ fn stream_window_records_with_fallback(
     if bam_spec.is_empty() || chr.is_empty() || win_end < win_start || scan_cap == 0 {
         return Ok(false);
     }
-    let sub_paths = split_colon_bam_paths(bam_spec);
+    let sub_paths = pass2_side_paths(config, is_bam2, bam_spec);
     if sub_paths.is_empty() {
         return Ok(false);
     }
@@ -1841,8 +1875,13 @@ fn stream_window_records_with_fallback(
             config,
             prefilter,
         )?;
+        let plat_binding = resolve_pass2_platform_binding(is_bam2, sub_idx, config);
+        feed.set_platform_binding(plat_binding.clone());
         let mut rec_buf = SamRecord::new();
         while feed.next_into(&mut rec_buf)? {
+            if config.hybrid_active() && rec_buf.platform == Some(crate::hybrid::PlatformTag::Rna) {
+                continue;
+            }
             let rec_sa_dropped = feed.last_sa_tag_dropped();
             let Some(aln_start) =
                 validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
@@ -1879,7 +1918,13 @@ fn stream_window_records_with_fallback(
                 config,
                 prefilter,
             )?;
+            fb_feed.set_platform_binding(plat_binding);
             while fb_feed.next_into(&mut rec_buf)? {
+                if config.hybrid_active()
+                    && rec_buf.platform == Some(crate::hybrid::PlatformTag::Rna)
+                {
+                    continue;
+                }
                 let rec_sa_dropped = fb_feed.last_sa_tag_dropped();
                 let Some(aln_start) =
                     validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
@@ -1929,6 +1974,7 @@ struct CachedPass2Record {
 #[derive(Clone)]
 struct Pass2WindowCacheEntry {
     bam_spec: String,
+    is_bam2: bool,
     chr: String,
     include_placed_oea: bool,
     span_start: Pos1,
@@ -1982,6 +2028,7 @@ impl Pass2WindowCache {
     fn find_covering_idx(
         &mut self,
         bam_spec: &str,
+        is_bam2: bool,
         chr: &str,
         include_placed_oea: bool,
         win_start: Pos1,
@@ -1989,6 +2036,7 @@ impl Pass2WindowCache {
     ) -> Option<usize> {
         let pos = self.entries.iter().position(|e| {
             e.bam_spec == bam_spec
+                && e.is_bam2 == is_bam2
                 && e.chr == chr
                 && e.include_placed_oea == include_placed_oea
                 && win_start >= e.span_start
@@ -2039,6 +2087,7 @@ fn record_aln_end_for_cache(rec: &SamRecord, aln_start: Pos1) -> Pos1 {
 #[allow(clippy::too_many_arguments)]
 fn stream_window_records_cached(
     bam_spec: &str,
+    is_bam2: bool,
     chr: &str,
     chr_len: u32,
     win_start: Pos1,
@@ -2056,6 +2105,7 @@ fn stream_window_records_cached(
     let Some(cache) = cache_opt.filter(|c| c.enabled && scan_cap == MAX_PASS2_SCAN_READS) else {
         return stream_window_records_with_fallback(
             bam_spec,
+            is_bam2,
             chr,
             win_start,
             win_end,
@@ -2095,9 +2145,14 @@ fn stream_window_records_cached(
         }
     };
 
-    if let Some(idx) =
-        cache.find_covering_idx(bam_spec, chr, include_placed_oea, win_start, win_end)
-    {
+    if let Some(idx) = cache.find_covering_idx(
+        bam_spec,
+        is_bam2,
+        chr,
+        include_placed_oea,
+        win_start,
+        win_end,
+    ) {
         if let Some(entry) = cache.entries.get(idx) {
             replay_entry(entry, &mut on_record);
             return Ok(false);
@@ -2114,7 +2169,7 @@ fn stream_window_records_cached(
         raw_slab_end.max(win_end.0)
     };
     let slab_end = Pos1(slab_end_u32);
-    let sub_paths = split_colon_bam_paths(bam_spec);
+    let sub_paths = pass2_side_paths(config, is_bam2, bam_spec);
     if !sub_paths.is_empty()
         && !window_trips_index_sink(bam_spec, chr, win_start, slab_end, sink_cfg, config)
     {
@@ -2145,6 +2200,7 @@ fn stream_window_records_cached(
                 fill_ok = false;
                 break 'fill;
             };
+            feed.set_platform_binding(resolve_pass2_platform_binding(is_bam2, sub_idx, config));
             let mut sub_scanned = 0usize;
             loop {
                 match feed.next_into(&mut rec_buf) {
@@ -2154,6 +2210,11 @@ fn stream_window_records_cached(
                         fill_ok = false;
                         break 'fill;
                     }
+                }
+                if config.hybrid_active()
+                    && rec_buf.platform == Some(crate::hybrid::PlatformTag::Rna)
+                {
+                    continue;
                 }
                 let sa_tag_dropped = feed.last_sa_tag_dropped();
                 let Some(aln_start) =
@@ -2203,6 +2264,7 @@ fn stream_window_records_cached(
             }
             let entry = Pass2WindowCacheEntry {
                 bam_spec: bam_spec.to_string(),
+                is_bam2,
                 chr: chr.to_string(),
                 include_placed_oea,
                 span_start: win_start,
@@ -2220,6 +2282,7 @@ fn stream_window_records_cached(
 
     stream_window_records_with_fallback(
         bam_spec,
+        is_bam2,
         chr,
         win_start,
         win_end,
@@ -2277,6 +2340,7 @@ struct CompactPileupObs {
     mean_qual: f64,
     mapq: u8,
     is_rev: bool,
+    platform: Option<crate::hybrid::PlatformTag>,
 }
 
 #[derive(Clone, Debug)]
@@ -2313,6 +2377,7 @@ struct SideFragObs {
     mate_is_rev: Option<bool>,
     mate_mapq: Option<u8>,
     mean_qual: f64,
+    platform: Option<crate::hybrid::PlatformTag>,
 }
 
 #[derive(Clone, Debug)]
@@ -2621,6 +2686,7 @@ fn stream_bnd_side_sample(
 
     let scan_truncated = stream_window_records_cached(
         bam_spec,
+        !is_tumor,
         chr,
         chr_len,
         win_start,
@@ -2772,6 +2838,7 @@ fn stream_bnd_side_sample(
                                 mate_is_rev: mate_rev,
                                 mate_mapq: mate_mq,
                                 mean_qual: rec_q,
+                                platform: rec.platform,
                             },
                         );
                     }
@@ -2789,6 +2856,7 @@ fn stream_bnd_side_sample(
                         mean_qual: rec_q,
                         mapq: mq,
                         is_rev: rec_is_rev,
+                        platform: rec.platform,
                     });
                 } else {
                     window_reads_capped = true;
@@ -4631,6 +4699,7 @@ struct PendingBndSide {
     normal_sr: u32,
     normal_sp: u32,
     qual: f64,
+    plat_stats: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl PendingBndSide {
@@ -4685,6 +4754,7 @@ impl PendingBndSide {
             filter,
             status,
             qual: self.qual,
+            plat_stats: self.plat_stats,
         }
     }
 }
@@ -6000,6 +6070,57 @@ fn evaluate_and_build_bnd_event_with_marks(
     let qual1 = compute_vcf_qual(vd, mean_qual1, exact_tie);
     let qual2 = compute_vcf_qual(vd, mean_qual2, exact_tie);
 
+    let build_bnd_plat_stats =
+        |primary: &SideWindowEvidence, secondary: &SideWindowEvidence, bp_pos: Pos1| {
+            if !config.hybrid_active() {
+                return None;
+            }
+            let mut pc = crate::hybrid::PlatformCounts::default();
+            for (&qh, frag) in &tumor_pair_frags {
+                if !((precise_verified && frag.has_sr) || frag.has_dp) {
+                    continue;
+                }
+                let obs_opt = primary
+                    .tumor_frags
+                    .get(&qh)
+                    .or_else(|| secondary.tumor_frags.get(&qh));
+                if let Some(obs) = obs_opt {
+                    if let Some(tag) = obs.platform {
+                        let idx = tag.idx();
+                        if let Some(v) = pc.vd.get_mut(idx) {
+                            *v = v.saturating_add(1);
+                        }
+                        if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(obs.mapq));
+                        }
+                    }
+                }
+            }
+            for pobs in &primary.tumor_pileup_obs {
+                if pobs.aln_start <= bp_pos.0 && bp_pos.0 <= pobs.aln_end {
+                    if let Some(tag) = pobs.platform {
+                        let idx = tag.idx();
+                        if let Some(d) = pc.dp.get_mut(idx) {
+                            *d = d.saturating_add(1);
+                        }
+                        if let Some(m) = pc.site_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(pobs.mapq));
+                        }
+                    }
+                }
+            }
+            for p in 0..crate::hybrid::PLATFORM_TAG_COUNT {
+                if let (Some(dp_p), Some(&vd_p)) = (pc.dp.get_mut(p), pc.vd.get(p)) {
+                    if *dp_p < vd_p {
+                        *dp_p = vd_p;
+                    }
+                }
+            }
+            Some(Box::new(pc))
+        };
+    let plat_stats1 = build_bnd_plat_stats(side1, side2, bp1);
+    let plat_stats2 = build_bnd_plat_stats(side2, side1, bp2);
+
     let mut s1 = PendingBndSide {
         tid: cand.tid1,
         chrom: chrom1.to_string(),
@@ -6029,6 +6150,7 @@ fn evaluate_and_build_bnd_event_with_marks(
         normal_sr: if is_somatic { normal_sr } else { 0 },
         normal_sp: if is_somatic { normal_sp } else { 0 },
         qual: qual1,
+        plat_stats: plat_stats1,
     };
     let mut s2 = PendingBndSide {
         tid: cand.tid2,
@@ -6059,6 +6181,7 @@ fn evaluate_and_build_bnd_event_with_marks(
         normal_sr: if is_somatic { normal_sr } else { 0 },
         normal_sp: if is_somatic { normal_sp } else { 0 },
         qual: qual2,
+        plat_stats: plat_stats2,
     };
 
     let raw_tumor_dp_mols =
@@ -6478,6 +6601,7 @@ fn stream_oea_window_sample(
     let sink_cfg = SinkGuardConfig::default();
     stream_oea_window_sample_cached(
         bam_spec,
+        false,
         chr,
         0,
         win_start,
@@ -6497,6 +6621,7 @@ fn stream_oea_window_sample(
 #[allow(clippy::too_many_arguments)]
 fn stream_oea_window_sample_cached(
     bam_spec: &str,
+    is_bam2: bool,
     chr: &str,
     chr_len: u32,
     win_start: Pos1,
@@ -6524,6 +6649,7 @@ fn stream_oea_window_sample_cached(
 
     let scan_truncated = stream_window_records_cached(
         bam_spec,
+        is_bam2,
         chr,
         chr_len,
         win_start,
@@ -6822,17 +6948,18 @@ fn has_reference_contig(
 
 fn scan_one_unplaced_eof(
     bam_spec: &str,
+    is_bam2: bool,
     needed_hashes: &rustc_hash::FxHashSet<u64>,
     budget: &UnplacedScanBudget,
     config: &Config,
-    track_telemetry: bool,
 ) -> Result<(Vec<UnplacedOeaRead>, bool, u64), VardictError> {
-    if track_telemetry {
-        query_unplaced_unmapped_bounded_with_telemetry(bam_spec, needed_hashes, budget, config)
-    } else {
-        query_unplaced_unmapped_bounded(bam_spec, needed_hashes, budget, config)
-            .map(|reads| (reads, false, 0))
-    }
+    query_unplaced_unmapped_bounded_for_side_with_telemetry(
+        bam_spec,
+        is_bam2,
+        needed_hashes,
+        budget,
+        config,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6917,7 +7044,6 @@ fn rescue_eof_unplaced_oea_insertions(
     let oea_flank_bp = dynamic_pass2_window_flank_bp(max_normal_tlen);
     let max_oea_span_bp = dynamic_max_oea_window_span_bp(oea_flank_bp);
     let budget = UnplacedScanBudget::for_max_read_len(graph.max_read_len());
-    let track_tel = sv_caps.is_some();
     let need_normal_scan = !needed_hashes.is_empty() && is_somatic && !normal_bam_spec.is_empty();
 
     let (tumor_scan_res, normal_scan_res) = if needed_hashes.is_empty() {
@@ -6925,26 +7051,18 @@ fn rescue_eof_unplaced_oea_insertions(
     } else if need_normal_scan {
         if let Some(tp) = pool {
             tp.join(
-                || scan_one_unplaced_eof(tumor_bam_spec, needed_hashes, &budget, config, track_tel),
-                || {
-                    scan_one_unplaced_eof(
-                        normal_bam_spec,
-                        needed_hashes,
-                        &budget,
-                        config,
-                        track_tel,
-                    )
-                },
+                || scan_one_unplaced_eof(tumor_bam_spec, false, needed_hashes, &budget, config),
+                || scan_one_unplaced_eof(normal_bam_spec, true, needed_hashes, &budget, config),
             )
         } else {
             (
-                scan_one_unplaced_eof(tumor_bam_spec, needed_hashes, &budget, config, track_tel),
-                scan_one_unplaced_eof(normal_bam_spec, needed_hashes, &budget, config, track_tel),
+                scan_one_unplaced_eof(tumor_bam_spec, false, needed_hashes, &budget, config),
+                scan_one_unplaced_eof(normal_bam_spec, true, needed_hashes, &budget, config),
             )
         }
     } else {
         (
-            scan_one_unplaced_eof(tumor_bam_spec, needed_hashes, &budget, config, track_tel),
+            scan_one_unplaced_eof(tumor_bam_spec, false, needed_hashes, &budget, config),
             Ok((Vec::new(), false, 0)),
         )
     };
@@ -7081,6 +7199,7 @@ fn rescue_eof_unplaced_oea_insertions(
 
                 let tumor_scan = stream_oea_window_sample_cached(
                     tumor_bam_spec,
+                    false,
                     chrom,
                     *chr_len,
                     win_start,
@@ -7098,6 +7217,7 @@ fn rescue_eof_unplaced_oea_insertions(
                 let normal_scan = if is_somatic && !normal_bam_spec.is_empty() {
                     stream_oea_window_sample_cached(
                         normal_bam_spec,
+                        true,
                         chrom,
                         *chr_len,
                         win_start,
@@ -9740,6 +9860,7 @@ mod tests {
                 ps: None,
                 mm: None,
                 ml: None,
+                platform: None,
             }
         }
 
@@ -12606,6 +12727,7 @@ mod tests {
                     mate_is_rev: Some(true),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -12622,6 +12744,7 @@ mod tests {
                         mean_qual: 35.0,
                         mapq: 60,
                         is_rev: false,
+                        platform: None,
                     });
                 }
                 for i in 0..n_rev {
@@ -12634,6 +12757,7 @@ mod tests {
                         mean_qual: 35.0,
                         mapq: 60,
                         is_rev: true,
+                        platform: None,
                     });
                 }
                 v
@@ -13154,6 +13278,7 @@ mod tests {
             normal_sr: 0,
             normal_sp: 0,
             qual: 100.0,
+            plat_stats: None,
         };
         let mk_pending = |bp1_tid: u32,
                           bp1_pos: u32,
@@ -13824,6 +13949,7 @@ mod tests {
                     mate_is_rev: Some(false),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -16092,6 +16218,7 @@ mod tests {
                     mate_is_rev: Some(true),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
             ss4_frags2.insert(
@@ -16105,6 +16232,7 @@ mod tests {
                     mate_is_rev: Some(true),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -16173,6 +16301,7 @@ mod tests {
                 mate_is_rev: Some(true),
                 mate_mapq: Some(60),
                 mean_qual: 36.0,
+                platform: None,
             },
         );
         ss5_frags2.insert(
@@ -16186,6 +16315,7 @@ mod tests {
                 mate_is_rev: Some(true),
                 mate_mapq: Some(60),
                 mean_qual: 36.0,
+                platform: None,
             },
         );
         let mut cand_5dp = cand_4d;
@@ -16585,6 +16715,7 @@ mod tests {
                     lead_total: 0,
                     trail_total: 0,
                     is_rev: i % 2 == 1,
+                    platform: None,
                     mapq: 60,
                     mean_qual: 36.0,
                 })
@@ -16599,6 +16730,7 @@ mod tests {
             mate_is_rev: Some(false),
             mate_mapq: Some(60),
             mean_qual: 36.0,
+            platform: None,
         };
 
         let mut t_frags_34 = BTreeMap::new();
@@ -16972,6 +17104,7 @@ mod tests {
                     mate_is_rev: Some(qh % 2 == 1),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -17162,6 +17295,7 @@ mod tests {
                 normal_sr: 0,
                 normal_sp: 0,
                 qual: 120.0,
+                plat_stats: None,
             }
         };
         let mut events = vec![
@@ -17444,6 +17578,7 @@ mod tests {
                 normal_sr: 0,
                 normal_sp: 0,
                 qual: 140.0,
+                plat_stats: None,
             };
         let mk_ev = |s1: PendingBndSide, s2: PendingBndSide| {
             let dp_mols = s1.sp.max(s2.sp);
@@ -17711,6 +17846,7 @@ mod tests {
                     mate_is_rev: Some(rev),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
             frags2.insert(
@@ -17724,6 +17860,7 @@ mod tests {
                     mate_is_rev: Some(rev),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -17853,6 +17990,7 @@ mod tests {
                     normal_sr: 0,
                     normal_sp: 0,
                     qual: 120.0,
+                    plat_stats: None,
                 }
             };
 
@@ -18059,6 +18197,7 @@ mod tests {
                 ps: None,
                 mm: None,
                 ml: None,
+                platform: None,
             };
             sk.observe_record(&rec, true, false, false, |c| match c {
                 "chr1" => Some(0),
@@ -18132,6 +18271,7 @@ mod tests {
             mate_is_rev: Some(false),
             mate_mapq: Some(60),
             mean_qual: 36.0,
+            platform: None,
         };
         let mk_wt = |n_wt: u32, base_qh: u64| -> Vec<CompactPileupObs> {
             (0..n_wt)
@@ -18144,6 +18284,7 @@ mod tests {
                     mean_qual: 36.0,
                     mapq: 60,
                     is_rev: i % 2 == 1,
+                    platform: None,
                 })
                 .collect()
         };
@@ -18348,6 +18489,7 @@ mod tests {
             normal_sr: 0,
             normal_sp: 0,
             qual: 147.0,
+            plat_stats: None,
         };
 
         let mut events = vec![
@@ -19083,6 +19225,7 @@ mod tests {
                 normal_sr: 0,
                 normal_sp: 0,
                 qual: 35.0,
+                plat_stats: None,
             };
             PendingBndEvent {
                 bp1: side("chr1", 0, 3_643_808, mq1),
@@ -19254,6 +19397,7 @@ mod tests {
         let mut c1 = 0usize;
         let _ = stream_window_records_cached(
             t_bam.to_str().unwrap(),
+            false,
             "chr1",
             0, // chr_len == 0 must not collapse slab_end to 0!
             Pos1(1),
@@ -19274,6 +19418,7 @@ mod tests {
         let mut c2 = 0usize;
         let _ = stream_window_records_cached(
             t_bam.to_str().unwrap(),
+            false,
             "chr1",
             0,
             Pos1(1),
@@ -19294,6 +19439,7 @@ mod tests {
         let mut c3 = 0usize;
         let _ = stream_window_records_cached(
             t_bam.to_str().unwrap(),
+            false,
             "chr1",
             0,
             Pos1(1),

@@ -11204,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 65);
+        assert_eq!(COMPAT_SWITCH_COUNT, 66);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -15384,6 +15384,117 @@ mod vcf_all_alleles_and_compat_off {
             (fa65, bam65)
         };
 
+        // Switch 66 (index 65, `hybrid_multi_platform`):
+        // Short-read (`PL:ILLUMINA`, 25 REF reads, MAPQ 60) + HiFi (`PL:PACBIO`, 8 REF + 10 1-bp
+        // homopolymer DEL reads in `GAAAAAAG`, MAPQ 60) via `-b ilmn:hifi`.
+        let (fa66, bam66_ilmn, bam66_hifi) = {
+            use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
+            use noodles::sam::header::record::value::map::ReadGroup;
+            let mut ref66: Vec<u8> = b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGGATTTTTGCTAGCTAGCGATCGTTAGCATCGTAGCGATCGTAGCTAGCGATCGTTAGCATCGATCGTAGC".to_vec();
+            ref66[64..72].copy_from_slice(b"GAAAAAAG");
+            let fa66 = write_multi_contig_fasta(dir.path(), "m_w66_hybrid", &[("chr20", &ref66)]);
+            let write_rg_bam =
+                |path: &std::path::Path,
+                 rg_id: &str,
+                 pl: &str,
+                 recs: Vec<noodles::sam::alignment::record_buf::RecordBuf>| {
+                    let rs = noodles::sam::header::record::value::Map::<
+                        noodles::sam::header::record::value::map::ReferenceSequence,
+                    >::builder()
+                    .set_length(ref66.len().try_into().unwrap())
+                    .build()
+                    .unwrap();
+                    let mut rg = noodles::sam::header::record::value::Map::<ReadGroup>::default();
+                    rg.other_fields_mut().insert(rg_tag::PLATFORM, pl.into());
+                    let hd = noodles::sam::Header::builder()
+                        .add_reference_sequence("chr20", rs)
+                        .add_read_group(rg_id, rg)
+                        .build();
+                    let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(path).unwrap());
+                    let mut w = noodles::bam::io::Writer::from(bgzf);
+                    w.write_alignment_header(&hd).unwrap();
+                    let mut indexer = noodles::csi::binning_index::Indexer::<
+                        noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+                    >::new(14, 5)
+                    .unwrap();
+                    for rec in &recs {
+                        let vstart = w.get_ref().virtual_position();
+                        w.write_alignment_record(&hd, rec).unwrap();
+                        let vend = w.get_ref().virtual_position();
+                        let s = rec.alignment_start().unwrap();
+                        let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+                        let e = noodles::core::Position::new(s.get() + span).unwrap();
+                        indexer
+                        .add_record(
+                            Some((0, s, e, true)),
+                            noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(vstart, vend),
+                        )
+                        .unwrap();
+                    }
+                    w.try_finish().unwrap();
+                    let mut bai_p = path.to_path_buf();
+                    bai_p.set_extension("bam.bai");
+                    noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_p).unwrap())
+                        .write_index(&indexer.build(1))
+                        .unwrap();
+                };
+            let cigar_ref: noodles::sam::alignment::record_buf::Cigar =
+                [(ref66.len(), Kind::Match)]
+                    .iter()
+                    .map(|&(l, k)| noodles::sam::alignment::record::cigar::Op::new(k, l))
+                    .collect();
+            let cigar_del: noodles::sam::alignment::record_buf::Cigar = [
+                (65usize, Kind::Match),
+                (1usize, Kind::Deletion),
+                (ref66.len() - 66, Kind::Match),
+            ]
+            .iter()
+            .map(|&(l, k)| noodles::sam::alignment::record::cigar::Op::new(k, l))
+            .collect();
+            let mut del_seq = Vec::with_capacity(ref66.len() - 1);
+            del_seq.extend_from_slice(&ref66[..65]);
+            del_seq.extend_from_slice(&ref66[66..]);
+            let mk_r = |name: String, rev: bool, is_del: bool| {
+                let seq = if is_del {
+                    del_seq.clone()
+                } else {
+                    ref66.clone()
+                };
+                let qlen = seq.len();
+                noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(name)
+                    .set_flags(if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    })
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(1usize).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(if is_del {
+                        cigar_del.clone()
+                    } else {
+                        cigar_ref.clone()
+                    })
+                    .set_sequence(seq.into())
+                    .set_quality_scores(vec![40u8; qlen].into())
+                    .build()
+            };
+            let ilmn_recs = (0..25usize)
+                .map(|k| mk_r(format!("ilmn_{k}"), k % 2 == 1, false))
+                .collect();
+            let hifi_recs = (0..18usize)
+                .map(|k| mk_r(format!("hifi_{k}"), k % 2 == 1, k < 10))
+                .collect();
+            let p_ilmn = dir.path().join("m_w66_ilmn.bam");
+            let p_hifi = dir.path().join("m_w66_hifi.bam");
+            write_rg_bam(&p_ilmn, "rg_i", "ILLUMINA", ilmn_recs);
+            write_rg_bam(&p_hifi, "rg_h", "PACBIO", hifi_recs);
+            (fa66, p_ilmn, p_hifi)
+        };
+
         // -----------------------------------------------------------------
         // Exhaustively execute all 65 switches across the 4 laws!
         // -----------------------------------------------------------------
@@ -16116,6 +16227,22 @@ mod vcf_all_alleles_and_compat_off {
                     noise_model: Some(vardictrust_core::noise::NoiseModelConfig::default()),
                     ..Config::default()
                 },
+                65 => Config {
+                    reference: fa66.to_string_lossy().into_owned(),
+                    bam: format!(
+                        "{}:{}",
+                        bam66_ilmn.to_string_lossy(),
+                        bam66_hifi.to_string_lossy()
+                    ),
+                    sample: "S_W66".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr20:50-85".to_string()),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    min_reads: 2,
+                    realign: 0,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -16544,6 +16671,19 @@ mod vcf_all_alleles_and_compat_off {
                                 && cols[6].split(';').any(|f| f == "PolymerNoise")
                         })
                     }
+                    65 => {
+                        // Switch 66 activates native multi-platform hybrid calling (`##VarDictRustHybrid=`,
+                        // `INFO/PLAT_SUP=ilmn:0/25,hifi:10/18`, and `FILTER=PlatformDiscordance` on
+                        // HiFi homopolymer DEL contradicted by clean Illumina).
+                        vcf_s.contains("##VarDictRustHybrid=platforms=ilmn,hifi\n")
+                            && rows.iter().any(|r| {
+                                let cols: Vec<&str> = r.split('\t').collect();
+                                cols.len() >= 8
+                                    && cols[0] == "chr20"
+                                    && cols[6].split(';').any(|f| f == "PlatformDiscordance")
+                                    && cols[7].contains("PLAT_SUP=ilmn:0/25,hifi:10/18")
+                            })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -16930,6 +17070,18 @@ mod vcf_all_alleles_and_compat_off {
                     vcf_v13.contains("##VarDictRustCompat=v1.3\n")
                         && !target_holds(&var_v13, &vcf_v13),
                     "{sw_label}: frozen COMPAT_V1_3 must retain legacy T_AF<=N_AF LikelySomatic, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 65 {
+                const {
+                    assert!(!COMPAT_V1_3.hybrid_multi_platform);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must remain free of hybrid headers/arbitration, got:\n{vcf_v13}"
                 );
             }
         }
@@ -34952,4 +35104,743 @@ fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
             "{legacy_mode} --stats-json must remain 100% byte-identical to Legacy schema"
         );
     }
+}
+
+#[test]
+fn hybrid_multi_platform_snv_indel_rna_and_sv_e2e() {
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::Op;
+    use noodles::sam::alignment::record::data::field::Tag;
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::data::field::Value;
+    use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+    use noodles::sam::header::record::value::map::program::tag as pg_tag;
+    use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
+    use noodles::sam::header::record::value::map::{Program, ReadGroup, ReferenceSequence};
+    use noodles::sam::header::record::value::Map;
+    use std::path::Path;
+    use vardictrust_core::config::COMPAT_OFF;
+    use vcf_all_alleles_and_compat_off::write_multi_contig_fasta;
+
+    let dir = TempDir::new().expect("tempdir");
+    // 220-bp deterministic non-repetitive base + clean 6-bp `AAAAAA` homopolymer at 0-based 65..71,
+    // `A` at 0-based 110 (for A>G RNA editing test), `G` at 0-based 140 (for NMD DNA dilution rescue).
+    let mut seq_ref: Vec<u8> =
+        b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGGAT".to_vec();
+    seq_ref.extend_from_slice(b"AAAAAAGCTTACGTTAGCATCGTAGCGATCGATGCTAGCATCGATGCATAGCGATGCTAGCTAG");
+    seq_ref.extend_from_slice(b"CTAGCATCGATCGTTACGTAGCATCGATGCTAGCGTAGCTAGCATCGATCGTAGCATCGATGCA");
+    seq_ref.extend_from_slice(b"GCTAGCTAGCATCGATCGTAGCATGCTAGCATCGATC");
+    assert!(seq_ref.len() >= 200);
+    seq_ref[64..72].copy_from_slice(b"GAAAAAAG");
+    seq_ref[110] = b'A';
+    seq_ref[140] = b'G';
+    let fa = write_multi_contig_fasta(dir.path(), "hybrid_e2e", &[("chr20", &seq_ref)]);
+
+    let write_hdr_bam = |path: &Path,
+                         rgs: &[(&str, &str)],
+                         pgs: &[(&str, Option<&str>, Option<&str>)],
+                         mut recs: Vec<RecordBuf>| {
+        recs.sort_by_key(|r| r.alignment_start().map_or(0, |p| p.get()));
+        let rs = Map::<ReferenceSequence>::builder()
+            .set_length(seq_ref.len().try_into().unwrap())
+            .build()
+            .unwrap();
+        let mut hb = noodles::sam::Header::builder().add_reference_sequence("chr20", rs);
+        for &(id, pl) in rgs {
+            let mut rg = Map::<ReadGroup>::default();
+            if !pl.is_empty() {
+                rg.other_fields_mut().insert(rg_tag::PLATFORM, pl.into());
+            }
+            hb = hb.add_read_group(id, rg);
+        }
+        for &(id, pn, cl) in pgs {
+            let mut pg = Map::<Program>::default();
+            if let Some(p) = pn {
+                pg.other_fields_mut().insert(pg_tag::NAME, p.into());
+            }
+            if let Some(c) = cl {
+                pg.other_fields_mut().insert(pg_tag::COMMAND_LINE, c.into());
+            }
+            hb = hb.add_program(id, pg);
+        }
+        let hd = hb.build();
+        let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(path).unwrap());
+        let mut w = noodles::bam::io::Writer::from(bgzf);
+        w.write_alignment_header(&hd).unwrap();
+        let mut indexer = noodles::csi::binning_index::Indexer::<
+            noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+        >::new(14, 5)
+        .unwrap();
+        for rec in &recs {
+            let vstart = w.get_ref().virtual_position();
+            w.write_alignment_record(&hd, rec).unwrap();
+            let vend = w.get_ref().virtual_position();
+            let s = rec.alignment_start().unwrap();
+            let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+            let e = noodles::core::Position::new(s.get() + span).unwrap();
+            indexer
+                .add_record(
+                    Some((0, s, e, true)),
+                    noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                        vstart, vend,
+                    ),
+                )
+                .unwrap();
+        }
+        w.try_finish().unwrap();
+        let mut bai_p = path.to_path_buf();
+        bai_p.set_extension("bam.bai");
+        noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_p).unwrap())
+            .write_index(&indexer.build(1))
+            .unwrap();
+    };
+
+    let cigar_full: Cigar = [Op::new(Kind::Match, seq_ref.len())].into_iter().collect();
+    let cigar_del1: Cigar = [
+        Op::new(Kind::Match, 65),
+        Op::new(Kind::Deletion, 1),
+        Op::new(Kind::Match, seq_ref.len() - 66),
+    ]
+    .into_iter()
+    .collect();
+    let mut del_seq = Vec::with_capacity(seq_ref.len() - 1);
+    del_seq.extend_from_slice(&seq_ref[..65]);
+    del_seq.extend_from_slice(&seq_ref[66..]);
+    let mut ag_seq = seq_ref.clone();
+    ag_seq[110] = b'G';
+    let mut gt_seq = seq_ref.clone();
+    gt_seq[140] = b'T';
+    let mut snv_c90 = seq_ref.clone();
+    snv_c90[90] = if seq_ref[90] == b'C' { b'G' } else { b'C' };
+
+    let mk = |name: String, rev: bool, mapq: u8, s: &[u8], c: &Cigar, rg: Option<&str>| {
+        let mut b = RecordBuf::builder()
+            .set_name(name)
+            .set_flags(if rev {
+                Flags::REVERSE_COMPLEMENTED
+            } else {
+                Flags::empty()
+            })
+            .set_reference_sequence_id(0)
+            .set_alignment_start(noodles::core::Position::try_from(1usize).unwrap())
+            .set_mapping_quality(MappingQuality::new(mapq).unwrap())
+            .set_cigar(c.clone())
+            .set_sequence(s.to_vec().into())
+            .set_quality_scores(vec![40u8; s.len()].into());
+        if let Some(id) = rg {
+            let mut data = noodles::sam::alignment::record_buf::Data::default();
+            data.insert(Tag::READ_GROUP, Value::String(id.into()));
+            b = b.set_data(data);
+        }
+        b.build()
+    };
+
+    let run_vcf =
+        |bam: String, compat: vardictrust_core::config::CompatProfile, ts: Option<u32>| {
+            let cfg = Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam,
+                sample: "HYB".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:1-190".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                min_reads: 2,
+                realign: 0,
+                tile_size: ts,
+                compat,
+                ..Config::default()
+            };
+            run_core_vcf(&cfg).expect("run_vcf hybrid")
+        };
+
+    // 1. Single untagged STAR RNA BAM MUST stay inactive (no ##VarDictRustHybrid= header).
+    let p_star = dir.path().join("star_only.bam");
+    let star_recs: Vec<RecordBuf> = (0..12)
+        .map(|k| {
+            mk(
+                format!("rna_{k}"),
+                k % 2 == 1,
+                60,
+                &ag_seq,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(
+        &p_star,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        star_recs,
+    );
+    let star_vcf = run_vcf(p_star.to_string_lossy().into_owned(), COMPAT_OFF, None);
+    assert!(
+        !star_vcf.contains("##VarDictRustHybrid="),
+        "single untagged STAR RNA must not activate hybrid mode:\n{star_vcf}"
+    );
+
+    // 2. ILMN + ONT: ONT-only SNV at 0-based 90 (1-based 91) gets PlatformDiscordance when clean ILMN disagrees.
+    let p_ilmn = dir.path().join("ilmn.bam");
+    let ilmn_recs: Vec<RecordBuf> = (0..25)
+        .map(|k| {
+            mk(
+                format!("il_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(&p_ilmn, &[("rg_i", "ILLUMINA")], &[], ilmn_recs);
+    let p_ont = dir.path().join("ont.bam");
+    let ont_recs: Vec<RecordBuf> = (0..15)
+        .map(|k| {
+            let s = if k < 8 { &snv_c90 } else { &seq_ref };
+            mk(format!("on_{k}"), k % 2 == 1, 60, s, &cigar_full, None)
+        })
+        .collect();
+    write_hdr_bam(&p_ont, &[("rg_o", "NANOPORE")], &[], ont_recs);
+    let io_vcf = run_vcf(
+        format!("{}:{}", p_ilmn.to_string_lossy(), p_ont.to_string_lossy()),
+        COMPAT_OFF,
+        None,
+    );
+    assert!(io_vcf.contains("##VarDictRustHybrid=platforms=ilmn,ont\n"));
+    let snv_row = io_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some("91"))
+        .expect("ONT-only SNV row at 91");
+    assert!(
+        snv_row.contains("PlatformDiscordance") && snv_row.contains("PLAT_SUP=ilmn:0/25,ont:8/15"),
+        "expected ONT-only PlatformDiscordance, got: {snv_row}"
+    );
+
+    // 3. ILMN + RNA: RNA-only/A>G editing gets RnaOnly, DNA NMD allele (pos 141, 10/25 DNA vs 0/60 RNA) stays PASS.
+    let p_dna_nmd = dir.path().join("dna_nmd.bam");
+    let mut dna_recs = Vec::new();
+    for k in 0..25usize {
+        let s = if k < 10 {
+            &gt_seq
+        } else if k == 10 {
+            &ag_seq
+        } else {
+            &seq_ref
+        };
+        dna_recs.push(mk(format!("dn_{k}"), k % 2 == 1, 60, s, &cigar_full, None));
+    }
+    write_hdr_bam(&p_dna_nmd, &[("rg_d", "ILLUMINA")], &[], dna_recs);
+    let p_rna = dir.path().join("rna_mix.bam");
+    let mut rna_recs = Vec::new();
+    for k in 0..60usize {
+        let s = if k < 30 { &ag_seq } else { &seq_ref };
+        rna_recs.push(mk(format!("rm_{k}"), k % 2 == 1, 60, s, &cigar_full, None));
+    }
+    write_hdr_bam(
+        &p_rna,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --genomeDir g"))],
+        rna_recs,
+    );
+    let ir_vcf = run_vcf(
+        format!(
+            "{}:{}",
+            p_dna_nmd.to_string_lossy(),
+            p_rna.to_string_lossy()
+        ),
+        COMPAT_OFF,
+        None,
+    );
+    assert!(ir_vcf.contains("##VarDictRustHybrid=platforms=ilmn,rna\n"));
+    let edit_row = ir_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some("111"))
+        .expect("A>G editing row at 111");
+    assert!(
+        edit_row.contains("RnaOnly"),
+        "A>G RNA-editing site must carry RnaOnly: {edit_row}"
+    );
+    let nmd_row = ir_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some("141"))
+        .expect("DNA NMD site at 141");
+    assert_eq!(
+        nmd_row.split('\t').nth(6),
+        Some("PASS"),
+        "DNA allele diluted by RNA depth must remain PASS via dna_vaf floor: {nmd_row}"
+    );
+
+    // 4. Mixed @RG PL: single BAM + Tiled == Untiled byte-identical VCF.
+    let p_mixed = dir.path().join("mixed_rg.bam");
+    let mut mixed_recs = Vec::new();
+    for k in 0..20usize {
+        mixed_recs.push(mk(
+            format!("mi_{k}"),
+            k % 2 == 1,
+            60,
+            &seq_ref,
+            &cigar_full,
+            Some("rg_i"),
+        ));
+    }
+    for k in 0..14usize {
+        let (s, c) = if k < 8 {
+            (&del_seq[..], &cigar_del1)
+        } else {
+            (&seq_ref[..], &cigar_full)
+        };
+        mixed_recs.push(mk(format!("mh_{k}"), k % 2 == 1, 60, s, c, Some("rg_h")));
+    }
+    write_hdr_bam(
+        &p_mixed,
+        &[("rg_i", "ILLUMINA"), ("rg_h", "PACBIO")],
+        &[],
+        mixed_recs,
+    );
+    let mixed_untiled = run_vcf(p_mixed.to_string_lossy().into_owned(), COMPAT_OFF, None);
+    let mixed_tiled = run_vcf(p_mixed.to_string_lossy().into_owned(), COMPAT_OFF, Some(80));
+    assert_eq!(
+        mixed_untiled, mixed_tiled,
+        "mixed-@RG hybrid Tiled(80) must equal Untiled byte-for-byte"
+    );
+    assert!(mixed_untiled.contains("##VarDictRustHybrid=platforms=ilmn,hifi\n"));
+    let mixed_del = mixed_untiled
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP=ilmn:0/20,hifi:8/14"))
+        .expect("mixed-@RG homopolymer DEL with per-RG PLAT_SUP");
+    assert!(mixed_del.contains("PlatformDiscordance"));
+
+    // 5. Paired somatic hybrid (tumor: ilmn+hifi | normal: ilmn+hifi) checking PLAT_SUP/PLAT_VAF & somatic arbitration.
+    let p_t_ilmn = dir.path().join("som_t_ilmn.bam");
+    let p_t_hifi = dir.path().join("som_t_hifi.bam");
+    let p_n_ilmn = dir.path().join("som_n_ilmn.bam");
+    let p_n_hifi = dir.path().join("som_n_hifi.bam");
+    let t_ilmn_recs: Vec<RecordBuf> = (0..20usize)
+        .map(|k| {
+            mk(
+                format!("ti_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    let t_hifi_recs: Vec<RecordBuf> = (0..18usize)
+        .map(|k| {
+            let (s, c) = if k < 10 {
+                (&del_seq[..], &cigar_del1)
+            } else {
+                (&seq_ref[..], &cigar_full)
+            };
+            mk(format!("th_{k}"), k % 2 == 1, 60, s, c, None)
+        })
+        .collect();
+    let n_ilmn_recs: Vec<RecordBuf> = (0..20usize)
+        .map(|k| {
+            mk(
+                format!("ni_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    let n_hifi_recs: Vec<RecordBuf> = (0..12usize)
+        .map(|k| {
+            mk(
+                format!("nh_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(&p_t_ilmn, &[("rg_i", "ILLUMINA")], &[], t_ilmn_recs);
+    write_hdr_bam(&p_t_hifi, &[("rg_h", "PACBIO")], &[], t_hifi_recs);
+    write_hdr_bam(&p_n_ilmn, &[("rg_i", "ILLUMINA")], &[], n_ilmn_recs);
+    write_hdr_bam(&p_n_hifi, &[("rg_h", "PACBIO")], &[], n_hifi_recs);
+    let som_cfg = Config {
+        reference: fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}:{}|{}:{}",
+            p_t_ilmn.to_string_lossy(),
+            p_t_hifi.to_string_lossy(),
+            p_n_ilmn.to_string_lossy(),
+            p_n_hifi.to_string_lossy()
+        ),
+        sample: "TUM|NRM".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-190".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        realign: 0,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    };
+    let som_vcf = run_core_vcf(&som_cfg).expect("run somatic hybrid");
+    assert!(som_vcf.contains("##VarDictRustHybrid=platforms=ilmn,hifi\n"));
+    let som_del = som_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP=ilmn:0/20,hifi:10/18"))
+        .expect("paired somatic hybrid DEL row with tumor PLAT_SUP");
+    assert!(
+        som_del.contains("PLAT_VAF=ilmn:0,hifi:0.5556") && som_del.contains("PlatformDiscordance"),
+        "paired somatic hybrid must emit PLAT_VAF and PlatformDiscordance: {som_del}"
+    );
+
+    // 6. Hybrid --sv=local: ilmn + hifi (60-bp DEL -> POA consensus) + rna (60-bp DEL -> skipped from SV).
+    let mut sv_ref = Vec::with_capacity(360);
+    let mut rng_st = 0x51A0_2610_CAFE_BABEu64;
+    for _ in 0..360 {
+        rng_st ^= rng_st << 13;
+        rng_st ^= rng_st >> 7;
+        rng_st ^= rng_st << 17;
+        sv_ref.push(b"ACGT"[(rng_st & 3) as usize]);
+    }
+    let sv_fa = write_multi_contig_fasta(dir.path(), "hybrid_sv", &[("chr20", &sv_ref)]);
+    let sv_cigar_ref: Cigar = [Op::new(Kind::Match, sv_ref.len())].into_iter().collect();
+    let sv_cigar_del60: Cigar = [
+        Op::new(Kind::Match, 150),
+        Op::new(Kind::Deletion, 60),
+        Op::new(Kind::Match, sv_ref.len() - 210),
+    ]
+    .into_iter()
+    .collect();
+    let mut sv_del_seq = Vec::with_capacity(sv_ref.len() - 60);
+    sv_del_seq.extend_from_slice(&sv_ref[..150]);
+    sv_del_seq.extend_from_slice(&sv_ref[210..]);
+    let write_sv_bam = |path: &Path,
+                        rgs: &[(&str, &str)],
+                        pgs: &[(&str, Option<&str>, Option<&str>)],
+                        mut recs: Vec<RecordBuf>| {
+        recs.sort_by_key(|r| r.alignment_start().map_or(0, |p| p.get()));
+        let rs = Map::<ReferenceSequence>::builder()
+            .set_length(sv_ref.len().try_into().unwrap())
+            .build()
+            .unwrap();
+        let mut hb = noodles::sam::Header::builder().add_reference_sequence("chr20", rs);
+        for &(id, pl) in rgs {
+            let mut rg = Map::<ReadGroup>::default();
+            if !pl.is_empty() {
+                rg.other_fields_mut().insert(rg_tag::PLATFORM, pl.into());
+            }
+            hb = hb.add_read_group(id, rg);
+        }
+        for &(id, pn, cl) in pgs {
+            let mut pg = Map::<Program>::default();
+            if let Some(p) = pn {
+                pg.other_fields_mut().insert(pg_tag::NAME, p.into());
+            }
+            if let Some(c) = cl {
+                pg.other_fields_mut().insert(pg_tag::COMMAND_LINE, c.into());
+            }
+            hb = hb.add_program(id, pg);
+        }
+        let hd = hb.build();
+        let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(path).unwrap());
+        let mut w = noodles::bam::io::Writer::from(bgzf);
+        w.write_alignment_header(&hd).unwrap();
+        let mut indexer = noodles::csi::binning_index::Indexer::<
+            noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+        >::new(14, 5)
+        .unwrap();
+        for rec in &recs {
+            let vstart = w.get_ref().virtual_position();
+            w.write_alignment_record(&hd, rec).unwrap();
+            let vend = w.get_ref().virtual_position();
+            let s = rec.alignment_start().unwrap();
+            let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+            let e = noodles::core::Position::new(s.get() + span).unwrap();
+            indexer
+                .add_record(
+                    Some((0, s, e, true)),
+                    noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                        vstart, vend,
+                    ),
+                )
+                .unwrap();
+        }
+        w.try_finish().unwrap();
+        let mut bai_p = path.to_path_buf();
+        bai_p.set_extension("bam.bai");
+        noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_p).unwrap())
+            .write_index(&indexer.build(1))
+            .unwrap();
+    };
+    let p_sv_ilmn = dir.path().join("sv_ilmn.bam");
+    let p_sv_hifi = dir.path().join("sv_hifi.bam");
+    let p_sv_rna = dir.path().join("sv_rna.bam");
+    write_sv_bam(
+        &p_sv_ilmn,
+        &[("rg_i", "ILLUMINA")],
+        &[],
+        (0..10usize)
+            .map(|k| {
+                mk(
+                    format!("si_{k}"),
+                    k % 2 == 1,
+                    60,
+                    &sv_ref,
+                    &sv_cigar_ref,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    write_sv_bam(
+        &p_sv_hifi,
+        &[("rg_h", "PACBIO")],
+        &[],
+        (0..12usize)
+            .map(|k| {
+                let (s, c) = if k < 8 {
+                    (&sv_del_seq[..], &sv_cigar_del60)
+                } else {
+                    (&sv_ref[..], &sv_cigar_ref)
+                };
+                mk(format!("sh_{k}"), k % 2 == 1, 60, s, c, None)
+            })
+            .collect(),
+    );
+    write_sv_bam(
+        &p_sv_rna,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        (0..6usize)
+            .map(|k| {
+                mk(
+                    format!("sr_{k}"),
+                    k % 2 == 1,
+                    60,
+                    &sv_del_seq,
+                    &sv_cigar_del60,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let sv_cfg = Config {
+        reference: sv_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}:{}:{}",
+            p_sv_ilmn.to_string_lossy(),
+            p_sv_hifi.to_string_lossy(),
+            p_sv_rna.to_string_lossy()
+        ),
+        sample: "HYB_SV".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-350".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        sv_mode: vardictrust_core::config::SvMode::Local,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    };
+    let sv_vcf = run_core_vcf(&sv_cfg).expect("run hybrid sv=local");
+    assert!(sv_vcf.contains("##VarDictRustHybrid=platforms=ilmn,hifi,rna\n"));
+    let sv_del_row = sv_vcf
+        .lines()
+        .find(|l| {
+            !l.starts_with('#')
+                && (l.contains("SVLEN=-60")
+                    || l.contains("SVTYPE=DEL")
+                    || l.split('\t').nth(3).is_some_and(|r| r.len() == 61))
+        })
+        .unwrap_or_else(|| panic!("hybrid --sv=local 60-bp DEL row missing; vcf:\n{sv_vcf}"));
+    assert!(
+        sv_del_row.contains("PLAT_SUP=ilmn:0/10,hifi:8/12,rna:6/6")
+            && sv_del_row.contains("PLAT_VAF=ilmn:0,hifi:0.6667,rna:1"),
+        "hybrid --sv=local DEL must report exact 3-platform PLAT_SUP/PLAT_VAF: {sv_del_row}\nvcf:\n{sv_vcf}"
+    );
+
+    // 6b. Confirm RNA-only soft-clipped/SA:Z split reads NEVER trigger --sv=local assembly calls.
+    let p_sv_rna_split = dir.path().join("sv_rna_split.bam");
+    let mut split_seq = sv_ref[..140].to_vec();
+    split_seq.extend_from_slice(&sv_ref[250..]);
+    let split_cigar: Cigar = [
+        Op::new(Kind::Match, 140),
+        Op::new(Kind::SoftClip, sv_ref.len() - 250),
+    ]
+    .into_iter()
+    .collect();
+    write_sv_bam(
+        &p_sv_rna_split,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        (0..8usize)
+            .map(|k| {
+                mk(
+                    format!("srs_{k}"),
+                    k % 2 == 1,
+                    60,
+                    &split_seq,
+                    &split_cigar,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let sv_rna_only_cfg = Config {
+        reference: sv_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}:{}",
+            p_sv_ilmn.to_string_lossy(),
+            p_sv_rna_split.to_string_lossy()
+        ),
+        sample: "HYB_SV_RNA".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-350".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        sv_mode: vardictrust_core::config::SvMode::Local,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    };
+    let sv_rna_only_vcf = run_core_vcf(&sv_rna_only_cfg).expect("run hybrid sv=local rna skip");
+    assert!(
+        !sv_rna_only_vcf
+            .lines()
+            .any(|l| !l.starts_with('#') && (l.contains("SVTYPE=") || l.contains("SPLITREAD="))
+                && !l.contains("SPLITREAD=0")),
+        "RNA soft-clipped split reads must never emit SV calls under --sv=local:\n{sv_rna_only_vcf}"
+    );
+
+    // 6c. RNA SA:Z split-read tag must also be excluded from long-read/SA discovery under hybrid --sv=legacy.
+    let p_sv_rna_sa = dir.path().join("sv_rna_sa.bam");
+    let sa_rec = {
+        let mut r = mk(
+            "rna_sa_1".to_string(),
+            false,
+            60,
+            &split_seq,
+            &split_cigar,
+            None,
+        );
+        r.data_mut().insert(
+            noodles::sam::alignment::record::data::field::Tag::new(b'S', b'A'),
+            noodles::sam::alignment::record_buf::data::field::Value::String(
+                "chr20,250,+,140S110M,60,0;".into(),
+            ),
+        );
+        r
+    };
+    write_sv_bam(
+        &p_sv_rna_sa,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        (0..6usize)
+            .map(|k| {
+                let mut r = sa_rec.clone();
+                *r.name_mut() = Some(format!("rna_sa_{k}").into());
+                r
+            })
+            .collect(),
+    );
+    let sv_rna_sa_vcf = run_core_vcf(&Config {
+        reference: sv_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "ilmn={}:rna={}",
+            p_sv_ilmn.to_string_lossy(),
+            p_sv_rna_sa.to_string_lossy()
+        ),
+        sample: "HYB_RNA_SA".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-350".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        sv_mode: vardictrust_core::config::SvMode::Legacy,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    })
+    .expect("run hybrid sv=legacy rna sa exclusion");
+    assert!(
+        !sv_rna_sa_vcf.lines().any(|l| !l.starts_with('#')
+            && (l.contains("SVTYPE=") || l.contains("SPLITREAD="))
+            && !l.contains("SPLITREAD=0")),
+        "RNA SA:Z records must never emit SV calls under --sv=legacy:\n{sv_rna_sa_vcf}"
+    );
+
+    // 7. Somatic --sv=legacy binding isolation (tumor:ilmn | normal:ont) uses explicit is_bam2,
+    //    NOT LocalSvPipelineMode::SomaticDeferred inference.
+    let p_n_ont = dir.path().join("som_n_ont.bam");
+    let n_ont_recs: Vec<RecordBuf> = (0..12usize)
+        .map(|k| {
+            mk(
+                format!("no_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(&p_n_ont, &[("rg_o", "ONT")], &[], n_ont_recs);
+    let som_leg_vcf = run_core_vcf(&Config {
+        reference: fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "ilmn={}|ont={}",
+            p_t_hifi.to_string_lossy(),
+            p_n_ont.to_string_lossy()
+        ),
+        sample: "TUM|NRM".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-190".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        realign: 0,
+        sv_mode: vardictrust_core::config::SvMode::Legacy,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    })
+    .expect("run somatic --sv=legacy explicit tags");
+    assert!(
+        som_leg_vcf.contains("##VarDictRustHybrid=platforms=ilmn,ont\n"),
+        "expected ##VarDictRustHybrid=platforms=ilmn,ont:\n{som_leg_vcf}"
+    );
+    let som_leg_del = som_leg_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP="))
+        .expect("somatic --sv=legacy DEL must carry tumor ilmn PLAT_SUP");
+    assert!(
+        som_leg_del.contains("PLAT_SUP=ilmn:10/18,ont:0/0"),
+        "somatic --sv=legacy must bind tumor as ilmn (not ont): {som_leg_del}"
+    );
+
+    // 8. Default realign: 1 homopolymer DEL on mixed-@RG BAM retains non-zero PLAT_SUP.
+    let mixed_realign_vcf = run_core_vcf(&Config {
+        reference: fa.to_string_lossy().into_owned(),
+        bam: p_mixed.to_string_lossy().into_owned(),
+        sample: "HYB".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-190".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        realign: 1,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    })
+    .expect("run mixed-@RG realign=1");
+    let mr_del = mixed_realign_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP=ilmn:") && l.contains(",hifi:"))
+        .expect("realign=1 mixed-@RG homopolymer DEL must retain PLAT_SUP");
+    assert!(
+        mr_del.contains("hifi:8/14"),
+        "realign=1 mixed-@RG homopolymer DEL lost hifi VD: {mr_del}"
+    );
 }

@@ -78,6 +78,7 @@ fn make_records() -> Vec<SamRecord> {
             ps: None,
             mm: None,
             ml: None,
+            platform: None,
         });
     }
     recs

@@ -4871,6 +4871,7 @@ mod tests {
             ps: None,
             mm: None,
             ml: None,
+            platform: None,
         }
     }
 

@@ -3135,6 +3135,14 @@ fn ensure_split_tile_sv_pos_piled(
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
     let mut r = crate::bam::SamRecord::new();
     for (idx, mut feed) in feeds.into_iter().enumerate() {
+        if config.hybrid_active() {
+            let binding = config
+                .hybrid_plan
+                .as_ref()
+                .and_then(|p| p.binding(var_data.is_bam2, idx))
+                .cloned();
+            feed.set_platform_binding(binding);
+        }
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
         let mut any_passed = false;
@@ -6661,6 +6669,8 @@ pub struct SaSvCandidate {
     /// that entered pileup, so `ref_base` counts at the planted anchor (`bp_lo` or `bp_lo - 1`)
     /// can be reconciled without double-counting the same BAM record.
     self_records: Vec<(i32, i32, u64, bool, u8)>,
+    /// Per-platform ALT-supporting read counts (`Some` strictly when `config.hybrid_active()`).
+    pub plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl SaSvCandidate {
@@ -7164,8 +7174,11 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             *c = c.saturating_add(1);
         }
     };
-    // Guard (1): skip unmapped (`0x4`) and secondary (`0x100`) alignments.
+    // Guard (1): skip unmapped (`0x4`) and secondary (`0x100`) alignments, plus RNA in hybrid mode.
     if (record.flags & 0x104) != 0 {
+        return;
+    }
+    if config.hybrid_active() && record.platform == Some(crate::hybrid::PlatformTag::Rna) {
         return;
     }
     let Some(sa_str) = record.sa.as_deref() else {
@@ -7271,12 +7284,12 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
     let read_qmean = mean_record_phred(&record.quality_scores);
     let nm_clean = adjusted_nm.max(0);
     let enters_pileup = !config.skip_secondary_and_supplementary() || (record.flags & 0x800) == 0;
-    let rec_hp = if config.is_long_read_preset() {
+    let rec_hp = if config.effective_long_read_mode() {
         record.hp.unwrap_or(0)
     } else {
         0
     };
-    let sa_tags = if config.is_long_read_preset() {
+    let sa_tags = if config.effective_long_read_mode() {
         crate::variations::util::ReadLocusTags {
             hp: rec_hp,
             ps: record.ps.unwrap_or(0),
@@ -7398,6 +7411,18 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
                 );
                 crate::variations::util::apply_locus_tags(&mut cand.variation, sa_tags);
                 cand.variation.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(tag) = record.platform {
+                        let pc = cand.plat_counts.get_or_insert_with(Box::default);
+                        let idx = tag.idx();
+                        if let Some(v) = pc.vd.get_mut(idx) {
+                            *v = v.saturating_add(1);
+                        }
+                        if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(min_mq));
+                        }
+                    }
+                }
             }
         } else if candidates.len() < MAX_SA_VOTE_FILTER_ENTRIES {
             let mut var = Variation::new();
@@ -7414,6 +7439,21 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             );
             crate::variations::util::apply_locus_tags(&mut var, sa_tags);
             var.tile_planted = true;
+            let plat_counts = if config.hybrid_active() {
+                record.platform.map(|tag| {
+                    let mut pc = Box::new(crate::hybrid::PlatformCounts::default());
+                    let idx = tag.idx();
+                    if let Some(v) = pc.vd.get_mut(idx) {
+                        *v = 1;
+                    }
+                    if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                        *m = u64::from(min_mq);
+                    }
+                    pc
+                })
+            } else {
+                None
+            };
             let mut cand = SaSvCandidate {
                 svtype,
                 bp_lo,
@@ -7424,6 +7464,7 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
                 qname_hashes: vec![qname_hash],
                 bp_votes: vec![((bp_lo, bp_hi, svlen), 1)],
                 self_records: Vec::new(),
+                plat_counts,
             };
             if enters_pileup {
                 cand.note_self_record(
@@ -7700,6 +7741,22 @@ pub(crate) fn plant_sa_split_candidates(
                     vref.pstd = vref.pstd || scaled_var.pstd || vref.cnt >= 2;
                     vref.qstd = vref.qstd || scaled_var.qstd || vref.cnt >= 2;
                     vref.tile_planted = true;
+                    if config.hybrid_active() {
+                        if let Some(ref pc) = cand.plat_counts {
+                            let scaled_pc = if net_new_del_sa < sa_cnt && sa_cnt > 0 {
+                                pc.scale_vd(
+                                    u32::try_from(net_new_del_sa).unwrap_or(0),
+                                    u32::try_from(sa_cnt).unwrap_or(u32::MAX),
+                                )
+                            } else {
+                                pc.as_ref().clone()
+                            };
+                            var_data
+                                .hybrid_pileup
+                                .get_or_insert_with(Box::default)
+                                .merge_alt_counts(false, target_pos, &desc_key, &scaled_pc);
+                        }
+                    }
 
                     let cov_slot = var_data.ref_coverage.entry(target_pos).or_insert(0);
                     *cov_slot = cov_slot.saturating_add(net_new_del_sa);
@@ -7770,6 +7827,14 @@ pub(crate) fn plant_sa_split_candidates(
                 vref.pstd = cand.variation.pstd || vref.cnt >= 2;
                 vref.qstd = cand.variation.qstd || vref.cnt >= 2;
                 vref.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(ref pc) = cand.plat_counts {
+                        var_data
+                            .hybrid_pileup
+                            .get_or_insert_with(Box::default)
+                            .merge_alt_counts(false, cand.bp_lo, &desc_key, pc);
+                    }
+                }
 
                 let sv = crate::variations::VariationMap::get_sv(
                     &mut var_data.non_insertion_variants,
@@ -7851,6 +7916,14 @@ pub(crate) fn plant_sa_split_candidates(
                 vref.pstd = cand.variation.pstd || vref.cnt >= 2;
                 vref.qstd = cand.variation.qstd || vref.cnt >= 2;
                 vref.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(ref pc) = cand.plat_counts {
+                        var_data
+                            .hybrid_pileup
+                            .get_or_insert_with(Box::default)
+                            .merge_alt_counts(true, dup_anchor, &desc_key, pc);
+                    }
+                }
 
                 let sv = crate::variations::VariationMap::get_sv(
                     &mut var_data.non_insertion_variants,
@@ -7910,6 +7983,14 @@ pub(crate) fn plant_sa_split_candidates(
                 vref.pstd = cand.variation.pstd || vref.cnt >= 2;
                 vref.qstd = cand.variation.qstd || vref.cnt >= 2;
                 vref.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(ref pc) = cand.plat_counts {
+                        var_data
+                            .hybrid_pileup
+                            .get_or_insert_with(Box::default)
+                            .merge_alt_counts(true, cand.bp_lo, &desc_key, pc);
+                    }
+                }
 
                 let sv = crate::variations::VariationMap::get_sv(
                     &mut var_data.non_insertion_variants,
@@ -8271,6 +8352,14 @@ fn partial_pipeline_subinterval_into(
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
     let mut r = crate::bam::SamRecord::new();
     for (idx, mut feed) in feeds.into_iter().enumerate() {
+        if config.hybrid_active() {
+            let binding = config
+                .hybrid_plan
+                .as_ref()
+                .and_then(|p| p.binding(var_data.is_bam2, idx))
+                .cloned();
+            feed.set_platform_binding(binding);
+        }
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
         let mut any_passed = false;
@@ -8418,6 +8507,14 @@ fn partial_pipeline_subinterval_into(
         }
     }
     crate::count!(SvSnapshotKeys, delta_keys);
+    if config.hybrid_active() {
+        if let Some(ref sub_hp) = sub_vd.hybrid_pileup {
+            var_data
+                .hybrid_pileup
+                .get_or_insert_with(Box::default)
+                .merge_from_in_range(sub_hp, sub_lo, sub_hi);
+        }
+    }
     Ok(false)
 }
 
@@ -8496,6 +8593,7 @@ fn partial_pipeline_paths(
         parser.soft_clips_3_end = std::mem::take(&mut var_data.soft_clips_3_end);
         parser.splice = std::mem::take(&mut var_data.splice);
         parser.mnp = std::mem::take(&mut var_data.mnp);
+        parser.hybrid_pileup = std::mem::take(&mut var_data.hybrid_pileup);
 
         let run_res: Result<(), VardictError> = (|| {
             let prefilter = crate::bam::BamPreFilter::from_config(config);
@@ -8514,6 +8612,14 @@ fn partial_pipeline_paths(
             let mut preprocessor = crate::bam::RecordPreprocessor::new();
             let mut r = crate::bam::SamRecord::new();
             for (idx, mut feed) in feeds.into_iter().enumerate() {
+                if config.hybrid_active() {
+                    let binding = config
+                        .hybrid_plan
+                        .as_ref()
+                        .and_then(|p| p.binding(var_data.is_bam2, idx))
+                        .cloned();
+                    feed.set_platform_binding(binding);
+                }
                 preprocessor.reset_for_next_bam();
                 parser.reset_for_next_bam();
                 let mut any_passed = false;
@@ -8540,6 +8646,7 @@ fn partial_pipeline_paths(
         var_data.soft_clips_3_end = parser.soft_clips_3_end;
         var_data.splice = parser.splice;
         var_data.mnp = parser.mnp;
+        var_data.hybrid_pileup = parser.hybrid_pileup;
         run_res
     };
     var_data.sv_structures = orig_sv_structures;
@@ -15434,6 +15541,7 @@ mod tests {
             qname_hashes: vec![1, 2, 3],
             bp_votes: vec![((5_000, 5_600, 600), 3)],
             self_records: Vec::new(),
+            plat_counts: None,
         };
         let mut ins90_var = Variation::new();
         ins90_var.add_cnt(false, 70, 32.0, 60, 0.0, 15.0);
@@ -15448,6 +15556,7 @@ mod tests {
             qname_hashes: vec![10, 11],
             bp_votes: vec![((8_000, 8_000, 90), 2)],
             self_records: Vec::new(),
+            plat_counts: None,
         };
         vd2.ref_coverage.insert(8_000, 18);
 
@@ -15689,6 +15798,7 @@ mod tests {
             qname_hashes: Vec::new(),
             bp_votes: Vec::new(),
             self_records: Vec::new(),
+            plat_counts: None,
         };
         let mut vote_drops = 0u64;
         for i in 0..17i32 {

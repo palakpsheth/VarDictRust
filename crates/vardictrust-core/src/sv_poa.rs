@@ -2172,6 +2172,8 @@ pub struct LongReadSvObs {
     pub hp: u8,
     /// Optional `PS:i` phase-set identifier (`0` when absent).
     pub ps: u32,
+    /// Optional sequencing platform tag (`Some` strictly when `config.hybrid_active()`).
+    pub platform: Option<crate::hybrid::PlatformTag>,
     /// 1-based genomic coordinate of the first base of the extracted POA window.
     pub ref_window_start: Pos1,
     /// 1-based genomic coordinate of the last base of the extracted POA window.
@@ -2491,7 +2493,7 @@ pub fn extract_long_read_sv_obs(
     max_coalesce_gap_bp: u32,
     flank_bp: usize,
 ) -> Vec<LongReadSvObs> {
-    extract_long_read_sv_obs_phased(read, min_sv_bp, max_coalesce_gap_bp, flank_bp, 0, 0)
+    extract_long_read_sv_obs_phased(read, min_sv_bp, max_coalesce_gap_bp, flank_bp, 0, 0, None)
 }
 
 fn extract_long_read_sv_obs_phased(
@@ -2501,6 +2503,7 @@ fn extract_long_read_sv_obs_phased(
     flank_bp: usize,
     hp: u8,
     ps: u32,
+    platform: Option<crate::hybrid::PlatformTag>,
 ) -> Vec<LongReadSvObs> {
     if read.seq.is_empty()
         || read.seq == b"*"
@@ -2778,6 +2781,7 @@ fn extract_long_read_sv_obs_phased(
                     right_flank_bp,
                     hp,
                     ps,
+                    platform,
                     ref_window_start,
                     ref_window_end,
                     payload: LongReadPoaPayload::Explicit {
@@ -2844,6 +2848,7 @@ fn extract_long_read_sv_obs_phased(
                         right_flank_bp,
                         hp,
                         ps,
+                        platform,
                         ref_window_start,
                         ref_window_end,
                         payload: LongReadPoaPayload::Explicit {
@@ -2931,6 +2936,7 @@ fn extract_long_read_sv_obs_phased(
                         right_flank_bp,
                         hp,
                         ps,
+                        platform,
                         ref_window_start,
                         ref_window_end,
                         payload: LongReadPoaPayload::SplitJunction {
@@ -3118,6 +3124,10 @@ pub struct LongReadCluster {
     pub tumor_stats: ClusterSampleStats,
     /// Full `qname_hash`-deduplicated Normal read statistics.
     pub normal_stats: ClusterSampleStats,
+    /// Per-platform Tumor supporting read counts (`Some` strictly when `obs.platform.is_some()`).
+    pub tumor_plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
+    /// Per-platform Normal supporting read counts (`Some` strictly when `obs.platform.is_some()`).
+    pub normal_plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
     pos_sum: u64,
     end_pos_sum: u64,
     sv_len_sum: u64,
@@ -3141,6 +3151,8 @@ impl LongReadCluster {
             ref_window_end: obs.ref_window_end,
             tumor_stats: ClusterSampleStats::default(),
             normal_stats: ClusterSampleStats::default(),
+            tumor_plat_counts: None,
+            normal_plat_counts: None,
             pos_sum: 0,
             end_pos_sum: 0,
             sv_len_sum: 0,
@@ -3530,15 +3542,33 @@ pub fn cluster_long_read_sv_obs(
             min_dist_from_read_end: obs.min_dist_from_read_end,
         };
 
-        let (seen_map, stats_ref) = match obs.color {
-            SampleColor::Tumor => (&mut cl.tumor_seen, &mut cl.tumor_stats),
-            SampleColor::Normal => (&mut cl.normal_seen, &mut cl.normal_stats),
+        let (seen_map, stats_ref, plat_slot) = match obs.color {
+            SampleColor::Tumor => (
+                &mut cl.tumor_seen,
+                &mut cl.tumor_stats,
+                &mut cl.tumor_plat_counts,
+            ),
+            SampleColor::Normal => (
+                &mut cl.normal_seen,
+                &mut cl.normal_stats,
+                &mut cl.normal_plat_counts,
+            ),
         };
 
         let mut is_first_for_qname = false;
         match seen_map.entry(obs.qname_hash) {
             std::collections::btree_map::Entry::Vacant(vac) => {
                 LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                if let Some(tag) = obs.platform {
+                    let pc = plat_slot.get_or_insert_with(Box::default);
+                    let idx = tag.idx();
+                    if let Some(v) = pc.vd.get_mut(idx) {
+                        *v = v.saturating_add(1);
+                    }
+                    if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                        *m = m.saturating_add(u64::from(obs.mapq));
+                    }
+                }
                 LongReadCluster::record_phasing_once(
                     stats_ref,
                     &mut meta.recorded_hp,
@@ -4287,13 +4317,31 @@ impl LongReadSvCollector {
         }
 
         if let Some(cl) = self.clusters.get_mut(c_idx) {
-            let (seen_map, stats_ref) = match obs.color {
-                SampleColor::Tumor => (&mut cl.tumor_seen, &mut cl.tumor_stats),
-                SampleColor::Normal => (&mut cl.normal_seen, &mut cl.normal_stats),
+            let (seen_map, stats_ref, plat_slot) = match obs.color {
+                SampleColor::Tumor => (
+                    &mut cl.tumor_seen,
+                    &mut cl.tumor_stats,
+                    &mut cl.tumor_plat_counts,
+                ),
+                SampleColor::Normal => (
+                    &mut cl.normal_seen,
+                    &mut cl.normal_stats,
+                    &mut cl.normal_plat_counts,
+                ),
             };
             match seen_map.entry(obs.qname_hash) {
                 std::collections::btree_map::Entry::Vacant(vac) => {
                     LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                    if let Some(tag) = obs.platform {
+                        let pc = plat_slot.get_or_insert_with(Box::default);
+                        let idx = tag.idx();
+                        if let Some(v) = pc.vd.get_mut(idx) {
+                            *v = v.saturating_add(1);
+                        }
+                        if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(obs.mapq));
+                        }
+                    }
                     LongReadCluster::record_phasing_once(
                         stats_ref,
                         &mut meta.recorded_hp,
@@ -4501,6 +4549,7 @@ impl LongReadSvCollector {
             },
             hp,
             ps,
+            record.platform,
         )
     }
 
@@ -4508,7 +4557,7 @@ impl LongReadSvCollector {
     /// and clustering any inline `>= min_sv_bp` coalesced CIGAR insertions/deletions overlapping
     /// `[tile_start, tile_end]` (with `cluster_pos_tol_bp` seam margin).
     pub fn observe_long_read(&mut self, read: BorrowedLongRead<'_>) -> LongReadObserveOutcome {
-        self.observe_long_read_inner(read, 0, 0)
+        self.observe_long_read_inner(read, 0, 0, None)
     }
 
     fn observe_long_read_inner(
@@ -4516,6 +4565,7 @@ impl LongReadSvCollector {
         read: BorrowedLongRead<'_>,
         hp: u8,
         ps: u32,
+        platform: Option<crate::hybrid::PlatformTag>,
     ) -> LongReadObserveOutcome {
         self.stats.records_observed = self.stats.records_observed.saturating_add(1);
 
@@ -4581,6 +4631,7 @@ impl LongReadSvCollector {
             self.config.flank_bp,
             hp,
             ps,
+            platform,
         );
 
         let capture_lo = self

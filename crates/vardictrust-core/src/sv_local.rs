@@ -422,7 +422,7 @@ pub(crate) fn new_local_sv_context(
     };
     let collector = LocalSvCollector::new(chr, tile_start, tile_end, collector_cfg)?;
     let sink_tracker = BinDensityTracker::new(DEFAULT_SINK_GUARD_CONFIG);
-    let long_read_collector = if config.is_long_read_preset() {
+    let long_read_collector = if config.effective_long_read_mode() {
         Some(build_long_read_collector(
             chr, tile_start, tile_end, config,
         )?)
@@ -537,6 +537,9 @@ pub(crate) fn observe_record_for_local_sv(
     if record.sequence.is_empty() || record.sequence.as_slice() == b"*" {
         return;
     }
+    if config.hybrid_active() && record.platform == Some(crate::hybrid::PlatformTag::Rna) {
+        return;
+    }
     let reject_mask = if (config.flag_filter & 0x0400) != 0 {
         0x0100 | 0x0200 | 0x0400
     } else {
@@ -549,9 +552,16 @@ pub(crate) fn observe_record_for_local_sv(
         return;
     }
 
+    let is_lr_record = if config.hybrid_active() {
+        record
+            .platform
+            .map_or_else(|| config.is_long_read_preset(), |p| p.is_long_read())
+    } else {
+        config.is_long_read_preset()
+    };
     let is_unmapped = (record.flags & 0x0004) != 0;
     if is_unmapped {
-        if config.is_long_read_preset() {
+        if is_lr_record {
             return;
         }
         if !is_placed_oea_flags_with_dup(record.flags, (config.flag_filter & 0x0400) != 0) {
@@ -613,33 +623,56 @@ pub(crate) fn observe_record_for_local_sv(
                 }
                 return;
             }
-            if ctx.long_read_collector.is_none() && record.sequence.len() > MAX_READ_LEN_BP {
-                ctx.long_read_collector = build_long_read_collector(
-                    ctx.collector.chr(),
-                    ctx.collector.tile_start(),
-                    ctx.collector.tile_end(),
-                    config,
-                )
-                .ok();
-            }
-            if let Some(ref mut lr_collector) = ctx.long_read_collector {
-                if let LongReadObserveOutcome::Accepted { sv_events_recorded } =
-                    lr_collector.observe_sam_record(record, color)
-                {
-                    let has_soft_clip = record.cigar.iter().any(|&(len, kind)| {
-                        kind == CigarKind::SoftClip && len >= DEFAULT_MIN_CLIP_BP
-                    });
-                    if sv_events_recorded > 0 && !has_soft_clip {
-                        return;
+            if config.hybrid_active() {
+                if is_lr_record {
+                    if let Some(ref mut lr_collector) = ctx.long_read_collector {
+                        let _ = lr_collector.observe_sam_record(record, color);
+                    }
+                    return;
+                }
+            } else {
+                if ctx.long_read_collector.is_none() && record.sequence.len() > MAX_READ_LEN_BP {
+                    ctx.long_read_collector = build_long_read_collector(
+                        ctx.collector.chr(),
+                        ctx.collector.tile_start(),
+                        ctx.collector.tile_end(),
+                        config,
+                    )
+                    .ok();
+                }
+                if let Some(ref mut lr_collector) = ctx.long_read_collector {
+                    if let LongReadObserveOutcome::Accepted { sv_events_recorded } =
+                        lr_collector.observe_sam_record(record, color)
+                    {
+                        let has_soft_clip = record.cigar.iter().any(|&(len, kind)| {
+                            kind == CigarKind::SoftClip && len >= DEFAULT_MIN_CLIP_BP
+                        });
+                        if sv_events_recorded > 0 && !has_soft_clip {
+                            return;
+                        }
                     }
                 }
             }
         }
-        if config.is_long_read_preset() {
+        if config.is_long_read_preset() && !config.hybrid_active() {
             // Long-read presets (`--preset ont` / `--preset hifi`) eagerly ingest every primary
             // mapped read of any length via `LongReadSvCollector` (POA) alongside `sink_tracker`
             // and `GlobalSvGraph` (`SA:Z:` Pass-2); never feed noisy `<= 4,096 bp` tail fragments
             // into the short-read DBG collector (which also rejected `> MAX_READ_LEN_BP`).
+            return;
+        }
+        if config.hybrid_active() && is_lr_record {
+            if (record.flags & 0x0800) == 0 || record.sequence.len() > MAX_READ_LEN_BP {
+                if let Some(ref mut lr_collector) = ctx.long_read_collector {
+                    let _ = lr_collector.observe_sam_record(record, color);
+                }
+            }
+            return;
+        }
+        if config.hybrid_active() && record.sequence.len() > MAX_READ_LEN_BP {
+            if let Some(ref mut lr_collector) = ctx.long_read_collector {
+                let _ = lr_collector.observe_sam_record(record, color);
+            }
             return;
         }
     }
@@ -1197,7 +1230,7 @@ pub(crate) fn run_local_sv_single(
     };
     if has_lr_clusters {
         merge_local_sv_summaries(&mut summary, &poa_summary);
-        merge_poa_into_deduped(&mut deduped, poa_deduped);
+        merge_poa_into_deduped(&mut deduped, poa_deduped, config.has_hybrid_long_read());
     }
 
     let eff_min_af = config.freq.max(0.0);
@@ -1423,6 +1456,7 @@ pub(crate) fn run_local_sv_single(
 ///
 /// # Errors
 /// Propagates reference-loading, assembly, alignment, or scoring errors.
+#[cfg(test)]
 pub(crate) fn run_local_sv_somatic(
     ctx: &LocalSvContext,
     ref_sites1: &rustc_hash::FxHashMap<i32, CompactRefSite>,
@@ -1432,6 +1466,34 @@ pub(crate) fn run_local_sv_somatic(
     builder_region: &Region,
     chromosomes_lengths: &HashMap<String, usize>,
     config: &Config,
+) -> Result<LocalSvSummary, VardictError> {
+    run_local_sv_somatic_with_hybrid_ref_cov(
+        ctx,
+        ref_sites1,
+        aligned1,
+        var_data2,
+        reference,
+        builder_region,
+        chromosomes_lengths,
+        config,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "somatic local SV integration preserves tumor hybrid ref_cov across drop(var_data1)"
+)]
+pub(crate) fn run_local_sv_somatic_with_hybrid_ref_cov(
+    ctx: &LocalSvContext,
+    ref_sites1: &rustc_hash::FxHashMap<i32, CompactRefSite>,
+    aligned1: &mut JavaHashMap<i32, Vars>,
+    var_data2: &mut VariationData,
+    reference: &mut Reference,
+    builder_region: &Region,
+    chromosomes_lengths: &HashMap<String, usize>,
+    config: &Config,
+    tumor_hybrid_ref_cov: Option<rustc_hash::FxHashMap<i32, crate::hybrid::PlatformBucket>>,
 ) -> Result<LocalSvSummary, VardictError> {
     if config.no_sv {
         return Ok(LocalSvSummary::default());
@@ -1478,7 +1540,7 @@ pub(crate) fn run_local_sv_somatic(
     };
     if has_lr_clusters {
         merge_local_sv_summaries(&mut summary, &poa_summary);
-        merge_poa_into_deduped(&mut deduped, poa_deduped);
+        merge_poa_into_deduped(&mut deduped, poa_deduped, config.has_hybrid_long_read());
     }
     if deduped.is_empty() {
         return Ok(summary);
@@ -1496,6 +1558,14 @@ pub(crate) fn run_local_sv_somatic(
     sv_var_data1.split_parent_start = var_data2.split_parent_start;
     sv_var_data1.split_parent_end = var_data2.split_parent_end;
     sv_var_data1.duprate = infer_tumor_duprate(ref_sites1, aligned1);
+    if config.hybrid_active() {
+        if let Some(ref_cov) = tumor_hybrid_ref_cov {
+            sv_var_data1
+                .hybrid_pileup
+                .get_or_insert_with(Box::default)
+                .ref_cov = ref_cov;
+        }
+    }
 
     let mut hydrated_tumor_positions: BTreeSet<i32> = BTreeSet::new();
     let mut hydrated_tumor_var_positions: BTreeSet<i32> = BTreeSet::new();
@@ -2348,6 +2418,8 @@ struct SampleAltAccum {
     mapped_spans: Vec<(i32, i32, bool)>,
     /// Optional parallel distinct-read IDs matching `mapped_spans`.
     mapped_read_ids: Vec<MappedAltReadId>,
+    /// Per-platform ALT-supporting read counts (`Some` strictly when `config.hybrid_active()`).
+    plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl Default for SampleAltAccum {
@@ -2362,6 +2434,7 @@ impl Default for SampleAltAccum {
             self_eviction_scale: 1.0,
             mapped_spans: Vec::new(),
             mapped_read_ids: Vec::new(),
+            plat_counts: None,
         }
     }
 }
@@ -3433,6 +3506,16 @@ fn build_sample_alt_accums(
             tumor
                 .variation
                 .add_cnt(r.is_rev(), read_rp, read_q, mq_i32, 0.0, config.base_qual);
+            if let Some(tag) = r.platform() {
+                let pc = tumor.plat_counts.get_or_insert_with(Box::default);
+                let idx = tag.idx();
+                if let Some(v) = pc.vd.get_mut(idx) {
+                    *v = v.saturating_add(1);
+                }
+                if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                    *m = m.saturating_add(u64::from(mq_i32.max(0) as u32));
+                }
+            }
             match t_first_rp {
                 None => t_first_rp = Some(read_rp),
                 Some(p0) if p0 != read_rp => tumor.variation.pstd = true,
@@ -3466,6 +3549,16 @@ fn build_sample_alt_accums(
             normal
                 .variation
                 .add_cnt(r.is_rev(), read_rp, read_q, mq_i32, 0.0, config.base_qual);
+            if let Some(tag) = r.platform() {
+                let pc = normal.plat_counts.get_or_insert_with(Box::default);
+                let idx = tag.idx();
+                if let Some(v) = pc.vd.get_mut(idx) {
+                    *v = v.saturating_add(1);
+                }
+                if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                    *m = m.saturating_add(u64::from(mq_i32.max(0) as u32));
+                }
+            }
             match n_first_rp {
                 None => n_first_rp = Some(read_rp),
                 Some(p0) if p0 != read_rp => normal.variation.pstd = true,
@@ -6752,6 +6845,22 @@ fn plant_into_variation_data_ext(
     vref.pstd = prev_pstd || to_add.pstd;
     vref.qstd = prev_qstd || to_add.qstd;
     vref.tile_planted = true;
+    if config.hybrid_active() {
+        if let Some(ref pc) = accum.plat_counts {
+            let scaled_pc = if net_new < alt_cnt && alt_cnt > 0 {
+                pc.scale_vd(
+                    u32::try_from(net_new).unwrap_or(0),
+                    u32::try_from(alt_cnt).unwrap_or(u32::MAX),
+                )
+            } else {
+                pc.as_ref().clone()
+            };
+            var_data
+                .hybrid_pileup
+                .get_or_insert_with(Box::default)
+                .merge_alt_counts(plant_is_ins, plant_pos, &plant_desc, &scaled_pc);
+        }
+    }
     let vref_cap_u32 = u32::try_from(vref.cnt.max(0)).unwrap_or(0);
     if vref.hp1.saturating_add(vref.hp2) > vref_cap_u32 {
         vref.hp1 = vref.hp1.min(vref_cap_u32);
@@ -7339,15 +7448,16 @@ fn poa_cand_covers_event(poa_cand: &DiscoveredCandidate, ev: &AlignedSvEvent) ->
 fn merge_poa_into_deduped(
     deduped: &mut BTreeMap<CanonicalEventKey, DiscoveredCandidate>,
     poa_deduped: BTreeMap<CanonicalEventKey, DiscoveredCandidate>,
+    hybrid_lr_leads: bool,
 ) {
-    for (poa_key, poa_cand) in poa_deduped {
+    for (poa_key, mut poa_cand) in poa_deduped {
         let poa_total = poa_cand
             .support
             .alt_vd
             .saturating_add(poa_cand.support.normal_alt_vd);
 
         let mut remove_keys: Vec<CanonicalEventKey> = Vec::new();
-        let mut beaten_by_existing = false;
+        let mut beaten_by_key: Option<CanonicalEventKey> = None;
         for (ex_key, ex_cand) in deduped.iter() {
             if !poa_cand_covers_event(&poa_cand, &ex_cand.event) {
                 continue;
@@ -7359,15 +7469,116 @@ fn merge_poa_into_deduped(
             if poa_total >= ex_total {
                 remove_keys.push(ex_key.clone());
             } else {
-                beaten_by_existing = true;
+                beaten_by_key = Some(ex_key.clone());
                 break;
             }
         }
-        if beaten_by_existing {
+        if let Some(winner_key) = beaten_by_key {
+            if hybrid_lr_leads {
+                if let Some(winner) = deduped.get_mut(&winner_key) {
+                    if let Some(ref ppc) = poa_cand.tumor_accum.plat_counts {
+                        let existing_mask: [bool; crate::hybrid::PLATFORM_TAG_COUNT] =
+                            std::array::from_fn(|p| {
+                                winner
+                                    .tumor_accum
+                                    .plat_counts
+                                    .as_deref()
+                                    .is_some_and(|w| w.vd.get(p).copied().unwrap_or(0) > 0)
+                            });
+                        let mut added_vd = 0u32;
+                        for (p, &has_w) in existing_mask.iter().enumerate() {
+                            if !has_w {
+                                if let Some(&pv) = ppc.vd.get(p) {
+                                    added_vd = added_vd.saturating_add(pv);
+                                    if pv > 0 {
+                                        let wp = winner
+                                            .tumor_accum
+                                            .plat_counts
+                                            .get_or_insert_with(Box::default);
+                                        if let Some(d) = wp.vd.get_mut(p) {
+                                            *d = d.saturating_add(pv);
+                                        }
+                                        if let (Some(dm), Some(&sm)) =
+                                            (wp.alt_mq_sum.get_mut(p), ppc.alt_mq_sum.get(p))
+                                        {
+                                            *dm = dm.saturating_add(sm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if added_vd > 0 {
+                            winner.support.alt_vd = winner.support.alt_vd.saturating_add(added_vd);
+                            winner.tumor_accum.variation.cnt = winner
+                                .tumor_accum
+                                .variation
+                                .cnt
+                                .saturating_add(i32::try_from(added_vd).unwrap_or(i32::MAX));
+                        }
+                    }
+                }
+            }
             continue;
         }
         for rk in remove_keys {
-            deduped.remove(&rk);
+            if let Some(removed) = deduped.remove(&rk) {
+                if let Some(ref rpc) = removed.tumor_accum.plat_counts {
+                    if hybrid_lr_leads {
+                        let existing_mask: [bool; crate::hybrid::PLATFORM_TAG_COUNT] =
+                            std::array::from_fn(|p| {
+                                poa_cand
+                                    .tumor_accum
+                                    .plat_counts
+                                    .as_deref()
+                                    .is_some_and(|w| w.vd.get(p).copied().unwrap_or(0) > 0)
+                            });
+                        let mut added_vd = 0u32;
+                        for (p, &has_w) in existing_mask.iter().enumerate() {
+                            if !has_w {
+                                if let Some(&rv) = rpc.vd.get(p) {
+                                    added_vd = added_vd.saturating_add(rv);
+                                    if rv > 0 {
+                                        let wp = poa_cand
+                                            .tumor_accum
+                                            .plat_counts
+                                            .get_or_insert_with(Box::default);
+                                        if let Some(d) = wp.vd.get_mut(p) {
+                                            *d = d.saturating_add(rv);
+                                        }
+                                        if let (Some(dm), Some(&sm)) =
+                                            (wp.alt_mq_sum.get_mut(p), rpc.alt_mq_sum.get(p))
+                                        {
+                                            *dm = dm.saturating_add(sm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if added_vd > 0 {
+                            poa_cand.support.alt_vd =
+                                poa_cand.support.alt_vd.saturating_add(added_vd);
+                            poa_cand.tumor_accum.variation.cnt = poa_cand
+                                .tumor_accum
+                                .variation
+                                .cnt
+                                .saturating_add(i32::try_from(added_vd).unwrap_or(i32::MAX));
+                        }
+                    } else {
+                        poa_cand
+                            .tumor_accum
+                            .plat_counts
+                            .get_or_insert_with(Box::default)
+                            .merge_vd_from(rpc);
+                    }
+                }
+                if let Some(ref rpc) = removed.normal_accum.plat_counts {
+                    poa_cand
+                        .normal_accum
+                        .plat_counts
+                        .get_or_insert_with(Box::default)
+                        .merge_vd_from(rpc);
+                }
+            }
         }
         deduped.insert(poa_key, poa_cand);
     }
@@ -8924,12 +9135,16 @@ fn discover_long_read_poa_candidates(
             .overlapping
             .saturating_sub(locus_normal_alt);
 
-        let tumor_accum = build_poa_sample_alt_accum(&cluster.tumor_stats, config);
-        let normal_accum = if is_somatic {
+        let mut tumor_accum = build_poa_sample_alt_accum(&cluster.tumor_stats, config);
+        tumor_accum.plat_counts = cluster.tumor_plat_counts.clone();
+        let mut normal_accum = if is_somatic {
             build_poa_sample_alt_accum(&cluster.normal_stats, config)
         } else {
             SampleAltAccum::default()
         };
+        if is_somatic {
+            normal_accum.plat_counts = cluster.normal_plat_counts.clone();
+        }
         let tumor_ref_var = build_poa_ref_variation(&span_summary.tumor, tumor_ref_rd, config);
         let normal_ref_var = if is_somatic {
             build_poa_ref_variation(&span_summary.normal, normal_ref_rd, config)
@@ -17197,5 +17412,74 @@ mod tests {
                 "{preset:?} must route <= 4,096 bp primary mapped read to long_read_collector"
             );
         }
+
+        // Weak POA candidate must NOT evict a stronger DBG candidate; disjoint hybrid
+        // platform VD merges cleanly into the winning DBG candidate.
+        let mk_cand = |vd: u32, tag: crate::hybrid::PlatformTag, dp: u32, from_poa: bool| {
+            let mut pc = crate::hybrid::PlatformCounts::default();
+            pc.vd[tag.idx()] = vd;
+            pc.dp[tag.idx()] = dp;
+            pc.alt_mq_sum[tag.idx()] = u64::from(vd) * 60;
+            let mut acc = SampleAltAccum::default();
+            acc.variation.cnt = i32::try_from(vd).unwrap();
+            acc.plat_counts = Some(Box::new(pc));
+            DiscoveredCandidate {
+                event: AlignedSvEvent {
+                    pos: Pos1(100),
+                    ref_allele: b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC"
+                        .to_vec(),
+                    alt_allele: b"A".to_vec(),
+                    kind: SvEventKind::Deletion,
+                    sv_len: -61,
+                    edit_distance: 61,
+                    score: 120,
+                },
+                support: HaplotypeSupport {
+                    alt_vd: vd,
+                    ref_rd: dp.saturating_sub(vd),
+                    alt_fwd: vd / 2,
+                    alt_rev: vd - vd / 2,
+                    normal_alt_vd: 0,
+                    normal_ref_rd: 0,
+                    mean_mapq: 60.0,
+                    median_alt_margin: 20.0,
+                    passes_margin_gate: true,
+                },
+                tumor_accum: acc,
+                normal_accum: SampleAltAccum::default(),
+                tumor_ref_var: Variation::new(),
+                normal_ref_var: Variation::new(),
+                tumor_sv_seen: u64::from(vd),
+                tumor_sv_retained: vd as usize,
+                normal_sv_seen: 0,
+                normal_sv_retained: 0,
+                wt_downsampled: false,
+                from_long_read_poa: from_poa,
+                poa_cluster_anchor_pos: from_poa.then_some(Pos1(100)),
+                poa_ref_window: None,
+            }
+        };
+        let dbg_cand = mk_cand(10, crate::hybrid::PlatformTag::Ilmn, 20, false);
+        let poa_cand = mk_cand(4, crate::hybrid::PlatformTag::Hifi, 10, true);
+        let key: CanonicalEventKey = (
+            dbg_cand.event.pos,
+            dbg_cand.event.ref_allele.clone(),
+            dbg_cand.event.alt_allele.clone(),
+        );
+        let mut deduped = BTreeMap::new();
+        deduped.insert(key.clone(), dbg_cand);
+        let mut poa_deduped = BTreeMap::new();
+        poa_deduped.insert(key.clone(), poa_cand);
+        merge_poa_into_deduped(&mut deduped, poa_deduped, true);
+        let winner = deduped.get(&key).expect("strong DBG winner preserved");
+        assert!(
+            !winner.from_long_read_poa,
+            "weak POA must not evict strong DBG"
+        );
+        assert_eq!(winner.support.alt_vd, 14);
+        assert_eq!(winner.tumor_accum.variation.cnt, 14);
+        let wpc = winner.tumor_accum.plat_counts.as_deref().unwrap();
+        assert_eq!(wpc.vd[crate::hybrid::PlatformTag::Ilmn.idx()], 10);
+        assert_eq!(wpc.vd[crate::hybrid::PlatformTag::Hifi.idx()], 4);
     }
 }

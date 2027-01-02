@@ -53,11 +53,11 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=65` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=66` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=65` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=66` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=65`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=66`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -87,7 +87,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (65 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, `Issue #231` Parts 1–2, `Issue #229` legacy SV rescan sink-guard, and `Issue #232` homopolymer-stratified indel noise flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (66 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, `Issue #231` Parts 1–2, `Issue #229` legacy SV rescan sink-guard, `Issue #232` homopolymer-stratified indel noise, and `Issue #261` hybrid multi-platform flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -236,9 +236,13 @@ pub struct CompatProfile {
     /// with physical saturation caps, universal `vd2 >= 1` paired normal-rate prior updates
     /// across `ShortRead`/`Hifi`/`Ont`/`Ultima`, and somatic-vs-germline VAF ceilings).
     pub homopolymer_indel_noise_model: bool,
+    /// Issue #261 (`Switch 66`): Enable native multi-platform / hybrid calling (`@RG PL:`
+    /// auto-detection, explicit `tag=path` / repeatable `--input` overrides, RNA-tagged inputs,
+    /// `INFO/PLAT_SUP` & `INFO/PLAT_VAF`, and SNV/indel + SV platform arbitration).
+    pub hybrid_multi_platform: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 65 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 66 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -306,10 +310,11 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     somatic_likely_requires_tumor_af_gt_normal: false,
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
+    hybrid_multi_platform: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=65` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=66` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -377,10 +382,11 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     somatic_likely_requires_tumor_af_gt_normal: false,
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
+    hybrid_multi_platform: false,
 };
 
 /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
-/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=65` disabled.
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=66` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     sanitize_sample_info: true,
@@ -448,10 +454,11 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     somatic_likely_requires_tumor_af_gt_normal: false,
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
+    hybrid_multi_platform: false,
 };
 
 /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`) permanently freezing switches
-/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=65` disabled.
+/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=66` disabled.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
     sanitize_sample_info: true,
@@ -519,9 +526,10 @@ pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     somatic_likely_requires_tumor_af_gt_normal: false,
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
+    hybrid_multi_platform: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 65 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231`/`#229`/`#232` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 66 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231`/`#229`/`#232`/`#261` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -589,6 +597,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     somatic_likely_requires_tumor_af_gt_normal: true,
     sv_rescan_sink_guard: true,
     homopolymer_indel_noise_model: true,
+    hybrid_multi_platform: true,
 };
 
 impl Default for CompatProfile {
@@ -598,8 +607,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=65`).
-pub const COMPAT_SWITCH_COUNT: usize = 65;
+/// Canonical count of [`CompatProfile`] switches (`1..=66`).
+pub const COMPAT_SWITCH_COUNT: usize = 66;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 128);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -630,7 +639,7 @@ impl CompatProfile {
         COMPAT_V1_3
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=65` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=66` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -703,6 +712,7 @@ impl CompatProfile {
             somatic_likely_requires_tumor_af_gt_normal: _,
             sv_rescan_sink_guard: _,
             homopolymer_indel_noise_model: _,
+            hybrid_multi_platform: _,
         } = COMPAT_OFF;
 
         [
@@ -1095,6 +1105,12 @@ impl CompatProfile {
                 name: "homopolymer_indel_noise_model",
                 get: |p| p.homopolymer_indel_noise_model,
                 set: |p, v| p.homopolymer_indel_noise_model = v,
+            },
+            CompatSwitchSpec {
+                index: 65,
+                name: "hybrid_multi_platform",
+                get: |p| p.hybrid_multi_platform,
+                set: |p, v| p.hybrid_multi_platform = v,
             },
         ]
     }
@@ -1772,6 +1788,16 @@ pub struct Config {
     pub hotspot: Option<crate::hotspot::HotspotConfig>,
     /// Pre-validated shared [`crate::hotspot::HotspotCatalog`] populated once at pipeline startup when `hotspot.is_some()`.
     pub hotspot_catalog: Option<std::sync::Arc<crate::hotspot::HotspotCatalog>>,
+    /// Pre-resolved multi-platform / hybrid execution plan (`Issue #261`, `Switch #66`).
+    pub hybrid_plan: Option<std::sync::Arc<crate::hybrid::HybridPlan>>,
+    /// True when the user supplied repeatable `--input` or explicit `tag=path` platform specs.
+    pub has_explicit_platform_inputs: bool,
+    /// True when `--noise-model=off` was passed explicitly (suppresses hybrid auto-activation).
+    pub noise_model_explicit_off: bool,
+    /// Pre-parsed single-sample/tumor `--input` specs preserving literal colons (`AR-17`, `Issue #261`).
+    pub hybrid_bam1_inputs: Vec<crate::hybrid::TaggedBamPath>,
+    /// Pre-parsed normal `--input` specs preserving literal colons (`AR-17`, `Issue #261`).
+    pub hybrid_bam2_inputs: Vec<crate::hybrid::TaggedBamPath>,
 }
 
 impl Default for Config {
@@ -1881,6 +1907,11 @@ impl Default for Config {
             noise_model: None,
             hotspot: None,
             hotspot_catalog: None,
+            hybrid_plan: None,
+            has_explicit_platform_inputs: false,
+            noise_model_explicit_off: false,
+            hybrid_bam1_inputs: Vec::new(),
+            hybrid_bam2_inputs: Vec::new(),
         }
     }
 }
@@ -2079,6 +2110,29 @@ impl Config {
         )
     }
 
+    /// True when multi-platform hybrid calling (`Switch #66`) is active for this run.
+    #[inline]
+    pub fn hybrid_active(&self) -> bool {
+        self.compat.hybrid_multi_platform && self.hybrid_plan.as_ref().is_some_and(|p| p.active)
+    }
+
+    /// True when active hybrid calling includes at least one long-read DNA platform (`Hifi` or `Ont`).
+    #[inline]
+    pub fn has_hybrid_long_read(&self) -> bool {
+        self.compat.hybrid_multi_platform
+            && self
+                .hybrid_plan
+                .as_ref()
+                .is_some_and(|p| p.active && p.has_long_read)
+    }
+
+    /// True when long-read halos, phasing, POA routing, or `SA:Z:` lookbacks apply
+    /// (either via `--preset hifi|ont` or active hybrid long-read inputs).
+    #[inline]
+    pub fn effective_long_read_mode(&self) -> bool {
+        self.is_long_read_preset() || self.has_hybrid_long_read()
+    }
+
     /// Minimum split-read count (`min_reads + 3`) required for an unpaired split-read `<INV>`
     /// candidate without discordant-pair, backed-anchor, or short-span reciprocal-clip support
     /// under `CompatProfile::sv_filter_weak_unpaired_split_inv` (`Switch 60`).
@@ -2107,10 +2161,10 @@ impl Config {
     /// SVs straddling `100 kbp` tile seams retain both breakpoints inside the owning tile;
     /// floored at [`SV_LOCAL_TILE_HALO_BP`] = `3,000` whenever [`SvMode::is_new_engine`] is active).
     #[inline]
-    pub const fn tile_halo_bp(&self) -> u32 {
+    pub fn tile_halo_bp(&self) -> u32 {
         const _: () = assert!(crate::sv::MAX_EXPLICIT_SV_SEQ_BP >= 0);
         const MAX_SV_HALO_SPAN_BP: u32 = crate::sv::MAX_EXPLICIT_SV_SEQ_BP as u32;
-        let base_halo = if self.is_long_read_preset() {
+        let base_halo = if self.effective_long_read_mode() {
             LONG_READ_TILE_HALO_BP
         } else {
             SHORT_READ_TILE_HALO_BP
@@ -2139,8 +2193,8 @@ impl Config {
 
     /// Split-tile coordinate seam holdback halo in bp (`163,840` on `Hifi | Ont`, else `32,768`).
     #[inline]
-    pub const fn seam_halo_bp(&self) -> i32 {
-        if self.is_long_read_preset() {
+    pub fn seam_halo_bp(&self) -> i32 {
+        if self.effective_long_read_mode() {
             LONG_READ_SPLIT_TILE_SEAM_HALO_BP
         } else {
             SHORT_READ_SPLIT_TILE_SEAM_HALO_BP
@@ -2150,7 +2204,7 @@ impl Config {
     /// Effective local-realignment / SV search window capped at `10,000 bp` on long-read presets.
     #[inline]
     pub fn effective_realign_window(&self, max_read_length: i32) -> i32 {
-        if self.is_long_read_preset() {
+        if self.effective_long_read_mode() {
             max_read_length.min(10_000)
         } else {
             max_read_length
@@ -2185,6 +2239,41 @@ impl Config {
             }
             _ => self.max_mismatches,
         }
+    }
+
+    /// Effective per-read substitution-mismatch ceiling (`NM - (I + D)`) for `ref_span_bp`
+    /// and optional hybrid `platform` tag.
+    ///
+    /// When `-m` was passed explicitly (`self.max_mismatches_explicit`), returns
+    /// `self.max_mismatches` verbatim. Under active hybrid calling with a known read platform,
+    /// applies `Hifi` (`200.max(ref_span_bp / 50)`), `Ont` (`500.max(ref_span_bp / 10)`), or
+    /// short-read (`8` when a long-read preset was passed alongside short reads, else
+    /// `self.max_mismatches`). Otherwise delegates to [`Self::effective_max_mismatches`].
+    #[inline]
+    pub fn effective_max_mismatches_for_platform(
+        &self,
+        ref_span_bp: u32,
+        platform: Option<crate::hybrid::PlatformTag>,
+    ) -> u32 {
+        if self.max_mismatches_explicit {
+            return self.max_mismatches;
+        }
+        if let Some(tag) = platform {
+            return match tag.class() {
+                crate::hybrid::PlatformClass::Ont => 500u32.max(ref_span_bp / 10),
+                crate::hybrid::PlatformClass::Hifi => 200u32.max(ref_span_bp / 50),
+                crate::hybrid::PlatformClass::ShortReadDna
+                | crate::hybrid::PlatformClass::Ultima
+                | crate::hybrid::PlatformClass::Rna => {
+                    if self.is_long_read_preset() {
+                        8
+                    } else {
+                        self.max_mismatches
+                    }
+                }
+            };
+        }
+        self.effective_max_mismatches(ref_span_bp)
     }
 
     /// Apply pileup mode (`-p`) parameter overrides matching `Configuration.java:162-165`.
@@ -3097,9 +3186,10 @@ mod tests {
             somatic_likely_requires_tumor_af_gt_normal,
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
+            hybrid_multi_platform,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 65] = [
+        let vj_switches: [bool; 66] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3165,6 +3255,7 @@ mod tests {
             somatic_likely_requires_tumor_af_gt_normal,
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
+            hybrid_multi_platform,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -3236,9 +3327,10 @@ mod tests {
             somatic_likely_requires_tumor_af_gt_normal,
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
+            hybrid_multi_platform,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 65] = [
+        let off_switches: [bool; 66] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3304,6 +3396,7 @@ mod tests {
             somatic_likely_requires_tumor_af_gt_normal,
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
+            hybrid_multi_platform,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -4115,9 +4208,10 @@ mod tests {
                 somatic_likely_requires_tumor_af_gt_normal,
                 sv_rescan_sink_guard,
                 homopolymer_indel_noise_model,
+                hybrid_multi_platform,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 65] = [
+            let preset_switches: [bool; 66] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -4183,10 +4277,11 @@ mod tests {
                 somatic_likely_requires_tumor_af_gt_normal,
                 sv_rescan_sink_guard,
                 homopolymer_indel_noise_model,
+                hybrid_multi_platform,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 65 CompatProfile switches enabled for preset {preset}"
+                "expected all 66 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -4264,7 +4359,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 65);
+        assert_eq!(COMPAT_SWITCH_COUNT, 66);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -4290,10 +4385,8 @@ mod tests {
         assert_eq!(specs[61].name, "sv_filter_long_unpaired_split_inv");
         assert_eq!(specs[62].name, "somatic_likely_requires_tumor_af_gt_normal");
         assert_eq!(specs[63].name, "sv_rescan_sink_guard");
-        assert_eq!(
-            specs[COMPAT_SWITCH_COUNT - 1].name,
-            "homopolymer_indel_noise_model"
-        );
+        assert_eq!(specs[64].name, "homopolymer_indel_noise_model");
+        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "hybrid_multi_platform");
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
@@ -4773,6 +4866,7 @@ mod tests {
         );
         assert_eq!(switches[63].name, "sv_rescan_sink_guard");
         assert_eq!(switches[64].name, "homopolymer_indel_noise_model");
+        assert_eq!(switches[65].name, "hybrid_multi_platform");
         const {
             assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
             assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
@@ -4783,6 +4877,7 @@ mod tests {
             assert!(!COMPAT_V1_3.somatic_likely_requires_tumor_af_gt_normal);
             assert!(!COMPAT_V1_3.sv_rescan_sink_guard);
             assert!(!COMPAT_V1_3.homopolymer_indel_noise_model);
+            assert!(!COMPAT_V1_3.hybrid_multi_platform);
             assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
             assert!(COMPAT_OFF.adjust_mnp_sclip_min_span_support);
             assert!(COMPAT_OFF.sv_filter_proper_pair_and_dovetail_dup);
@@ -4792,11 +4887,12 @@ mod tests {
             assert!(COMPAT_OFF.somatic_likely_requires_tumor_af_gt_normal);
             assert!(COMPAT_OFF.sv_rescan_sink_guard);
             assert!(COMPAT_OFF.homopolymer_indel_noise_model);
+            assert!(COMPAT_OFF.hybrid_multi_platform);
         }
-        let mask_64 = CompatProfile::from_mask(1u128 << 64);
-        assert!(mask_64.homopolymer_indel_noise_model);
-        assert!(!mask_64.sv_rescan_sink_guard);
-        assert_eq!(mask_64.target, CompatTarget::Off);
+        let mask_65 = CompatProfile::from_mask(1u128 << 65);
+        assert!(mask_65.hybrid_multi_platform);
+        assert!(!mask_65.homopolymer_indel_noise_model);
+        assert_eq!(mask_65.target, CompatTarget::Off);
 
         for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
             assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_1);
@@ -4829,8 +4925,8 @@ mod tests {
     fn sv_mode_parse_and_validation_contract() {
         assert_eq!(SvMode::default(), SvMode::Legacy);
         assert_eq!(Config::default().sv_mode, SvMode::Legacy);
-        assert_eq!(COMPAT_SWITCH_COUNT, 65);
-        assert_eq!(CompatProfile::all_switches().len(), 65);
+        assert_eq!(COMPAT_SWITCH_COUNT, 66);
+        assert_eq!(CompatProfile::all_switches().len(), 66);
 
         for (raw, expected) in [
             ("local", SvMode::Local),

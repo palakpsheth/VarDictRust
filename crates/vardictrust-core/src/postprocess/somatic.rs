@@ -4686,7 +4686,9 @@ mod tests {
                 long_unpaired_split_inv,
                 own_msi,
                 complex_ref_meta: _,
+                plat_stats,
             } = a;
+            assert_eq!(plat_stats, &b.plat_stats);
             assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
             assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
             assert_eq!(
