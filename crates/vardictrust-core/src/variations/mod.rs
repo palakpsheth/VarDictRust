@@ -1296,6 +1296,9 @@ pub struct Variant {
     pub msi: f64,
     /// Microsatellite unit length in bp.
     pub msint: i32,
+    /// Variant's own repeat-unit `(msi, msint)` before flanking-repeat `tmsi` overwrite
+    /// (`Issue #232` Switch `#65` homopolymer noise model; `INFO/MSI` stays unchanged).
+    pub own_msi: Option<(f64, i32)>,
     /// Average mismatches for reads with variant.
     pub nm: f64,
     /// Number of high-quality reads with variant.
@@ -1391,6 +1394,10 @@ pub struct Variant {
     /// downstream `Variant { ..Variant::default() }` struct-update initializers).
     #[doc(hidden)]
     pub complex_ref_meta: Option<Box<ComplexRefRefreshMeta>>,
+    /// Per-platform `(VD, DP, alt_mq_sum, site_mq_sum)` counts populated only when
+    /// `config.hybrid_active()` (`Switch #66`, `CompatProfile::hybrid_multi_platform`).
+    #[doc(hidden)]
+    pub plat_stats: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 /// Maximum 5'/3' cyclic repeat ambiguity scan window (`4,096 bp`, `M-DOCUMENTED-MAGIC`)
@@ -1746,6 +1753,8 @@ impl Variant {
             shift3: 0,
             msi: 0.0,
             msint: 0,
+            own_msi: None,
+            plat_stats: None,
             nm: 0.0,
             hicnt: 0,
             hicov: 0,
@@ -1810,6 +1819,8 @@ impl Variant {
             shift3: 0,
             msi: 0.0,
             msint: 0,
+            own_msi: None,
+            plat_stats: None,
             nm: 0.0,
             hicnt: 0,
             hicov: 0,
@@ -3499,6 +3510,11 @@ pub struct VariationData {
     /// True when at least one paired (`0x1` / `is_segmented`) record was parsed in this tile
     /// (`Switch 62`, `CompatProfile::sv_filter_long_unpaired_split_inv`).
     pub has_paired_reads: bool,
+    /// Sidecar per-platform pileup counts (`Some` strictly when `config.hybrid_active()`,
+    /// `Switch #66`). Preserves `size_of::<Variation>() == 208`.
+    pub hybrid_pileup: Option<Box<crate::hybrid::HybridPileupTable>>,
+    /// True when this `VariationData` belongs to BAM2 (somatic normal).
+    pub is_bam2: bool,
 }
 
 impl VariationData {

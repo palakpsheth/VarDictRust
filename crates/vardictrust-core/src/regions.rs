@@ -75,7 +75,7 @@ pub const AMP_BED_ROW_FORMAT: BedRowFormat = BedRowFormat {
 
 /// Resolves the 0-based BED gene column (`col_gene`) for CLI and preset configurations (`AR-20`).
 ///
-/// Non-amplicon workflow presets (`Wgs | Wes | Ctdna | Hifi | Ont`) seed standard 4-column BED
+/// Non-amplicon workflow presets (`Wgs | Somatic | Wes | Ctdna | Hifi | Ont | Ultima`) seed standard 4-column BED
 /// `col_gene = Some(3)` (1-based column 4, with graceful 3-column fallback to `chr` in
 /// [`parse_bed_from_reader`]). When custom coordinate flags switch away from standard BED columns
 /// `(0, 1, 2)` or assign column 4 (`index 3`) to a segment bound without an explicit `-g` flag,
@@ -96,10 +96,12 @@ pub fn resolve_preset_col_gene(
             preset,
             Some(
                 WorkflowPreset::Wgs
+                    | WorkflowPreset::Somatic
                     | WorkflowPreset::Wes
                     | WorkflowPreset::Ctdna
                     | WorkflowPreset::Hifi
                     | WorkflowPreset::Ont
+                    | WorkflowPreset::Ultima
             )
         ) && (resolved_coords_0based != (0, 1, 2)
             || resolved_col_seg_start == 3
@@ -2683,7 +2685,11 @@ Y\t59042860\t59047860\tY_59042860_5\t0\t.\t59042860\t59047860
         let mut chr_lengths = HashMap::new();
         chr_lengths.insert("chr20".to_string(), 64_444_167);
 
-        for preset in [WorkflowPreset::Hifi, WorkflowPreset::Ont] {
+        for preset in [
+            WorkflowPreset::Hifi,
+            WorkflowPreset::Ont,
+            WorkflowPreset::Ultima,
+        ] {
             let cfg = Config::from_preset(preset);
             assert_eq!(cfg.col_gene, Some(3));
             assert_eq!(cfg.column_for_chromosome, Some(0));

@@ -430,6 +430,12 @@ pub struct CigarParser<'a> {
     cur_read_ps: u32,
     /// Per-tile reusable cis-CpG index (`Some` only when `config.methylation == true`; `Task 2.3`).
     cur_read_cpgs: Option<Box<crate::methylation::ReadCisCpGIndex>>,
+    /// Current read's resolved sequencing platform (`Some` strictly when `config.hybrid_active()`).
+    cur_read_platform: Option<crate::hybrid::PlatformTag>,
+    /// Current read's MAPQ (`0..=255`) for [`HybridPileupTable`] accumulation.
+    cur_read_mapq: u8,
+    /// Sidecar per-platform pileup accumulator (`Some` strictly when `config.hybrid_active()`).
+    pub(crate) hybrid_pileup: Option<Box<crate::hybrid::HybridPileupTable>>,
 }
 
 /// Zero-alloc single-base allele key for per-base variation lookups.
@@ -732,6 +738,13 @@ impl<'a> CigarParser<'a> {
             sa_cap_drops: 0,
             cur_read_hp: 0,
             cur_read_ps: 0,
+            cur_read_platform: None,
+            cur_read_mapq: 0,
+            hybrid_pileup: if config.hybrid_active() {
+                Some(Box::default())
+            } else {
+                None
+            },
             cur_read_cpgs: config
                 .methylation
                 .then(|| Box::new(crate::methylation::ReadCisCpGIndex::empty())),
@@ -787,7 +800,7 @@ impl<'a> CigarParser<'a> {
     /// (`effective_max_mismatches` + `consensus_bam_compat`), and `minmatch` gates as `parse_cigar`
     /// without mutating pileup state (`Tiled == Untiled` on `ALD`/`BIAS`/`SBF`/`QUAL`/`NM`).
     pub(crate) fn collect_pre_seam_sa_record(&mut self, record: &SamRecord) {
-        if !self.config.is_long_read_preset()
+        if !self.config.effective_long_read_mode()
             || self.config.no_sv
             || self.svflag
             || record.sa.is_none()
@@ -855,9 +868,10 @@ impl<'a> CigarParser<'a> {
             adjusted_nm = adjusted_nm.saturating_sub(n_cnt).max(0);
         }
         if record.nm.is_some() {
-            let eff_max_mm = self
-                .config
-                .effective_max_mismatches(u32::try_from(ref_span_u64).unwrap_or(u32::MAX));
+            let eff_max_mm = self.config.effective_max_mismatches_for_platform(
+                u32::try_from(ref_span_u64).unwrap_or(u32::MAX),
+                record.platform,
+            );
             if adjusted_nm > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                 return;
             }
@@ -1027,9 +1041,10 @@ impl<'a> CigarParser<'a> {
 
         // T045 mismatch gate: drop read if NM - (I + D) > max_mismatches (CigarParser.java:244-251)
         if record.nm.is_some() {
-            let eff_max_mm = self
-                .config
-                .effective_max_mismatches(u32::try_from(ref_span_u64).unwrap_or(u32::MAX));
+            let eff_max_mm = self.config.effective_max_mismatches_for_platform(
+                u32::try_from(ref_span_u64).unwrap_or(u32::MAX),
+                record.platform,
+            );
             if adjusted_nm > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                 return Ok(()); // Drop read
             }
@@ -1143,7 +1158,7 @@ impl<'a> CigarParser<'a> {
             || (self.cov_lo <= self.cov_hi
                 && eff_need_lo >= self.cov_lo
                 && eff_need_hi <= self.cov_hi);
-        if self.config.is_long_read_preset()
+        if self.config.effective_long_read_mode()
             && !covered_by_cached
             && !self.config.reference.is_empty()
         {
@@ -1381,10 +1396,12 @@ impl<'a> CigarParser<'a> {
             self.max_read_length = total_length_including_soft_clipped;
         }
 
-        if self.config.is_long_read_preset()
+        if self.config.effective_long_read_mode()
             && !self.config.no_sv
             && !self.svflag
             && record.sa.is_some()
+            && !(self.config.hybrid_active()
+                && record.platform == Some(crate::hybrid::PlatformTag::Rna))
         {
             let sa_orient = classify_read_orientation(record, self.config);
             crate::sv::collect_sa_split_candidates_with_caps(
@@ -1447,7 +1464,9 @@ impl<'a> CigarParser<'a> {
         let mapping_quality_i32 = i32::from(mapping_quality);
         let phys_orient = classify_physical_read_orientation(record);
         let orient = classify_read_orientation(record, self.config);
-        if self.config.is_long_read_preset() {
+        self.cur_read_platform = record.platform;
+        self.cur_read_mapq = mapping_quality;
+        if self.config.effective_long_read_mode() {
             self.cur_read_hp = record.hp.unwrap_or(0);
             self.cur_read_ps = record.ps.unwrap_or(0);
         } else {
@@ -1464,7 +1483,13 @@ impl<'a> CigarParser<'a> {
             );
         }
         if !(paired && mate_unmapped) {
-            if mapping_quality > 10 && !self.config.no_sv && !self.config.sv_mode.is_new_engine() {
+            let is_hybrid_rna = self.config.hybrid_active()
+                && record.platform == Some(crate::hybrid::PlatformTag::Rna);
+            if mapping_quality > 10
+                && !self.config.no_sv
+                && !self.config.sv_mode.is_new_engine()
+                && !is_hybrid_rna
+            {
                 self.prepare_sv_structures_for_analysis(
                     record,
                     query_qual,
@@ -1936,6 +1961,7 @@ impl<'a> CigarParser<'a> {
                         if ch1 == b'N' || ch1 == b'n' {
                             if !in_u_rebalance && self.config.include_n {
                                 inc_cnt(&mut self.ref_coverage, start, 1);
+                                self.record_hybrid_ref(start, 1);
                                 upd_cov_min(&mut read_min_cov_pos, start);
                                 if track_mnp_ctx {
                                     if let Some(slot) = pos_ring.get_mut(
@@ -2542,6 +2568,7 @@ impl<'a> CigarParser<'a> {
                                     let cov_pos = start.saturating_sub(qi).saturating_add(1);
                                     if cov_pos >= region_start && cov_pos <= region_end {
                                         inc_cnt(&mut self.ref_coverage, cov_pos, 1);
+                                        self.record_hybrid_ref(cov_pos, 1);
                                         upd_cov_min(&mut read_min_cov_pos, cov_pos);
                                     }
                                 }
@@ -2795,6 +2822,8 @@ impl<'a> CigarParser<'a> {
         }
 
         inc_cnt(&mut self.ref_coverage, pos, 1);
+        self.record_hybrid_ref(pos, 1);
+        self.record_hybrid_alt(false, pos, s);
     }
 
     #[expect(
@@ -2869,12 +2898,11 @@ impl<'a> CigarParser<'a> {
             0
         };
         for qi in 1..=(qbases - shift) {
-            inc_cnt(
-                &mut self.ref_coverage,
-                start.saturating_sub(qi).saturating_add(1),
-                1,
-            );
+            let cov_pos = start.saturating_sub(qi).saturating_add(1);
+            inc_cnt(&mut self.ref_coverage, cov_pos, 1);
+            self.record_hybrid_ref(cov_pos, 1);
         }
+        self.record_hybrid_alt(s.starts_with('+'), pos, s);
 
         if start_with_deletion {
             increment(&mut self.position_to_deletion_count, pos, s);
@@ -3128,6 +3156,7 @@ impl<'a> CigarParser<'a> {
 
         let first = i64::from(start);
         let last = i64::from(start) + i64::from(cigar_element_len) - 1;
+        self.record_hybrid_alt(false, start, desc_string);
         self.record_deletion_ref_coverage(first, last);
     }
 
@@ -3154,9 +3183,11 @@ impl<'a> CigarParser<'a> {
             if span_len <= LONG_DEL_COV_SWEEP_MIN_BP {
                 for cov_pos in i64::from(lo)..=i64::from(hi_incl) {
                     inc_cnt(&mut self.ref_coverage, cov_pos as i32, 1);
+                    self.record_hybrid_ref(cov_pos as i32, 1);
                 }
             } else {
                 self.pending_cov_spans.push((lo, hi_incl));
+                self.record_hybrid_del_span(lo, hi_incl);
                 if self.pending_cov_spans.len() >= MAX_PENDING_COV_SPANS {
                     self.finish_ref_coverage();
                 }
@@ -3164,10 +3195,34 @@ impl<'a> CigarParser<'a> {
         }
     }
 
+    #[inline]
+    fn record_hybrid_ref(&mut self, pos: i32, count: u32) {
+        if let (Some(tbl), Some(tag)) = (&mut self.hybrid_pileup, self.cur_read_platform) {
+            tbl.record_ref(pos, tag, self.cur_read_mapq, count);
+        }
+    }
+
+    #[inline]
+    fn record_hybrid_del_span(&mut self, lo: i32, hi_incl: i32) {
+        if let (Some(tbl), Some(tag)) = (&mut self.hybrid_pileup, self.cur_read_platform) {
+            tbl.record_del_span(lo, hi_incl, tag, self.cur_read_mapq);
+        }
+    }
+
+    #[inline]
+    fn record_hybrid_alt(&mut self, is_ins: bool, pos: i32, desc: &str) {
+        if let (Some(tbl), Some(tag)) = (&mut self.hybrid_pileup, self.cur_read_platform) {
+            tbl.record_alt(is_ins, pos, desc, tag, self.cur_read_mapq);
+        }
+    }
+
     /// Flushes any deferred long-deletion coverage spans into `self.ref_coverage`
     /// via an `i64` coordinate-compressed sweep. Idempotent; never inserts `0`
     /// into uncovered gap positions (`AR-06`).
     pub fn finish_ref_coverage(&mut self) {
+        if let Some(ref mut tbl) = self.hybrid_pileup {
+            tbl.flush_del_spans();
+        }
         if self.pending_cov_spans.is_empty() {
             return;
         }
@@ -3920,11 +3975,9 @@ impl<'a> CigarParser<'a> {
                     }
                     if !in_u_rebalance {
                         for osi in 0..(found_offset as i32) {
-                            inc_cnt(
-                                &mut self.ref_coverage,
-                                start.saturating_add(multoffs_i32).saturating_add(osi),
-                                1,
-                            );
+                            let cov_pos = start.saturating_add(multoffs_i32).saturating_add(osi);
+                            inc_cnt(&mut self.ref_coverage, cov_pos, 1);
+                            self.record_hybrid_ref(cov_pos, 1);
                         }
                     }
                 }
@@ -3984,11 +4037,10 @@ impl<'a> CigarParser<'a> {
                         }
                         if !in_u_rebalance {
                             for osi in 0..current_offset {
-                                inc_cnt(
-                                    &mut self.ref_coverage,
-                                    start.saturating_add(i32::try_from(osi).unwrap_or(i32::MAX)),
-                                    1,
-                                );
+                                let cov_pos =
+                                    start.saturating_add(i32::try_from(osi).unwrap_or(i32::MAX));
+                                inc_cnt(&mut self.ref_coverage, cov_pos, 1);
+                                self.record_hybrid_ref(cov_pos, 1);
                             }
                             let cov_p = *start;
                             *read_min_cov_pos =
@@ -4154,6 +4206,7 @@ impl<'a> CigarParser<'a> {
                 }
                 hv.nm += adjusted_nm.wrapping_sub(nmoff) as f64;
                 let (hv_pstd, hv_qstd) = (hv.pstd, hv.qstd);
+                self.record_hybrid_alt(true, insertion_position, ss.as_str());
                 if track_paired_rev && tmpq >= self.config.base_qual {
                     self.record_overlap_desc(insertion_position, true, ss.as_str());
                 }
@@ -4235,6 +4288,8 @@ impl<'a> CigarParser<'a> {
                         ttref.pq = tmpq;
                         ttref.nm += adjusted_nm.wrapping_sub(nmoff) as f64;
                         inc_cnt(&mut self.ref_coverage, insertion_position, 1);
+                        self.record_hybrid_ref(insertion_position, 1);
+                        self.record_hybrid_alt(false, insertion_position, ref_base_str);
                         *read_min_cov_pos = Some(
                             read_min_cov_pos
                                 .map_or(insertion_position, |m| m.min(insertion_position)),
@@ -4296,18 +4351,21 @@ impl<'a> CigarParser<'a> {
     ) {
         let region_start = i32::try_from(self.region.start.0).unwrap_or(i32::MAX);
         let region_end = i32::try_from(self.region.end.0).unwrap_or(i32::MAX);
+        let is_hybrid_rna = self.config.hybrid_active()
+            && self.cur_read_platform == Some(crate::hybrid::PlatformTag::Rna);
         if cigar_element_len > 0
             && number_of_high_quality_bases >= 1
             && number_of_high_quality_bases > number_of_low_quality_bases
             && start >= region_start
             && start <= region_end
+            && !is_hybrid_rna
         {
             let sclip = self
                 .soft_clips_5_end
                 .entry(start)
                 .or_insert_with(Sclip::new);
             let cigar_len_i32 = i32::try_from(cigar_element_len).unwrap_or(i32::MAX);
-            let record_hq_cap = if self.config.is_long_read_preset() {
+            let record_hq_cap = if self.config.effective_long_read_mode() {
                 number_of_high_quality_bases.min(MAX_LONG_READ_SCLIP_BASES as i32)
             } else {
                 number_of_high_quality_bases
@@ -4398,16 +4456,19 @@ impl<'a> CigarParser<'a> {
     ) {
         let region_start = i32::try_from(self.region.start.0).unwrap_or(i32::MAX);
         let region_end = i32::try_from(self.region.end.0).unwrap_or(i32::MAX);
+        let is_hybrid_rna = self.config.hybrid_active()
+            && self.cur_read_platform == Some(crate::hybrid::PlatformTag::Rna);
         if number_of_high_quality_bases >= 1
             && number_of_high_quality_bases > number_of_low_quality_bases
             && start >= region_start
             && start <= region_end
+            && !is_hybrid_rna
         {
             let sclip = self
                 .soft_clips_3_end
                 .entry(start)
                 .or_insert_with(Sclip::new);
-            let record_hq_cap = if self.config.is_long_read_preset() {
+            let record_hq_cap = if self.config.effective_long_read_mode() {
                 (number_of_high_quality_bases as usize).min(MAX_LONG_READ_SCLIP_BASES)
             } else {
                 number_of_high_quality_bases as usize
@@ -4595,6 +4656,8 @@ impl<'a> CigarParser<'a> {
                     );
                     crate::variations::util::apply_locus_tags(variation, walk_tags);
                     inc_cnt(&mut self.ref_coverage, *start - 1, 1);
+                    self.record_hybrid_ref(*start - 1, 1);
+                    self.record_hybrid_alt(false, *start - 1, ref_base_str);
                     if track_paired_rev
                         && ref_base != b'+'
                         && *start - 1 >= region_start
@@ -4757,6 +4820,8 @@ impl<'a> CigarParser<'a> {
                     );
                     crate::variations::util::apply_locus_tags(variation, walk_tags);
                     inc_cnt(&mut self.ref_coverage, *start, 1);
+                    self.record_hybrid_ref(*start, 1);
+                    self.record_hybrid_alt(false, *start, ref_base_str);
                     if track_paired_rev
                         && ref_base != b'+'
                         && *start >= region_start
@@ -5074,6 +5139,8 @@ impl<'a> CigarParser<'a> {
             piled_split_overhang_spans: Vec::new(),
             mnp_obs: self.mnp_obs,
             has_paired_reads: self.has_paired_reads,
+            hybrid_pileup: self.hybrid_pileup,
+            is_bam2: false,
         }
     }
 
@@ -6225,7 +6292,7 @@ pub(crate) fn should_drop_bilateral_soft_clip(
     config: &Config,
     cigar_elements: &[(u32, CigarKind)],
 ) -> bool {
-    if config.is_long_read_preset() || cigar_elements.len() < 2 {
+    if config.effective_long_read_mode() || cigar_elements.len() < 2 {
         return false;
     }
     let (Some(&(len_first, CigarKind::SoftClip)), Some(&(len_last, CigarKind::SoftClip))) =

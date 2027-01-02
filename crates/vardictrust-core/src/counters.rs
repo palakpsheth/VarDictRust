@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Total number of registered work counters.
-pub const NUM_COUNTERS: usize = 17;
+pub const NUM_COUNTERS: usize = 20;
 
 /// Work counter identifiers keyed by engine mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +53,12 @@ pub enum Ctr {
     IndexBytesRead = 15,
     /// Variant description comparisons in `Vars::variant_by_desc` / `update_variant_by_desc`.
     VarDescComparisons = 16,
+    /// CRAM slices decoded (blocks decompressed and records unpacked).
+    CramSlicesDecoded = 17,
+    /// CRAM records rejected before full field materialization on the direct fast path.
+    CramRecordsSkippedPreMaterialize = 18,
+    /// Legacy `sv.rs` remote mate/endpoint re-scans vetoed by the index collapsed-repeat sink guard.
+    SvMateWindowSinkVetoed = 19,
 }
 
 impl Ctr {
@@ -75,6 +81,9 @@ impl Ctr {
         Self::ReaderOpens,
         Self::IndexBytesRead,
         Self::VarDescComparisons,
+        Self::CramSlicesDecoded,
+        Self::CramRecordsSkippedPreMaterialize,
+        Self::SvMateWindowSinkVetoed,
     ];
 
     /// Stable snake_case key used in JSON reports.
@@ -98,6 +107,9 @@ impl Ctr {
             Self::ReaderOpens => "reader_opens",
             Self::IndexBytesRead => "index_bytes_read",
             Self::VarDescComparisons => "var_desc_comparisons",
+            Self::CramSlicesDecoded => "cram_slices_decoded",
+            Self::CramRecordsSkippedPreMaterialize => "cram_records_skipped_pre_materialize",
+            Self::SvMateWindowSinkVetoed => "sv_mate_window_sink_vetoed",
         }
     }
 
@@ -380,8 +392,8 @@ macro_rules! count {
 /// example loci retained per evidence-limiting `--sv` cap category in [`SvCapTelemetry`].
 pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
 
-/// Total number of evidence-limiting `--sv` / auxiliary-tag resource cap categories.
-pub const NUM_SV_EVIDENCE_CAPS: usize = 20;
+/// Total number of evidence-limiting `--sv` / auxiliary-tag / audit resource cap categories.
+pub const NUM_SV_EVIDENCE_CAPS: usize = 22;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -413,12 +425,13 @@ pub enum SvCapCategory {
     /// Long-read tile collector evictions/skips across `MAX_LONG_READ_TILE_BYTES = 16 MiB`,
     /// `MAX_LONG_READ_CLUSTERS = 1,024`, and `MAX_LONG_READ_TILE_SPANS = 8,192`.
     PoaTileCapEvictions = 10,
-    /// Breakpoint-graph edges dropped at `MAX_TILE_EDGES = 32,768` or `MAX_GLOBAL_GRAPH_BYTES = 128 MiB`.
+    /// Breakpoint-graph edges dropped at `MAX_TILE_EDGES = 32,768..2,097,152` or
+    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB..512 MiB`.
     GraphDroppedEdges = 11,
-    /// Breakpoint-graph OEA anchor bins dropped at `MAX_TILE_OEA_ANCHORS = 16,384` or
-    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB`.
+    /// Breakpoint-graph OEA anchor bins dropped at `MAX_TILE_OEA_ANCHORS = 16,384..1,048,576` or
+    /// `MAX_GLOBAL_GRAPH_BYTES = 128 MiB..512 MiB`.
     GraphDroppedOeaAnchors = 12,
-    /// Pass 2 BND/OEA candidate clusters truncated at `MAX_PASS2_CLUSTERS = 8,192`.
+    /// Pass 2 BND/OEA candidate clusters truncated at `MAX_PASS2_CLUSTERS = 8,192..32,768`.
     Pass2ClustersCapped = 13,
     /// Pass 2 windows whose BAM/CRAM stream hit `MAX_PASS2_SCAN_READS = 16,384` (or EOF
     /// unplaced-unmapped `UnplacedScanBudget`).
@@ -438,10 +451,14 @@ pub enum SvCapCategory {
     /// Tripped collapsed-repeat sink-bin evictions, `MAX_SPAN_WINDOWS` trailing-window drops,
     /// or `sv_collect` oversized/empty read rejections.
     SvCollectorOrSinkEvicted = 19,
+    /// Legacy `sv.rs` remote mate/endpoint re-scans skipped by the index collapsed-repeat sink guard (`Issue #229`, Switch `#64`).
+    SinkGuardLegacyRescanWindows = 20,
+    /// Pre-VCF soft-filter audit records dropped after reaching `MAX_AUDIT_RECORDS_TOTAL = 200,000` (`Issue #185`, Switch `#67`).
+    PreVcfDropAuditCapped = 21,
 }
 
 impl SvCapCategory {
-    /// All 20 evidence-limiting resource cap categories in canonical index order.
+    /// All 22 evidence-limiting resource cap categories in canonical index order.
     pub const ALL: [Self; NUM_SV_EVIDENCE_CAPS] = [
         Self::SinkGuardLocalWindows,
         Self::SinkGuardPass2Windows,
@@ -463,6 +480,8 @@ impl SvCapCategory {
         Self::SvAlignScoreCapped,
         Self::BamAuxTagOrOeaCapped,
         Self::SvCollectorOrSinkEvicted,
+        Self::SinkGuardLegacyRescanWindows,
+        Self::PreVcfDropAuditCapped,
     ];
 
     /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
@@ -490,6 +509,8 @@ impl SvCapCategory {
             Self::SvAlignScoreCapped => "sv_align_score_capped",
             Self::BamAuxTagOrOeaCapped => "bam_aux_tag_or_oea_capped",
             Self::SvCollectorOrSinkEvicted => "sv_collector_or_sink_evicted",
+            Self::SinkGuardLegacyRescanWindows => "sink_guard_legacy_rescan_windows",
+            Self::PreVcfDropAuditCapped => "pre_vcf_drop_audit_capped",
         }
     }
 
@@ -513,18 +534,20 @@ impl SvCapCategory {
             Self::PoaTileCapEvictions => {
                 "MAX_LONG_READ_TILE_BYTES=16MiB/MAX_LONG_READ_CLUSTERS=1024..65536/MAX_LONG_READ_TILE_SPANS=8192"
             }
-            Self::GraphDroppedEdges => "MAX_TILE_EDGES=32768..2097152/MAX_GLOBAL_GRAPH_BYTES=128MiB",
-            Self::GraphDroppedOeaAnchors => {
-                "MAX_TILE_OEA_ANCHORS=16384..1048576/MAX_GLOBAL_GRAPH_BYTES=128MiB"
+            Self::GraphDroppedEdges => {
+                "MAX_TILE_EDGES=32768..2097152/MAX_GLOBAL_GRAPH_BYTES=128MiB..512MiB"
             }
-            Self::Pass2ClustersCapped => "MAX_PASS2_CLUSTERS=8192",
+            Self::GraphDroppedOeaAnchors => {
+                "MAX_TILE_OEA_ANCHORS=16384..1048576/MAX_GLOBAL_GRAPH_BYTES=128MiB..512MiB"
+            }
+            Self::Pass2ClustersCapped => "MAX_PASS2_CLUSTERS=8192..32768",
             Self::Pass2ScanTruncatedWindows => "MAX_PASS2_SCAN_READS=16384",
             Self::Pass2WindowReadsCappedWindows => {
                 "MAX_PASS2_WINDOW_READS=256/MAX_PASS2_FRAGS_PER_SIDE=4096/MAX_OEA_SPAN=dynamic"
             }
             Self::Pass2OffFastaPartnersSkipped => "fasta_fai_missing_contig=skip",
             Self::SvAlignScoreCapped => {
-                "MAX_SEQ_LEN=32768/MAX_DP_CELLS=4194304/MAX_HAP_LEN=16384/MAX_SCORE_READ=8192"
+                "MAX_SEQ_LEN=32768/MAX_DP_CELLS=4194304..67108864/MAX_HAP_LEN=16384/MAX_SCORE_READ=8192"
             }
             Self::BamAuxTagOrOeaCapped => {
                 "SA_TAG_BYTES=dynamic/MM_ML_TAG_BYTES=dynamic/OEA_READ_LEN=dynamic/SA_SEGMENTS=dynamic"
@@ -532,10 +555,14 @@ impl SvCapCategory {
             Self::SvCollectorOrSinkEvicted => {
                 "SINK_TRIPPED_BIN_EVICTED=dynamic/MAX_SPAN_WINDOWS=68/SV_COLLECT_OVERSIZED=4096"
             }
+            Self::SinkGuardLegacyRescanWindows => {
+                "crai_sv_rescan_hard_skip_slices_1kb=64/bam_pass2_sink=dynamic"
+            }
+            Self::PreVcfDropAuditCapped => "MAX_AUDIT_RECORDS_TOTAL=200000",
         }
     }
 
-    /// Numeric index into the 20-element [`SvCapTelemetry`] counter array.
+    /// Numeric index into the 22-element [`SvCapTelemetry`] counter array.
     #[inline(always)]
     #[must_use]
     pub const fn index(self) -> usize {
@@ -958,7 +985,7 @@ mod tests {
 
     #[test]
     fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
-        assert_eq!(NUM_SV_EVIDENCE_CAPS, 20);
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 22);
         assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
         assert_eq!(
             SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
@@ -967,6 +994,20 @@ mod tests {
         assert_eq!(SvCapCategory::SvAlignScoreCapped.index(), 17);
         assert_eq!(SvCapCategory::BamAuxTagOrOeaCapped.index(), 18);
         assert_eq!(SvCapCategory::SvCollectorOrSinkEvicted.index(), 19);
+        assert_eq!(SvCapCategory::SinkGuardLegacyRescanWindows.index(), 20);
+        assert_eq!(
+            SvCapCategory::SinkGuardLegacyRescanWindows.name(),
+            "sink_guard_legacy_rescan_windows"
+        );
+        assert_eq!(SvCapCategory::PreVcfDropAuditCapped.index(), 21);
+        assert_eq!(
+            SvCapCategory::PreVcfDropAuditCapped.name(),
+            "pre_vcf_drop_audit_capped"
+        );
+        assert_eq!(
+            SvCapCategory::PreVcfDropAuditCapped.cap_limit_label(),
+            "MAX_AUDIT_RECORDS_TOTAL=200000"
+        );
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);
             assert!(!cat.name().is_empty());

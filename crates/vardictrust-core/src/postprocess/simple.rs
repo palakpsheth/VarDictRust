@@ -49,6 +49,7 @@ pub fn simple_post_process(
             splice,
             strict_bounds,
             None,
+            None,
             false,
             false,
         )
@@ -64,6 +65,7 @@ pub fn simple_post_process(
                 .map(|(&pos, vars)| (pos, std::borrow::Cow::Borrowed(vars))),
             splice,
             strict_bounds,
+            None,
             None,
             false,
             false,
@@ -113,6 +115,7 @@ pub(crate) fn simple_post_process_owned_with_bounds(
         splice,
         strict_bounds,
         None,
+        None,
     )
 }
 
@@ -123,6 +126,7 @@ pub(crate) fn simple_post_process_owned_with_bounds_and_ref(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<Variant> {
     simple_post_process_owned_with_bounds_and_ref_opts(
         config,
@@ -131,6 +135,7 @@ pub(crate) fn simple_post_process_owned_with_bounds_and_ref(
         splice,
         strict_bounds,
         ref_info,
+        owner_range,
         false,
         false,
     )
@@ -146,6 +151,7 @@ pub(crate) fn simple_post_process_owned_unbucketed_with_bounds_and_ref(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<Variant> {
     simple_post_process_owned_with_bounds_and_ref_opts(
         config,
@@ -154,6 +160,7 @@ pub(crate) fn simple_post_process_owned_unbucketed_with_bounds_and_ref(
         splice,
         strict_bounds,
         ref_info,
+        owner_range,
         true,
         false,
     )
@@ -169,6 +176,7 @@ pub(crate) fn simple_post_process_seam_owned_with_bounds_and_ref(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<(i32, Variant)> {
     simple_post_process_owned_with_bounds_and_ref_opts(
         config,
@@ -177,6 +185,7 @@ pub(crate) fn simple_post_process_seam_owned_with_bounds_and_ref(
         splice,
         strict_bounds,
         ref_info,
+        owner_range,
         true,
         true,
     )
@@ -184,7 +193,7 @@ pub(crate) fn simple_post_process_seam_owned_with_bounds_and_ref(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal postprocess helper threads strict bounds, FASTA context, VCF bucketing, and seam deferred-dedup flags"
+    reason = "internal postprocess helper threads strict bounds, FASTA context, owner range, VCF bucketing, and seam deferred-dedup flags"
 )]
 fn simple_post_process_owned_with_bounds_and_ref_opts(
     config: &Config,
@@ -193,6 +202,7 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
     skip_vcf_bucketing: bool,
     seam_unfinalized: bool,
 ) -> Vec<(i32, Variant)> {
@@ -210,6 +220,7 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
             splice,
             strict_bounds,
             ref_info,
+            owner_range,
             skip_vcf_bucketing,
             seam_unfinalized,
         )
@@ -223,6 +234,7 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
             splice,
             strict_bounds,
             ref_info,
+            owner_range,
             skip_vcf_bucketing,
             seam_unfinalized,
         )
@@ -247,6 +259,7 @@ fn simple_post_process_core<'a>(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
     skip_vcf_bucketing: bool,
     seam_unfinalized: bool,
 ) -> Vec<(i32, Variant)> {
@@ -367,6 +380,20 @@ fn simple_post_process_core<'a>(
                 let is_good =
                     vref_cow.is_good_var(ref_var_cow.as_deref(), &vtype_cow, splice, config);
                 if !is_good && !config.pileup {
+                    if let Some(audit) = config.active_pre_vcf_audit() {
+                        if audit.may_accept_pre_norm(vref_cow.as_ref(), config, Some(&region.chr)) {
+                            audit.capture_variant(
+                                position,
+                                vref_cow.into_owned(),
+                                region,
+                                config,
+                                ref_ctx,
+                                strict_bounds,
+                                owner_range,
+                                None,
+                            );
+                        }
+                    }
                     continue;
                 }
                 let mut vref = vref_cow.into_owned();
@@ -427,7 +454,18 @@ fn simple_post_process_core<'a>(
             vrefs.extend(pos_tail);
         }
 
-        if let Some((last, prior)) = vrefs.get_mut(pos_start..).and_then(|s| s.split_last_mut()) {
+        if config.sv_mode.is_new_engine() && !config.no_sv {
+            if let Some(slice) = vrefs.get_mut(pos_start..) {
+                for (_, r) in slice {
+                    r.sv.clear();
+                    if super::variant_owns_new_sv_metadata(r) {
+                        r.sv.push_str(&sv_cow);
+                    }
+                }
+            }
+        } else if let Some((last, prior)) =
+            vrefs.get_mut(pos_start..).and_then(|s| s.split_last_mut())
+        {
             for (_, r) in prior {
                 r.sv.clear();
                 r.sv.push_str(&sv_cow);
@@ -929,10 +967,17 @@ mod tests {
                 is_hotspot,
                 weak_unpaired_split_inv,
                 long_unpaired_split_inv,
+                own_msi,
                 complex_ref_meta: _,
+                plat_stats,
             } = a;
+            assert_eq!(plat_stats, &b.plat_stats);
             assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
             assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
+            assert_eq!(
+                own_msi.map(|(m, u)| (m.to_bits(), u)),
+                b.own_msi.map(|(m, u)| (m.to_bits(), u))
+            );
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);
@@ -1924,5 +1969,59 @@ mod tests {
         assert_eq!(out_sw29[0].start_pos, 1011);
         assert_eq!(out_sw29[0].var_allele, "T");
         assert_eq!(out_sw29[0].pos_coverage, 12);
+    }
+
+    #[test]
+    fn pr2b_round2d_simple_sv_metadata_does_not_leak_to_colocated_small_snv() {
+        let region = Region {
+            chr: "chr6".to_string(),
+            start: Pos1(100),
+            end: Pos1(200),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let splice = rustc_hash::FxHashSet::default();
+        let mut vars_map = crate::javamap::JavaHashMap::new();
+        let mut vars_150 = Vars::new();
+        vars_150.sv = "3-0-1".to_string();
+        let mut snv = mk_variant(150, 150, "T", "C", 0.35);
+        snv.description = "C".to_string();
+        snv.pos_coverage = 7;
+        snv.total_pos_cov = 20;
+        let mut del = mk_variant(150, 1167, "G", "<DEL>", 0.25);
+        del.description = "-1017".to_string();
+        del.pos_coverage = 5;
+        del.total_pos_cov = 20;
+        vars_150.variants.push(snv);
+        vars_150.variants.push(del);
+        vars_map.insert(150, vars_150);
+
+        let mut cfg_local = Config::default();
+        cfg_local.emit_intermediate = true;
+        cfg_local.sv_mode = crate::config::SvMode::Local;
+        cfg_local.no_sv = false;
+        let out_local = simple_post_process(&cfg_local, &region, &vars_map, &splice);
+        let snv_local = out_local.iter().find(|v| v.var_allele == "C").unwrap();
+        let del_local = out_local.iter().find(|v| v.var_allele == "<DEL>").unwrap();
+        assert_eq!(snv_local.sv, "");
+        assert_eq!(del_local.sv, "3-0-1");
+
+        let mut cfg_off = Config::default();
+        cfg_off.emit_intermediate = true;
+        cfg_off.sv_mode = crate::config::SvMode::Off;
+        let out_off = simple_post_process(&cfg_off, &region, &vars_map, &splice);
+        let snv_off = out_off.iter().find(|v| v.var_allele == "C").unwrap();
+        let del_off = out_off.iter().find(|v| v.var_allele == "<DEL>").unwrap();
+        assert_eq!(snv_off.sv, "3-0-1");
+        assert_eq!(del_off.sv, "3-0-1");
+
+        // `variant_owns_new_sv_metadata` checks net indel length (not 1-bp anchored length)
+        // and does not classify equal-length MNVs as SV-owned.
+        let del29 = mk_variant(150, 179, &"A".repeat(30), "A", 0.25);
+        let mnv35 = mk_variant(150, 184, &"A".repeat(35), &"C".repeat(35), 0.25);
+        let del30 = mk_variant(150, 180, &"A".repeat(31), "A", 0.25);
+        assert!(!super::super::variant_owns_new_sv_metadata(&del29));
+        assert!(!super::super::variant_owns_new_sv_metadata(&mnv35));
+        assert!(super::super::variant_owns_new_sv_metadata(&del30));
     }
 }

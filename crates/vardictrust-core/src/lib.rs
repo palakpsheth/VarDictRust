@@ -11,7 +11,7 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 63 [`config::CompatProfile`] accuracy switches while
+//!   ([`config::CompatTarget::Off`]) enables all 68 [`config::CompatProfile`] accuracy switches while
 //!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) permanently freezes `1..=57` (alongside immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
@@ -19,9 +19,12 @@
 //!   UMI consensus BAM (`consensus_bam_compat` & `consensus_n_exempt_with_include_n`), Wave-8 (`Issue #160`),
 //!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), `Issue #199`
 //!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`), `Issue #220`
-//!   (`paired_pstd_respects_vcf_filter`), `Issues #240`/`#246` (`adjust_mnp_sclip_min_span_support`), and `Issue #231`
+//!   (`paired_pstd_respects_vcf_filter`), `Issues #240`/`#246` (`adjust_mnp_sclip_min_span_support`), `Issue #231`
 //!   Parts 1–2 (`sv_filter_proper_pair_and_dovetail_dup`, `sv_filter_weak_unpaired_split_inv`, `hi_check_bounded_by_af`,
-//!   `sv_filter_long_unpaired_split_inv`) calling/statistical
+//!   `sv_filter_long_unpaired_split_inv`, `somatic_likely_requires_tumor_af_gt_normal`), `Issue #229`
+//!   (`sv_rescan_sink_guard`), `Issue #232` (`homopolymer_indel_noise_model`), `Issue #261`
+//!   (`hybrid_multi_platform`), `Issue #185` Gate G (`soft_filter_pre_vcf_drops`), and `Issue #233`
+//!   Part 2 (`orientation_bias_rc_deamination_coupling`) calling/statistical
 //!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
@@ -69,12 +72,14 @@ pub mod config;
 pub mod counters;
 pub mod hotspot;
 pub mod hotspot_builtin;
+pub mod hybrid;
 pub mod javamap;
 pub mod methylation;
 pub mod noise;
 pub mod orientation;
 pub mod output;
 pub mod postprocess;
+pub mod pre_vcf_audit;
 pub mod realign;
 pub mod reference;
 pub mod regions;
@@ -1473,7 +1478,8 @@ enum PipelineTail {
 
 /// Splits a colon-delimited BAM specification into non-empty file paths,
 /// returning `Err(VardictError::Parse(empty_err))` when no path is present.
-/// Preserves single-BAM paths whose directory or filename contains `:` (`AR-17`).
+/// Strips recognized `tag=` prefixes while preserving single-BAM paths whose directory or
+/// filename contains `:` (`AR-17`, `Issue #261`).
 fn parse_colon_bams(spec: &str, empty_err: &str) -> Result<Vec<String>, VardictError> {
     let parts = crate::bam::split_colon_bam_paths(spec);
     if parts.is_empty() {
@@ -1482,12 +1488,78 @@ fn parse_colon_bams(spec: &str, empty_err: &str) -> Result<Vec<String>, VardictE
     Ok(parts.into_iter().map(str::to_string).collect())
 }
 
+fn parse_tagged_colon_bams(
+    spec: &str,
+    empty_err: &str,
+) -> Result<Vec<crate::hybrid::TaggedBamPath>, VardictError> {
+    let parts = crate::hybrid::parse_tagged_bam_spec(spec);
+    if parts.is_empty() {
+        return Err(VardictError::Parse(empty_err.to_string()));
+    }
+    Ok(parts)
+}
+
+fn resolve_side_bams(
+    config: &config::Config,
+    is_bam2: bool,
+    spec: &str,
+    empty_err: &str,
+) -> Result<Vec<String>, VardictError> {
+    let tagged = if is_bam2 {
+        &config.hybrid_bam2_inputs
+    } else {
+        &config.hybrid_bam1_inputs
+    };
+    if !tagged.is_empty() {
+        Ok(tagged.iter().map(|t| t.path.clone()).collect())
+    } else {
+        parse_colon_bams(spec, empty_err)
+    }
+}
+
+fn resolve_side_tagged_bams(
+    config: &config::Config,
+    is_bam2: bool,
+    spec: &str,
+    empty_err: &str,
+) -> Result<Vec<crate::hybrid::TaggedBamPath>, VardictError> {
+    let tagged = if is_bam2 {
+        &config.hybrid_bam2_inputs
+    } else {
+        &config.hybrid_bam1_inputs
+    };
+    if !tagged.is_empty() {
+        Ok(tagged.clone())
+    } else {
+        parse_tagged_colon_bams(spec, empty_err)
+    }
+}
+
+#[inline]
+fn resolve_hybrid_binding(
+    config: &config::Config,
+    is_bam2: bool,
+    combined_bam1_len: Option<usize>,
+    idx: usize,
+) -> Option<crate::hybrid::BamPlatformBinding> {
+    if !config.hybrid_active() {
+        return None;
+    }
+    let plan = config.hybrid_plan.as_ref()?;
+    match combined_bam1_len {
+        Some(n) if idx >= n => plan.binding(true, idx - n).cloned(),
+        Some(_) => plan.binding(false, idx).cloned(),
+        None => plan.binding(is_bam2, idx).cloned(),
+    }
+}
+
 /// Per-region pipeline shared by simple, amplicon and somatic modes: query the
 /// BAM(s), preprocess the records, optionally load the reference, pile up,
 /// then run the post-pileup chain selected by `tail`.
 ///
 /// Multiple `bam_paths` are queried in order and merged before a single
 /// preprocessing pass (the somatic combineAnalysis shape).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_on_records(
     bam_paths: &[String],
@@ -1503,7 +1575,44 @@ fn run_pipeline_on_records(
     seed_max_read_length: i32,
     initial_splice: Option<rustc_hash::FxHashSet<String>>,
 ) -> Result<crate::variations::VariationData, VardictError> {
-    run_pipeline_on_records_ext(
+    run_pipeline_on_records_with_caps(
+        bam_paths,
+        chr,
+        query_start,
+        query_end,
+        ref_region,
+        reference,
+        pileup_region,
+        tail,
+        config,
+        chromosomes_lengths,
+        seed_max_read_length,
+        initial_splice,
+        None,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline_on_records_with_caps(
+    bam_paths: &[String],
+    chr: &str,
+    query_start: crate::types::Pos0,
+    query_end: crate::types::Pos0,
+    ref_region: Option<&crate::regions::Region>,
+    reference: &mut crate::reference::Reference,
+    pileup_region: &crate::regions::Region,
+    tail: PipelineTail,
+    config: &config::Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    seed_max_read_length: i32,
+    initial_splice: Option<rustc_hash::FxHashSet<String>>,
+    sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    is_bam2: bool,
+    combined_bam1_len: Option<usize>,
+) -> Result<crate::variations::VariationData, VardictError> {
+    run_pipeline_on_records_ext_with_sa(
         bam_paths,
         chr,
         query_start,
@@ -1522,6 +1631,12 @@ fn run_pipeline_on_records(
         None,
         None,
         None,
+        None,
+        LocalSvPipelineMode::AutoSingle { sv_caps },
+        None,
+        None,
+        is_bam2,
+        combined_bam1_len,
     )
 }
 
@@ -1596,11 +1711,22 @@ enum LocalSvPipelineMode<'a> {
     },
 }
 
-/// Snaps split-tile SV collector bounds outward to the parent region's `1,024 bp`
-/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid padded by
+/// Snaps split-tile SV collector bounds outward to the canonical absolute `1,024 bp`
+/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid (`1, 1025, 2049, ...`) padded by
 /// [`crate::sv_collect::DEFAULT_WINDOW_HALO_BP`] (`128 bp`) so every active window has
-/// identical genomic core and capture coordinates under tiled and untiled runs (`Tiled == Untiled`),
-/// returning `(sv_start, sv_end, logical_windows_capped)`.
+/// identical genomic core and capture coordinates under slice/WGS and tiled/untiled runs
+/// (`Slice == WGS`, `Tiled == Untiled`), returning `(sv_start, sv_end, logical_windows_capped)`.
+#[inline]
+const fn canonical_sv_grid_floor(pos1: u32, ws: u32) -> u32 {
+    debug_assert!(ws > 0);
+    pos1.saturating_sub(1) / ws * ws + 1
+}
+
+#[inline]
+const fn canonical_sv_grid_ceil_end(pos1: u32, ws: u32) -> u32 {
+    canonical_sv_grid_floor(pos1, ws).saturating_add(ws.saturating_sub(1))
+}
+
 #[inline]
 fn align_local_sv_tile_bounds_with_cap(
     raw_start: crate::types::Pos1,
@@ -1613,25 +1739,13 @@ fn align_local_sv_tile_bounds_with_cap(
     let max_wins = crate::sv_collect::MAX_LOGICAL_WINDOWS;
     let mut capped = false;
 
-    let unpadded_start = match parent_original_start {
-        Some(orig_s) if raw_start.0 > orig_s.0 => {
-            let k = (raw_start.0 - orig_s.0) / ws;
-            crate::types::Pos1(orig_s.0.saturating_add(k.saturating_mul(ws)))
+    let unpadded_start = crate::types::Pos1(canonical_sv_grid_floor(raw_start.0.max(1), ws));
+    let unpadded_end = match parent_original_end {
+        Some(orig_e) if raw_end.0 < orig_e.0 => {
+            crate::types::Pos1(canonical_sv_grid_ceil_end(raw_end.0.max(1), ws).min(orig_e.0))
         }
-        Some(orig_s) => orig_s,
-        None => raw_start,
-    };
-    let unpadded_end = match (parent_original_start, parent_original_end) {
-        (Some(orig_s), Some(orig_e)) if raw_end.0 >= orig_s.0 && raw_end.0 < orig_e.0 => {
-            let k = (raw_end.0 - orig_s.0) / ws;
-            let win_hi = orig_s
-                .0
-                .saturating_add(k.saturating_add(1).saturating_mul(ws))
-                .saturating_sub(1);
-            crate::types::Pos1(win_hi.min(orig_e.0))
-        }
-        (_, Some(orig_e)) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
-        _ => raw_end,
+        Some(orig_e) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
+        None => raw_end,
     };
 
     let mut sv_start = unpadded_start;
@@ -1647,17 +1761,15 @@ fn align_local_sv_tile_bounds_with_cap(
         capped = true;
     }
 
-    // Pad `sv_start` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) snapped onto the parent
-    // `1,024 bp` grid (preserving exact `core_start = tile_start + w * 1,024` grid alignment).
+    // Pad `sv_start` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) snapped onto the canonical
+    // absolute `1,024 bp` grid (`1, 1025, 2049, ...`) so slice BEDs and full-chromosome WGS BEDs
+    // share identical local-SV window phases (`Slice == WGS`, `Tiled == Untiled`).
     if let Some(orig_s) = parent_original_start {
-        if sv_start.0 > orig_s.0 {
-            let padded_lo = sv_start.0.saturating_sub(halo);
-            let cand_start = if padded_lo > orig_s.0 {
-                let k_pad = (padded_lo - orig_s.0) / ws;
-                crate::types::Pos1(orig_s.0.saturating_add(k_pad.saturating_mul(ws)))
-            } else {
-                orig_s
-            };
+        let grid_orig_s = canonical_sv_grid_floor(orig_s.0.max(1), ws);
+        if sv_start.0 > grid_orig_s {
+            let padded_lo = sv_start.0.saturating_sub(halo).max(1);
+            let cand_start =
+                crate::types::Pos1(canonical_sv_grid_floor(padded_lo, ws).max(grid_orig_s));
             let cand_wins = ((sv_end.0 - cand_start.0) / ws).saturating_add(1);
             if cand_wins <= max_wins {
                 sv_start = cand_start;
@@ -1781,55 +1893,6 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal pipeline wrapper forwarding per-tile pre-scan state"
-)]
-fn run_pipeline_on_records_ext(
-    bam_paths: &[String],
-    chr: &str,
-    query_start: crate::types::Pos0,
-    query_end: crate::types::Pos0,
-    ref_region: Option<&crate::regions::Region>,
-    reference: &mut crate::reference::Reference,
-    pileup_region: &crate::regions::Region,
-    tail: PipelineTail,
-    config: &config::Config,
-    chromosomes_lengths: &HashMap<String, usize>,
-    seed_max_read_length: i32,
-    initial_splice: Option<rustc_hash::FxHashSet<String>>,
-    max_rl_steps: &[MaxRlStep],
-    post_pileup_max_read_length: Option<i32>,
-    parent_original_start: Option<crate::types::Pos1>,
-    parent_original_end: Option<crate::types::Pos1>,
-    parent_active_bam_limit: Option<usize>,
-    parent_live_read_counts: Option<(u64, u64)>,
-) -> Result<crate::variations::VariationData, VardictError> {
-    run_pipeline_on_records_ext_with_sa(
-        bam_paths,
-        chr,
-        query_start,
-        query_end,
-        ref_region,
-        reference,
-        pileup_region,
-        tail,
-        config,
-        chromosomes_lengths,
-        seed_max_read_length,
-        initial_splice,
-        max_rl_steps,
-        post_pileup_max_read_length,
-        parent_original_start,
-        parent_original_end,
-        parent_active_bam_limit,
-        parent_live_read_counts,
-        None,
-        LocalSvPipelineMode::AutoSingle { sv_caps: None },
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "internal pipeline implementation threading SA:Z split-read candidates and LocalSvContext"
 )]
 fn run_pipeline_on_records_ext_with_sa(
@@ -1854,6 +1917,9 @@ fn run_pipeline_on_records_ext_with_sa(
     out_sa_candidates: Option<&mut Vec<crate::sv::SaSvCandidate>>,
     local_sv_mode: LocalSvPipelineMode<'_>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
+    is_bam2: bool,
+    combined_bam1_len: Option<usize>,
 ) -> Result<crate::variations::VariationData, VardictError> {
     // Task 4 (streaming feed): one lazy pass per BAM, BAM1-then-BAM2, through
     // a single sequential preprocessor into a single CigarParser. Records are
@@ -1879,6 +1945,15 @@ fn run_pipeline_on_records_ext_with_sa(
     let mut ext_local_sv_ctx: Option<&mut crate::sv_local::LocalSvContext> = None;
     let mut sketch_collector: Option<TileSvSketchCollector<'_>> = None;
     let mut sv_color = crate::sv_collect::SampleColor::Tumor;
+    let legacy_sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>> = if local_sv_active
+    {
+        None
+    } else {
+        match &local_sv_mode {
+            LocalSvPipelineMode::AutoSingle { sv_caps } => sv_caps.clone(),
+            _ => None,
+        }
+    };
     let (sv_start, sv_end) = if local_sv_active {
         match local_sv_mode {
             LocalSvPipelineMode::AutoSingle { sv_caps } => {
@@ -1955,15 +2030,34 @@ fn run_pipeline_on_records_ext_with_sa(
     let main_q_end_1 = query_end.0;
 
     let mut feeds = Vec::with_capacity(bam_paths.len());
-    for path in bam_paths {
-        feeds.push(crate::bam::query_region_iter_with_prefilter(
+    let dup_tel_spans_owned: Option<Vec<(u32, crate::types::Pos1, crate::types::Pos1)>> =
+        feed_dup_tel.map(|_| {
+            if let Some(sk_col) = sketch_collector.as_ref() {
+                sk_col.spans.to_vec()
+            } else {
+                let prev_end = parent_original_start
+                    .filter(|orig_s| pileup_region.start > *orig_s)
+                    .map_or(0, |_| pileup_region.start.0.saturating_sub(1));
+                vec![(prev_end, pileup_region.start, pileup_region.end)]
+            }
+        });
+    for (bam_idx, path) in bam_paths.iter().enumerate() {
+        let mut feed = crate::bam::query_region_iter_with_prefilter(
             Path::new(path),
             chr,
             query_start,
             query_end,
             config,
             prefilter,
-        )?);
+        )?;
+        if config.hybrid_active() {
+            let binding = resolve_hybrid_binding(config, is_bam2, combined_bam1_len, bam_idx);
+            feed.set_platform_binding(binding);
+        }
+        if let Some(ref spans) = dup_tel_spans_owned {
+            feed.enable_dup_telemetry(Some(spans.as_slice()));
+        }
+        feeds.push(feed);
     }
 
     if let Some(ref_region) = ref_region {
@@ -1995,7 +2089,8 @@ fn run_pipeline_on_records_ext_with_sa(
         parser.splice = seed_splice;
     }
     let mut step_cursor = 0usize;
-    let track_sa_aux_drops = (local_sv_active || config.is_long_read_preset()) && !config.no_sv;
+    let track_sa_aux_drops =
+        (local_sv_active || config.effective_long_read_mode()) && !config.no_sv;
     let track_mm_ml_aux_drops = config.methylation;
     let mut feed_aux_cap_drops = 0u64;
     for (idx, mut feed) in feeds
@@ -2036,12 +2131,22 @@ fn run_pipeline_on_records_ext_with_sa(
                         config,
                         prefilter,
                     )?;
+                    let left_plat_binding =
+                        resolve_hybrid_binding(config, is_bam2, combined_bam1_len, idx);
+                    if config.hybrid_active() {
+                        left_feed.set_platform_binding(left_plat_binding.clone());
+                    }
                     let handle_left_record =
                         |rec: &crate::bam::SamRecord,
                          left_preproc: &mut crate::bam::RecordPreprocessor,
                          owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
                          ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
                          -> Result<(), VardictError> {
+                            if config.hybrid_active()
+                                && rec.platform == Some(crate::hybrid::PlatformTag::Rna)
+                            {
+                                return Ok(());
+                            }
                             if (rec.flags & 0x0004) != 0 {
                                 if rec
                                     .alignment_start
@@ -2102,6 +2207,7 @@ fn run_pipeline_on_records_ext_with_sa(
                                 chr,
                                 config,
                                 hydrator_prefilter,
+                                left_plat_binding.as_ref(),
                                 |ext_rec| {
                                     handle_left_record(
                                         ext_rec,
@@ -2172,7 +2278,8 @@ fn run_pipeline_on_records_ext_with_sa(
             let in_main_sv_domain = r.alignment_end.is_none_or(|e| e.0 >= main_q_start_1);
             if preprocessor.preprocess_record(r, config) {
                 *any_passed = true;
-                if local_sv_active && in_main_sv_domain {
+                let is_rna_rec = r.platform == Some(crate::hybrid::PlatformTag::Rna);
+                if local_sv_active && in_main_sv_domain && !is_rna_rec {
                     if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                         if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
                             crate::sv_local::observe_record_for_local_sv(
@@ -2208,7 +2315,10 @@ fn run_pipeline_on_records_ext_with_sa(
                 }
                 parser.parse_cigar(r)?;
                 Ok(true)
-            } else if local_sv_active && in_main_sv_domain {
+            } else if local_sv_active
+                && in_main_sv_domain
+                && r.platform != Some(crate::hybrid::PlatformTag::Rna)
+            {
                 if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
                     observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
                 }
@@ -2218,7 +2328,7 @@ fn run_pipeline_on_records_ext_with_sa(
             }
         };
 
-        if config.is_long_read_preset() && !config.no_sv {
+        if config.effective_long_read_mode() && !config.no_sv {
             if let (Some(orig_start), Some(bam_path)) = (parent_original_start, bam_paths.get(idx))
             {
                 if pileup_region.start.0 > orig_start.0 {
@@ -2242,8 +2352,15 @@ fn run_pipeline_on_records_ext_with_sa(
                             config,
                             mapped_prefilter,
                         )?;
+                        if config.hybrid_active() {
+                            let binding =
+                                resolve_hybrid_binding(config, is_bam2, combined_bam1_len, idx);
+                            look_feed.set_platform_binding(binding);
+                        }
                         while look_feed.next_into(&mut r_look)? {
-                            if look_preproc.preprocess_record(&r_look, config) {
+                            if r_look.platform != Some(crate::hybrid::PlatformTag::Rna)
+                                && look_preproc.preprocess_record(&r_look, config)
+                            {
                                 parser.collect_pre_seam_sa_record(&r_look);
                             }
                         }
@@ -2253,6 +2370,7 @@ fn run_pipeline_on_records_ext_with_sa(
         }
 
         if feed.next_into(&mut r)? {
+            let main_plat_binding = resolve_hybrid_binding(config, is_bam2, combined_bam1_len, idx);
             // Issue F Part C (`> 1 Mbp` tile boundary `-t` / `dedup` continuity):
             // share `PreWindowDedupHydrator` with `complex_ref.rs` so same-start duplicate
             // groups crossing `pileup_region.start > orig_start` are replayed identically.
@@ -2290,6 +2408,7 @@ fn run_pipeline_on_records_ext_with_sa(
                         chr,
                         config,
                         hydrator_prefilter,
+                        main_plat_binding.as_ref(),
                         |ext_rec| {
                             let ok = handle_record(
                                 ext_rec,
@@ -2377,7 +2496,20 @@ fn run_pipeline_on_records_ext_with_sa(
                         config,
                         prefilter,
                     )?;
+                    if config.hybrid_active() {
+                        right_feed.set_platform_binding(resolve_hybrid_binding(
+                            config,
+                            is_bam2,
+                            combined_bam1_len,
+                            idx,
+                        ));
+                    }
                     while right_feed.next_into(&mut r_right)? {
+                        if config.hybrid_active()
+                            && r_right.platform == Some(crate::hybrid::PlatformTag::Rna)
+                        {
+                            continue;
+                        }
                         if r_right.alignment_start.is_some_and(|s| s.0 <= main_q_end_1) {
                             continue;
                         }
@@ -2423,6 +2555,13 @@ fn run_pipeline_on_records_ext_with_sa(
             }
         }
 
+        // Aggregate primary-feed upstream 0x400 duplicate counters once per drained feed.
+        if let Some(dup_tel) = feed_dup_tel {
+            dup_tel.record(
+                feed.upstream_dup_filtered_count(),
+                feed.primary_yielded_count(),
+            );
+        }
         // Ports RecordPreprocessor.java:57-64 (`if (record == null)` advances at most one reader).
         // On split tiles (`parent_active_bam_limit.is_some()`), the parent-region pre-scan has
         // already computed the active reader limit across the full parent region (`AR-9`).
@@ -2456,6 +2595,7 @@ fn run_pipeline_on_records_ext_with_sa(
         }
     }
     let mut var_data = parser.into_variation_data_unrebalanced();
+    var_data.is_bam2 = is_bam2;
     var_data.split_parent_end = parent_original_end;
     if let Some(post_max) = post_pileup_max_read_length {
         var_data.max_read_length = var_data.max_read_length.max(post_max);
@@ -2485,7 +2625,7 @@ fn run_pipeline_on_records_ext_with_sa(
                 );
             }
             if local_sv_active {
-                if config.is_long_read_preset() {
+                if config.effective_long_read_mode() {
                     crate::sv::plant_sa_split_candidates(
                         &mut var_data,
                         &mut sa_candidates,
@@ -2516,6 +2656,7 @@ fn run_pipeline_on_records_ext_with_sa(
                     pileup_region,
                     config,
                     chromosomes_lengths,
+                    legacy_sv_caps.as_deref(),
                 )?;
             }
             crate::realign::adj_snv(reference, chr, config, &mut var_data);
@@ -2634,7 +2775,7 @@ impl BoundedParentRefScanner {
             total_ext,
             reg_start: reg.start.0,
             reg_end: reg.end.0,
-            is_long_read: config.is_long_read_preset(),
+            is_long_read: config.effective_long_read_mode(),
             fasta_path: std::path::PathBuf::from(&config.reference),
             loaded_intervals: Vec::new(),
             window_interval_idx: None,
@@ -5908,6 +6049,10 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         Ok(())
     }
 
+    fn primary_chromosomes(&self) -> Vec<String> {
+        self.spilled_runs.keys().cloned().collect()
+    }
+
     fn emit_all<F>(mut self, mut on_chr_winner: F) -> Result<(), VardictError>
     where
         F: FnMut(&str, V) -> Result<(), VardictError>,
@@ -6034,7 +6179,12 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
             }
             Ok(())
         })?;
-        Some((agg.fit(), max_fdr))
+        Some((
+            agg.fit_with_rc_deamination_coupling(
+                config.compat.orientation_bias_rc_deamination_coupling,
+            ),
+            max_fdr,
+        ))
     } else {
         None
     };
@@ -6050,17 +6200,73 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
     }
 
     let exact_tie = config.compat.exact_binary_half_even;
+    let audit = config.active_pre_vcf_audit();
+    let learned_ref = learned_state.as_ref();
+    let stream_monotonic = config.compat.coordinate_sorted_vars;
+    let mut seen_chrs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let primary_chrs = vcf_acc.primary_chromosomes();
+    let (pending_vec, chr_rank) = audit
+        .map(|a| {
+            crate::pre_vcf_audit::plan_rescued_chromosome_order(
+                &primary_chrs,
+                a.rescued_single_chromosomes(),
+                vcf_contigs,
+                config.compat.preserve_mixed_sex_contigs,
+            )
+        })
+        .unwrap_or_default();
+    let mut pending_rescued_chrs: std::collections::VecDeque<String> =
+        pending_vec.into_iter().collect();
+    let chr_precedes = |cand: &str, target: &str| -> bool {
+        match (chr_rank.get(cand).copied(), chr_rank.get(target).copied()) {
+            (Some(rc), Some(rt)) => rc < rt,
+            _ => false,
+        }
+    };
     let mut cur_chr: Option<String> = None;
+    let mut cur_merger: Option<crate::pre_vcf_audit::StreamingChrMerger> = None;
     let mut streamer = crate::output::vcf::SingleRecordStreamer::from_config(config);
     vcf_acc.emit_all(|chr, mut cand| {
         if cur_chr.as_deref() != Some(chr) {
-            if cur_chr.is_some() {
+            if let Some(_prev_chr) = cur_chr.take() {
                 let prev = std::mem::replace(
                     &mut streamer,
                     crate::output::vcf::SingleRecordStreamer::from_config(config),
                 );
-                prev.finish(|line| writeln!(writer, "{line}"))
+                if let Some(mut merger) = cur_merger.take() {
+                    prev.finish(|line| {
+                        merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}"))
+                    })
                     .map_err(VardictError::Io)?;
+                    merger
+                        .finish(|l| writeln!(writer, "{l}"))
+                        .map_err(VardictError::Io)?;
+                } else {
+                    prev.finish(|line| writeln!(writer, "{line}"))
+                        .map_err(VardictError::Io)?;
+                }
+            }
+            if let Some(a) = audit {
+                while let Some(front) = pending_rescued_chrs.front() {
+                    if !seen_chrs.contains(front) && chr_precedes(front, chr) {
+                        if let Some(rem_chr) = pending_rescued_chrs.pop_front() {
+                            seen_chrs.insert(rem_chr.clone());
+                            for (_, _, _, line) in
+                                a.drain_formatted_single_for_chr(&rem_chr, config, learned_ref)
+                            {
+                                writeln!(writer, "{line}").map_err(VardictError::Io)?;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                seen_chrs.insert(chr.to_string());
+                let rescued = a.drain_formatted_single_for_chr(chr, config, learned_ref);
+                cur_merger = Some(crate::pre_vcf_audit::StreamingChrMerger::new(
+                    rescued,
+                    stream_monotonic,
+                ));
             }
             cur_chr = Some(chr.to_string());
         }
@@ -6069,14 +6275,42 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
                 rec.patch_learned_orientation_bias(prior, max_fdr, exact_tie);
             }
         }
-        streamer
-            .push_event(cand.event, |line| writeln!(writer, "{line}"))
-            .map_err(VardictError::Io)
+        if let Some(ref mut merger) = cur_merger {
+            streamer
+                .push_event(cand.event, |line| {
+                    merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}"))
+                })
+                .map_err(VardictError::Io)
+        } else {
+            streamer
+                .push_event(cand.event, |line| writeln!(writer, "{line}"))
+                .map_err(VardictError::Io)
+        }
     })?;
-    if cur_chr.is_some() {
-        streamer
-            .finish(|line| writeln!(writer, "{line}"))
-            .map_err(VardictError::Io)?;
+    if cur_chr.take().is_some() {
+        if let Some(mut merger) = cur_merger.take() {
+            streamer
+                .finish(|line| merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}")))
+                .map_err(VardictError::Io)?;
+            merger
+                .finish(|l| writeln!(writer, "{l}"))
+                .map_err(VardictError::Io)?;
+        } else {
+            streamer
+                .finish(|line| writeln!(writer, "{line}"))
+                .map_err(VardictError::Io)?;
+        }
+    }
+    if let Some(a) = audit {
+        for rem_chr in pending_rescued_chrs {
+            if seen_chrs.insert(rem_chr.clone()) {
+                for (_, _, _, line) in
+                    a.drain_formatted_single_for_chr(&rem_chr, config, learned_ref)
+                {
+                    writeln!(writer, "{line}").map_err(VardictError::Io)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -7121,10 +7355,54 @@ impl CallingMode {
 }
 
 #[derive(Default)]
+struct UpstreamDupTelemetry {
+    upstream_dup_reads_filtered: std::sync::atomic::AtomicU64,
+    primary_reads_passed_prefilter: std::sync::atomic::AtomicU64,
+}
+
+impl UpstreamDupTelemetry {
+    #[inline]
+    fn record(&self, dup_filtered: u64, passed: u64) {
+        if dup_filtered > 0 {
+            self.upstream_dup_reads_filtered
+                .fetch_add(dup_filtered, std::sync::atomic::Ordering::Relaxed);
+        }
+        if passed > 0 {
+            self.primary_reads_passed_prefilter
+                .fetch_add(passed, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (u64, f64) {
+        let dup = self
+            .upstream_dup_reads_filtered
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let passed = self
+            .primary_reads_passed_prefilter
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let total = dup.saturating_add(passed);
+        let rate = if total == 0 {
+            0.0
+        } else {
+            let raw = (dup as f64) / (total as f64);
+            let r = crate::types::round_half_even_compat(raw, 6, true);
+            if r == 0.0 {
+                0.0
+            } else {
+                r
+            }
+        };
+        (dup, rate)
+    }
+}
+
+#[derive(Default)]
 struct RunTelemetryCounters {
     regions_count: std::sync::atomic::AtomicUsize,
     tiles_count: std::sync::atomic::AtomicUsize,
     sv_caps: std::sync::Arc<crate::counters::SvCapTelemetry>,
+    upstream_dup: std::sync::Arc<UpstreamDupTelemetry>,
 }
 
 fn write_sv_cap_warning_to_stderr(sv_caps: &crate::counters::SvCapTelemetry) {
@@ -7135,11 +7413,294 @@ fn write_sv_cap_warning_to_stderr(sv_caps: &crate::counters::SvCapTelemetry) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileCompactionHint {
+    expected_tid: Option<u32>,
+    /// `(min_future_owned_start, min_future_prev_covered_end)` across later tiles on `expected_tid`.
+    next_tid_bounds: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct CompactionScheduleState {
+    tiles_since_oea_by_tid: std::collections::BTreeMap<u32, usize>,
+    tiles_since_intra_by_tid: std::collections::BTreeMap<u32, usize>,
+    bytes_at_last_oea_compact: usize,
+    bytes_at_last_intra_compact: usize,
+}
+
+/// For each flattened tile entry in `tile_batches`, computes a [`TileCompactionHint`] recording
+/// `expected_tid` and `(min_future_owned_start, min_future_prev_covered_end)` across all later
+/// tiles sharing `tile_tid` (or `next_tid_bounds: None` on the final tile for `tile_tid`).
+fn build_tile_compaction_hints(
+    tile_batches: &[Vec<(crate::regions::Tile, Option<TileSketchPlan>)>],
+) -> Vec<TileCompactionHint> {
+    let total_tiles: usize = tile_batches.iter().map(Vec::len).sum();
+    let mut hints = vec![
+        TileCompactionHint {
+            expected_tid: None,
+            next_tid_bounds: None,
+        };
+        total_tiles
+    ];
+    let mut suffix_bounds_by_tid: std::collections::BTreeMap<u32, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    let mut cursor = total_tiles;
+    for batch in tile_batches.iter().rev() {
+        for (_, plan_opt) in batch.iter().rev() {
+            cursor = cursor.saturating_sub(1);
+            let Some(sp) = plan_opt.as_ref() else {
+                continue;
+            };
+            if let Some(slot) = hints.get_mut(cursor) {
+                *slot = TileCompactionHint {
+                    expected_tid: Some(sp.tile_tid),
+                    next_tid_bounds: suffix_bounds_by_tid.get(&sp.tile_tid).copied(),
+                };
+            }
+            let cur_bounds = (sp.min_pos.0, sp.prev_covered_end);
+            suffix_bounds_by_tid
+                .entry(sp.tile_tid)
+                .and_modify(|(min_start, min_prev_end)| {
+                    *min_start = (*min_start).min(cur_bounds.0);
+                    *min_prev_end = (*min_prev_end).min(cur_bounds.1);
+                })
+                .or_insert(cur_bounds);
+        }
+    }
+    hints
+}
+
+const PRESAMPLE_TLEN_TARGET_OBS: u64 = 100_000;
+const PRESAMPLE_TLEN_MAX_MAPPED_READS: u64 = 2_000_000;
+const PRESAMPLE_TLEN_SE_EARLY_EXIT_MAPPED: u64 = 10_000;
+const PRESAMPLE_TLEN_NO_OBS_EARLY_EXIT_MAPPED: u64 = 50_000;
+const PRESAMPLE_TLEN_CHUNK_BP: u32 = 65_536;
+const PRESAMPLE_TLEN_MAX_CHUNKS: usize = 1_024;
+const PRESAMPLE_TLEN_MAX_CHUNK_RAW_READS: u64 = 50_000;
+const PRESAMPLE_TLEN_MAX_ANCHOR_SLOTS: usize = 10;
+
+/// Deterministically samples up to `100,000` primary mapped R1 proper pairs (`MAPQ >= 20`,
+/// `tlen != 0`) across up to `10` evenly spaced canonical `plan.bed_intervals` slots (rolling
+/// unused quota forward) in bounded `64 kb` chunks so `GlobalSvGraph` can freeze
+/// `max_normal_tlen` before Pass 1 begins.
+///
+/// Returns `Ok(None)` for empty BEDs, single-end libraries (`>= 10,000` mapped with `0` paired),
+/// zero-observation PE libraries such as `STAR` RNA-seq (`>= 50,000` mapped with `0` obs where
+/// `MAPQ=255` maps to `0`), or when fewer than `MIN_TLEN_RIGHT_TAIL_OBS` (`1,000`) observations
+/// are collected.
+fn presample_tlen_histogram(
+    bam1_bams: &[String],
+    plan: &GraphSvRunPlan,
+    config: &config::Config,
+) -> Result<Option<crate::sv_graph::TlenHistogram>, VardictError> {
+    if bam1_bams.is_empty() || plan.bed_intervals.is_empty() {
+        return Ok(None);
+    }
+    let mut flat_intervals: Vec<(u32, u32, u32)> = Vec::new();
+    for (&tid, ivs) in &plan.bed_intervals {
+        for &(lo, hi) in ivs {
+            if lo > 0 && hi >= lo {
+                flat_intervals.push((tid, lo, hi));
+            }
+        }
+    }
+    if flat_intervals.is_empty() {
+        return Ok(None);
+    }
+
+    let n_iv = flat_intervals.len();
+    let n_anchors = n_iv.min(PRESAMPLE_TLEN_MAX_ANCHOR_SLOTS);
+    let mut slot_order: Vec<usize> = Vec::with_capacity(n_iv);
+    let mut used = vec![false; n_iv];
+    if n_anchors == 1 {
+        slot_order.push(0);
+        if let Some(u) = used.get_mut(0) {
+            *u = true;
+        }
+    } else {
+        for a in 0..n_anchors {
+            let idx = a
+                .saturating_mul(n_iv.saturating_sub(1))
+                .checked_div(n_anchors.saturating_sub(1))
+                .unwrap_or(0);
+            if let Some(u) = used.get_mut(idx) {
+                if !*u {
+                    *u = true;
+                    slot_order.push(idx);
+                }
+            }
+        }
+    }
+    let anchor_count = slot_order.len();
+    for (idx, is_used) in used.into_iter().enumerate() {
+        if !is_used {
+            slot_order.push(idx);
+        }
+    }
+
+    let bam1_spec = bam1_bams.join(":");
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
+    let reject_dup = (config.flag_filter & 0x0400) != 0;
+    let skip_mask = if reject_dup {
+        0x0004 | 0x0100 | 0x0200 | 0x0400 | 0x0800
+    } else {
+        0x0004 | 0x0100 | 0x0200 | 0x0800
+    };
+    let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
+    let mut hist = crate::sv_graph::TlenHistogram::new();
+    let mut obs_count = 0u64;
+    let mut primary_mapped = 0u64;
+    let mut paired_seen = 0u64;
+    let mut chunks_visited = 0usize;
+    let mut rec_buf = crate::bam::SamRecord::new();
+
+    for (pos_in_order, iv_idx) in slot_order.into_iter().enumerate() {
+        if obs_count >= PRESAMPLE_TLEN_TARGET_OBS
+            || primary_mapped >= PRESAMPLE_TLEN_MAX_MAPPED_READS
+            || chunks_visited >= PRESAMPLE_TLEN_MAX_CHUNKS
+        {
+            break;
+        }
+        let Some(&(tid, iv_lo, iv_hi)) = flat_intervals.get(iv_idx) else {
+            continue;
+        };
+        let Some((chrom, _)) = plan.contigs.get(&tid) else {
+            continue;
+        };
+        if plan.off_fasta_tids.contains(&tid) {
+            continue;
+        }
+        let slot_target_obs = if pos_in_order < anchor_count {
+            let rem_anchors = (anchor_count.saturating_sub(pos_in_order)) as u64;
+            let rem_obs = PRESAMPLE_TLEN_TARGET_OBS.saturating_sub(obs_count);
+            obs_count.saturating_add(rem_obs.div_ceil(rem_anchors.max(1)).max(1))
+        } else {
+            PRESAMPLE_TLEN_TARGET_OBS
+        };
+
+        let mut c_lo = iv_lo;
+        let mut prev_end = iv_lo.saturating_sub(1);
+        let mut slot_done = false;
+        while c_lo <= iv_hi
+            && !slot_done
+            && obs_count < slot_target_obs
+            && primary_mapped < PRESAMPLE_TLEN_MAX_MAPPED_READS
+            && chunks_visited < PRESAMPLE_TLEN_MAX_CHUNKS
+        {
+            let c_hi = c_lo
+                .saturating_add(PRESAMPLE_TLEN_CHUNK_BP.saturating_sub(1))
+                .min(iv_hi);
+            chunks_visited = chunks_visited.saturating_add(1);
+            if crate::sv_pass2::window_trips_index_sink(
+                &bam1_spec,
+                chrom,
+                crate::types::Pos1(c_lo),
+                crate::types::Pos1(c_hi),
+                &sink_cfg,
+                config,
+            ) {
+                prev_end = c_hi;
+                let Some(next) = c_hi.checked_add(1) else {
+                    break;
+                };
+                c_lo = next;
+                continue;
+            }
+            for bam_path in bam1_bams {
+                let mut feed = match crate::bam::query_region_iter_with_prefilter(
+                    Path::new(bam_path),
+                    chrom,
+                    crate::types::Pos1(c_lo).to_zero_based(),
+                    crate::types::Pos0(c_hi),
+                    config,
+                    prefilter,
+                ) {
+                    Ok(f) => f,
+                    Err(VardictError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::InvalidInput =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut chunk_raw = 0u64;
+                while feed.next_into(&mut rec_buf)? {
+                    chunk_raw = chunk_raw.saturating_add(1);
+                    if chunk_raw > PRESAMPLE_TLEN_MAX_CHUNK_RAW_READS {
+                        break;
+                    }
+                    let flags = rec_buf.flags;
+                    if (flags & skip_mask) != 0 {
+                        continue;
+                    }
+                    primary_mapped = primary_mapped.saturating_add(1);
+                    if (flags & 0x0001) != 0 {
+                        paired_seen = paired_seen.saturating_add(1);
+                    }
+                    if hist.observe_record_owned_with_dup(
+                        &rec_buf,
+                        prev_end,
+                        crate::types::Pos1(c_lo),
+                        crate::types::Pos1(c_hi),
+                        reject_dup,
+                    ) {
+                        obs_count = obs_count.saturating_add(1);
+                    }
+                    if (primary_mapped >= PRESAMPLE_TLEN_SE_EARLY_EXIT_MAPPED && paired_seen == 0)
+                        || (primary_mapped >= PRESAMPLE_TLEN_NO_OBS_EARLY_EXIT_MAPPED
+                            && obs_count == 0)
+                    {
+                        return Ok(None);
+                    }
+                    if obs_count >= slot_target_obs
+                        || primary_mapped >= PRESAMPLE_TLEN_MAX_MAPPED_READS
+                    {
+                        slot_done = true;
+                        break;
+                    }
+                }
+                drop(feed);
+                if slot_done {
+                    break;
+                }
+            }
+            prev_end = c_hi;
+            let Some(next) = c_hi.checked_add(1) else {
+                break;
+            };
+            c_lo = next;
+        }
+    }
+
+    Ok((obs_count >= crate::sv_graph::MIN_TLEN_RIGHT_TAIL_OBS).then_some(hist))
+}
+
+fn build_unscheduled_completed_tids(
+    plan: &GraphSvRunPlan,
+    tile_batches: &[Vec<(crate::regions::Tile, Option<TileSketchPlan>)>],
+) -> std::collections::BTreeSet<u32> {
+    let mut scheduled: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for batch in tile_batches {
+        for (_, sp_opt) in batch {
+            if let Some(sp) = sp_opt.as_ref() {
+                scheduled.insert(sp.tile_tid);
+            }
+        }
+    }
+    plan.contigs
+        .keys()
+        .copied()
+        .filter(|tid| !scheduled.contains(tid))
+        .collect()
+}
+
 fn record_graph_sketch_merge_caps(
     graph: &mut crate::sv_graph::GlobalSvGraph,
     sketch: crate::sv_graph::TileSvSketch,
     plan: Option<&GraphSvRunPlan>,
     telemetry: Option<&RunTelemetryCounters>,
+    hint: Option<TileCompactionHint>,
+    compact_state: &mut CompactionScheduleState,
 ) {
     if let Some(tel) = telemetry {
         for (&missing_tid, &cnt) in sketch.off_fasta_skipped_by_tid() {
@@ -7157,15 +7718,80 @@ fn record_graph_sketch_merge_caps(
     }
     let prev_edges = graph.dropped_edges();
     let prev_oea = graph.dropped_oea_anchors();
+    let prev_unplaced = graph.dropped_unplaced_qname_hashes();
     let prev_sa_segs = graph.dropped_sa_segments();
     let tile_tid = sketch.tile_tid();
     let owned_lo = sketch.owned_start().0;
     let owned_hi = sketch.owned_end().0;
     graph.merge_tile_sketch(sketch);
+    if let Some(h) = hint {
+        debug_assert_eq!(h.expected_tid, Some(tile_tid));
+        if h.expected_tid == Some(tile_tid) {
+            match h.next_tid_bounds {
+                None => {
+                    graph.mark_contig_completed(tile_tid);
+                    compact_state.tiles_since_oea_by_tid.remove(&tile_tid);
+                    compact_state.tiles_since_intra_by_tid.remove(&tile_tid);
+                    let cur_bytes = graph.approx_bytes();
+                    compact_state.bytes_at_last_oea_compact = cur_bytes;
+                    compact_state.bytes_at_last_intra_compact = cur_bytes;
+                }
+                Some((future_lo, future_prev_cov_end)) => {
+                    let future_owned_floor = future_lo.min(future_prev_cov_end.saturating_add(1));
+                    let safe_cut = future_owned_floor.saturating_sub(65_536);
+                    let cur_bytes = graph.approx_bytes();
+                    let growth_5pct = (graph.max_bytes() / 20).max(1);
+                    let oea_tiles = compact_state
+                        .tiles_since_oea_by_tid
+                        .entry(tile_tid)
+                        .or_insert(0);
+                    *oea_tiles = oea_tiles.saturating_add(1);
+                    let oea_pressure = cur_bytes.saturating_mul(4)
+                        >= graph.max_bytes().saturating_mul(3)
+                        && cur_bytes
+                            >= compact_state
+                                .bytes_at_last_oea_compact
+                                .saturating_add(growth_5pct);
+                    if *oea_tiles >= 32 || oea_pressure {
+                        if graph.is_streaming_finalization_enabled() {
+                            graph.finalize_oea_for_tid(tile_tid, Some(safe_cut));
+                        } else {
+                            graph.compact_oea_for_tid(tile_tid, Some(safe_cut));
+                        }
+                        *oea_tiles = 0;
+                        compact_state.bytes_at_last_oea_compact = graph.approx_bytes();
+                    }
+                    let intra_tiles = compact_state
+                        .tiles_since_intra_by_tid
+                        .entry(tile_tid)
+                        .or_insert(0);
+                    *intra_tiles = intra_tiles.saturating_add(1);
+                    let post_oea_bytes = graph.approx_bytes();
+                    let intra_pressure =
+                        post_oea_bytes.saturating_mul(5) >= graph.max_bytes().saturating_mul(4);
+                    if intra_pressure
+                        && (*intra_tiles >= 32
+                            || post_oea_bytes
+                                >= compact_state
+                                    .bytes_at_last_intra_compact
+                                    .saturating_add(growth_5pct))
+                    {
+                        graph.compact_intra_edges_before(tile_tid, future_owned_floor);
+                        *intra_tiles = 0;
+                        compact_state.bytes_at_last_intra_compact = graph.approx_bytes();
+                    }
+                }
+            }
+        }
+    }
     let delta_edges = graph.dropped_edges().saturating_sub(prev_edges);
     let delta_oea = graph.dropped_oea_anchors().saturating_sub(prev_oea);
+    let delta_unplaced = graph
+        .dropped_unplaced_qname_hashes()
+        .saturating_sub(prev_unplaced);
+    let delta_oea_total = delta_oea.saturating_add(delta_unplaced);
     let delta_sa_segs = graph.dropped_sa_segments().saturating_sub(prev_sa_segs);
-    if delta_edges > 0 || delta_oea > 0 || delta_sa_segs > 0 {
+    if delta_edges > 0 || delta_oea_total > 0 || delta_sa_segs > 0 {
         if let Some(tel) = telemetry {
             let loc = plan
                 .and_then(|p| p.contigs.get(&tile_tid))
@@ -7177,10 +7803,10 @@ fn record_graph_sketch_merge_caps(
                     loc.as_deref(),
                 );
             }
-            if delta_oea > 0 {
+            if delta_oea_total > 0 {
                 tel.sv_caps.record(
                     crate::counters::SvCapCategory::GraphDroppedOeaAnchors,
-                    delta_oea,
+                    delta_oea_total,
                     loc.as_deref(),
                 );
             }
@@ -7253,22 +7879,6 @@ fn resolve_effective_config(
                 "--tile-size must be between 1 and {MAX_TILE_SIZE} (got {ts})"
             )));
         }
-        if effective.sv_mode.is_new_engine() && !effective.no_sv {
-            let tile_halo_bp = effective.tile_halo_bp();
-            let max_sv_tile_size = crate::sv_collect::MAX_LOGICAL_WINDOWS
-                .saturating_mul(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP)
-                .saturating_sub(tile_halo_bp.saturating_mul(2))
-                .saturating_sub(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP);
-            if ts > max_sv_tile_size {
-                return Err(VardictError::Parse(format!(
-                    "--tile-size must be between 1 and {max_sv_tile_size} when --sv={} is active (got {ts}; limited by {} logical windows of {} bp with {} bp tile halo)",
-                    effective.sv_mode,
-                    crate::sv_collect::MAX_LOGICAL_WINDOWS,
-                    crate::sv_collect::DEFAULT_WINDOW_SIZE_BP,
-                    tile_halo_bp,
-                )));
-            }
-        }
     }
     if effective
         .reference
@@ -7290,15 +7900,17 @@ fn resolve_effective_config(
             )));
         }
     }
-    effective.validate_vcf_thresholds()?;
-    if effective.hotspot.is_some() && effective.hotspot_catalog.is_none() {
-        effective.hotspot_catalog =
-            crate::hotspot::HotspotCatalog::from_config(&effective)?.map(std::sync::Arc::new);
+    let explicit_plat = effective.has_explicit_platform_inputs
+        || crate::hybrid::spec_has_explicit_platform_tags(&effective.bam);
+    if explicit_plat && !effective.compat.hybrid_multi_platform {
+        return Err(VardictError::Parse(
+            "Multi-platform --input and explicit tag=path specs require --compat=off (Switch #66, hybrid_multi_platform)"
+                .to_string(),
+        ));
     }
-    let paired = effective.bam.contains('|');
-    let has_region = effective.region.is_some();
-    let mut preloaded_bed_lines: Option<Vec<String>> = None;
 
+    effective.validate_vcf_thresholds()?;
+    let has_region = effective.region.is_some();
     if effective.preset.is_some()
         && effective.compat.target == crate::config::CompatTarget::VardictJava183
     {
@@ -7318,6 +7930,116 @@ fn resolve_effective_config(
             "--preset amplicon cannot be combined with -i / --splice".to_string(),
         ));
     }
+
+    if effective.compat.hybrid_multi_platform && !effective.bam.trim().is_empty() {
+        let mut sides = effective.bam.split('|').map(str::trim);
+        let bam1_spec = sides.next().unwrap_or("");
+        let bam2_spec = sides.next().unwrap_or("");
+        let bam1_tagged = if bam1_spec.is_empty() {
+            Vec::new()
+        } else {
+            resolve_side_tagged_bams(&effective, false, bam1_spec, "No BAM files specified")?
+        };
+        let bam2_tagged = if bam2_spec.is_empty() {
+            Vec::new()
+        } else {
+            resolve_side_tagged_bams(&effective, true, bam2_spec, "No normal BAM file specified")?
+        };
+        let mut bam1_det = Vec::with_capacity(bam1_tagged.len());
+        let mut bam2_det = Vec::with_capacity(bam2_tagged.len());
+        let need_detect = bam1_tagged
+            .iter()
+            .chain(bam2_tagged.iter())
+            .any(|t| t.tag.is_none());
+        if need_detect {
+            for entry in &bam1_tagged {
+                if entry.tag.is_none() {
+                    let det = match crate::bam::read_bam_or_cram_header(
+                        Path::new(&entry.path),
+                        &effective,
+                    ) {
+                        Ok(hdr) => crate::hybrid::detect_platform_from_header(&hdr),
+                        Err(e) => {
+                            crate::verbose_eprintln!(
+                                "hybrid: failed to read header for {}: {e}",
+                                entry.path
+                            );
+                            (None, None)
+                        }
+                    };
+                    bam1_det.push(det);
+                } else {
+                    bam1_det.push((None, None));
+                }
+            }
+            for entry in &bam2_tagged {
+                if entry.tag.is_none() {
+                    let det = match crate::bam::read_bam_or_cram_header(
+                        Path::new(&entry.path),
+                        &effective,
+                    ) {
+                        Ok(hdr) => crate::hybrid::detect_platform_from_header(&hdr),
+                        Err(e) => {
+                            crate::verbose_eprintln!(
+                                "hybrid: failed to read header for {}: {e}",
+                                entry.path
+                            );
+                            (None, None)
+                        }
+                    };
+                    bam2_det.push(det);
+                } else {
+                    bam2_det.push((None, None));
+                }
+            }
+        }
+        let plan = crate::hybrid::resolve_hybrid_plan(
+            &bam1_tagged,
+            &bam2_tagged,
+            &bam1_det,
+            &bam2_det,
+            effective.compat.hybrid_multi_platform,
+        );
+        if plan.active {
+            if (plan.has_long_read || plan.has_ultima)
+                && effective.noise_model.is_none()
+                && !effective.noise_model_explicit_off
+            {
+                effective.noise_model = Some(crate::noise::NoiseModelConfig {
+                    max_errp: 0.005,
+                    annotate_only: false,
+                });
+            }
+            effective.hybrid_plan = Some(std::sync::Arc::new(plan));
+        } else {
+            effective.hybrid_plan = None;
+        }
+    }
+    if let Some(ts) = effective.tile_size {
+        if effective.sv_mode.is_new_engine() && !effective.no_sv {
+            let tile_halo_bp = effective.tile_halo_bp();
+            let max_sv_tile_size = crate::sv_collect::MAX_LOGICAL_WINDOWS
+                .saturating_mul(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP)
+                .saturating_sub(tile_halo_bp.saturating_mul(2))
+                .saturating_sub(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP);
+            if ts > max_sv_tile_size {
+                return Err(VardictError::Parse(format!(
+                    "--tile-size must be between 1 and {max_sv_tile_size} when --sv={} is active (got {ts}; limited by {} logical windows of {} bp with {} bp tile halo)",
+                    effective.sv_mode,
+                    crate::sv_collect::MAX_LOGICAL_WINDOWS,
+                    crate::sv_collect::DEFAULT_WINDOW_SIZE_BP,
+                    tile_halo_bp,
+                )));
+            }
+        }
+    }
+
+    if effective.hotspot.is_some() && effective.hotspot_catalog.is_none() {
+        effective.hotspot_catalog =
+            crate::hotspot::HotspotCatalog::from_config(&effective)?.map(std::sync::Arc::new);
+    }
+    let paired = effective.bam.contains('|');
+    let mut preloaded_bed_lines: Option<Vec<String>> = None;
     if has_region && effective.preset.is_some() && !effective.zero_based_defined {
         effective.zero_based = false;
     }
@@ -7348,7 +8070,7 @@ fn resolve_effective_config(
 
     if effective.amplicon_single_primer && effective.amplicon.is_none() {
         let msg = if effective.preset.is_some() && !has_region {
-            "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"
+            "--amplicon-single-primer (-sp) with --preset wgs|somatic|wes|ctdna|hifi|ont|ultima requires explicit -a (or use --preset amplicon)"
         } else {
             "--amplicon-single-primer (-sp) requires amplicon mode (-a or an 8-column amplicon BED)"
         };
@@ -7455,6 +8177,13 @@ fn resolve_effective_config(
         effective.output_path.is_none() && effective.debug_print.as_deref() == Some("ERR");
     if vcf_output && !header_goes_to_stdout {
         effective.column_header = false;
+    }
+    if effective.pre_vcf_drop_enabled() && vcf_output {
+        effective.pre_vcf_audit = Some(std::sync::Arc::new(
+            crate::pre_vcf_audit::PreVcfAuditCollector::new(paired),
+        ));
+    } else {
+        effective.pre_vcf_audit = None;
     }
 
     Ok((effective, mode, preloaded_bed_lines))
@@ -7851,8 +8580,8 @@ fn collect_protected_input_paths(config: &config::Config) -> Vec<std::path::Path
             }
         }
     }
-    for bam_spec in config.bam.split('|') {
-        if let Ok(bams) = parse_colon_bams(bam_spec, "") {
+    for (side_idx, bam_spec) in config.bam.split('|').enumerate() {
+        if let Ok(bams) = resolve_side_bams(config, side_idx == 1, bam_spec, "") {
             for bam_str in bams {
                 let bam_path = Path::new(&bam_str);
                 push_alignment_and_companion_paths(&mut inputs, bam_path);
@@ -8350,6 +9079,9 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
         let index_plan = output_index_plan(&effective);
         let (writer, staged_out) = open_output_writer_with_plan(&effective, index_plan.as_ref())?;
         let telemetry = RunTelemetryCounters::default();
+        if let Some(ref audit) = effective.pre_vcf_audit {
+            audit.attach_sv_caps(std::sync::Arc::clone(&telemetry.sv_caps));
+        }
         let engine_res = run_with_engine_writer_and_telemetry(
             &effective,
             mode,
@@ -8370,11 +9102,13 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
             let exceptions_caught = effective
                 .exception_counter
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let (upstream_dup_reads_filtered, upstream_dup_rate) =
+                telemetry.upstream_dup.snapshot();
             let json = if (effective.sv_mode.is_new_engine() && !effective.no_sv)
                 || telemetry.sv_caps.any_triggered()
             {
                 format!(
-                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"sv_caps\": {}\n}}\n",
+                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"upstream_dup_reads_filtered\": {},\n  \"upstream_dup_rate\": {},\n  \"sv_caps\": {}\n}}\n",
                     mode.as_str(),
                     effective.threads,
                     regions_count,
@@ -8382,11 +9116,13 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
                     elapsed_ms,
                     peak_rss_kb,
                     exceptions_caught,
+                    upstream_dup_reads_filtered,
+                    upstream_dup_rate,
                     telemetry.sv_caps.to_json_indented("  "),
                 )
             } else {
                 format!(
-                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {}\n}}\n",
+                    "{{\n  \"mode\": \"{}\",\n  \"threads\": {},\n  \"regions_count\": {},\n  \"tiles_count\": {},\n  \"elapsed_ms\": {},\n  \"peak_rss_kb\": {},\n  \"exceptions_caught\": {},\n  \"upstream_dup_reads_filtered\": {},\n  \"upstream_dup_rate\": {}\n}}\n",
                     mode.as_str(),
                     effective.threads,
                     regions_count,
@@ -8394,6 +9130,8 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
                     elapsed_ms,
                     peak_rss_kb,
                     exceptions_caught,
+                    upstream_dup_reads_filtered,
+                    upstream_dup_rate,
                 )
             };
             pending.commit(json.as_bytes())
@@ -9212,6 +9950,7 @@ fn insert_pass2_single_into_vcf_acc(
                 mean_mapq: bp.mean_mapq,
                 sr: bp.sr,
                 sp: bp.sp,
+                plat_stats: bp.plat_stats.as_deref(),
             };
             let event = crate::output::vcf::build_single_bnd_vcf_event(&mut scratch, &inp, config);
             if matches!(event, crate::output::vcf::SingleVcfEvent::Skip) {
@@ -9401,6 +10140,7 @@ fn insert_pass2_somatic_into_vcf_acc(
                     mean_mapq: bp.mean_mapq,
                     sr: bp.sr,
                     sp: bp.sp,
+                    plat_stats: bp.plat_stats.as_deref(),
                 },
                 status: &bp.status,
                 normal_dp: bp.normal_dp,
@@ -9716,7 +10456,7 @@ fn run_with_writer_inner<W: EngineWriter>(
         .split('|')
         .next()
         .ok_or_else(|| VardictError::Parse("No BAM files specified".to_string()))?;
-    let bam_list = parse_colon_bams(first_bam_spec, "No BAM files specified")?;
+    let bam_list = resolve_side_bams(config, false, first_bam_spec, "No BAM files specified")?;
     let first_bam = bam_list
         .first()
         .map(|s| s.as_str())
@@ -9786,14 +10526,16 @@ fn run_with_writer_inner<W: EngineWriter>(
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
     let strict_chr_bounds_clone = strict_chr_bounds;
-    let sv_caps_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
-    let feed_sv_caps_worker = (((config.sv_mode.is_new_engine() || config.is_long_read_preset())
+    let sv_caps_worker = ((config.sv_mode.is_new_engine() || config.compat.sv_rescan_sink_guard)
         && !config.no_sv)
-        || config.methylation)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let feed_sv_caps_worker =
+        (((config.sv_mode.is_new_engine() || config.effective_long_read_mode()) && !config.no_sv)
+            || config.methylation)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
+    let feed_dup_tel_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
 
     enum SimpleTileOutput {
         UnSplitVarBlock(String),
@@ -10047,9 +10789,34 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
         };
 
-    let mut global_sv_graph = graph_sv_plan
-        .is_some()
-        .then(crate::sv_graph::GlobalSvGraph::new);
+    let compaction_hints = graph_sv_plan
+        .as_ref()
+        .map(|_| build_tile_compaction_hints(&tile_batches))
+        .unwrap_or_default();
+    let mut hint_cursor = 0usize;
+    let mut compact_state = CompactionScheduleState::default();
+    let frozen_tlen_hist_single = match graph_sv_plan.as_ref() {
+        Some(plan) => presample_tlen_histogram(&bam_list, plan, config)?,
+        None => None,
+    };
+    let frozen_max_normal_tlen_single = frozen_tlen_hist_single
+        .as_ref()
+        .map(|h| h.max_normal_tlen());
+    let mut global_sv_graph = graph_sv_plan.as_ref().map(|plan| {
+        let mut g = crate::sv_graph::GlobalSvGraph::with_max_bytes(
+            crate::sys_budget::SysBudget::detect(config.threads).global_sv_graph_bytes,
+        );
+        let unscheduled = build_unscheduled_completed_tids(plan, &tile_batches);
+        g.seed_unscheduled_completed_tids(&unscheduled);
+        if let Some(hist) = frozen_tlen_hist_single {
+            g.enable_streaming_finalization(
+                hist,
+                std::sync::Arc::new(plan.bed_intervals.clone()),
+                false,
+            );
+        }
+        g
+    });
 
     // Process tiles in parallel, print variants in deterministic index order
     crate::runner::run_parallel_batched_for_bam_weighted(
@@ -10113,6 +10880,8 @@ fn run_with_writer_inner<W: EngineWriter>(
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
                     .with_tile_scale(tile_scale)
+                    .with_frozen_max_normal_tlen(frozen_max_normal_tlen_single)
+                    .with_reject_dup((config_clone.flag_filter & 0x0400) != 0)
             });
             let var_data = match (
                 tile_sketch.as_mut(),
@@ -10155,6 +10924,9 @@ fn run_with_writer_inner<W: EngineWriter>(
                             sv_caps: sv_caps_worker.clone(),
                         },
                         feed_sv_caps_worker.as_ref(),
+                        feed_dup_tel_worker.as_ref(),
+                        false,
+                        None,
                     )?
                 }
                 _ => run_pipeline_on_records_ext_with_sa(
@@ -10185,6 +10957,9 @@ fn run_with_writer_inner<W: EngineWriter>(
                         sv_caps: sv_caps_worker.clone(),
                     },
                     feed_sv_caps_worker.as_ref(),
+                    feed_dup_tel_worker.as_ref(),
+                    false,
+                    None,
                 )?,
             };
 
@@ -10265,6 +11040,8 @@ fn run_with_writer_inner<W: EngineWriter>(
             if config_clone.compat.complex_non_conflicting_ref_depth {
                 crate::complex_ref::refresh_complex_ref_depths(
                     &bam_list,
+                    false,
+                    None,
                     &builder_region.chr,
                     &builder_region,
                     None,
@@ -10286,6 +11063,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         &var_data.splice,
                         chr_strict_slice,
                         Some((&reference, chr_len_i32)),
+                        Some((tile.start, tile.end, tile.original_start, tile.original_end)),
                     );
                 return Ok((
                     SimpleTileOutput::SeamSplit {
@@ -10314,6 +11092,12 @@ fn run_with_writer_inner<W: EngineWriter>(
                     &var_data.splice,
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
+                    is_split_tile.then_some((
+                        tile.start,
+                        tile.end,
+                        tile.original_start,
+                        tile.original_end,
+                    )),
                 )
             } else {
                 crate::postprocess::simple::simple_post_process_owned_with_bounds_and_ref(
@@ -10323,6 +11107,12 @@ fn run_with_writer_inner<W: EngineWriter>(
                     &var_data.splice,
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
+                    is_split_tile.then_some((
+                        tile.start,
+                        tile.end,
+                        tile.original_start,
+                        tile.original_end,
+                    )),
                 )
             };
             if config_clone.emit_intermediate {
@@ -10512,8 +11302,17 @@ fn run_with_writer_inner<W: EngineWriter>(
             }
         },
         |(output, maybe_sketch)| {
+            let compaction_hint = compaction_hints.get(hint_cursor).copied();
+            hint_cursor = hint_cursor.saturating_add(1);
             if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
-                record_graph_sketch_merge_caps(graph, sketch, graph_sv_plan.as_ref(), telemetry);
+                record_graph_sketch_merge_caps(
+                    graph,
+                    sketch,
+                    graph_sv_plan.as_ref(),
+                    telemetry,
+                    compaction_hint,
+                    &mut compact_state,
+                );
             }
             if !matches!(output, SimpleTileOutput::SeamSplit { .. }) {
                 if let Some((prev_reg, prev_held, prev_ts)) = simple_seam.take() {
@@ -10742,7 +11541,8 @@ fn run_with_writer_inner<W: EngineWriter>(
         })?;
     }
 
-    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
+    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_mut()) {
+        graph.flush_remaining_streaming_state();
         if !plan.bed_intervals.is_empty() {
             let existing_local_sv_positions =
                 vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
@@ -10803,6 +11603,7 @@ fn process_amplicon_region(
         seed_splice,
         None,
         None,
+        None,
     )
 }
 
@@ -10815,10 +11616,12 @@ fn process_amplicon_region_with_caps(
     seed_splice: rustc_hash::FxHashSet<String>,
     sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<AmpliconRegionResult, VardictError> {
-    let bam_list = parse_colon_bams(bam, "No BAM files specified")?;
+    let bam_list = resolve_side_bams(config, false, bam, "No BAM files specified")?;
     process_amplicon_region_bams_with_caps(
         &bam_list,
+        false,
         region,
         config,
         chromosomes_lengths,
@@ -10826,31 +11629,14 @@ fn process_amplicon_region_with_caps(
         seed_splice,
         sv_caps,
         feed_sv_caps,
+        feed_dup_tel,
     )
 }
 
-fn process_amplicon_region_bams(
-    bam_list: &[String],
-    region: &crate::regions::Region,
-    config: &config::Config,
-    chromosomes_lengths: &HashMap<String, usize>,
-    seed_max_read_length: i32,
-    seed_splice: rustc_hash::FxHashSet<String>,
-) -> Result<AmpliconRegionResult, VardictError> {
-    process_amplicon_region_bams_with_caps(
-        bam_list,
-        region,
-        config,
-        chromosomes_lengths,
-        seed_max_read_length,
-        seed_splice,
-        None,
-        None,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn process_amplicon_region_bams_with_caps(
     bam_list: &[String],
+    is_bam2: bool,
     region: &crate::regions::Region,
     config: &config::Config,
     chromosomes_lengths: &HashMap<String, usize>,
@@ -10858,6 +11644,7 @@ fn process_amplicon_region_bams_with_caps(
     seed_splice: rustc_hash::FxHashSet<String>,
     sv_caps: Option<std::sync::Arc<crate::counters::SvCapTelemetry>>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<AmpliconRegionResult, VardictError> {
     // Ports AmpliconMode.java:61, 98 + SamView.java:20-21: query exact [region.start, region.end]
     // without a 500 bp halo so multi-BAM reader cutoffs and `-t` dedup match VarDictJava.
@@ -10884,6 +11671,9 @@ fn process_amplicon_region_bams_with_caps(
         None,
         LocalSvPipelineMode::AutoSingle { sv_caps },
         feed_sv_caps,
+        feed_dup_tel,
+        is_bam2,
+        None,
     )?;
 
     // Variant calling over the insert region (amplicon insert bounds)
@@ -10914,6 +11704,8 @@ fn process_amplicon_region_bams_with_caps(
         }
         crate::complex_ref::refresh_complex_ref_depths(
             bam_list,
+            is_bam2,
+            None,
             &builder_region.chr,
             &builder_region,
             Some(region),
@@ -11149,14 +11941,16 @@ fn run_amplicon<W: EngineWriter>(
     let first_bam_owned = first_bam.to_string();
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
-    let sv_caps_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let sv_caps_amp_worker =
+        ((config.sv_mode.is_new_engine() || config.compat.sv_rescan_sink_guard) && !config.no_sv)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     let feed_sv_caps_amp_worker =
-        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+        (((config.sv_mode.is_new_engine() || config.effective_long_read_mode()) && !config.no_sv)
             || config.methylation)
             .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
             .flatten();
+    let feed_dup_tel_amp_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
 
     // H5: Process independent amplicon segments in parallel via `run_parallel_for_bam_weighted`,
     // streaming results into the consumer in exact BED segment order.
@@ -11187,6 +11981,7 @@ fn run_amplicon<W: EngineWriter>(
                         std::mem::take(&mut splice),
                         sv_caps_amp_worker.clone(),
                         feed_sv_caps_amp_worker.as_ref(),
+                        feed_dup_tel_amp_worker.as_ref(),
                     )?;
                     vars_per_amplicon.push(aligned);
                     splice = next_splice;
@@ -11250,6 +12045,7 @@ fn run_amplicon<W: EngineWriter>(
                 }),
                 &splice,
                 seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                strict_chr_bounds.map(Vec::as_slice),
                 &mut |av| {
                     if let Some(b) = strict_chr_bounds {
                         if !variant_within_strict_bounds(
@@ -11395,6 +12191,7 @@ fn run_amplicon<W: EngineWriter>(
                             crate::postprocess::amplicon::amplicon_position_ref_stream(&segment),
                             &splice,
                             seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                            strict_chr_bounds.map(Vec::as_slice),
                             &mut |av| {
                                 if let Some(b) = strict_chr_bounds {
                                     if !variant_within_strict_bounds(
@@ -11426,6 +12223,7 @@ fn run_amplicon<W: EngineWriter>(
                             crate::postprocess::amplicon::amplicon_position_ref_stream(&segment),
                             &splice,
                             seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                            strict_chr_bounds.map(Vec::as_slice),
                             &mut |av| {
                                 if let Some(b) = strict_chr_bounds {
                                     if !variant_within_strict_bounds(
@@ -11520,8 +12318,8 @@ fn run_somatic<W: EngineWriter>(
             "Somatic mode requires exactly two BAM files separated by '|'".to_string(),
         ));
     };
-    let bam1_bams = parse_colon_bams(bam1_spec, "No tumor BAM file specified")?;
-    let bam2_bams = parse_colon_bams(bam2_spec, "No normal BAM file specified")?;
+    let bam1_bams = resolve_side_bams(config, false, bam1_spec, "No tumor BAM file specified")?;
+    let bam2_bams = resolve_side_bams(config, true, bam2_spec, "No normal BAM file specified")?;
     let first_bam1 = bam1_bams
         .first()
         .ok_or_else(|| VardictError::Parse("No tumor BAM file specified".to_string()))?;
@@ -11586,11 +12384,16 @@ fn run_somatic<W: EngineWriter>(
     let sv_caps_som_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
         .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
         .flatten();
+    let legacy_sv_caps_som_worker =
+        (!config.sv_mode.is_new_engine() && config.compat.sv_rescan_sink_guard && !config.no_sv)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     let feed_sv_caps_som_worker =
-        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+        (((config.sv_mode.is_new_engine() || config.effective_long_read_mode()) && !config.no_sv)
             || config.methylation)
             .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
             .flatten();
+    let feed_dup_tel_som_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
 
     enum SomaticTileOutput {
         UnSplitVarBlock(String),
@@ -11884,9 +12687,32 @@ fn run_somatic<W: EngineWriter>(
         }
     };
 
-    let mut global_sv_graph = graph_sv_plan
-        .is_some()
-        .then(crate::sv_graph::GlobalSvGraph::new);
+    let compaction_hints = graph_sv_plan
+        .as_ref()
+        .map(|_| build_tile_compaction_hints(&tile_batches))
+        .unwrap_or_default();
+    let mut hint_cursor = 0usize;
+    let mut compact_state = CompactionScheduleState::default();
+    let frozen_tlen_hist_som = match graph_sv_plan.as_ref() {
+        Some(plan) => presample_tlen_histogram(&bam1_bams, plan, config)?,
+        None => None,
+    };
+    let frozen_max_normal_tlen_som = frozen_tlen_hist_som.as_ref().map(|h| h.max_normal_tlen());
+    let mut global_sv_graph = graph_sv_plan.as_ref().map(|plan| {
+        let mut g = crate::sv_graph::GlobalSvGraph::with_max_bytes(
+            crate::sys_budget::SysBudget::detect(config.threads).global_sv_graph_bytes,
+        );
+        let unscheduled = build_unscheduled_completed_tids(plan, &tile_batches);
+        g.seed_unscheduled_completed_tids(&unscheduled);
+        if let Some(hist) = frozen_tlen_hist_som {
+            g.enable_streaming_finalization(
+                hist,
+                std::sync::Arc::new(plan.bed_intervals.clone()),
+                true,
+            );
+        }
+        g
+    });
 
     // Process tiles: run both BAMs through pipeline, then somatic postprocess
     crate::runner::run_parallel_batched_for_bam_weighted(
@@ -12006,6 +12832,8 @@ fn run_somatic<W: EngineWriter>(
                 crate::sv_graph::TileSvSketch::new(p.tile_tid, p.min_pos, p.max_pos)
                     .with_prev_covered_end(p.prev_covered_end)
                     .with_tile_scale(tile_scale)
+                    .with_frozen_max_normal_tlen(frozen_max_normal_tlen_som)
+                    .with_reject_dup((config_clone.flag_filter & 0x0400) != 0)
             });
 
             let mut reference = crate::reference::Reference::new();
@@ -12050,9 +12878,14 @@ fn run_somatic<W: EngineWriter>(
                             _ => None,
                         },
                     },
-                    None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
+                    None => LocalSvPipelineMode::AutoSingle {
+                        sv_caps: legacy_sv_caps_som_worker.clone(),
+                    },
                 },
                 feed_sv_caps_som_worker.as_ref(),
+                feed_dup_tel_som_worker.as_ref(),
+                false,
+                None,
             )?;
 
             let max_read_length_bam1 = var_data1.max_read_length;
@@ -12092,6 +12925,11 @@ fn run_somatic<W: EngineWriter>(
                 }
             };
             let splice1 = std::mem::take(&mut var_data1.splice);
+            let tumor_hybrid_ref_cov = if config_clone.hybrid_active() {
+                var_data1.hybrid_pileup.take().map(|hp| hp.ref_cov)
+            } else {
+                None
+            };
             drop(var_data1);
             // Process BAM2 (normal), seeded with BAM1's maxReadLength and shared
             // `splice` set (`SomaticMode.java:104-122`); the reference loaded above
@@ -12119,7 +12957,7 @@ fn run_somatic<W: EngineWriter>(
                 active2,
                 counts2,
                 config_clone
-                    .is_long_read_preset()
+                    .effective_long_read_mode()
                     .then_some(&mut bam2_sa_candidates),
                 match local_sv_ctx.as_mut() {
                     Some(sv_ctx) => LocalSvPipelineMode::SomaticDeferred {
@@ -12142,15 +12980,20 @@ fn run_somatic<W: EngineWriter>(
                             _ => None,
                         },
                     },
-                    None => LocalSvPipelineMode::AutoSingle { sv_caps: None },
+                    None => LocalSvPipelineMode::AutoSingle {
+                        sv_caps: legacy_sv_caps_som_worker.clone(),
+                    },
                 },
                 feed_sv_caps_som_worker.as_ref(),
+                feed_dup_tel_som_worker.as_ref(),
+                true,
+                None,
             )?;
 
             // Use max of both BAMs' maxReadLength (SomaticPostProcessModule.java:64)
             let combined_max_rl = max_read_length_bam1.max(var_data2.max_read_length);
             let splice = std::mem::take(&mut var_data2.splice);
-            let normal_sa_vetoes = if config_clone.is_long_read_preset() {
+            let normal_sa_vetoes = if config_clone.effective_long_read_mode() {
                 crate::sv::build_normal_sa_vetoes(&bam2_sa_candidates, &var_data2, &config_clone)
             } else {
                 Vec::new()
@@ -12161,7 +13004,7 @@ fn run_somatic<W: EngineWriter>(
                 if let Some(sk) = tile_sketch.as_mut() {
                     sk.prune_sunk_bins(|pos| sv_ctx.sink_tracker.check_pos(pos).is_some());
                 }
-                crate::sv_local::run_local_sv_somatic(
+                crate::sv_local::run_local_sv_somatic_with_hybrid_ref_cov(
                     &sv_ctx,
                     &ref_sites1,
                     &mut aligned1,
@@ -12170,6 +13013,7 @@ fn run_somatic<W: EngineWriter>(
                     &builder_region,
                     &chromosomes_lengths_clone,
                     &config_clone,
+                    tumor_hybrid_ref_cov,
                 )?;
             }
 
@@ -12341,7 +13185,7 @@ fn run_somatic<W: EngineWriter>(
                         gene: builder_region.gene.clone(),
                         amplicon: builder_region.amplicon.clone(),
                     };
-                    let vd_sub = run_pipeline_on_records(
+                    let vd_sub = run_pipeline_on_records_with_caps(
                         &bam2_bams,
                         &builder_region.chr,
                         sub_reg.start.to_zero_based(),
@@ -12354,6 +13198,11 @@ fn run_somatic<W: EngineWriter>(
                         &chromosomes_lengths_clone,
                         seed_bam2,
                         Some(splice.clone()),
+                        sv_caps_som_worker
+                            .clone()
+                            .or_else(|| legacy_sv_caps_som_worker.clone()),
+                        true,
+                        None,
                     )?;
                     let sub_builder = crate::tovars::ToVarsBuilder::new(
                         &reference,
@@ -12382,7 +13231,7 @@ fn run_somatic<W: EngineWriter>(
                         gene: builder_region.gene.clone(),
                         amplicon: builder_region.amplicon.clone(),
                     };
-                    let vd_sub = run_pipeline_on_records(
+                    let vd_sub = run_pipeline_on_records_with_caps(
                         &bam1_bams,
                         &builder_region.chr,
                         sub_reg.start.to_zero_based(),
@@ -12394,6 +13243,11 @@ fn run_somatic<W: EngineWriter>(
                         &config_clone,
                         &chromosomes_lengths_clone,
                         0,
+                        None,
+                        sv_caps_som_worker
+                            .clone()
+                            .or_else(|| legacy_sv_caps_som_worker.clone()),
+                        false,
                         None,
                     )?;
                     let sub_builder = crate::tovars::ToVarsBuilder::new(
@@ -12436,7 +13290,7 @@ fn run_somatic<W: EngineWriter>(
                     // `combine_region` (`reference.seed` and `referenceSequences` bounds
                     // scoped to `combine_region`, not the outer tile).
                     let mut pipeline_ref = crate::reference::Reference::new();
-                    let mut var_data = run_pipeline_on_records(
+                    let mut var_data = run_pipeline_on_records_with_caps(
                         &bams_for_combine,
                         &combine_region.chr,
                         crate::types::Pos0(combine_region.start.0.saturating_sub(1)),
@@ -12449,6 +13303,11 @@ fn run_somatic<W: EngineWriter>(
                         &chr_lens_for_combine,
                         *max_rl,
                         Some(splice_set.clone()),
+                        sv_caps_som_worker
+                            .clone()
+                            .or_else(|| legacy_sv_caps_som_worker.clone()),
+                        false,
+                        Some(bam1_bams_for_combine.len()),
                     )?;
                     *splice_set = std::mem::take(&mut var_data.splice);
                     *max_rl = (*max_rl).max(var_data.max_read_length);
@@ -12485,6 +13344,8 @@ fn run_somatic<W: EngineWriter>(
                             }
                             crate::complex_ref::refresh_complex_ref_depths(
                                 &bams_for_combine,
+                                false,
+                                Some(bam1_bams_for_combine.len()),
                                 &combine_region.chr,
                                 &parent_builder_region,
                                 None,
@@ -12538,6 +13399,8 @@ fn run_somatic<W: EngineWriter>(
                 );
                 crate::complex_ref::refresh_complex_ref_depths(
                     &bam1_bams,
+                    false,
+                    None,
                     &builder_region.chr,
                     &builder_region,
                     None,
@@ -12551,6 +13414,8 @@ fn run_somatic<W: EngineWriter>(
                 )?;
                 crate::complex_ref::refresh_complex_ref_depths(
                     &bam2_bams,
+                    true,
+                    None,
                     &builder_region.chr,
                     &builder_region,
                     None,
@@ -12576,6 +13441,12 @@ fn run_somatic<W: EngineWriter>(
                         combined_max_rl,
                         chr_strict_slice,
                         Some((&reference, chr_len_i32)),
+                        Some((
+                            tile.start,
+                            tile.end,
+                            tile.original_start,
+                            tile.original_end,
+                        )),
                     );
                 apply_normal_sa_vetoes_tagged(
                     &mut somatic_variants,
@@ -12607,6 +13478,12 @@ fn run_somatic<W: EngineWriter>(
                     combined_max_rl,
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
+                    is_split_tile.then_some((
+                        tile.start,
+                        tile.end,
+                        tile.original_start,
+                        tile.original_end,
+                    )),
                 );
             crate::sv::apply_normal_sa_somatic_vetoes(
                 &mut somatic_variants,
@@ -12772,8 +13649,17 @@ fn run_somatic<W: EngineWriter>(
             }
         },
         |(output, maybe_sketch)| {
+            let compaction_hint = compaction_hints.get(hint_cursor).copied();
+            hint_cursor = hint_cursor.saturating_add(1);
             if let (Some(ref mut graph), Some(sketch)) = (&mut global_sv_graph, maybe_sketch) {
-                record_graph_sketch_merge_caps(graph, sketch, graph_sv_plan.as_ref(), telemetry);
+                record_graph_sketch_merge_caps(
+                    graph,
+                    sketch,
+                    graph_sv_plan.as_ref(),
+                    telemetry,
+                    compaction_hint,
+                    &mut compact_state,
+                );
             }
             if !matches!(output, SomaticTileOutput::SeamSplit { .. }) {
                 if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) =
@@ -13061,7 +13947,8 @@ fn run_somatic<W: EngineWriter>(
         })?;
     }
 
-    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_ref()) {
+    if let (Some(plan), Some(graph)) = (graph_sv_plan.as_ref(), global_sv_graph.as_mut()) {
+        graph.flush_remaining_streaming_state();
         if !plan.bed_intervals.is_empty() {
             let existing_local_sv_positions =
                 vcf_acc.collect_final_local_svs(&plan.name_to_tid, config.vcf_pass_only)?;
@@ -13215,7 +14102,12 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
             }
             Ok(())
         })?;
-        Some((agg.fit(), max_fdr))
+        Some((
+            agg.fit_with_rc_deamination_coupling(
+                config.compat.orientation_bias_rc_deamination_coupling,
+            ),
+            max_fdr,
+        ))
     } else {
         None
     };
@@ -13234,16 +14126,69 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
     }
 
     let exact_tie = config.compat.exact_binary_half_even;
+    let audit = config.active_pre_vcf_audit();
+    let learned_ref = learned_state.as_ref();
+    let stream_monotonic = config.compat.coordinate_sorted_vars;
+    let mut seen_chrs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let primary_chrs = vcf_acc.primary_chromosomes();
+    let (pending_vec, chr_rank) = audit
+        .map(|a| {
+            crate::pre_vcf_audit::plan_rescued_chromosome_order(
+                &primary_chrs,
+                a.rescued_paired_chromosomes(),
+                vcf_contigs,
+                config.compat.preserve_mixed_sex_contigs,
+            )
+        })
+        .unwrap_or_default();
+    let mut pending_rescued_chrs: std::collections::VecDeque<String> =
+        pending_vec.into_iter().collect();
+    let chr_precedes = |cand: &str, target: &str| -> bool {
+        match (chr_rank.get(cand).copied(), chr_rank.get(target).copied()) {
+            (Some(rc), Some(rt)) => rc < rt,
+            _ => false,
+        }
+    };
     let mut cur_chr: Option<String> = None;
+    let mut cur_merger: Option<crate::pre_vcf_audit::StreamingChrMerger> = None;
     let mut streamer = crate::output::vcf::PairedRecordStreamer::from_config(config);
     vcf_acc.emit_all(|chr, cand| {
         if cur_chr.as_deref() != Some(chr) {
-            if cur_chr.is_some() {
+            if cur_chr.take().is_some() {
                 let prev = std::mem::replace(
                     &mut streamer,
                     crate::output::vcf::PairedRecordStreamer::from_config(config),
                 );
-                prev.finish(|line| write_output_line(writer, line))?;
+                if let Some(mut merger) = cur_merger.take() {
+                    prev.finish(|line| {
+                        merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                    })?;
+                    merger.finish(|l| write_output_line(writer, l))?;
+                } else {
+                    prev.finish(|line| write_output_line(writer, line))?;
+                }
+            }
+            if let Some(a) = audit {
+                while let Some(front) = pending_rescued_chrs.front() {
+                    if !seen_chrs.contains(front) && chr_precedes(front, chr) {
+                        if let Some(rem_chr) = pending_rescued_chrs.pop_front() {
+                            seen_chrs.insert(rem_chr.clone());
+                            for (_, _, _, line) in
+                                a.drain_formatted_paired_for_chr(&rem_chr, config, learned_ref)
+                            {
+                                write_output_line(writer, &line)?;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                seen_chrs.insert(chr.to_string());
+                let rescued = a.drain_formatted_paired_for_chr(chr, config, learned_ref);
+                cur_merger = Some(crate::pre_vcf_audit::StreamingChrMerger::new(
+                    rescued,
+                    stream_monotonic,
+                ));
             }
             cur_chr = Some(chr.to_string());
         }
@@ -13251,12 +14196,36 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
             if let Some((ref prior, max_fdr)) = learned_state {
                 rec.patch_learned_orientation_bias(prior, max_fdr, exact_tie);
             }
-            streamer.push(rec, |line| write_output_line(writer, line))?;
+            if let Some(ref mut merger) = cur_merger {
+                streamer.push(rec, |line| {
+                    merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                })?;
+            } else {
+                streamer.push(rec, |line| write_output_line(writer, line))?;
+            }
         }
         Ok(())
     })?;
-    if cur_chr.is_some() {
-        streamer.finish(|line| write_output_line(writer, line))?;
+    if cur_chr.take().is_some() {
+        if let Some(mut merger) = cur_merger.take() {
+            streamer.finish(|line| {
+                merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+            })?;
+            merger.finish(|l| write_output_line(writer, l))?;
+        } else {
+            streamer.finish(|line| write_output_line(writer, line))?;
+        }
+    }
+    if let Some(a) = audit {
+        for rem_chr in pending_rescued_chrs {
+            if seen_chrs.insert(rem_chr.clone()) {
+                for (_, _, _, line) in
+                    a.drain_formatted_paired_for_chr(&rem_chr, config, learned_ref)
+                {
+                    write_output_line(writer, &line)?;
+                }
+            }
+        }
     }
 
     writer.flush().map_err(VardictError::Io)?;
@@ -13296,6 +14265,7 @@ fn compute_somatic_amplicon_segment_variants(
         strict_chr_bounds,
         None,
         None,
+        None,
     )
 }
 
@@ -13308,6 +14278,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
     strict_chr_bounds: Option<&[(i32, i32)]>,
     sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
     feed_sv_caps: Option<&std::sync::Arc<crate::counters::SvCapTelemetry>>,
+    feed_dup_tel: Option<&std::sync::Arc<UpstreamDupTelemetry>>,
 ) -> Result<
     (
         crate::regions::Region,
@@ -13398,6 +14369,9 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         sketch: None,
                     },
                     feed_sv_caps,
+                    feed_dup_tel,
+                    false,
+                    None,
                 )?;
                 let builder_region = if let Some(ref amp) = region.amplicon {
                     crate::regions::Region {
@@ -13421,16 +14395,23 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 max_rl_per_amplicon.push(max_rl);
                 combined_max_rl = combined_max_rl.max(max_rl);
                 splice = std::mem::take(&mut var_data1.splice);
+                let tumor_hybrid_ref_cov = if config.hybrid_active() {
+                    var_data1.hybrid_pileup.take().map(|hp| hp.ref_cov)
+                } else {
+                    None
+                };
                 drop(var_data1);
-                per_amp_bam1.push((aligned1_amp, reference, sv_ctx));
+                per_amp_bam1.push((aligned1_amp, reference, sv_ctx, tumor_hybrid_ref_cov));
             }
 
             let empty_ref_sites: rustc_hash::FxHashMap<i32, crate::tovars::CompactRefSite> =
                 rustc_hash::FxHashMap::default();
             let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
             let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
-            for (idx, (region, (mut aligned1_amp, mut reference, mut sv_ctx))) in
-                segment.iter().zip(per_amp_bam1).enumerate()
+            for (
+                idx,
+                (region, (mut aligned1_amp, mut reference, mut sv_ctx, tumor_hybrid_ref_cov)),
+            ) in segment.iter().zip(per_amp_bam1).enumerate()
             {
                 let _region_guard =
                     crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
@@ -13461,6 +14442,9 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         sketch: None,
                     },
                     feed_sv_caps,
+                    feed_dup_tel,
+                    true,
+                    None,
                 )?;
                 let max_rl2 = var_data2.max_read_length;
                 combined_max_rl = combined_max_rl.max(max_rl2);
@@ -13476,7 +14460,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 } else {
                     region.clone()
                 };
-                crate::sv_local::run_local_sv_somatic(
+                crate::sv_local::run_local_sv_somatic_with_hybrid_ref_cov(
                     &sv_ctx,
                     &empty_ref_sites,
                     &mut aligned1_amp,
@@ -13485,6 +14469,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                     &builder_region,
                     chromosomes_lengths,
                     config,
+                    tumor_hybrid_ref_cov,
                 )?;
                 drop(sv_ctx);
 
@@ -13509,6 +14494,8 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                     }
                     crate::complex_ref::refresh_complex_ref_depths(
                         bam1_bams,
+                        false,
+                        None,
                         &builder_region.chr,
                         &builder_region,
                         Some(region),
@@ -13522,6 +14509,8 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                     )?;
                     crate::complex_ref::refresh_complex_ref_depths(
                         bam2_bams,
+                        true,
+                        None,
                         &builder_region.chr,
                         &builder_region,
                         Some(region),
@@ -13594,13 +14583,17 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         region.start.0,
                         region.end.0,
                     );
-                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams_with_caps(
                         bam1_bams,
+                        false,
                         region,
                         config,
                         chromosomes_lengths,
                         0,
                         std::mem::take(&mut splice),
+                        sv_caps.cloned(),
+                        None,
+                        feed_dup_tel,
                     )?;
                     max_rl_per_amplicon.push(max_rl);
                     combined_max_rl = combined_max_rl.max(max_rl);
@@ -13643,13 +14636,17 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                         region.end.0,
                     );
                     let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
-                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams_with_caps(
                         bam2_bams,
+                        true,
                         region,
                         config,
                         chromosomes_lengths,
                         seed_rl,
                         std::mem::take(&mut splice),
+                        sv_caps.cloned(),
+                        None,
+                        feed_dup_tel,
                     )?;
                     combined_max_rl = combined_max_rl.max(max_rl);
                     vars_per_amplicon_bam2.push(aligned);
@@ -13740,7 +14737,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 continue;
             }
             let mut pipeline_ref = crate::reference::Reference::new();
-            let mut var_data = run_pipeline_on_records(
+            let mut var_data = run_pipeline_on_records_with_caps(
                 &bams_for_combine,
                 &amp_reg.chr,
                 amp_reg.start.to_zero_based(),
@@ -13753,6 +14750,9 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 chromosomes_lengths,
                 *max_rl,
                 Some(splice_set.clone()),
+                sv_caps.cloned(),
+                false,
+                Some(bam1_bams.len()),
             )?;
             *splice_set = std::mem::take(&mut var_data.splice);
             *max_rl = (*max_rl).max(var_data.max_read_length);
@@ -13789,6 +14789,8 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                     }
                     crate::complex_ref::refresh_complex_ref_depths(
                         &bams_for_combine,
+                        false,
+                        Some(bam1_bams.len()),
                         &builder_reg.chr,
                         &builder_reg,
                         Some(amp_reg),
@@ -13846,6 +14848,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
         if !spans_from_1.is_empty() || !spans_from_2.is_empty() {
             let refresh_amplicon_counterpart =
                 |bams: &[String],
+                 is_bam2: bool,
                  amp_reg: &crate::regions::Region,
                  ins_lo: i32,
                  ins_hi: i32,
@@ -13872,6 +14875,8 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                     }
                     crate::complex_ref::refresh_complex_ref_depths(
                         bams,
+                        is_bam2,
+                        None,
                         &amp_reg.chr,
                         amp_reg,
                         Some(amp_reg),
@@ -13918,6 +14923,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                     .unwrap_or(combined_max_rl);
                 refresh_amplicon_counterpart(
                     bam1_bams,
+                    false,
                     amp_reg,
                     ins_lo,
                     ins_hi,
@@ -13928,6 +14934,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
                 )?;
                 refresh_amplicon_counterpart(
                     bam2_bams,
+                    true,
                     amp_reg,
                     ins_lo,
                     ins_hi,
@@ -13955,6 +14962,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
             combined_max_rl,
             strict_chr_bounds,
             seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+            None,
         );
     if config.compat.suppress_pileup_sentinels {
         somatic_variants.retain(|sv| !sv.variant1.null_record);
@@ -13987,8 +14995,8 @@ fn run_somatic_amplicon<W: EngineWriter>(
             "Somatic mode requires exactly two BAM files separated by '|'".to_string(),
         ));
     };
-    let bam1_bams = parse_colon_bams(bam1_spec, "No tumor BAM file specified")?;
-    let bam2_bams = parse_colon_bams(bam2_spec, "No normal BAM file specified")?;
+    let bam1_bams = resolve_side_bams(config, false, bam1_spec, "No tumor BAM file specified")?;
+    let bam2_bams = resolve_side_bams(config, true, bam2_spec, "No normal BAM file specified")?;
     let first_bam1 = bam1_bams
         .first()
         .ok_or_else(|| VardictError::Parse("No tumor BAM file specified".to_string()))?;
@@ -14074,14 +15082,16 @@ fn run_somatic_amplicon<W: EngineWriter>(
     let config_clone = config.clone();
     let chromosomes_lengths_clone = chromosomes_lengths.clone();
     let strict_chr_worker = strict_chr_intervals;
-    let sv_caps_som_amp_worker = (config.sv_mode.is_new_engine() && !config.no_sv)
-        .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
-        .flatten();
+    let sv_caps_som_amp_worker =
+        ((config.sv_mode.is_new_engine() || config.compat.sv_rescan_sink_guard) && !config.no_sv)
+            .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
+            .flatten();
     let feed_sv_caps_som_amp_worker =
-        (((config.sv_mode.is_new_engine() || config.is_long_read_preset()) && !config.no_sv)
+        (((config.sv_mode.is_new_engine() || config.effective_long_read_mode()) && !config.no_sv)
             || config.methylation)
             .then(|| telemetry.map(|t| std::sync::Arc::clone(&t.sv_caps)))
             .flatten();
+    let feed_dup_tel_som_amp_worker = telemetry.map(|t| std::sync::Arc::clone(&t.upstream_dup));
     #[cfg(test)]
     let cram_probe_slot = TEST_CRAM_TH1_PROBE_SLOT.with(|s| s.borrow().clone());
 
@@ -14121,6 +15131,7 @@ fn run_somatic_amplicon<W: EngineWriter>(
                         chr_strict_slice,
                         sv_caps_som_amp_worker.as_ref(),
                         feed_sv_caps_som_amp_worker.as_ref(),
+                        feed_dup_tel_som_amp_worker.as_ref(),
                     )?;
                 if config_clone.emit_intermediate {
                     let block = format_unsplit_somatic_var_block(
@@ -25806,5 +26817,550 @@ mod shared_helper_tests {
             !hifi_off_json.contains("\"sv_caps\""),
             "--preset hifi --sv=off must omit sv_caps when SA:Z is unused: {hifi_off_json}"
         );
+    }
+
+    #[test]
+    fn canonical_sv_grid_slice_equals_wgs_and_compaction_hints_suffix_min() {
+        use crate::types::Pos1;
+
+        assert_eq!(canonical_sv_grid_floor(1, 1_024), 1);
+        assert_eq!(canonical_sv_grid_floor(1_024, 1_024), 1);
+        assert_eq!(canonical_sv_grid_floor(1_025, 1_024), 1_025);
+        assert_eq!(canonical_sv_grid_ceil_end(1, 1_024), 1_024);
+        assert_eq!(canonical_sv_grid_ceil_end(1_025, 1_024), 2_048);
+
+        // Slice BED starting at offset `500` must snap to the exact same absolute `1,024 bp`
+        // window bounds as a full-chromosome WGS BED starting at `1`.
+        let slice_bounds = align_local_sv_tile_bounds(
+            Pos1(10_500),
+            Pos1(20_000),
+            Some(Pos1(500)),
+            Some(Pos1(50_000)),
+        );
+        let wgs_bounds = align_local_sv_tile_bounds(
+            Pos1(10_500),
+            Pos1(20_000),
+            Some(Pos1(1)),
+            Some(Pos1(200_000)),
+        );
+        assert_eq!(slice_bounds, wgs_bounds);
+        assert_eq!(slice_bounds, (Pos1(9_217), Pos1(20_608)));
+
+        // Suffix-min compaction hints over interleaved multi-contig batches (including sparse-BED prev_covered_end).
+        let mk_tile = |tid: u32, start: u32, end: u32, prev_covered_end: u32| {
+            let tile = regions::Tile {
+                chr: "chr".to_string(),
+                start: Pos1(start),
+                end: Pos1(end),
+                gene: String::new(),
+                halo_start: Pos1(start),
+                halo_end: Pos1(end),
+                amplicon: None,
+                original_start: Pos1(start),
+                original_end: Pos1(end),
+            };
+            let plan = TileSketchPlan {
+                tile_tid: tid,
+                prev_covered_end,
+                min_pos: Pos1(start),
+                max_pos: Pos1(end),
+                spans: Box::new([(tid, Pos1(start), Pos1(end))]),
+            };
+            (tile, Some(plan))
+        };
+        let batches = vec![
+            vec![mk_tile(0, 1, 1_000, 0), mk_tile(0, 1_001, 2_000, 1_000)],
+            vec![mk_tile(1, 1, 500, 0), mk_tile(0, 100_001, 101_000, 2_000)],
+            vec![mk_tile(1, 501, 1_000, 500)],
+        ];
+        let hints = build_tile_compaction_hints(&batches);
+        assert_eq!(
+            hints,
+            vec![
+                TileCompactionHint {
+                    expected_tid: Some(0),
+                    next_tid_bounds: Some((1_001, 1_000)),
+                },
+                TileCompactionHint {
+                    expected_tid: Some(0),
+                    next_tid_bounds: Some((100_001, 2_000)),
+                },
+                TileCompactionHint {
+                    expected_tid: Some(1),
+                    next_tid_bounds: Some((501, 500)),
+                },
+                TileCompactionHint {
+                    expected_tid: Some(0),
+                    next_tid_bounds: None,
+                },
+                TileCompactionHint {
+                    expected_tid: Some(1),
+                    next_tid_bounds: None,
+                },
+            ]
+        );
+    }
+
+    /// Real-data provenance (`AGENTS.md §0c`):
+    /// Verbatim `HG002.GRCh38.2x250.bam` `chr1:10384-10637` R1 proper pairs
+    /// (`D00360:96:H2YLYBCXX:1:1213:2834:55515` `TLEN=417`, `D00360:97:H2YVMBCXX:1:1208:10487:66244`
+    /// `TLEN=318`) and `GM24385.star.chr20_slice.bam` (`A01045:715:HMN2KDSX2:3:2415:23502:5431`,
+    /// `MAPQ=255` -> `0`).
+    /// Verifies `presample_tlen_histogram`:
+    /// 1. Freezes `Some(hist)` when `>= 1,000` R1 proper pairs (`MAPQ >= 20`, `tlen != 0`) exist;
+    /// 2. Returns `None` on `< 1,000` observations;
+    /// 3. Early-exits `Ok(None)` on paired-end `STAR` RNA-seq (`>= 50,000` mapped with `0` obs);
+    /// 4. Early-exits `Ok(None)` on single-end alignments (`>= 10,000` mapped with `0` paired).
+    #[test]
+    fn pr5_presample_tlen_histogram_freezes_hg002_and_early_exits_se_and_star_rnaseq() {
+        use noodles::sam::alignment::record::cigar::op::{Kind as Ck, Op};
+        use noodles::sam::alignment::record::Flags;
+        use noodles::sam::alignment::record_buf::{data::field::Value, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{map::ReferenceSequence, Map};
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_bam_at = |name: &str,
+                            chr: &str,
+                            chr_len: usize,
+                            pos_start: usize,
+                            n: usize,
+                            flags: u16,
+                            mapq: u8,
+                            tlen: i32,
+                            seq: &[u8]| {
+            let bam_path = dir.path().join(name);
+            let mut hb = noodles::sam::Header::builder();
+            hb = hb.add_reference_sequence(
+                chr.as_bytes(),
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(chr_len).unwrap()),
+            );
+            let header = hb.build();
+            let file = std::fs::File::create(&bam_path).unwrap();
+            let mut w = noodles::bam::io::Writer::new(file);
+            w.write_header(&header).unwrap();
+            let mut idxr = noodles::csi::binning_index::Indexer::<
+                noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+            >::default();
+            let mut last_vp = w.get_ref().virtual_position();
+            for i in 0..n {
+                let pos = noodles::core::Position::new(pos_start).unwrap();
+                let mut rec = RecordBuf::default();
+                *rec.name_mut() = Some(format!("D00360:96:H2YLYBCXX:1:1213:{i}:55515").into());
+                *rec.flags_mut() = Flags::from_bits_retain(flags);
+                *rec.reference_sequence_id_mut() = Some(0);
+                *rec.alignment_start_mut() = Some(pos);
+                *rec.mapping_quality_mut() =
+                    noodles::sam::alignment::record::MappingQuality::new(mapq);
+                *rec.cigar_mut() = [Op::new(Ck::Match, seq.len())].into_iter().collect();
+                *rec.mate_reference_sequence_id_mut() = ((flags & 0x0001) != 0).then_some(0);
+                *rec.mate_alignment_start_mut() = ((flags & 0x0001) != 0).then_some(pos);
+                *rec.template_length_mut() = tlen;
+                *rec.sequence_mut() = Sequence::from(seq.to_vec());
+                *rec.quality_scores_mut() = vec![37u8; seq.len()].into();
+                rec.data_mut().insert(
+                    noodles::sam::alignment::record::data::field::Tag::EDIT_DISTANCE,
+                    Value::Int32(0),
+                );
+                use noodles::sam::alignment::io::Write as _;
+                w.write_alignment_record(&header, &rec).unwrap();
+                let new_vp = w.get_ref().virtual_position();
+                let end = noodles::core::Position::new(pos_start + seq.len() - 1).unwrap();
+                let chunk = noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                    last_vp, new_vp,
+                );
+                idxr.add_record(Some((0, pos, end, (flags & 0x0004) == 0)), chunk)
+                    .unwrap();
+                last_vp = new_vp;
+            }
+            drop(w);
+            let bai_path = crate::reference::append_os_ext(&bam_path, ".bai");
+            noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_path).unwrap())
+                .write_index(&idxr.build(1))
+                .unwrap();
+            bam_path
+        };
+        let write_bam = |name: &str,
+                         chr: &str,
+                         chr_len: usize,
+                         n: usize,
+                         flags: u16,
+                         mapq: u8,
+                         tlen: i32,
+                         seq: &[u8]| {
+            write_bam_at(name, chr, chr_len, 10_384, n, flags, mapq, tlen, seq)
+        };
+
+        let hg002_seq = b"GGTCTGACCTGAGGAGAATTCTGCTCCGCCTTCACAGTACCACCGAAATCTGTGCAGAGGACAACGCAGCTCCGCCCTCGCGGTGCTCTCCGGGTCTGTGCTGAGGAGAACGGAACTCCGCCGTCGCAAAAGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCGCGCCGCGCCGGCGCAGGCGCAGAGAGGCG";
+        let star_seq = b"CTCACTTCTACACTTCCCTGTTAGTGTTTCCTGGGATCACCTCCCAAGTAAACCACTTACACTTGAATTCTTGTCTCCGAGTCTGCTTTTAAGGAAACCTAAACTAAGACAATGTTCAATAAATGCCAATGGAAAGGTTGAAAAGGTAAT";
+
+        let mk_plan = |chr: &str, len: u32| {
+            let mut contigs = crate::sv_pass2::ContigTable::new();
+            contigs.insert(0, (chr.to_string(), len));
+            let mut name_to_tid = indexmap::IndexMap::new();
+            name_to_tid.insert(chr.to_string(), 0);
+            let mut bed_intervals = std::collections::BTreeMap::new();
+            bed_intervals.insert(0, vec![(1, len)]);
+            GraphSvRunPlan {
+                contigs,
+                name_to_tid: std::sync::Arc::new(name_to_tid),
+                off_fasta_tids: std::sync::Arc::new(std::collections::BTreeSet::new()),
+                bed_intervals,
+            }
+        };
+        let cfg = config::Config::default();
+
+        // 1. Freeze on >= 1,000 HG002 R1 proper pairs (`TLEN = 417`, `MAPQ = 70`).
+        let bam_ok = write_bam(
+            "hg002_1100.bam",
+            "chr1",
+            20_000,
+            1_100,
+            99,
+            70,
+            417,
+            hg002_seq,
+        );
+        let plan_c1 = mk_plan("chr1", 20_000);
+        let frozen =
+            presample_tlen_histogram(&[bam_ok.to_string_lossy().into_owned()], &plan_c1, &cfg)
+                .unwrap();
+        assert!(
+            frozen.is_some(),
+            "expected frozen TlenHistogram at 1,100 obs"
+        );
+        assert!(frozen.unwrap().max_normal_tlen() >= 500);
+
+        // 2. Fallback `None` below 1,000 observations.
+        let bam_few = write_bam("hg002_500.bam", "chr1", 20_000, 500, 99, 70, 318, hg002_seq);
+        assert!(presample_tlen_histogram(
+            &[bam_few.to_string_lossy().into_owned()],
+            &plan_c1,
+            &cfg,
+        )
+        .unwrap()
+        .is_none());
+
+        // 3. Early-exit `None` on PE STAR RNA-seq (`MAPQ=255 -> 0`, `obs == 0`).
+        let bam_star = write_bam(
+            "star_50k.bam",
+            "chr20",
+            20_000,
+            50_100,
+            99,
+            255,
+            222,
+            star_seq,
+        );
+        let plan_c20 = mk_plan("chr20", 20_000);
+        assert!(presample_tlen_histogram(
+            &[bam_star.to_string_lossy().into_owned()],
+            &plan_c20,
+            &cfg,
+        )
+        .unwrap()
+        .is_none());
+
+        // 4. Early-exit `None` on single-end (`>= 10,000` mapped, `0` paired).
+        let bam_se = write_bam("se_10k.bam", "chr1", 20_000, 10_100, 0, 60, 0, hg002_seq);
+        assert!(
+            presample_tlen_histogram(&[bam_se.to_string_lossy().into_owned()], &plan_c1, &cfg,)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Out-of-order non-anchor interval on same contig still collects observations after
+        //    higher-coordinate anchor intervals were visited first (12 disjoint intervals -> idx 5
+        //    at 50_001..=65_000 is revisited after idx 11 at 110_001..=125_000).
+        let bam_revisit = write_bam_at(
+            "hg002_revisit_non_anchor.bam",
+            "chr21",
+            130_000,
+            55_000,
+            1_100,
+            99,
+            70,
+            417,
+            hg002_seq,
+        );
+        let mut contigs_c21 = crate::sv_pass2::ContigTable::new();
+        contigs_c21.insert(0, ("chr21".to_string(), 130_000));
+        let mut name_to_tid_c21 = indexmap::IndexMap::new();
+        name_to_tid_c21.insert("chr21".to_string(), 0);
+        let mut bed_c21 = std::collections::BTreeMap::new();
+        let ivs: Vec<(u32, u32)> = (0u32..12)
+            .map(|k| (k * 10_000 + 1, k * 10_000 + 9_000))
+            .collect();
+        bed_c21.insert(0, ivs);
+        let plan_c21_revisit = GraphSvRunPlan {
+            contigs: contigs_c21,
+            name_to_tid: std::sync::Arc::new(name_to_tid_c21),
+            off_fasta_tids: std::sync::Arc::new(std::collections::BTreeSet::new()),
+            bed_intervals: bed_c21,
+        };
+        let frozen_revisit = presample_tlen_histogram(
+            &[bam_revisit.to_string_lossy().into_owned()],
+            &plan_c21_revisit,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            frozen_revisit.is_some(),
+            "revisited non-anchor interval on same contig must not be masked by prior anchor end"
+        );
+    }
+
+    #[test]
+    fn gap_d_stats_json_upstream_dup_bam_eq_cram_and_sv_mode_invariant() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{map::ReferenceSequence, Map};
+        use noodles::sam::Header;
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let ref_len = ref_seq.len();
+        let ref_fa = dir.path().join("gap_d.fa");
+        let ref_fai = dir.path().join("gap_d.fa.fai");
+        std::fs::write(
+            &ref_fa,
+            format!(">chr1\n{}\n", std::str::from_utf8(ref_seq).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr1\t{ref_len}\t6\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let coord_hd = Map::<noodles::sam::header::record::value::map::Header>::builder()
+            .insert(
+                noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                "coordinate",
+            )
+            .build()
+            .unwrap();
+        let header = Header::builder()
+            .set_header(coord_hd)
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(ref_len).unwrap()),
+            )
+            .build();
+        let read_seq = &ref_seq[10..60];
+        let read_qual = vec![30u8; read_seq.len()];
+        let mk_read = |name: &str, flags: u16, pos: usize, mapq: u8| -> RecordBuf {
+            let p = Position::new(pos).unwrap();
+            RecordBuf::builder()
+                .set_name(name)
+                .set_flags(Flags::from(flags))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(p)
+                .set_mapping_quality(MappingQuality::new(mapq).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(p)
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, read_seq.len())]))
+                .set_sequence(Sequence::from(read_seq.to_vec()))
+                .set_quality_scores(QualityScores::from(read_qual.clone()))
+                .build()
+        };
+        let recs = vec![
+            mk_read("p_keep_1", 99, 11, 60),
+            mk_read("p_keep_2", 163, 11, 60),
+            // Primary low-MAPQ non-dup (MAPQ=5 < -Q 10): must count identically in Legacy & Full.
+            mk_read("p_keep_lowmq", 99, 11, 5),
+            mk_read("p_dup_1", 99 | 0x0400, 11, 60),
+            // Primary low-MAPQ dup (MAPQ=5 < -Q 10): must count identically in Legacy & Full.
+            mk_read("p_dup_lowmq", 163 | 0x0400, 11, 5),
+            // Primary QC-fail+dup: counted under -F 0x504, excluded under -F 0x704.
+            mk_read("p_dup_qcfail", 99 | 0x0200 | 0x0400, 11, 60),
+            mk_read("supp_keep", 99 | 0x0800, 11, 60),
+            mk_read("supp_dup", 99 | 0x0800 | 0x0400, 11, 60),
+            mk_read("sec_dup", 99 | 0x0100 | 0x0400, 11, 60),
+            // Straddles a split-tile seam at 100 (90..=139): must be counted ONCE across tiles.
+            mk_read("p_keep_seam", 99, 90, 60),
+        ];
+
+        let bam_path = dir.path().join("gap_d.bam");
+        let cram_path = dir.path().join("gap_d.cram");
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&header).unwrap();
+            for rec in &recs {
+                bw.write_alignment_record(&header, rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &recs {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+        }
+
+        let parse_dup = |json: &str| -> (u64, String) {
+            let mut cnt = None;
+            let mut rate = None;
+            for line in json.lines() {
+                let t = line.trim().trim_end_matches(',');
+                if let Some(v) = t.strip_prefix("\"upstream_dup_reads_filtered\": ") {
+                    cnt = Some(v.parse::<u64>().unwrap());
+                } else if let Some(v) = t.strip_prefix("\"upstream_dup_rate\": ") {
+                    rate = Some(v.to_string());
+                }
+            }
+            (cnt.expect("dup count"), rate.expect("dup rate"))
+        };
+
+        let mut results = Vec::new();
+        for (lbl, input, flag_filter, samfilter_raw, sv_mode, tile_size) in [
+            (
+                "bam_504_leg",
+                &bam_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "cram_504_leg",
+                &cram_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "bam_504_full",
+                &bam_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Full,
+                None,
+            ),
+            (
+                "cram_504_full",
+                &cram_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Full,
+                None,
+            ),
+            (
+                "bam_504_tiled",
+                &bam_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Legacy,
+                Some(100),
+            ),
+            (
+                "cram_504_tiled",
+                &cram_path,
+                0x504u32,
+                "0x504",
+                config::SvMode::Full,
+                Some(100),
+            ),
+            (
+                "bam_704_leg",
+                &bam_path,
+                0x704u32,
+                "0x704",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "cram_704_full",
+                &cram_path,
+                0x704u32,
+                "0x704",
+                config::SvMode::Full,
+                None,
+            ),
+            (
+                "bam_104_leg",
+                &bam_path,
+                0x104u32,
+                "0x104",
+                config::SvMode::Legacy,
+                None,
+            ),
+            (
+                "cram_104_leg",
+                &cram_path,
+                0x104u32,
+                "0x104",
+                config::SvMode::Legacy,
+                None,
+            ),
+        ] {
+            let stats_p = dir.path().join(format!("{lbl}.json"));
+            let out_p = dir.path().join(format!("{lbl}.vcf"));
+            let cfg = config::Config {
+                bam: input.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                region: Some("chr1:1-180".to_string()),
+                output_path: Some(out_p.to_string_lossy().into_owned()),
+                stats_json_path: Some(stats_p.to_string_lossy().into_owned()),
+                flag_filter,
+                samfilter_raw: samfilter_raw.to_string(),
+                map_qual: Some(10),
+                sv_mode,
+                tile_size,
+                compat: config::COMPAT_OFF,
+                threads: 1,
+                ..Default::default()
+            };
+            run(&cfg).unwrap();
+            let text = std::fs::read_to_string(&stats_p).unwrap();
+            results.push((lbl, parse_dup(&text)));
+        }
+        // Under -F 0x504: 3 primary 0x400 dup reads / (3 dup + 4 primary kept) = 0.428571 (incl. MAPQ=5 & QC-fail+dup, seam once).
+        for (lbl, (cnt, rate)) in &results[..6] {
+            assert_eq!(*cnt, 3, "{lbl} expected 3 primary dup reads filtered");
+            assert_eq!(rate, "0.428571", "{lbl} expected rate 0.428571");
+        }
+        // Under -F 0x704: 0x200+0x400 read rejected by 0x200 too -> 2 / (2 + 4) = 0.333333.
+        for (lbl, (cnt, rate)) in &results[6..8] {
+            assert_eq!(
+                *cnt, 2,
+                "{lbl} expected 2 primary dup reads filtered under -F 0x704"
+            );
+            assert_eq!(
+                rate, "0.333333",
+                "{lbl} expected rate 0.333333 under -F 0x704"
+            );
+        }
+        for (lbl, (cnt, rate)) in &results[8..] {
+            assert_eq!(
+                *cnt, 0,
+                "{lbl} expected 0 dup reads filtered under -F 0x104"
+            );
+            assert_eq!(rate, "0", "{lbl} expected rate 0 under -F 0x104");
+        }
     }
 }

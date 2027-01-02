@@ -1273,9 +1273,47 @@ fn ensure_flank_base_loaded(
     Ok(())
 }
 
+fn legacy_sv_window_trips_sink(
+    bam_paths: &[String],
+    chr: &str,
+    lo: i32,
+    hi: i32,
+    config: &Config,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+) -> bool {
+    if !config.compat.sv_rescan_sink_guard || bam_paths.is_empty() || chr.is_empty() {
+        return false;
+    }
+    let lo_clamped = lo.max(1);
+    let hi_clamped = hi.max(lo_clamped);
+    let lo_u32 = lo_clamped as u32;
+    let hi_u32 = hi_clamped as u32;
+    let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
+    if crate::sv_pass2::bam_paths_trip_index_sink(
+        bam_paths,
+        chr,
+        Pos1(lo_u32),
+        Pos1(hi_u32),
+        &sink_cfg,
+        config,
+    ) {
+        crate::count!(SvMateWindowSinkVetoed);
+        if let Some(tel) = sv_caps {
+            let loc = format!("{chr}:{lo_u32}-{hi_u32}");
+            tel.record(
+                crate::counters::SvCapCategory::SinkGuardLegacyRescanWindows,
+                1,
+                Some(&loc),
+            );
+        }
+        return true;
+    }
+    false
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared SV mate-window helper threads region, BAM paths, pileup state, and FASTA context"
+    reason = "shared SV mate-window helper threads region, BAM paths, pileup state, FASTA context, and cap telemetry"
 )]
 fn ensure_sv_mate_window_piled(
     chr: &str,
@@ -1289,7 +1327,8 @@ fn ensure_sv_mate_window_piled(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
-) -> Result<(), VardictError> {
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+) -> Result<bool, VardictError> {
     let mate_lo = mstart.saturating_sub(200).max(1);
     let mate_hi = mend.saturating_add(200);
     if config.compat.sv_lazy_mate_pileup {
@@ -1304,9 +1343,12 @@ fn ensure_sv_mate_window_piled(
             )?;
         }
         if matches!(mode, MateFastaMode::LazyInvDiscOnly) && bam_paths.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if !spans_contain(bam_piled_spans, mstart.max(1), mend.max(1)) {
+            if legacy_sv_window_trips_sink(bam_paths, chr, mate_lo, mate_hi, config, sv_caps) {
+                return Ok(true);
+            }
             let eff_max_rl = config
                 .effective_realign_window(var_data.max_read_length)
                 .max(0);
@@ -1331,6 +1373,7 @@ fn ensure_sv_mate_window_piled(
                 bam_piled_spans,
                 config,
                 chromosomes_lengths,
+                sv_caps,
             )?;
         } else if matches!(
             mode,
@@ -1351,6 +1394,9 @@ fn ensure_sv_mate_window_piled(
     } else if !matches!(mode, MateFastaMode::LazyInvDiscOnly)
         && !is_loaded(chr, mstart as u32, mend as u32, reference)
     {
+        if legacy_sv_window_trips_sink(bam_paths, chr, mate_lo, mate_hi, config, sv_caps) {
+            return Ok(true);
+        }
         match mode {
             MateFastaMode::MateSpan => {
                 let mod_region = crate::regions::Region {
@@ -1390,9 +1436,10 @@ fn ensure_sv_mate_window_piled(
             bam_piled_spans,
             config,
             chromosomes_lengths,
+            sv_caps,
         )?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Helper function to perform structural variant calling for inversions.
@@ -1425,9 +1472,14 @@ pub fn find_inv_sub(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal inversion sub-path helper threads pileup spans and optional cap telemetry"
+)]
 fn find_inv_sub_paths(
     svref_idx: usize,
     dir: i32,
@@ -1439,6 +1491,7 @@ fn find_inv_sub_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     let n = match svref_idx {
         0 => var_data.sv_structures.svfinv5.len(),
@@ -1530,6 +1583,9 @@ fn find_inv_sub_paths(
                 false
             };
             if !spans_contain(bam_piled_spans, mstart.max(1), mend.max(1)) && probe_overlaps {
+                if legacy_sv_window_trips_sink(bam_paths, chr, mate_lo, mate_hi, config, sv_caps) {
+                    continue;
+                }
                 ensure_mate_fasta_loaded(
                     chr,
                     mstart,
@@ -1551,10 +1607,14 @@ fn find_inv_sub_paths(
                     bam_piled_spans,
                     config,
                     chromosomes_lengths,
+                    sv_caps,
                 )?;
                 max_extra_ref_span = max_splice_and_del_ref_span(var_data);
             }
         } else if !is_loaded(chr, mstart as u32, mend as u32, reference) {
+            if legacy_sv_window_trips_sink(bam_paths, chr, mate_lo, mate_hi, config, sv_caps) {
+                continue;
+            }
             let mod_region = crate::regions::Region {
                 chr: chr.to_string(),
                 start: Pos1(mstart.max(1) as u32),
@@ -1573,6 +1633,7 @@ fn find_inv_sub_paths(
                 bam_piled_spans,
                 config,
                 chromosomes_lengths,
+                sv_caps,
             )?;
         }
 
@@ -1819,6 +1880,9 @@ fn find_inv_sub_paths(
             if config.compat.sv_lazy_mate_pileup
                 && !spans_contain(bam_piled_spans, mstart.max(1), mend.max(1))
             {
+                if legacy_sv_window_trips_sink(bam_paths, chr, mate_lo, mate_hi, config, sv_caps) {
+                    continue;
+                }
                 let eff_max_rl = max_read_length.max(0);
                 ensure_mate_fasta_loaded(
                     chr,
@@ -1841,6 +1905,7 @@ fn find_inv_sub_paths(
                     bam_piled_spans,
                     config,
                     chromosomes_lengths,
+                    sv_caps,
                 )?;
             }
             let len = gap.saturating_add(1);
@@ -2046,9 +2111,14 @@ pub fn find_inv(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal inversion dispatcher threads pileup spans and optional cap telemetry"
+)]
 fn find_inv_paths(
     var_data: &mut crate::variations::VariationData,
     bam_paths: &[String],
@@ -2057,6 +2127,7 @@ fn find_inv_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     find_inv_sub_paths(
         0,
@@ -2069,6 +2140,7 @@ fn find_inv_paths(
         config,
         chromosomes_lengths,
         bam_piled_spans,
+        sv_caps,
     )?;
     find_inv_sub_paths(
         1,
@@ -2081,6 +2153,7 @@ fn find_inv_paths(
         config,
         chromosomes_lengths,
         bam_piled_spans,
+        sv_caps,
     )?;
     find_inv_sub_paths(
         2,
@@ -2093,6 +2166,7 @@ fn find_inv_paths(
         config,
         chromosomes_lengths,
         bam_piled_spans,
+        sv_caps,
     )?;
     find_inv_sub_paths(
         3,
@@ -2105,6 +2179,7 @@ fn find_inv_paths(
         config,
         chromosomes_lengths,
         bam_piled_spans,
+        sv_caps,
     )?;
     Ok(())
 }
@@ -2133,9 +2208,14 @@ pub fn find_del(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal deletion SV helper threads pileup spans and optional cap telemetry"
+)]
 fn find_del_paths(
     var_data: &mut crate::variations::VariationData,
     bam_paths: &[String],
@@ -2144,6 +2224,7 @@ fn find_del_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if var_data.sv_structures.svfdel.is_empty() && var_data.sv_structures.svrdel.is_empty() {
         return Ok(());
@@ -2216,7 +2297,7 @@ fn find_del_paths(
             };
             let seq: &[u8] = seq_stack.get(..seq_len).unwrap_or(&seq_heap);
 
-            ensure_sv_mate_window_piled(
+            if ensure_sv_mate_window_piled(
                 chr,
                 mstart,
                 mend,
@@ -2228,7 +2309,10 @@ fn find_del_paths(
                 config,
                 chromosomes_lengths,
                 bam_piled_spans,
-            )?;
+                sv_caps,
+            )? {
+                continue;
+            }
 
             let match_res = find_match(seq, reference, softp_cand, 1, 17, 3, chr, verbose);
             let mut bp = match_res.base_position;
@@ -2601,7 +2685,7 @@ fn find_del_paths(
             };
             let seq: &[u8] = seq_stack.get(..seq_len).unwrap_or(&seq_heap);
 
-            ensure_sv_mate_window_piled(
+            if ensure_sv_mate_window_piled(
                 chr,
                 mstart,
                 mend,
@@ -2613,7 +2697,10 @@ fn find_del_paths(
                 config,
                 chromosomes_lengths,
                 bam_piled_spans,
-            )?;
+                sv_caps,
+            )? {
+                continue;
+            }
 
             let match_res = find_match(seq, reference, softp_cand, -1, 17, 3, chr, verbose);
             let mut bp = match_res.base_position;
@@ -2921,6 +3008,7 @@ pub fn find_sv(
         config,
         chromosomes_lengths,
         &[],
+        None,
     )
 }
 
@@ -2939,6 +3027,7 @@ fn ensure_split_tile_sv_pos_piled(
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &[(i32, i32)],
     hydrated_anchors: &mut rustc_hash::FxHashSet<i32>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     let (Some(orig_s_p1), Some(orig_e_p1)) =
         (var_data.split_parent_start, var_data.split_parent_end)
@@ -2960,6 +3049,9 @@ fn ensure_split_tile_sv_pos_piled(
             return Ok(());
         }
     } else if var_data.ref_coverage.contains_key(&pos) {
+        return Ok(());
+    }
+    if legacy_sv_window_trips_sink(bam_paths, chr, pos, pos, config, sv_caps) {
         return Ok(());
     }
 
@@ -3043,6 +3135,14 @@ fn ensure_split_tile_sv_pos_piled(
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
     let mut r = crate::bam::SamRecord::new();
     for (idx, mut feed) in feeds.into_iter().enumerate() {
+        if config.hybrid_active() {
+            let binding = config
+                .hybrid_plan
+                .as_ref()
+                .and_then(|p| p.binding(var_data.is_bam2, idx))
+                .cloned();
+            feed.set_platform_binding(binding);
+        }
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
         let mut any_passed = false;
@@ -3110,6 +3210,7 @@ fn find_sv_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &[(i32, i32)],
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if var_data.soft_clips_5_end.is_empty() && var_data.soft_clips_3_end.is_empty() {
         return Ok(());
@@ -3281,6 +3382,7 @@ fn find_sv_paths(
                         chromosomes_lengths,
                         bam_piled_spans,
                         &mut hydrated_anchors,
+                        sv_caps,
                     )?;
                 }
 
@@ -3417,6 +3519,7 @@ fn find_sv_paths(
                     &mut seam_tmp_ref,
                     &mut long_oob_probes,
                     (&adaptor_forward, &adaptor_reverse, conseq_dir5, conseq_dir3),
+                    sv_caps,
                 )?;
                 if !has_support {
                     if !is_paired_somatic {
@@ -3497,6 +3600,7 @@ fn find_sv_paths(
                     chromosomes_lengths,
                     bam_piled_spans,
                     &mut hydrated_anchors,
+                    sv_caps,
                 )?;
             }
 
@@ -3524,13 +3628,12 @@ fn find_sv_paths(
                 backed_inv_anchors.insert((p5_adj.min(bp), p5_adj.max(bp)));
             }
             let p5_cov = var_data.ref_coverage.get(&p5_adj).copied().unwrap_or(0);
-            var_data
-                .ref_coverage
-                .insert(p5_adj, p5_cov.saturating_add(cnt5));
-            let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
-            let p5_cov_updated = var_data.ref_coverage.get(&p5_adj).copied().unwrap_or(0);
-            if p5_cov_updated < bp_cov {
-                var_data.ref_coverage.insert(p5_adj, bp_cov);
+            if !sc5v_variation.long_unpaired_split_inv || p5_cov == 0 {
+                let p5_cov_updated = p5_cov.saturating_add(cnt5);
+                let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
+                var_data
+                    .ref_coverage
+                    .insert(p5_adj, p5_cov_updated.max(bp_cov));
             }
         }
     }
@@ -3654,6 +3757,7 @@ fn find_sv_paths(
                         chromosomes_lengths,
                         bam_piled_spans,
                         &mut hydrated_anchors,
+                        sv_caps,
                     )?;
                 }
 
@@ -3786,6 +3890,7 @@ fn find_sv_paths(
                     &mut seam_tmp_ref,
                     &mut long_oob_probes,
                     (&adaptor_forward, &adaptor_reverse, conseq_dir5, conseq_dir3),
+                    sv_caps,
                 )?;
                 if !has_support {
                     if !is_paired_somatic {
@@ -3864,6 +3969,7 @@ fn find_sv_paths(
                     chromosomes_lengths,
                     bam_piled_spans,
                     &mut hydrated_anchors,
+                    sv_caps,
                 )?;
             }
 
@@ -3892,13 +3998,12 @@ fn find_sv_paths(
             }
 
             let p3_cov = var_data.ref_coverage.get(&p3_adj).copied().unwrap_or(0);
-            var_data
-                .ref_coverage
-                .insert(p3_adj, p3_cov.saturating_add(cnt3));
-            let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
-            let p3_cov_updated = var_data.ref_coverage.get(&p3_adj).copied().unwrap_or(0);
-            if p3_cov_updated < bp_cov {
-                var_data.ref_coverage.insert(p3_adj, bp_cov);
+            if !sc3v_variation.long_unpaired_split_inv || p3_cov == 0 {
+                let p3_cov_updated = p3_cov.saturating_add(cnt3);
+                let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
+                var_data
+                    .ref_coverage
+                    .insert(p3_adj, p3_cov_updated.max(bp_cov));
             }
         }
     }
@@ -4119,6 +4224,7 @@ fn has_weak_split_inv_support(
         i32,
         i32,
     ),
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<bool, VardictError> {
     let anchor_has_inv = var_data
         .non_insertion_variants
@@ -4178,6 +4284,7 @@ fn has_weak_split_inv_support(
         seam_tmp_ref,
         long_oob_probes,
         opp_conseq,
+        sv_caps,
     )
 }
 
@@ -4224,6 +4331,7 @@ fn seam_endpoint_has_weak_inv_support(
         i32,
         i32,
     ),
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<bool, VardictError> {
     if bam_paths.is_empty() {
         return Ok(false);
@@ -4354,23 +4462,27 @@ fn seam_endpoint_has_weak_inv_support(
                 continue;
             }
             if !check_pairs {
-                let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
-                let w_start = Pos1(w_lo_u32);
-                let w_end = Pos1(w_hi_u32);
-                if bam_paths
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .any(|single_bam| {
-                        crate::sv_pass2::single_bam_trips_crai_sink(
-                            std::path::Path::new(single_bam.as_str()),
-                            chr,
-                            w_start,
-                            w_end,
-                            &sink_cfg,
-                            config,
-                        )
-                    })
-                {
+                let trips_sink = if config.compat.sv_rescan_sink_guard {
+                    legacy_sv_window_trips_sink(bam_paths, chr, w_lo, w_hi, config, sv_caps)
+                } else {
+                    let sink_cfg = crate::sv_sink::SinkGuardConfig::default();
+                    let w_start = Pos1(w_lo_u32);
+                    let w_end = Pos1(w_hi_u32);
+                    bam_paths
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .any(|single_bam| {
+                            crate::sv_pass2::single_bam_trips_crai_sink(
+                                std::path::Path::new(single_bam.as_str()),
+                                chr,
+                                w_start,
+                                w_end,
+                                &sink_cfg,
+                                config,
+                            )
+                        })
+                };
+                if trips_sink {
                     if let Some(upgrade_idx) = seam_cache
                         .iter()
                         .position(|c| c.win_lo == w_lo && c.win_hi == w_hi)
@@ -4737,6 +4849,7 @@ pub fn find_del_disc(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        None,
     )
 }
 
@@ -4752,6 +4865,7 @@ fn find_del_disc_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     let verbose = config.verbose;
     let eff_max_rl = config.effective_realign_window(var_data.max_read_length);
@@ -4811,7 +4925,7 @@ fn find_del_disc_paths(
         };
 
         if config.compat.sv_lazy_mate_pileup && !bam_paths.is_empty() {
-            ensure_sv_mate_window_piled(
+            if ensure_sv_mate_window_piled(
                 chr,
                 mstart,
                 mend,
@@ -4823,7 +4937,10 @@ fn find_del_disc_paths(
                 config,
                 chromosomes_lengths,
                 bam_piled_spans,
-            )?;
+                sv_caps,
+            )? {
+                continue;
+            }
         }
 
         if reference.get_base(chr, softp as u32).is_none() {
@@ -4951,7 +5068,7 @@ fn find_del_disc_paths(
         };
 
         if config.compat.sv_lazy_mate_pileup && !bam_paths.is_empty() {
-            ensure_sv_mate_window_piled(
+            if ensure_sv_mate_window_piled(
                 chr,
                 mstart,
                 mend,
@@ -4963,7 +5080,10 @@ fn find_del_disc_paths(
                 config,
                 chromosomes_lengths,
                 bam_piled_spans,
-            )?;
+                sv_caps,
+            )? {
+                continue;
+            }
         }
 
         if reference.get_base(chr, softp as u32).is_none() {
@@ -5101,6 +5221,7 @@ pub fn find_inv_disc(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        None,
     )
 }
 
@@ -5117,6 +5238,7 @@ fn find_inv_disc_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     let min_reads_plus_5 = i64::from(config.min_reads) + 5;
     let sv_min = i32::try_from(config.sv_min_len).unwrap_or(i32::MAX);
@@ -5196,7 +5318,7 @@ fn find_inv_disc_paths(
                 }
 
                 if config.compat.sv_lazy_mate_pileup && !bam_paths.is_empty() {
-                    ensure_sv_mate_window_piled(
+                    if ensure_sv_mate_window_piled(
                         chr,
                         ms,
                         me,
@@ -5208,8 +5330,8 @@ fn find_inv_disc_paths(
                         config,
                         chromosomes_lengths,
                         bam_piled_spans,
-                    )?;
-                    ensure_sv_mate_window_piled(
+                        sv_caps,
+                    )? || ensure_sv_mate_window_piled(
                         chr,
                         rms,
                         rme,
@@ -5221,7 +5343,10 @@ fn find_inv_disc_paths(
                         config,
                         chromosomes_lengths,
                         bam_piled_spans,
-                    )?;
+                        sv_caps,
+                    )? {
+                        continue;
+                    }
                 }
 
                 if reference.get_base(chr, pe as u32).is_none() {
@@ -5415,7 +5540,7 @@ fn find_inv_disc_paths(
                 }
 
                 if config.compat.sv_lazy_mate_pileup && !bam_paths.is_empty() {
-                    ensure_sv_mate_window_piled(
+                    if ensure_sv_mate_window_piled(
                         chr,
                         ms,
                         me,
@@ -5427,8 +5552,8 @@ fn find_inv_disc_paths(
                         config,
                         chromosomes_lengths,
                         bam_piled_spans,
-                    )?;
-                    ensure_sv_mate_window_piled(
+                        sv_caps,
+                    )? || ensure_sv_mate_window_piled(
                         chr,
                         rms,
                         rme,
@@ -5440,7 +5565,10 @@ fn find_inv_disc_paths(
                         config,
                         chromosomes_lengths,
                         bam_piled_spans,
-                    )?;
+                        sv_caps,
+                    )? {
+                        continue;
+                    }
                 }
 
                 if reference.get_base(chr, bp as u32).is_none() {
@@ -5588,6 +5716,7 @@ pub fn find_dup_disc(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        None,
     )
 }
 
@@ -5601,6 +5730,7 @@ fn find_dup_disc_paths(
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
     bam_piled_spans: &mut Vec<(i32, i32)>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if var_data.sv_structures.svfdup.is_empty() && var_data.sv_structures.svrdup.is_empty() {
         return Ok(());
@@ -5692,7 +5822,7 @@ fn find_dup_disc_paths(
         let mut pe = end;
         let mut mark_pe = pe;
 
-        ensure_sv_mate_window_piled(
+        if ensure_sv_mate_window_piled(
             chr,
             mstart,
             mend,
@@ -5704,7 +5834,10 @@ fn find_dup_disc_paths(
             config,
             chromosomes_lengths,
             bam_piled_spans,
-        )?;
+            sv_caps,
+        )? {
+            continue;
+        }
 
         let mut cntf = vars_count;
         let mut cntr = vars_count;
@@ -5966,7 +6099,7 @@ fn find_dup_disc_paths(
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let mut tpe64 = i64::from(pe);
 
-        ensure_sv_mate_window_piled(
+        if ensure_sv_mate_window_piled(
             chr,
             mstart,
             mend,
@@ -5978,7 +6111,10 @@ fn find_dup_disc_paths(
             config,
             chromosomes_lengths,
             bam_piled_spans,
-        )?;
+            sv_caps,
+        )? {
+            continue;
+        }
 
         let mut cntf = vars_count;
         let mut cntr = vars_count;
@@ -6274,6 +6410,7 @@ pub fn find_all_sv_paths(
         pileup_region,
         config,
         chromosomes_lengths,
+        None,
     )
 }
 
@@ -6281,7 +6418,7 @@ pub fn find_all_sv_paths(
 /// `SA:Z` split-read chaining (`Task 2.2`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads per-tile SA:Z candidates alongside find_all_sv_paths"
+    reason = "threads per-tile SA:Z candidates and optional cap telemetry alongside find_all_sv_paths"
 )]
 pub(crate) fn find_all_sv_paths_with_sa(
     var_data: &mut crate::variations::VariationData,
@@ -6293,6 +6430,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
     pileup_region: &crate::regions::Region,
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if config.no_sv {
         return Ok(());
@@ -6325,6 +6463,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        sv_caps,
     )?;
 
     if verbose_log(config) {
@@ -6338,6 +6477,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        sv_caps,
     )?;
 
     if verbose_log(config) {
@@ -6353,6 +6493,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
         config,
         chromosomes_lengths,
         &bam_piled_spans,
+        sv_caps,
     )?;
 
     if verbose_log(config) {
@@ -6366,6 +6507,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        sv_caps,
     )?;
 
     if verbose_log(config) {
@@ -6379,6 +6521,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        sv_caps,
     )?;
 
     if verbose_log(config) {
@@ -6392,6 +6535,7 @@ pub(crate) fn find_all_sv_paths_with_sa(
         config,
         chromosomes_lengths,
         &mut bam_piled_spans,
+        sv_caps,
     )?;
 
     if config.is_long_read_preset() {
@@ -6525,6 +6669,8 @@ pub struct SaSvCandidate {
     /// that entered pileup, so `ref_base` counts at the planted anchor (`bp_lo` or `bp_lo - 1`)
     /// can be reconciled without double-counting the same BAM record.
     self_records: Vec<(i32, i32, u64, bool, u8)>,
+    /// Per-platform ALT-supporting read counts (`Some` strictly when `config.hybrid_active()`).
+    pub plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl SaSvCandidate {
@@ -7028,8 +7174,11 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             *c = c.saturating_add(1);
         }
     };
-    // Guard (1): skip unmapped (`0x4`) and secondary (`0x100`) alignments.
+    // Guard (1): skip unmapped (`0x4`) and secondary (`0x100`) alignments, plus RNA in hybrid mode.
     if (record.flags & 0x104) != 0 {
+        return;
+    }
+    if config.hybrid_active() && record.platform == Some(crate::hybrid::PlatformTag::Rna) {
         return;
     }
     let Some(sa_str) = record.sa.as_deref() else {
@@ -7135,12 +7284,12 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
     let read_qmean = mean_record_phred(&record.quality_scores);
     let nm_clean = adjusted_nm.max(0);
     let enters_pileup = !config.skip_secondary_and_supplementary() || (record.flags & 0x800) == 0;
-    let rec_hp = if config.is_long_read_preset() {
+    let rec_hp = if config.effective_long_read_mode() {
         record.hp.unwrap_or(0)
     } else {
         0
     };
-    let sa_tags = if config.is_long_read_preset() {
+    let sa_tags = if config.effective_long_read_mode() {
         crate::variations::util::ReadLocusTags {
             hp: rec_hp,
             ps: record.ps.unwrap_or(0),
@@ -7262,6 +7411,18 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
                 );
                 crate::variations::util::apply_locus_tags(&mut cand.variation, sa_tags);
                 cand.variation.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(tag) = record.platform {
+                        let pc = cand.plat_counts.get_or_insert_with(Box::default);
+                        let idx = tag.idx();
+                        if let Some(v) = pc.vd.get_mut(idx) {
+                            *v = v.saturating_add(1);
+                        }
+                        if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(min_mq));
+                        }
+                    }
+                }
             }
         } else if candidates.len() < MAX_SA_VOTE_FILTER_ENTRIES {
             let mut var = Variation::new();
@@ -7278,6 +7439,21 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
             );
             crate::variations::util::apply_locus_tags(&mut var, sa_tags);
             var.tile_planted = true;
+            let plat_counts = if config.hybrid_active() {
+                record.platform.map(|tag| {
+                    let mut pc = Box::new(crate::hybrid::PlatformCounts::default());
+                    let idx = tag.idx();
+                    if let Some(v) = pc.vd.get_mut(idx) {
+                        *v = 1;
+                    }
+                    if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                        *m = u64::from(min_mq);
+                    }
+                    pc
+                })
+            } else {
+                None
+            };
             let mut cand = SaSvCandidate {
                 svtype,
                 bp_lo,
@@ -7288,6 +7464,7 @@ pub(crate) fn collect_sa_split_candidates_with_caps(
                 qname_hashes: vec![qname_hash],
                 bp_votes: vec![((bp_lo, bp_hi, svlen), 1)],
                 self_records: Vec::new(),
+                plat_counts,
             };
             if enters_pileup {
                 cand.note_self_record(
@@ -7564,6 +7741,22 @@ pub(crate) fn plant_sa_split_candidates(
                     vref.pstd = vref.pstd || scaled_var.pstd || vref.cnt >= 2;
                     vref.qstd = vref.qstd || scaled_var.qstd || vref.cnt >= 2;
                     vref.tile_planted = true;
+                    if config.hybrid_active() {
+                        if let Some(ref pc) = cand.plat_counts {
+                            let scaled_pc = if net_new_del_sa < sa_cnt && sa_cnt > 0 {
+                                pc.scale_vd(
+                                    u32::try_from(net_new_del_sa).unwrap_or(0),
+                                    u32::try_from(sa_cnt).unwrap_or(u32::MAX),
+                                )
+                            } else {
+                                pc.as_ref().clone()
+                            };
+                            var_data
+                                .hybrid_pileup
+                                .get_or_insert_with(Box::default)
+                                .merge_alt_counts(false, target_pos, &desc_key, &scaled_pc);
+                        }
+                    }
 
                     let cov_slot = var_data.ref_coverage.entry(target_pos).or_insert(0);
                     *cov_slot = cov_slot.saturating_add(net_new_del_sa);
@@ -7634,6 +7827,14 @@ pub(crate) fn plant_sa_split_candidates(
                 vref.pstd = cand.variation.pstd || vref.cnt >= 2;
                 vref.qstd = cand.variation.qstd || vref.cnt >= 2;
                 vref.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(ref pc) = cand.plat_counts {
+                        var_data
+                            .hybrid_pileup
+                            .get_or_insert_with(Box::default)
+                            .merge_alt_counts(false, cand.bp_lo, &desc_key, pc);
+                    }
+                }
 
                 let sv = crate::variations::VariationMap::get_sv(
                     &mut var_data.non_insertion_variants,
@@ -7715,6 +7916,14 @@ pub(crate) fn plant_sa_split_candidates(
                 vref.pstd = cand.variation.pstd || vref.cnt >= 2;
                 vref.qstd = cand.variation.qstd || vref.cnt >= 2;
                 vref.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(ref pc) = cand.plat_counts {
+                        var_data
+                            .hybrid_pileup
+                            .get_or_insert_with(Box::default)
+                            .merge_alt_counts(true, dup_anchor, &desc_key, pc);
+                    }
+                }
 
                 let sv = crate::variations::VariationMap::get_sv(
                     &mut var_data.non_insertion_variants,
@@ -7774,6 +7983,14 @@ pub(crate) fn plant_sa_split_candidates(
                 vref.pstd = cand.variation.pstd || vref.cnt >= 2;
                 vref.qstd = cand.variation.qstd || vref.cnt >= 2;
                 vref.tile_planted = true;
+                if config.hybrid_active() {
+                    if let Some(ref pc) = cand.plat_counts {
+                        var_data
+                            .hybrid_pileup
+                            .get_or_insert_with(Box::default)
+                            .merge_alt_counts(true, cand.bp_lo, &desc_key, pc);
+                    }
+                }
 
                 let sv = crate::variations::VariationMap::get_sv(
                     &mut var_data.non_insertion_variants,
@@ -8019,12 +8236,13 @@ pub fn partial_pipeline(
         end,
         config,
         chromosomes_lengths,
+        None,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "SV mate-window sub-interval pileup threads BAM paths, reference, config, and prior spans"
+    reason = "SV mate-window sub-interval pileup threads BAM paths, reference, config, prior spans, and cap telemetry"
 )]
 fn partial_pipeline_paths_subintervals(
     bam_paths: &[String],
@@ -8036,6 +8254,7 @@ fn partial_pipeline_paths_subintervals(
     bam_piled_spans: &mut Vec<(i32, i32)>,
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     if bam_piled_spans.is_empty()
         && !config.compat.sv_lazy_mate_pileup
@@ -8051,14 +8270,17 @@ fn partial_pipeline_paths_subintervals(
             end,
             config,
             chromosomes_lengths,
+            sv_caps,
         );
     }
     let sub_spans = crate::subtract_i32_intervals(start.max(1), end.max(1), bam_piled_spans);
     for (sub_lo, sub_hi) in sub_spans {
-        partial_pipeline_subinterval_into(
-            bam_paths, var_data, reference, chr, sub_lo, sub_hi, config,
+        let vetoed = partial_pipeline_subinterval_into(
+            bam_paths, var_data, reference, chr, sub_lo, sub_hi, config, sv_caps,
         )?;
-        record_bam_piled_span(bam_piled_spans, sub_lo, sub_hi);
+        if !vetoed {
+            record_bam_piled_span(bam_piled_spans, sub_lo, sub_hi);
+        }
     }
     Ok(())
 }
@@ -8075,6 +8297,10 @@ fn merge_variation_entry(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sub-interval SV pileup threads BAM paths, reference, config, and cap telemetry"
+)]
 fn partial_pipeline_subinterval_into(
     bam_paths: &[String],
     var_data: &mut crate::variations::VariationData,
@@ -8083,7 +8309,11 @@ fn partial_pipeline_subinterval_into(
     sub_lo: i32,
     sub_hi: i32,
     config: &Config,
-) -> Result<(), VardictError> {
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
+) -> Result<bool, VardictError> {
+    if legacy_sv_window_trips_sink(bam_paths, chr, sub_lo, sub_hi, config, sv_caps) {
+        return Ok(true);
+    }
     crate::count!(SvPartialPipeline);
     let query_start = crate::types::Pos0((sub_lo.max(1) - 1) as u32);
     let query_end = crate::types::Pos0(sub_hi.max(1) as u32);
@@ -8122,6 +8352,14 @@ fn partial_pipeline_subinterval_into(
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
     let mut r = crate::bam::SamRecord::new();
     for (idx, mut feed) in feeds.into_iter().enumerate() {
+        if config.hybrid_active() {
+            let binding = config
+                .hybrid_plan
+                .as_ref()
+                .and_then(|p| p.binding(var_data.is_bam2, idx))
+                .cloned();
+            feed.set_platform_binding(binding);
+        }
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
         let mut any_passed = false;
@@ -8269,9 +8507,21 @@ fn partial_pipeline_subinterval_into(
         }
     }
     crate::count!(SvSnapshotKeys, delta_keys);
-    Ok(())
+    if config.hybrid_active() {
+        if let Some(ref sub_hp) = sub_vd.hybrid_pileup {
+            var_data
+                .hybrid_pileup
+                .get_or_insert_with(Box::default)
+                .merge_from_in_range(sub_hp, sub_lo, sub_hi);
+        }
+    }
+    Ok(false)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "legacy SV partial pipeline threads BAM paths, reference, config, and cap telemetry"
+)]
 fn partial_pipeline_paths(
     bam_paths: &[String],
     var_data: &mut crate::variations::VariationData,
@@ -8281,7 +8531,11 @@ fn partial_pipeline_paths(
     end: i32,
     config: &Config,
     _chromosomes_lengths: &HashMap<String, usize>,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
+    if legacy_sv_window_trips_sink(bam_paths, chr, start, end, config, sv_caps) {
+        return Ok(());
+    }
     crate::count!(SvPartialPipeline);
     // Query BAM records in the modified region
     let query_start = crate::types::Pos0((start.max(1) - 1) as u32);
@@ -8339,6 +8593,7 @@ fn partial_pipeline_paths(
         parser.soft_clips_3_end = std::mem::take(&mut var_data.soft_clips_3_end);
         parser.splice = std::mem::take(&mut var_data.splice);
         parser.mnp = std::mem::take(&mut var_data.mnp);
+        parser.hybrid_pileup = std::mem::take(&mut var_data.hybrid_pileup);
 
         let run_res: Result<(), VardictError> = (|| {
             let prefilter = crate::bam::BamPreFilter::from_config(config);
@@ -8357,6 +8612,14 @@ fn partial_pipeline_paths(
             let mut preprocessor = crate::bam::RecordPreprocessor::new();
             let mut r = crate::bam::SamRecord::new();
             for (idx, mut feed) in feeds.into_iter().enumerate() {
+                if config.hybrid_active() {
+                    let binding = config
+                        .hybrid_plan
+                        .as_ref()
+                        .and_then(|p| p.binding(var_data.is_bam2, idx))
+                        .cloned();
+                    feed.set_platform_binding(binding);
+                }
                 preprocessor.reset_for_next_bam();
                 parser.reset_for_next_bam();
                 let mut any_passed = false;
@@ -8383,6 +8646,7 @@ fn partial_pipeline_paths(
         var_data.soft_clips_3_end = parser.soft_clips_3_end;
         var_data.splice = parser.splice;
         var_data.mnp = parser.mnp;
+        var_data.hybrid_pileup = parser.hybrid_pileup;
         run_res
     };
     var_data.sv_structures = orig_sv_structures;
@@ -10533,6 +10797,7 @@ mod tests {
             &mut piled_spans,
             &config,
             &chr_lens,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -10885,6 +11150,7 @@ mod tests {
             200,
             &config,
             &chr_lengths,
+            None,
         )
         .unwrap();
         assert_eq!(vd_mrl.max_read_length, 100);
@@ -12578,6 +12844,7 @@ mod tests {
                 &cfg_inmem,
                 &chr_lengths,
                 &mut bam_piled,
+                None,
             )
             .expect(
                 "mend > chr_len must clamp to chr_len and see preloaded contig without disk I/O",
@@ -12705,6 +12972,7 @@ mod tests {
                     &cfg,
                     &chr_lengths,
                     &mut bam_piled,
+                    None,
                 )
                 .unwrap();
                 find_inv_sub_paths(
@@ -12718,6 +12986,7 @@ mod tests {
                     &cfg,
                     &chr_lengths,
                     &mut bam_piled,
+                    None,
                 )
                 .unwrap();
 
@@ -12772,6 +13041,7 @@ mod tests {
                     &cfg,
                     &chr_lengths,
                     &mut bam_piled,
+                    None,
                 )
                 .unwrap();
 
@@ -12838,6 +13108,7 @@ mod tests {
                     &cfg,
                     &chr_lengths,
                     &mut bam_piled,
+                    None,
                 )
                 .unwrap();
 
@@ -13166,6 +13437,7 @@ mod tests {
                     &cfg_off,
                     &chr_lengths,
                     &mut bam_piled,
+                    None,
                 )
                 .unwrap();
                 let (_, v) = vd
@@ -14038,6 +14310,7 @@ mod tests {
                     &cfg,
                     &chr_lengths,
                     &mut bam_piled,
+                    None,
                 )
                 .unwrap();
                 vd.non_insertion_variants
@@ -15037,6 +15310,7 @@ mod tests {
                 &cfg,
                 &chr_lengths,
                 &mut piled,
+                None,
             )
             .unwrap();
 
@@ -15267,6 +15541,7 @@ mod tests {
             qname_hashes: vec![1, 2, 3],
             bp_votes: vec![((5_000, 5_600, 600), 3)],
             self_records: Vec::new(),
+            plat_counts: None,
         };
         let mut ins90_var = Variation::new();
         ins90_var.add_cnt(false, 70, 32.0, 60, 0.0, 15.0);
@@ -15281,6 +15556,7 @@ mod tests {
             qname_hashes: vec![10, 11],
             bp_votes: vec![((8_000, 8_000, 90), 2)],
             self_records: Vec::new(),
+            plat_counts: None,
         };
         vd2.ref_coverage.insert(8_000, 18);
 
@@ -15522,6 +15798,7 @@ mod tests {
             qname_hashes: Vec::new(),
             bp_votes: Vec::new(),
             self_records: Vec::new(),
+            plat_counts: None,
         };
         let mut vote_drops = 0u64;
         for i in 0..17i32 {
@@ -15596,5 +15873,248 @@ mod tests {
             drops, 1,
             "existing-candidate note_self_record at 4096 cap must count once, not twice"
         );
+    }
+
+    #[test]
+    fn switch64_legacy_sv_rescan_sink_guard_cram_and_bam() {
+        use noodles::core::Position;
+        use noodles::csi::binning_index::index::reference_sequence::{
+            bin::Chunk, Bin as CsiBin, ReferenceSequence as CsiRefSeq,
+        };
+        use noodles::sam::{
+            alignment::{
+                io::Write as _,
+                record::{
+                    cigar::{op::Kind, Op},
+                    Flags, MappingQuality,
+                },
+                record_buf::{Cigar, RecordBuf},
+            },
+            header::record::value::{map::ReferenceSequence as RefSeqMap, Map as HeaderMap},
+            Header,
+        };
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let chr = "chr2";
+        let ref_len = 15_000usize;
+        let motif = b"ACGTTGCAAGCTTAGCGATCGATCCGTAAGCT";
+        let ref_seq: Vec<u8> = (0..ref_len).map(|i| motif[i % motif.len()]).collect();
+        let fa_path = dir.path().join("sw64.fa");
+        let fai_path = dir.path().join("sw64.fa.fai");
+        std::fs::write(
+            &fa_path,
+            format!(">{chr}\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            &fai_path,
+            format!("{chr}\t{ref_len}\t6\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let header = Header::builder()
+            .add_reference_sequence(
+                chr,
+                HeaderMap::<RefSeqMap>::builder()
+                    .set_length(NonZeroUsize::new(ref_len).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+        let cigar_100m: Cigar = [Op::new(Kind::Match, 100)].into_iter().collect();
+
+        // 1. CRAM arm: 1 container covering chr2:10,200..10,300; sink copy inflates `.crai` to 70 rows.
+        let cram_clean = dir.path().join("sw64_clean.cram");
+        let cram_sink = dir.path().join("sw64_sink.cram");
+        {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&fa_path).unwrap()),
+                noodles::fasta::fai::fs::read(&fai_path).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_clean)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            let rec = RecordBuf::builder()
+                .set_name("mate_ok")
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(10_200usize).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(cigar_100m.clone())
+                .set_sequence(ref_seq[10_199..10_299].to_vec().into())
+                .set_quality_scores(vec![35u8; 100].into())
+                .build();
+            cw.write_alignment_record(&header, &rec).unwrap();
+            cw.try_finish(&header).unwrap();
+        }
+        let base_crai = noodles::cram::fs::index(&cram_clean).unwrap();
+        noodles::cram::crai::fs::write(cram_clean.with_extension("cram.crai"), &base_crai).unwrap();
+        std::fs::copy(&cram_clean, &cram_sink).unwrap();
+        let mut sink_crai = Vec::with_capacity(70);
+        for k in 0..70u64 {
+            sink_crai.push(noodles::cram::crai::Record::new(
+                Some(0),
+                Position::new(10_200),
+                100,
+                base_crai[0].offset(),
+                base_crai[0].landmark().saturating_add(k),
+                1024,
+            ));
+        }
+        noodles::cram::crai::fs::write(cram_sink.with_extension("cram.crai"), &sink_crai).unwrap();
+
+        // 2. BAM arm: 600 MAPQ=0 reads at chr2:10,200 with leaf bin byte span >= 16 MiB.
+        let bam_sink = dir.path().join("sw64_sink.bam");
+        let start_vp = {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_sink).unwrap());
+            bw.write_header(&header).unwrap();
+            let vp = bw.get_ref().virtual_position();
+            for i in 0..600usize {
+                let rec = RecordBuf::builder()
+                    .set_name(format!("sink_r{i:03}"))
+                    .set_flags(Flags::empty())
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(10_200usize).unwrap())
+                    .set_mapping_quality(MappingQuality::new(0).unwrap())
+                    .set_cigar(cigar_100m.clone())
+                    .set_sequence(ref_seq[10_199..10_299].to_vec().into())
+                    .set_quality_scores(vec![35u8; 100].into())
+                    .build();
+                bw.write_alignment_record(&header, &rec).unwrap();
+            }
+            bw.finish(&header).unwrap();
+            vp
+        };
+        let end_vp = noodles::bgzf::VirtualPosition::from((20u64 * 1024 * 1024) << 16);
+        let leaf_bin = ((1u64 << 15) - 1) / 7;
+        let mut bins = indexmap::IndexMap::new();
+        bins.insert(
+            leaf_bin as usize,
+            CsiBin::new(vec![Chunk::new(start_vp, end_vp)]),
+        );
+        let ref_bai = CsiRefSeq::new(
+            bins,
+            noodles::csi::binning_index::index::reference_sequence::index::LinearIndex::from(vec![
+                start_vp,
+            ]),
+            None,
+        );
+        let bai_idx: noodles::bam::bai::Index = noodles::csi::binning_index::Index::builder()
+            .set_min_shift(14)
+            .set_depth(5)
+            .set_reference_sequences(vec![ref_bai])
+            .build();
+        noodles::bam::bai::io::Writer::new(
+            std::fs::File::create(crate::reference::append_os_ext(&bam_sink, ".bai")).unwrap(),
+        )
+        .write_index(&bai_idx)
+        .unwrap();
+
+        let chr_lengths = HashMap::from([(chr.to_string(), ref_len)]);
+        let run_case = |path: &std::path::Path, compat: crate::config::CompatProfile| {
+            let mut reference = Reference::new();
+            reference
+                .loaded_regions
+                .push(crate::reference::LoadedRegion {
+                    chr: chr.to_string(),
+                    sequence_start: 1,
+                    sequence_end: 600,
+                });
+            reference.region_sequences.push(ref_seq[..600].to_vec());
+            reference
+                .reference_sequences
+                .insert(chr.to_string(), ref_seq[..600].to_vec());
+            let mut vd = crate::variations::VariationData::default();
+            vd.max_read_length = 100;
+            let mut dup = Sclip::new();
+            dup.start = 100;
+            dup.end = 200;
+            dup.mstart = 10_200;
+            dup.mend = 10_300;
+            dup.variation.cnt = 10;
+            dup.variation.mqmean = 600.0;
+            dup.variation.qmean = 350.0;
+            dup.variation.pmean = 200.0;
+            vd.sv_structures.svrdup.push(dup);
+            let cfg = Config {
+                reference: fa_path.to_string_lossy().into_owned(),
+                min_reads: 2,
+                compat,
+                ..Config::default()
+            };
+            let paths = vec![path.to_string_lossy().into_owned()];
+            let mut piled = vec![(1, 600)];
+            let tel = crate::counters::SvCapTelemetry::new();
+            #[cfg(feature = "profile-counters")]
+            crate::counters::reset_local();
+            find_dup_disc_paths(
+                &mut vd,
+                &paths,
+                &mut reference,
+                chr,
+                &cfg,
+                &chr_lengths,
+                &mut piled,
+                Some(&tel),
+            )
+            .unwrap();
+            let has_dup = !vd.insertion_variants.is_empty();
+            #[cfg(feature = "profile-counters")]
+            let veto_ctr = crate::counters::get_local(crate::counters::Ctr::SvMateWindowSinkVetoed);
+            #[cfg(not(feature = "profile-counters"))]
+            let veto_ctr = 0u64;
+            (has_dup, tel, veto_ctr)
+        };
+
+        let only_64 = crate::config::CompatProfile::only_switch(63).unwrap();
+        let loo_64 = crate::config::CompatProfile::without_switch(63).unwrap();
+
+        for (label, sink_path) in [("CRAM", &cram_sink), ("BAM", &bam_sink)] {
+            let (dup_vj, tel_vj, _) = run_case(sink_path, crate::config::COMPAT_VARDICTJAVA_1_8_3);
+            assert!(dup_vj, "{label}: vardictjava must re-scan and emit <DUP>");
+            assert!(!tel_vj.any_triggered());
+
+            let (dup_loo, tel_loo, _) = run_case(sink_path, loo_64);
+            assert!(
+                dup_loo,
+                "{label}: without_switch(63) must re-scan and emit <DUP>"
+            );
+            assert!(!tel_loo.any_triggered());
+
+            let (dup_only, tel_only, veto_only) = run_case(sink_path, only_64);
+            assert!(!dup_only, "{label}: only_switch(63) must veto sink <DUP>");
+            assert!(tel_only.any_triggered());
+            assert!(
+                tel_only.count(crate::counters::SvCapCategory::SinkGuardLegacyRescanWindows) >= 1
+            );
+            assert!(tel_only
+                .format_stderr_warning()
+                .is_some_and(|w| w.contains("sink_guard_legacy_rescan_windows")));
+            assert!(tel_only
+                .to_json_indented("")
+                .contains("\"sink_guard_legacy_rescan_windows\""));
+            #[cfg(feature = "profile-counters")]
+            assert!(veto_only >= 1);
+            let _ = veto_only;
+
+            let (dup_off, tel_off, _) = run_case(sink_path, crate::config::COMPAT_OFF);
+            assert!(!dup_off, "{label}: COMPAT_OFF must veto sink <DUP>");
+            assert!(
+                tel_off.count(crate::counters::SvCapCategory::SinkGuardLegacyRescanWindows) >= 1
+            );
+        }
+
+        // Clean non-sink CRAM under COMPAT_OFF: 0 vetoes, 0 stderr warnings, <DUP> preserved!
+        let (dup_clean, tel_clean, veto_clean) = run_case(&cram_clean, crate::config::COMPAT_OFF);
+        assert!(dup_clean, "clean non-sink CRAM must keep <DUP>");
+        assert!(!tel_clean.any_triggered());
+        assert_eq!(tel_clean.format_stderr_warning(), None);
+        assert_eq!(veto_clean, 0);
     }
 }

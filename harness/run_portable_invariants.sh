@@ -407,6 +407,7 @@ def gate1_compat_off_and_presets() -> str:
         ("wes", "somatic", fa_hg19, hcc_pair, bed_wes4, "chrX:7811670-7811868", "--csi", ["--fisher"]),
         ("amplicon", "amplicon", fa_hg19, os.path.join(vj_bams, "Colo829-18_S3-sort.bam"), os.path.join(slices_dir, "s6.bed"), "chr1:933867-934466", "--csi", []),
         ("ctdna", "simple", fa_b37, na_bam, bed_wgs, "1:246981051-246981611", "--tbi", []),
+        ("ultima", "simple", fa_b37, na_bam, bed_wgs, "1:246981051-246981611", "--tbi", []),
     ]
     for pname, pkind, fa, bam, bed_p, qreg, idx_flag, pextra in preset_checks:
         pgz = os.path.join(tmp, f"preset_{pname}.vcf.gz")
@@ -858,13 +859,16 @@ def gate5_v120_umi_ffpe_longread() -> str:
         audit_universal(f"g5_{lr_stem}", t_out, fa_lr, "simple")
         t_rows = [l for l in t_out.splitlines() if l and not l.startswith("#")]
         u_rows = [l for l in u_out.splitlines() if l and not l.startswith("#")]
+        non_pvd_rows = [r for r in t_rows if "PreVcfDrop" not in r.split("\t")[6].split(";")]
+        pvd_rows = [r for r in t_rows if "PreVcfDrop" in r.split("\t")[6].split(";")]
         if (
-            not t_rows
+            not non_pvd_rows
             or t_rows != u_rows
             or f"##VarDictRustPreset={lr_preset}" not in t_out
             or "##FILTER=<ID=NM" in t_out
-            or not any(r.split("\t")[6] == "PASS" for r in t_rows)
-            or not all(set(r.split("\t")[6].split(";")) <= {"PASS", "PolymerNoise"} for r in t_rows)
+            or not any(r.split("\t")[6] == "PASS" for r in non_pvd_rows)
+            or not all(set(r.split("\t")[6].split(";")) <= {"PASS", "PolymerNoise"} for r in non_pvd_rows)
+            or any("PASS" in r.split("\t")[6].split(";") for r in pvd_rows)
         ):
             raise AssertionError(
                 f"Gate 5 {lr_stem} (--preset {lr_preset}) Tiled==Untiled / PASS check failed ({len(t_rows)} vs {len(u_rows)})"

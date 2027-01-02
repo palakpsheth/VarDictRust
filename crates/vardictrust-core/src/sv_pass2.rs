@@ -27,12 +27,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+use rayon::prelude::*;
 
 use crate::bam::{
-    cram_slice_density_in_window, is_placed_oea_flags, mate_reference_is_equal,
-    pin_cram_contig_for_spec, query_region_iter_with_prefilter, query_unplaced_unmapped_bounded,
-    query_unplaced_unmapped_bounded_with_telemetry, split_colon_bam_paths, BamPreFilter, SamRecord,
-    UnplacedOeaRead, UnplacedScanBudget,
+    cram_slice_density_in_window, is_placed_oea_flags_with_dup, mate_reference_is_equal,
+    pin_cram_contig_for_spec, query_region_iter_with_prefilter,
+    query_unplaced_unmapped_bounded_for_side_with_telemetry, split_colon_bam_paths, BamPreFilter,
+    SamRecord, UnplacedOeaRead, UnplacedScanBudget,
 };
 use crate::config::{
     validate_vcf_nonneg_float_token, validate_vcf_nonneg_i32_token, validate_vcf_pval_token,
@@ -53,18 +54,20 @@ use crate::sv_asm::{
     AssembledContig, SvAssemblerConfig, DEFAULT_SV_ASSEMBLER_CONFIG, MAX_CONTIG_LEN,
 };
 use crate::sv_graph::{
-    is_discordant_intra_pair, normalize_bed_intervals, qname_hash, sorted_disjoint_contains,
-    sorted_disjoint_overlaps, BndClusterCandidate, BndOrientation, GlobalSvGraph, OeaInsLocus,
-    DEFAULT_FALLBACK_MAX_NORMAL_TLEN, MIN_ASYM_ANCHOR_MEAN_MAPQ, MIN_INTRA_SA_SPAN_BP,
-    MIN_SA_CLIP_BP,
+    dynamic_pass2_window_flank_bp, is_discordant_intra_pair, normalize_bed_intervals, qname_hash,
+    sorted_disjoint_contains, sorted_disjoint_overlaps, BndClusterCandidate, BndOrientation,
+    GlobalSvGraph, OeaInsLocus, DEFAULT_FALLBACK_MAX_NORMAL_TLEN, MIN_ASYM_ANCHOR_MEAN_MAPQ,
+    MIN_INTRA_SA_SPAN_BP, MIN_SA_CLIP_BP,
 };
 use crate::sv_kmer::QualSlice;
+use crate::sv_local::{is_unspanned_ref_homopolymer_expansion, SHORT_READ_DEFAULT_MIN_MEAN_MAPQ};
 #[cfg(test)]
 use crate::sv_score::score_single_read;
 use crate::sv_score::{
-    build_haplotype_pair, score_reads_against_haplotypes_detailed_with_caps,
-    score_single_read_with_caps, HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig,
-    DEFAULT_HAPLOTYPE_FLANK_BP, DEFAULT_SV_SCORE_CONFIG,
+    build_haplotype_pair, score_event_reads_detailed_cached_with_caps,
+    score_reads_against_haplotypes_detailed_with_caps, score_single_read_with_caps,
+    HaplotypeSupport, ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_HAPLOTYPE_FLANK_BP,
+    DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{should_hard_skip_sv_rescan, SinkGuardConfig};
 use crate::types::{round_half_even_compat, Pos0, Pos1, StackBuf, VardictError};
@@ -116,10 +119,10 @@ pub const NORMAL_VETO_MIN_SR: u32 = 1;
 /// existing `PASS` `--sv=local` calls.
 pub const OEA_LOCAL_SV_DEDUP_RADIUS_BP: u32 = 128;
 
-/// Maximum intra-chromosomal breakpoint span (`1,000 bp`) for suppressing collinear
+/// Maximum intra-chromosomal breakpoint span (`4,096 bp`) for suppressing collinear
 /// (`PlusMinus` / `MinusPlus`) Pass 2 `BND` pairs duplicated by an existing `PASS` Pass 1 local
-/// SV within [`OEA_LOCAL_SV_DEDUP_RADIUS_BP`] of either breakend.
-pub const MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP: u32 = 1_000;
+/// SV using `span_tol = OEA_LOCAL_SV_DEDUP_RADIUS_BP.max(span / 5)` (and requiring matching span).
+pub const MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP: u32 = 4_096;
 
 /// Hard memory ceiling (`128 MiB`) on junction-overlapping reads retained simultaneously between Wave A and Wave B.
 pub const MAX_PASS2_RETAINED_READ_BYTES: usize = 128 * 1024 * 1024;
@@ -245,6 +248,8 @@ pub struct Pass2BndBreakend {
     pub status: String,
     /// Non-negative VCF `QUAL` score (`floor(log2(vd) * round(mean_qual, 1))`, `>= 0.0`).
     pub qual: f64,
+    /// Per-platform Tumor/single-sample supporting and local site counts (`Some` when `config.hybrid_active()`).
+    pub plat_stats: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl Pass2BndBreakend {
@@ -440,7 +445,7 @@ const SAM_FLAG_SECONDARY: u16 = 0x0100;
 const SAM_FLAG_QCFAIL: u16 = 0x0200;
 const SAM_FLAG_DUP: u16 = 0x0400;
 const SAM_FLAG_SUPPLEMENTARY: u16 = 0x0800;
-const REJECT_RECORD_MASK: u16 = SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL | SAM_FLAG_DUP;
+const REJECT_RECORD_MASK: u16 = SAM_FLAG_SECONDARY | SAM_FLAG_QCFAIL;
 
 const DEFAULT_MISSING_PHRED: f64 = crate::sv::SAM_MISSING_QUAL_FALLBACK_PHRED_F64;
 const MIN_CLIP_VOTE_MAPQ: u8 = 10;
@@ -455,19 +460,6 @@ const SHORT_TAIL_EXACT_BP: usize = 12;
 /// Fixed reference span (`1,201 bp` = `2 * 600 + 1`) used to normalize CRAI sink slice density
 /// independently of any dynamic long-insert Pass 2 flank (`F6`).
 const CRAI_SINK_REF_SPAN_BP: u32 = PASS2_WINDOW_FLANK_BP.saturating_mul(2).saturating_add(1);
-
-/// Computes dynamic Pass 2 breakpoint window flank (`600..=1,500 bp`) scaled to `max_normal_tlen`.
-#[inline]
-const fn dynamic_pass2_window_flank_bp(max_normal_tlen: u32) -> u32 {
-    let half = max_normal_tlen / 2;
-    if half < PASS2_WINDOW_FLANK_BP {
-        PASS2_WINDOW_FLANK_BP
-    } else if half > 1_500 {
-        1_500
-    } else {
-        half
-    }
-}
 
 /// Computes maximum OEA Pass 2 window span ensuring `>= 2 * flank_bp + 1,200 bp` headroom.
 #[inline]
@@ -1543,9 +1535,81 @@ pub(crate) fn single_bam_trips_crai_sink(
     should_hard_skip_sv_rescan(sink_cfg, norm_slices)
 }
 
-/// Checks whether ANY `:`-separated CRAM in `bam_spec` exceeds the CRAI collapsed-repeat hard-skip
-/// threshold (`SinkGuardConfig::crai_sv_rescan_hard_skip_slices_1kb` = `64`) on `[win_start, win_end]`.
-fn window_trips_crai_sink(
+/// Minimum spanning reference depth (`4`) activating unbridged OEA `4,097` phasing-collapse
+/// and single-sample low-AF filters (preserves homozygous `ref_depth == 0` novel insertions).
+const MIN_UNBRIDGED_OEA_REF_DEPTH: u32 = 4;
+/// Minimum unrounded mean base quality (`26.0`) required on ref-covered unbridged OEA `4,097`
+/// fallback calls (`2.0` Phred below `HG002` het TP `chr9:79122682` `mean_qual = 27.9787`;
+/// cuts `95.15%` of Illumina SBS post-poly-A phasing-collapse FPs at `0/9` TP loss).
+const MIN_UNBRIDGED_OEA_REF_COVERED_MEAN_QUAL: f64 = 26.0;
+/// Minimum allele fraction (`0.15`) for low-VD (`< 6`) ref-covered single-sample unbridged OEA calls.
+const MIN_SINGLE_UNBRIDGED_OEA_AF: f64 = 0.15;
+/// Variant-depth ceiling (`6`) below which `af < 0.15` single-sample ref-covered unbridged OEA calls are rejected.
+const MIN_SINGLE_UNBRIDGED_OEA_LOW_AF_VD: u32 = 6;
+/// Maximum split-read count (`4`) subject to the low-SR single-sample PE `MAPQ` guard.
+const MIN_SINGLE_PE_LOW_SR_MAX_SR: u32 = 4;
+/// Aligner-safe minimum partner mean `MAPQ` (`35.0`) when `sr <= 4` on single-sample PE `PASS` BNDs
+/// (preserves `HG002` `SR=15` `VRBND_8245`, BWA-MEM `C03-D1`, Onso `C11-D1`, and Bowtie2 `MQ <= 42`).
+const MIN_SINGLE_PE_LOW_SR_MAPQ: f64 = 35.0;
+/// Aligner-safe minimum partner mean `MAPQ` (`40.0`) when `sr <= 1` on single-sample PE `PASS` BNDs.
+const MIN_SINGLE_PE_VERY_LOW_SR_MAPQ: f64 = 40.0;
+/// Minimum discordant span-pair count (`6`) for `sr == 0` single-sample PE `PASS` BNDs.
+const MIN_SINGLE_PE_DP_ONLY_SP: u32 = 6;
+/// Number of LRU slots retained inside each worker's [`Pass2WindowCache`].
+const PASS2_WIN_CACHE_SLOTS: usize = 4;
+/// Downstream read-ahead padding (`8,192 bp`) used when filling non-truncated [`Pass2WindowCache`] slabs.
+const PASS2_WIN_CACHE_SLAB_PAD_BP: u32 = 8_192;
+/// Total decoded-read cache budget (`32 MiB`) divided across Pass 2 worker threads (capped at
+/// `8 MiB` per worker; disabled when `< 1 MiB` per worker above `32` threads).
+const PASS2_WIN_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Minimum per-worker [`Pass2WindowCache`] byte cap (`1 MiB`).
+const PASS2_WIN_CACHE_MIN_BYTES: usize = 1024 * 1024;
+/// Maximum per-worker [`Pass2WindowCache`] byte cap (`8 MiB`).
+const PASS2_WIN_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Minimum `max_retained_bytes` (`4 MiB`) enabling multi-item Wave A chunking.
+const PASS2_MULTI_ITEM_MIN_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bounded chunk width (`32`) dispatched per intra-contig parallel Pass 2 wave.
+const PASS2_MAX_PARALLEL_CHUNK_LEN: usize = 32;
+/// Spatial separation (`2 * OEA_ASM_REF_FLANK_BP + OEA_LOCAL_SV_DEDUP_RADIUS_BP = 896 bp`)
+/// partitioning `tid_loci` into independent OEA rescue components for deterministic parallelism.
+const OEA_COMPONENT_GAP_BP: u32 = OEA_ASM_REF_FLANK_BP
+    .saturating_mul(2)
+    .saturating_add(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
+
+/// Checks whether ANY non-empty path in `bam_paths` (without `:` re-joining, so filenames
+/// containing `:` remain safe) trips the index collapsed-repeat sink guard: `.cram` dispatches to
+/// [`single_bam_trips_crai_sink`] and `.bam` dispatches to [`crate::bam::bam_window_trips_pass2_sink`].
+pub(crate) fn bam_paths_trip_index_sink(
+    bam_paths: &[String],
+    chr: &str,
+    win_start: Pos1,
+    win_end: Pos1,
+    sink_cfg: &SinkGuardConfig,
+    config: &Config,
+) -> bool {
+    if bam_paths.is_empty() || chr.is_empty() || win_end < win_start {
+        return false;
+    }
+    bam_paths
+        .iter()
+        .filter(|s| !s.is_empty())
+        .any(|single_bam| {
+            let path = Path::new(single_bam.as_str());
+            if crate::bam::is_cram_path(path) {
+                single_bam_trips_crai_sink(path, chr, win_start, win_end, sink_cfg, config)
+            } else {
+                crate::bam::bam_window_trips_pass2_sink(
+                    path, chr, win_start, win_end, sink_cfg, config,
+                )
+            }
+        })
+}
+
+/// Checks whether ANY `:`-separated CRAM/BAM in `bam_spec` trips the Pass 2 sink guard:
+/// dispatches `.cram` to [`single_bam_trips_crai_sink`] (shared with Pass 1) and `.bam` to
+/// [`crate::bam::bam_window_trips_pass2_sink`] (Pass-2-only leaf-bin compressed bytes + cached
+/// `MAPQ <= 5` / satellite `MAPQ < 40` probe).
+pub(crate) fn window_trips_index_sink(
     bam_spec: &str,
     chr: &str,
     win_start: Pos1,
@@ -1557,14 +1621,12 @@ fn window_trips_crai_sink(
         return false;
     }
     split_colon_bam_paths(bam_spec).into_iter().any(|raw_sub| {
-        single_bam_trips_crai_sink(
-            Path::new(raw_sub),
-            chr,
-            win_start,
-            win_end,
-            sink_cfg,
-            config,
-        )
+        let path = Path::new(raw_sub);
+        if crate::bam::is_cram_path(path) {
+            single_bam_trips_crai_sink(path, chr, win_start, win_end, sink_cfg, config)
+        } else {
+            crate::bam::bam_window_trips_pass2_sink(path, chr, win_start, win_end, sink_cfg, config)
+        }
     })
 }
 
@@ -1688,12 +1750,21 @@ fn ref_base_in_slice(ref_seq: &[u8], ref_start: Pos1, pos: Pos1) -> u8 {
 }
 
 #[inline]
-fn validate_pass2_streamed_record(rec: &SamRecord, include_placed_oea: bool) -> Option<Pos1> {
-    if (rec.flags & REJECT_RECORD_MASK) != 0 {
+fn validate_pass2_streamed_record(
+    rec: &SamRecord,
+    include_placed_oea: bool,
+    reject_dup: bool,
+) -> Option<Pos1> {
+    let reject_mask = if reject_dup {
+        REJECT_RECORD_MASK | SAM_FLAG_DUP
+    } else {
+        REJECT_RECORD_MASK
+    };
+    if (rec.flags & reject_mask) != 0 {
         return None;
     }
     if (rec.flags & SAM_FLAG_UNMAPPED) != 0 {
-        if !include_placed_oea || !is_placed_oea_flags(rec.flags) {
+        if !include_placed_oea || !is_placed_oea_flags_with_dup(rec.flags, reject_dup) {
             return None;
         }
     }
@@ -1719,8 +1790,40 @@ fn validate_pass2_streamed_record(rec: &SamRecord, include_placed_oea: bool) -> 
 /// `[anchor_pos - fallback_radius, anchor_pos + fallback_radius]` (clamped to
 /// `[win_start, win_end]`, up to `sub_cap` new records), lazily materializing `seen_records` to
 /// deduplicate already-visited records by `(qname_hash, flags, aln_start)`.
+#[inline]
+fn pass2_side_paths<'a>(config: &'a Config, is_bam2: bool, bam_spec: &'a str) -> Vec<&'a str> {
+    let tagged = if is_bam2 {
+        &config.hybrid_bam2_inputs
+    } else {
+        &config.hybrid_bam1_inputs
+    };
+    if !tagged.is_empty() {
+        tagged.iter().map(|t| t.path.as_str()).collect()
+    } else {
+        split_colon_bam_paths(bam_spec)
+    }
+}
+
+#[inline]
+fn resolve_pass2_platform_binding(
+    is_bam2: bool,
+    sub_idx: usize,
+    config: &Config,
+) -> Option<crate::hybrid::BamPlatformBinding> {
+    if !config.hybrid_active() {
+        return None;
+    }
+    config
+        .hybrid_plan
+        .as_ref()?
+        .binding(is_bam2, sub_idx)
+        .cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_window_records_with_fallback(
     bam_spec: &str,
+    is_bam2: bool,
     chr: &str,
     win_start: Pos1,
     win_end: Pos1,
@@ -1735,10 +1838,11 @@ fn stream_window_records_with_fallback(
     if bam_spec.is_empty() || chr.is_empty() || win_end < win_start || scan_cap == 0 {
         return Ok(false);
     }
-    let sub_paths = split_colon_bam_paths(bam_spec);
+    let sub_paths = pass2_side_paths(config, is_bam2, bam_spec);
     if sub_paths.is_empty() {
         return Ok(false);
     }
+    let reject_dup = (config.flag_filter & u32::from(SAM_FLAG_DUP)) != 0;
     let prefilter = BamPreFilter::from_config(config).with_allow_placed_oea(include_placed_oea);
     let anchor_reach = anchor_pos.0.saturating_add(16);
     let fb_lo = anchor_pos
@@ -1771,10 +1875,16 @@ fn stream_window_records_with_fallback(
             config,
             prefilter,
         )?;
+        let plat_binding = resolve_pass2_platform_binding(is_bam2, sub_idx, config);
+        feed.set_platform_binding(plat_binding.clone());
         let mut rec_buf = SamRecord::new();
         while feed.next_into(&mut rec_buf)? {
+            if config.hybrid_active() && rec_buf.platform == Some(crate::hybrid::PlatformTag::Rna) {
+                continue;
+            }
             let rec_sa_dropped = feed.last_sa_tag_dropped();
-            let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
+            let Some(aln_start) =
+                validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
             else {
                 continue;
             };
@@ -1808,9 +1918,16 @@ fn stream_window_records_with_fallback(
                 config,
                 prefilter,
             )?;
+            fb_feed.set_platform_binding(plat_binding);
             while fb_feed.next_into(&mut rec_buf)? {
+                if config.hybrid_active()
+                    && rec_buf.platform == Some(crate::hybrid::PlatformTag::Rna)
+                {
+                    continue;
+                }
                 let rec_sa_dropped = fb_feed.last_sa_tag_dropped();
-                let Some(aln_start) = validate_pass2_streamed_record(&rec_buf, include_placed_oea)
+                let Some(aln_start) =
+                    validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
                 else {
                     continue;
                 };
@@ -1843,6 +1960,340 @@ fn stream_window_records_with_fallback(
     }
 
     Ok(any_scan_truncated)
+}
+
+#[derive(Clone)]
+struct CachedPass2Record {
+    rec: SamRecord,
+    aln_start: Pos1,
+    aln_end: Pos1,
+    qh: u64,
+    sa_tag_dropped: bool,
+}
+
+#[derive(Clone)]
+struct Pass2WindowCacheEntry {
+    bam_spec: String,
+    is_bam2: bool,
+    chr: String,
+    include_placed_oea: bool,
+    span_start: Pos1,
+    span_end: Pos1,
+    records: Vec<CachedPass2Record>,
+    approx_bytes: usize,
+}
+
+/// Per-worker bounded LRU slab cache reusing non-truncated decoded BAM/CRAM spans across
+/// overlapping Pass 2 windows (dropped cleanly at each contig boundary).
+struct Pass2WindowCache {
+    enabled: bool,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: Vec<Pass2WindowCacheEntry>,
+}
+
+impl Pass2WindowCache {
+    fn new(effective_threads: usize, max_retained_bytes: usize) -> Self {
+        let per_worker = PASS2_WIN_CACHE_TOTAL_BYTES / effective_threads.max(1);
+        let max_bytes = per_worker.min(PASS2_WIN_CACHE_MAX_BYTES);
+        let enabled = max_retained_bytes >= PASS2_WIN_CACHE_MIN_BYTES
+            && per_worker >= PASS2_WIN_CACHE_MIN_BYTES;
+        Self {
+            enabled,
+            max_bytes,
+            total_bytes: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn approx_record_bytes(rec: &SamRecord) -> usize {
+        std::mem::size_of::<CachedPass2Record>()
+            .saturating_add(rec.name.capacity())
+            .saturating_add(rec.sequence.capacity())
+            .saturating_add(rec.quality_scores.capacity())
+            .saturating_add(
+                rec.cigar
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, CigarKind)>()),
+            )
+            .saturating_add(rec.reference_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(rec.mate_reference_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(rec.sa.as_ref().map_or(0, String::capacity))
+            .saturating_add(rec.mc.as_ref().map_or(0, String::capacity))
+            .saturating_add(rec.mm.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(rec.ml.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(rec.consensus_bases.approx_heap_bytes())
+    }
+
+    fn find_covering_idx(
+        &mut self,
+        bam_spec: &str,
+        is_bam2: bool,
+        chr: &str,
+        include_placed_oea: bool,
+        win_start: Pos1,
+        win_end: Pos1,
+    ) -> Option<usize> {
+        let pos = self.entries.iter().position(|e| {
+            e.bam_spec == bam_spec
+                && e.is_bam2 == is_bam2
+                && e.chr == chr
+                && e.include_placed_oea == include_placed_oea
+                && win_start >= e.span_start
+                && win_end <= e.span_end
+        })?;
+        // Promote hit to MRU tail without reallocating records.
+        let last = self.entries.len().saturating_sub(1);
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+        }
+        Some(self.entries.len().saturating_sub(1))
+    }
+
+    fn insert(&mut self, entry: Pass2WindowCacheEntry) {
+        if !self.enabled || entry.approx_bytes > self.max_bytes {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= PASS2_WIN_CACHE_SLOTS
+                || self.total_bytes.saturating_add(entry.approx_bytes) > self.max_bytes)
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.approx_bytes);
+        self.entries.push(entry);
+    }
+}
+
+#[inline]
+fn record_aln_end_for_cache(rec: &SamRecord, aln_start: Pos1) -> Pos1 {
+    if (rec.flags & SAM_FLAG_UNMAPPED) != 0 {
+        return aln_start;
+    }
+    if let Some(geom) = parse_cigar_ops_geom(&rec.cigar) {
+        Pos1(
+            aln_start
+                .0
+                .saturating_add(geom.r_aln.saturating_sub(1))
+                .min(i32::MAX as u32),
+        )
+    } else {
+        rec.alignment_end.unwrap_or(aln_start).max(aln_start)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_window_records_cached(
+    bam_spec: &str,
+    is_bam2: bool,
+    chr: &str,
+    chr_len: u32,
+    win_start: Pos1,
+    win_end: Pos1,
+    anchor_pos: Pos1,
+    fallback_radius: u32,
+    include_placed_oea: bool,
+    scan_cap: usize,
+    sink_cfg: &SinkGuardConfig,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+    cache_opt: Option<&mut Pass2WindowCache>,
+    mut on_record: impl FnMut(SamRecord, Pos1, u64),
+) -> Result<bool, VardictError> {
+    let Some(cache) = cache_opt.filter(|c| c.enabled && scan_cap == MAX_PASS2_SCAN_READS) else {
+        return stream_window_records_with_fallback(
+            bam_spec,
+            is_bam2,
+            chr,
+            win_start,
+            win_end,
+            anchor_pos,
+            fallback_radius,
+            include_placed_oea,
+            scan_cap,
+            config,
+            sv_caps,
+            on_record,
+        );
+    };
+    if bam_spec.is_empty() || chr.is_empty() || win_end < win_start {
+        return Ok(false);
+    }
+
+    let replay_entry = |entry: &Pass2WindowCacheEntry,
+                        on_rec: &mut dyn FnMut(SamRecord, Pos1, u64)| {
+        let mut sa_tag_drops = 0u64;
+        for cr in &entry.records {
+            if cr.aln_start <= win_end && cr.aln_end >= win_start {
+                if cr.sa_tag_dropped {
+                    sa_tag_drops = sa_tag_drops.saturating_add(1);
+                }
+                on_rec(cr.rec.clone(), cr.aln_start, cr.qh);
+            }
+        }
+        if sa_tag_drops > 0 {
+            if let Some(tel) = sv_caps {
+                let loc = format!("{chr}:{}-{}", win_start.0, win_end.0);
+                tel.record(
+                    SvCapCategory::BamAuxTagOrOeaCapped,
+                    sa_tag_drops,
+                    Some(&loc),
+                );
+            }
+        }
+    };
+
+    if let Some(idx) = cache.find_covering_idx(
+        bam_spec,
+        is_bam2,
+        chr,
+        include_placed_oea,
+        win_start,
+        win_end,
+    ) {
+        if let Some(entry) = cache.entries.get(idx) {
+            replay_entry(entry, &mut on_record);
+            return Ok(false);
+        }
+    }
+
+    let raw_slab_end = win_end
+        .0
+        .saturating_add(PASS2_WIN_CACHE_SLAB_PAD_BP)
+        .min(i32::MAX as u32);
+    let slab_end_u32 = if chr_len > 0 {
+        raw_slab_end.min(chr_len).max(win_end.0)
+    } else {
+        raw_slab_end.max(win_end.0)
+    };
+    let slab_end = Pos1(slab_end_u32);
+    let sub_paths = pass2_side_paths(config, is_bam2, bam_spec);
+    if !sub_paths.is_empty()
+        && !window_trips_index_sink(bam_spec, chr, win_start, slab_end, sink_cfg, config)
+    {
+        let reject_dup = (config.flag_filter & u32::from(SAM_FLAG_DUP)) != 0;
+        let prefilter = BamPreFilter::from_config(config).with_allow_placed_oea(include_placed_oea);
+        let num_subs = sub_paths.len();
+        let base_sub_cap = scan_cap / num_subs;
+        let rem_sub_cap = scan_cap % num_subs;
+        let mut slab_records: Vec<CachedPass2Record> = Vec::new();
+        let mut slab_bytes = std::mem::size_of::<Pass2WindowCacheEntry>()
+            .saturating_add(bam_spec.len())
+            .saturating_add(chr.len());
+        let mut fill_ok = true;
+        let mut rec_buf = SamRecord::new();
+
+        'fill: for (sub_idx, raw_sub) in sub_paths.into_iter().enumerate() {
+            let sub_cap = base_sub_cap
+                .saturating_add(usize::from(sub_idx < rem_sub_cap))
+                .max(1);
+            let Ok(mut feed) = query_region_iter_with_prefilter(
+                Path::new(raw_sub),
+                chr,
+                win_start.to_zero_based(),
+                Pos0(slab_end.0),
+                config,
+                prefilter,
+            ) else {
+                fill_ok = false;
+                break 'fill;
+            };
+            feed.set_platform_binding(resolve_pass2_platform_binding(is_bam2, sub_idx, config));
+            let mut sub_scanned = 0usize;
+            loop {
+                match feed.next_into(&mut rec_buf) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        fill_ok = false;
+                        break 'fill;
+                    }
+                }
+                if config.hybrid_active()
+                    && rec_buf.platform == Some(crate::hybrid::PlatformTag::Rna)
+                {
+                    continue;
+                }
+                let sa_tag_dropped = feed.last_sa_tag_dropped();
+                let Some(aln_start) =
+                    validate_pass2_streamed_record(&rec_buf, include_placed_oea, reject_dup)
+                else {
+                    continue;
+                };
+                if sub_scanned >= sub_cap {
+                    fill_ok = false;
+                    break 'fill;
+                }
+                let approx_bytes = Pass2WindowCache::approx_record_bytes(&rec_buf);
+                let next_bytes = slab_bytes.saturating_add(approx_bytes);
+                if next_bytes > cache.max_bytes {
+                    fill_ok = false;
+                    break 'fill;
+                }
+                sub_scanned = sub_scanned.saturating_add(1);
+                slab_bytes = next_bytes;
+                let aln_end = record_aln_end_for_cache(&rec_buf, aln_start);
+                let qh = qname_hash(&rec_buf.name);
+                slab_records.push(CachedPass2Record {
+                    rec: std::mem::take(&mut rec_buf),
+                    aln_start,
+                    aln_end,
+                    qh,
+                    sa_tag_dropped,
+                });
+            }
+        }
+
+        if fill_ok {
+            let mut entry_bytes = slab_bytes;
+            let extra_cap_bytes = slab_records
+                .capacity()
+                .saturating_sub(slab_records.len())
+                .saturating_mul(std::mem::size_of::<CachedPass2Record>());
+            entry_bytes = entry_bytes.saturating_add(extra_cap_bytes);
+            if entry_bytes > cache.max_bytes {
+                slab_records.shrink_to_fit();
+                entry_bytes = slab_bytes.saturating_add(
+                    slab_records
+                        .capacity()
+                        .saturating_sub(slab_records.len())
+                        .saturating_mul(std::mem::size_of::<CachedPass2Record>()),
+                );
+            }
+            let entry = Pass2WindowCacheEntry {
+                bam_spec: bam_spec.to_string(),
+                is_bam2,
+                chr: chr.to_string(),
+                include_placed_oea,
+                span_start: win_start,
+                span_end: slab_end,
+                records: slab_records,
+                approx_bytes: entry_bytes,
+            };
+            if entry.approx_bytes <= cache.max_bytes {
+                replay_entry(&entry, &mut on_record);
+                cache.insert(entry);
+                return Ok(false);
+            }
+        }
+    }
+
+    stream_window_records_with_fallback(
+        bam_spec,
+        is_bam2,
+        chr,
+        win_start,
+        win_end,
+        anchor_pos,
+        fallback_radius,
+        include_placed_oea,
+        scan_cap,
+        config,
+        sv_caps,
+        on_record,
+    )
 }
 
 /// Checks whether a new item with priority `key` enters a bounded priority buffer `buf` of
@@ -1889,6 +2340,7 @@ struct CompactPileupObs {
     mean_qual: f64,
     mapq: u8,
     is_rev: bool,
+    platform: Option<crate::hybrid::PlatformTag>,
 }
 
 #[derive(Clone, Debug)]
@@ -1925,6 +2377,7 @@ struct SideFragObs {
     mate_is_rev: Option<bool>,
     mate_mapq: Option<u8>,
     mean_qual: f64,
+    platform: Option<crate::hybrid::PlatformTag>,
 }
 
 #[derive(Clone, Debug)]
@@ -2189,6 +2642,7 @@ struct StreamedBndSampleSide {
 fn stream_bnd_side_sample(
     bam_spec: &str,
     chr: &str,
+    chr_len: u32,
     win_start: Pos1,
     win_end: Pos1,
     is_tumor: bool,
@@ -2199,8 +2653,10 @@ fn stream_bnd_side_sample(
     cluster_radius: u32,
     max_normal_tlen: u32,
     scan_cap: usize,
+    sink_cfg: &SinkGuardConfig,
     config: &Config,
     sv_caps: Option<&SvCapTelemetry>,
+    cache_opt: Option<&mut Pass2WindowCache>,
 ) -> Result<StreamedBndSampleSide, VardictError> {
     let self_tid = if is_side1 { cand.tid1 } else { cand.tid2 };
     let bp_est = if is_side1 { cand.bp1_est } else { cand.bp2_est };
@@ -2228,17 +2684,21 @@ fn stream_bnd_side_sample(
     let mut window_reads_capped = false;
     let mut sa_seg_drops = 0u64;
 
-    let scan_truncated = stream_window_records_with_fallback(
+    let scan_truncated = stream_window_records_cached(
         bam_spec,
+        !is_tumor,
         chr,
+        chr_len,
         win_start,
         win_end,
         bp_est,
         search_rad,
         false,
         scan_cap,
+        sink_cfg,
         config,
         sv_caps,
+        cache_opt,
         |rec, aln_start, qh| {
             let Some(geom) = parse_cigar_ops_geom(&rec.cigar) else {
                 return;
@@ -2378,6 +2838,7 @@ fn stream_bnd_side_sample(
                                 mate_is_rev: mate_rev,
                                 mate_mapq: mate_mq,
                                 mean_qual: rec_q,
+                                platform: rec.platform,
                             },
                         );
                     }
@@ -2395,6 +2856,7 @@ fn stream_bnd_side_sample(
                         mean_qual: rec_q,
                         mapq: mq,
                         is_rev: rec_is_rev,
+                        platform: rec.platform,
                     });
                 } else {
                     window_reads_capped = true;
@@ -2633,6 +3095,7 @@ fn stream_and_analyze_side_window(
         cand,
         chrom1,
         chrom2,
+        0,
         win_start,
         win_end,
         ref_seq,
@@ -2644,17 +3107,21 @@ fn stream_and_analyze_side_window(
         max_normal_tlen,
         scan_cap,
         max_window_bytes,
+        &SinkGuardConfig::default(),
         config,
+        None,
         None,
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_and_analyze_side_window_with_caps(
     is_side1: bool,
     cand: &BndClusterCandidate,
     chrom1: &str,
     chrom2: &str,
+    self_chr_len: u32,
     win_start: Pos1,
     win_end: Pos1,
     mut ref_seq: Vec<u8>,
@@ -2666,9 +3133,11 @@ fn stream_and_analyze_side_window_with_caps(
     max_normal_tlen: u32,
     scan_cap: usize,
     max_window_bytes: usize,
+    sink_cfg: &SinkGuardConfig,
     config: &Config,
     sv_caps: Option<&SvCapTelemetry>,
     observed_paired_out: Option<&mut bool>,
+    mut cache_opt: Option<&mut Pass2WindowCache>,
 ) -> Result<SideWindowEvidence, VardictError> {
     let self_chr = if is_side1 { chrom1 } else { chrom2 };
     let bp_est = if is_side1 { cand.bp1_est } else { cand.bp2_est };
@@ -2681,6 +3150,7 @@ fn stream_and_analyze_side_window_with_caps(
     let tumor_scan = stream_bnd_side_sample(
         tumor_bam_spec,
         self_chr,
+        self_chr_len,
         win_start,
         win_end,
         true,
@@ -2691,8 +3161,10 @@ fn stream_and_analyze_side_window_with_caps(
         cluster_radius,
         max_normal_tlen,
         scan_cap,
+        sink_cfg,
         config,
         sv_caps,
+        cache_opt.as_deref_mut(),
     )?;
 
     let pick_mode = |hist: &BTreeMap<u32, u32>, min_votes: u32| -> Option<Pos1> {
@@ -2783,6 +3255,7 @@ fn stream_and_analyze_side_window_with_caps(
             let normal_scan = stream_bnd_side_sample(
                 normal_bam_spec,
                 self_chr,
+                self_chr_len,
                 win_start,
                 win_end,
                 false,
@@ -2793,8 +3266,10 @@ fn stream_and_analyze_side_window_with_caps(
                 cluster_radius,
                 max_normal_tlen,
                 scan_cap,
+                sink_cfg,
                 config,
                 sv_caps,
+                cache_opt,
             )?;
             any_scan_truncated |= normal_scan.scan_truncated;
             any_window_reads_capped |= normal_scan.window_reads_capped;
@@ -4224,6 +4699,7 @@ struct PendingBndSide {
     normal_sr: u32,
     normal_sp: u32,
     qual: f64,
+    plat_stats: Option<Box<crate::hybrid::PlatformCounts>>,
 }
 
 impl PendingBndSide {
@@ -4278,6 +4754,7 @@ impl PendingBndSide {
             filter,
             status,
             qual: self.qual,
+            plat_stats: self.plat_stats,
         }
     }
 }
@@ -5593,6 +6070,57 @@ fn evaluate_and_build_bnd_event_with_marks(
     let qual1 = compute_vcf_qual(vd, mean_qual1, exact_tie);
     let qual2 = compute_vcf_qual(vd, mean_qual2, exact_tie);
 
+    let build_bnd_plat_stats =
+        |primary: &SideWindowEvidence, secondary: &SideWindowEvidence, bp_pos: Pos1| {
+            if !config.hybrid_active() {
+                return None;
+            }
+            let mut pc = crate::hybrid::PlatformCounts::default();
+            for (&qh, frag) in &tumor_pair_frags {
+                if !((precise_verified && frag.has_sr) || frag.has_dp) {
+                    continue;
+                }
+                let obs_opt = primary
+                    .tumor_frags
+                    .get(&qh)
+                    .or_else(|| secondary.tumor_frags.get(&qh));
+                if let Some(obs) = obs_opt {
+                    if let Some(tag) = obs.platform {
+                        let idx = tag.idx();
+                        if let Some(v) = pc.vd.get_mut(idx) {
+                            *v = v.saturating_add(1);
+                        }
+                        if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(obs.mapq));
+                        }
+                    }
+                }
+            }
+            for pobs in &primary.tumor_pileup_obs {
+                if pobs.aln_start <= bp_pos.0 && bp_pos.0 <= pobs.aln_end {
+                    if let Some(tag) = pobs.platform {
+                        let idx = tag.idx();
+                        if let Some(d) = pc.dp.get_mut(idx) {
+                            *d = d.saturating_add(1);
+                        }
+                        if let Some(m) = pc.site_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(pobs.mapq));
+                        }
+                    }
+                }
+            }
+            for p in 0..crate::hybrid::PLATFORM_TAG_COUNT {
+                if let (Some(dp_p), Some(&vd_p)) = (pc.dp.get_mut(p), pc.vd.get(p)) {
+                    if *dp_p < vd_p {
+                        *dp_p = vd_p;
+                    }
+                }
+            }
+            Some(Box::new(pc))
+        };
+    let plat_stats1 = build_bnd_plat_stats(side1, side2, bp1);
+    let plat_stats2 = build_bnd_plat_stats(side2, side1, bp2);
+
     let mut s1 = PendingBndSide {
         tid: cand.tid1,
         chrom: chrom1.to_string(),
@@ -5622,6 +6150,7 @@ fn evaluate_and_build_bnd_event_with_marks(
         normal_sr: if is_somatic { normal_sr } else { 0 },
         normal_sp: if is_somatic { normal_sp } else { 0 },
         qual: qual1,
+        plat_stats: plat_stats1,
     };
     let mut s2 = PendingBndSide {
         tid: cand.tid2,
@@ -5652,6 +6181,7 @@ fn evaluate_and_build_bnd_event_with_marks(
         normal_sr: if is_somatic { normal_sr } else { 0 },
         normal_sp: if is_somatic { normal_sp } else { 0 },
         qual: qual2,
+        plat_stats: plat_stats2,
     };
 
     let raw_tumor_dp_mols =
@@ -5715,6 +6245,7 @@ struct RescuedCandidateMeta<'a> {
     is_unplaced_oea: bool,
 }
 
+#[cfg(test)]
 fn build_rescued_ins_from_scored_haplotypes(
     tid: u32,
     chrom: &str,
@@ -5738,17 +6269,101 @@ fn build_rescued_ins_from_scored_haplotypes(
     config: &Config,
     sv_caps: Option<&SvCapTelemetry>,
 ) -> Option<Pass2RescuedIns> {
-    let loc = sv_caps.map(|_| format!("{chrom}:{}", pos.0));
-    let (support, detailed_scores) = score_reads_against_haplotypes_detailed_with_caps(
+    build_rescued_ins_inner(
+        tid,
+        chrom,
+        pos,
+        ref_allele,
+        alt_allele,
+        sv_len,
+        imprecise,
         ref_hap,
         alt_hap,
+        None,
         score_reads,
+        metas,
+        raw_tumor_dp_at_pos,
+        raw_tumor_ref_fwd,
+        raw_tumor_ref_rev,
+        raw_normal_dp_at_pos,
+        raw_normal_ref_fwd,
+        raw_normal_ref_rev,
         score_cfg,
+        is_somatic,
+        config,
         sv_caps,
-        loc.as_deref(),
-    )?;
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Pass 2 rescued-insertion builder shares scoring, depth, and optional event-level breakpoint verification"
+)]
+fn build_rescued_ins_inner(
+    tid: u32,
+    chrom: &str,
+    pos: Pos1,
+    ref_allele: Vec<u8>,
+    alt_allele: Vec<u8>,
+    sv_len: i32,
+    imprecise: bool,
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    event_ctx: Option<(&AlignedSvEvent, &[u8], Pos1)>,
+    score_reads: &[ScoreRead<'_>],
+    metas: &[RescuedCandidateMeta<'_>],
+    raw_tumor_dp_at_pos: u32,
+    raw_tumor_ref_fwd: u32,
+    raw_tumor_ref_rev: u32,
+    raw_normal_dp_at_pos: u32,
+    raw_normal_ref_fwd: u32,
+    raw_normal_ref_rev: u32,
+    score_cfg: &SvScoreConfig,
+    is_somatic: bool,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+) -> Option<Pass2RescuedIns> {
+    let loc = sv_caps.map(|_| format!("{chrom}:{}", pos.0));
+    let (support, detailed_scores) = if let Some((ev, ref_seq, ref_start)) = event_ctx {
+        score_event_reads_detailed_cached_with_caps(
+            ref_seq,
+            ref_start,
+            ev,
+            score_reads,
+            score_cfg,
+            None,
+            sv_caps,
+            loc.as_deref(),
+        )?
+    } else {
+        score_reads_against_haplotypes_detailed_with_caps(
+            ref_hap,
+            alt_hap,
+            score_reads,
+            score_cfg,
+            sv_caps,
+            loc.as_deref(),
+        )?
+    };
     if !support.passes_margin_gate {
         return None;
+    }
+    if let Some((ev, ref_seq, ref_start)) = event_ctx {
+        if is_unspanned_ref_homopolymer_expansion(
+            ev,
+            ref_seq,
+            ref_start,
+            score_reads
+                .iter()
+                .zip(detailed_scores.iter())
+                .filter_map(|(r, so)| {
+                    (!r.is_placed_oea
+                        && matches!(so, Some((sc, _)) if sc.class == ReadSupportClass::Alt))
+                    .then_some(r.seq)
+                }),
+        ) {
+            return None;
+        }
     }
 
     let mut sr = 0u32;
@@ -5814,6 +6429,9 @@ fn build_rescued_ins_from_scored_haplotypes(
     }
     let alt_fwd = support.alt_fwd;
     let alt_rev = vd.saturating_sub(alt_fwd);
+    if event_ctx.is_some() && sp < 2 {
+        return None;
+    }
     let dp = raw_tumor_dp_at_pos.max(
         raw_tumor_ref_fwd
             .saturating_add(raw_tumor_ref_rev)
@@ -5966,6 +6584,7 @@ struct StreamedOeaSampleWindow {
     window_reads_capped: bool,
 }
 
+#[cfg(test)]
 fn stream_oea_window_sample(
     bam_spec: &str,
     chr: &str,
@@ -5979,6 +6598,44 @@ fn stream_oea_window_sample(
     config: &Config,
     sv_caps: Option<&SvCapTelemetry>,
 ) -> Result<StreamedOeaSampleWindow, VardictError> {
+    let sink_cfg = SinkGuardConfig::default();
+    stream_oea_window_sample_cached(
+        bam_spec,
+        false,
+        chr,
+        0,
+        win_start,
+        win_end,
+        pos_est,
+        ref_lo,
+        ref_hi,
+        unplaced_map,
+        scan_cap,
+        &sink_cfg,
+        config,
+        sv_caps,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_oea_window_sample_cached(
+    bam_spec: &str,
+    is_bam2: bool,
+    chr: &str,
+    chr_len: u32,
+    win_start: Pos1,
+    win_end: Pos1,
+    pos_est: Pos1,
+    ref_lo: u32,
+    ref_hi: u32,
+    unplaced_map: &BTreeMap<u64, Vec<UnplacedOeaRead>>,
+    scan_cap: usize,
+    sink_cfg: &SinkGuardConfig,
+    config: &Config,
+    sv_caps: Option<&SvCapTelemetry>,
+    cache_opt: Option<&mut Pass2WindowCache>,
+) -> Result<StreamedOeaSampleWindow, VardictError> {
     let span_lo = pos_est.0.saturating_sub(16).max(win_start.0);
     let span_hi = pos_est.0.saturating_add(16).min(win_end.0);
     let span_near_lo = pos_est.0.saturating_sub(OEA_FALLBACK_RADIUS_BP);
@@ -5990,17 +6647,21 @@ fn stream_oea_window_sample(
     let mut arrival_seq = 0usize;
     let mut window_reads_capped = false;
 
-    let scan_truncated = stream_window_records_with_fallback(
+    let scan_truncated = stream_window_records_cached(
         bam_spec,
+        is_bam2,
         chr,
+        chr_len,
         win_start,
         win_end,
         pos_est,
         OEA_FALLBACK_RADIUS_BP,
         true,
         scan_cap,
+        sink_cfg,
         config,
         sv_caps,
+        cache_opt,
         |rec, aln_start, qh| {
             arrival_seq = arrival_seq.saturating_add(1);
             let cur_seq = arrival_seq;
@@ -6285,6 +6946,23 @@ fn has_reference_contig(
         || fasta_contigs.is_none_or(|s| s.contains(chrom))
 }
 
+fn scan_one_unplaced_eof(
+    bam_spec: &str,
+    is_bam2: bool,
+    needed_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &Config,
+) -> Result<(Vec<UnplacedOeaRead>, bool, u64), VardictError> {
+    query_unplaced_unmapped_bounded_for_side_with_telemetry(
+        bam_spec,
+        is_bam2,
+        needed_hashes,
+        budget,
+        config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rescue_eof_unplaced_oea_insertions(
     graph: &GlobalSvGraph,
     tumor_bam_spec: &str,
@@ -6298,6 +6976,9 @@ fn rescue_eof_unplaced_oea_insertions(
     mut rescued: Vec<Pass2RescuedIns>,
     reference: &mut Reference,
     sink_cfg: &SinkGuardConfig,
+    pool: Option<&rayon::ThreadPool>,
+    effective_threads: usize,
+    max_retained_bytes: usize,
     config: &Config,
     windows_sunk: &mut usize,
     windows_refined: &mut usize,
@@ -6363,16 +7044,31 @@ fn rescue_eof_unplaced_oea_insertions(
     let oea_flank_bp = dynamic_pass2_window_flank_bp(max_normal_tlen);
     let max_oea_span_bp = dynamic_max_oea_window_span_bp(oea_flank_bp);
     let budget = UnplacedScanBudget::for_max_read_len(graph.max_read_len());
-    let tumor_unplaced_map = if needed_hashes.is_empty() {
-        BTreeMap::new()
-    } else if let Some(tel) = sv_caps {
-        let (tumor_unplaced, tumor_eof_truncated, tumor_oversized) =
-            query_unplaced_unmapped_bounded_with_telemetry(
-                tumor_bam_spec,
-                needed_hashes,
-                &budget,
-                config,
-            )?;
+    let need_normal_scan = !needed_hashes.is_empty() && is_somatic && !normal_bam_spec.is_empty();
+
+    let (tumor_scan_res, normal_scan_res) = if needed_hashes.is_empty() {
+        (Ok((Vec::new(), false, 0)), Ok((Vec::new(), false, 0)))
+    } else if need_normal_scan {
+        if let Some(tp) = pool {
+            tp.join(
+                || scan_one_unplaced_eof(tumor_bam_spec, false, needed_hashes, &budget, config),
+                || scan_one_unplaced_eof(normal_bam_spec, true, needed_hashes, &budget, config),
+            )
+        } else {
+            (
+                scan_one_unplaced_eof(tumor_bam_spec, false, needed_hashes, &budget, config),
+                scan_one_unplaced_eof(normal_bam_spec, true, needed_hashes, &budget, config),
+            )
+        }
+    } else {
+        (
+            scan_one_unplaced_eof(tumor_bam_spec, false, needed_hashes, &budget, config),
+            Ok((Vec::new(), false, 0)),
+        )
+    };
+
+    let (tumor_unplaced, tumor_eof_truncated, tumor_oversized) = tumor_scan_res?;
+    if let Some(tel) = sv_caps {
         if tumor_eof_truncated {
             tel.record(
                 SvCapCategory::Pass2ScanTruncatedWindows,
@@ -6387,59 +7083,62 @@ fn rescue_eof_unplaced_oea_insertions(
                 Some("tumor:unplaced_eof"),
             );
         }
-        index_unplaced_by_qname(tumor_unplaced)
+    }
+    let tumor_unplaced_map = if tumor_unplaced.is_empty() {
+        BTreeMap::new()
     } else {
-        let tumor_unplaced =
-            query_unplaced_unmapped_bounded(tumor_bam_spec, needed_hashes, &budget, config)?;
         index_unplaced_by_qname(tumor_unplaced)
     };
 
-    let normal_unplaced_map = if !needed_hashes.is_empty()
-        && is_somatic
-        && !normal_bam_spec.is_empty()
-    {
-        if let Some(tel) = sv_caps {
-            let (normal_unplaced, normal_eof_truncated, normal_oversized) =
-                query_unplaced_unmapped_bounded_with_telemetry(
-                    normal_bam_spec,
-                    needed_hashes,
-                    &budget,
-                    config,
-                )?;
-            if normal_eof_truncated {
-                tel.record(
-                    SvCapCategory::Pass2ScanTruncatedWindows,
-                    1,
-                    Some("normal:unplaced_eof"),
-                );
-            }
-            if normal_oversized > 0 {
-                tel.record(
-                    SvCapCategory::BamAuxTagOrOeaCapped,
-                    normal_oversized,
-                    Some("normal:unplaced_eof"),
-                );
-            }
-            index_unplaced_by_qname(normal_unplaced)
-        } else {
-            let normal_unplaced =
-                query_unplaced_unmapped_bounded(normal_bam_spec, needed_hashes, &budget, config)?;
-            index_unplaced_by_qname(normal_unplaced)
+    let (normal_unplaced, normal_eof_truncated, normal_oversized) = normal_scan_res?;
+    if let Some(tel) = sv_caps {
+        if normal_eof_truncated {
+            tel.record(
+                SvCapCategory::Pass2ScanTruncatedWindows,
+                1,
+                Some("normal:unplaced_eof"),
+            );
         }
-    } else {
+        if normal_oversized > 0 {
+            tel.record(
+                SvCapCategory::BamAuxTagOrOeaCapped,
+                normal_oversized,
+                Some("normal:unplaced_eof"),
+            );
+        }
+    }
+    let normal_unplaced_map = if normal_unplaced.is_empty() {
         BTreeMap::new()
+    } else {
+        index_unplaced_by_qname(normal_unplaced)
     };
 
     let asm_cfg: SvAssemblerConfig = DEFAULT_SV_ASSEMBLER_CONFIG;
+    let eff_min_mapq = config
+        .map_qual
+        .map_or(SHORT_READ_DEFAULT_MIN_MEAN_MAPQ, f64::from)
+        .max(config.out_mapq)
+        .clamp(0.0, 255.0);
     let score_cfg = SvScoreConfig {
         min_score_margin: PASS2_MIN_SCORE_MARGIN,
         min_alt_reads: 2,
-        min_mean_mapq: 10.0,
+        min_mean_mapq: eff_min_mapq,
         rescue_reverse_complement_oea: true,
         ..DEFAULT_SV_SCORE_CONFIG
     };
+    let chunk_cap = (effective_threads.saturating_mul(2)).clamp(1, PASS2_MAX_PARALLEL_CHUNK_LEN);
 
-    for (tid, tid_loci) in loci_by_tid {
+    struct PreparedOeaLocus {
+        locus: OeaInsLocus,
+        win_start: Pos1,
+        win_end: Pos1,
+        ref_lo: u32,
+        ref_hi: u32,
+        ref_seq: Vec<u8>,
+        ref_start: Pos1,
+    }
+
+    for (tid, mut tid_loci) in loci_by_tid {
         let Some((chrom, chr_len)) = contigs.get(&tid) else {
             continue;
         };
@@ -6460,513 +7159,459 @@ fn rescue_eof_unplaced_oea_insertions(
         let _pin_n = (is_somatic && !normal_bam_spec.is_empty())
             .then(|| pin_cram_contig_for_spec(normal_bam_spec, chrom, config));
 
+        tid_loci.sort_by_key(|l| (l.pos_est, l.window_start, l.window_end));
+        let initial_mei_for_tid: Vec<Pass2RescuedIns> =
+            rescued.iter().filter(|r| r.tid == tid).cloned().collect();
+
+        // Partition `tid_loci` into spatially independent connected components separated by
+        // `> 2 * OEA_ASM_REF_FLANK_BP + OEA_LOCAL_SV_DEDUP_RADIUS_BP` so parallel workers never
+        // share `is_near_existing_sv_pos(&rescued)` state and match `-th 1` bit-for-bit.
+        let mut components: Vec<Vec<OeaInsLocus>> = Vec::new();
         for locus in tid_loci {
-            let raw_lo = locus
-                .window_start
-                .0
-                .min(locus.pos_est.0)
-                .saturating_sub(oea_flank_bp)
-                .max(1);
-            let unclamped_hi = locus
-                .window_end
-                .0
-                .max(locus.pos_est.0)
-                .saturating_add(oea_flank_bp);
-            let mut win_lo = raw_lo;
-            let mut win_hi = if *chr_len > 0 {
-                unclamped_hi.min(*chr_len).max(win_lo)
+            let attach = components
+                .last()
+                .and_then(|comp| comp.last())
+                .is_some_and(|prev| {
+                    locus.pos_est.0.saturating_sub(prev.pos_est.0) <= OEA_COMPONENT_GAP_BP
+                });
+            if attach {
+                if let Some(last) = components.last_mut() {
+                    last.push(locus);
+                }
             } else {
-                unclamped_hi.max(win_lo)
-            };
-            if win_hi.saturating_sub(win_lo) > max_oea_span_bp {
-                if let Some(tel) = sv_caps {
-                    let loc = format!("{chrom}:{win_lo}-{win_hi}");
-                    tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
-                }
-                let half = max_oea_span_bp / 2;
-                win_lo = locus.pos_est.0.saturating_sub(half).max(1);
-                win_hi = win_lo.saturating_add(max_oea_span_bp);
-                if *chr_len > 0 {
-                    win_hi = win_hi.min(*chr_len).max(win_lo);
-                }
+                components.push(vec![locus]);
             }
-            let win_start = Pos1(win_lo);
-            let win_end = Pos1(win_hi);
+        }
 
-            if window_trips_crai_sink(tumor_bam_spec, chrom, win_start, win_end, sink_cfg, config)
-                || (is_somatic
-                    && !normal_bam_spec.is_empty()
-                    && window_trips_crai_sink(
-                        normal_bam_spec,
-                        chrom,
-                        win_start,
-                        win_end,
-                        sink_cfg,
-                        config,
-                    ))
-            {
-                *windows_sunk = windows_sunk.saturating_add(1);
-                if let Some(tel) = sv_caps {
-                    let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
-                    tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
-                }
-                continue;
-            }
+        let eval_component = |prepared: Vec<PreparedOeaLocus>,
+                              cache: &mut Pass2WindowCache|
+         -> Result<(Vec<Pass2RescuedIns>, usize), VardictError> {
+            let mut comp_rescued: Vec<Pass2RescuedIns> = Vec::new();
+            let mut comp_refined = 0usize;
+            for item in prepared {
+                let locus = item.locus;
+                let win_start = item.win_start;
+                let win_end = item.win_end;
+                let ref_lo = item.ref_lo;
+                let ref_hi = item.ref_hi;
+                let ref_seq = item.ref_seq;
+                let ref_start = item.ref_start;
 
-            let ref_lo = locus.pos_est.0.saturating_sub(OEA_ASM_REF_FLANK_BP).max(1);
-            let ref_hi = locus.pos_est.0.saturating_add(OEA_ASM_REF_FLANK_BP);
-            let Some((ref_seq, ref_start)) =
-                load_pinned_reference_window(reference, chrom, *chr_len, ref_lo, ref_hi, config)?
-            else {
-                continue;
-            };
-
-            let tumor_scan = stream_oea_window_sample(
-                tumor_bam_spec,
-                chrom,
-                win_start,
-                win_end,
-                locus.pos_est,
-                ref_lo,
-                ref_hi,
-                &tumor_unplaced_map,
-                MAX_PASS2_SCAN_READS,
-                config,
-                sv_caps,
-            )?;
-            let normal_scan = if is_somatic && !normal_bam_spec.is_empty() {
-                stream_oea_window_sample(
-                    normal_bam_spec,
+                let tumor_scan = stream_oea_window_sample_cached(
+                    tumor_bam_spec,
+                    false,
                     chrom,
+                    *chr_len,
                     win_start,
                     win_end,
                     locus.pos_est,
                     ref_lo,
                     ref_hi,
-                    &normal_unplaced_map,
+                    &tumor_unplaced_map,
                     MAX_PASS2_SCAN_READS,
+                    sink_cfg,
                     config,
                     sv_caps,
-                )?
-            } else {
-                StreamedOeaSampleWindow {
-                    retained_records: Vec::new(),
-                    pileup_obs: Vec::new(),
-                    scan_truncated: false,
-                    window_reads_capped: false,
-                }
-            };
-            if tumor_scan.scan_truncated
-                || normal_scan.scan_truncated
-                || tumor_scan.window_reads_capped
-                || normal_scan.window_reads_capped
-            {
-                if let Some(tel) = sv_caps {
-                    let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
-                    if tumor_scan.scan_truncated || normal_scan.scan_truncated {
-                        tel.record(SvCapCategory::Pass2ScanTruncatedWindows, 1, Some(&loc));
-                    }
-                    if tumor_scan.window_reads_capped || normal_scan.window_reads_capped {
-                        tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
-                    }
-                }
-            }
-            let tumor_records = tumor_scan.retained_records;
-            let normal_records = normal_scan.retained_records;
-            *windows_refined = windows_refined.saturating_add(1);
-
-            // Pair OEA anchors in `[win_start, win_end]` with their EOF `*` unplaced mates
-            // and index anchor MAPQs by `qname_hash` for placed (`0x4`) OEA mates lacking `MQ:i:`.
-            let mut tumor_anchor_mq_by_qh: BTreeMap<u64, u8> = BTreeMap::new();
-            let mut paired_tumor_unplaced: Vec<(&UnplacedOeaRead, u8)> = Vec::new();
-            let mut seen_t_unplaced: BTreeSet<(u64, u16)> = BTreeSet::new();
-            for rec in &tumor_records {
-                if (rec.flags & SAM_FLAG_UNMAPPED) != 0
-                    || (rec.flags & SAM_FLAG_PAIRED) == 0
-                    || (rec.flags & SAM_FLAG_MATE_UNMAPPED) == 0
-                    || rec.name.is_empty()
-                {
-                    continue;
-                }
-                let qh = qname_hash(&rec.name);
-                let anchor_mq = sanitize_mapq(rec.mapping_quality);
-                tumor_anchor_mq_by_qh
-                    .entry(qh)
-                    .and_modify(|m| *m = (*m).max(anchor_mq))
-                    .or_insert(anchor_mq);
-                let anchor_mate_bits = rec.flags & 0x00C0;
-                if let Some(mates) = tumor_unplaced_map.get(&qh) {
-                    for u in mates {
-                        let u_bits = u.flags & 0x00C0;
-                        if anchor_mate_bits != 0 && u_bits != 0 && u_bits == anchor_mate_bits {
-                            continue;
-                        }
-                        if seen_t_unplaced.insert((u.qname_hash, u_bits)) {
-                            paired_tumor_unplaced.push((u, anchor_mq));
-                        }
-                    }
-                }
-            }
-            let has_local_tumor_oea_or_clip = tumor_records.iter().any(|rec| {
-                if (rec.flags & SAM_FLAG_UNMAPPED) != 0 {
-                    true
-                } else {
-                    parse_cigar_ops_geom(&rec.cigar)
-                        .is_some_and(|g| g.lead_soft.max(g.trail_soft) >= MIN_SA_CLIP_BP)
-                }
-            });
-            if paired_tumor_unplaced.is_empty() && !has_local_tumor_oea_or_clip {
-                continue;
-            }
-
-            let mut normal_anchor_mq_by_qh: BTreeMap<u64, u8> = BTreeMap::new();
-            let mut paired_normal_unplaced: Vec<(&UnplacedOeaRead, u8)> = Vec::new();
-            let mut seen_n_unplaced: BTreeSet<(u64, u16)> = BTreeSet::new();
-            for rec in &normal_records {
-                if (rec.flags & SAM_FLAG_UNMAPPED) != 0
-                    || (rec.flags & SAM_FLAG_PAIRED) == 0
-                    || (rec.flags & SAM_FLAG_MATE_UNMAPPED) == 0
-                    || rec.name.is_empty()
-                {
-                    continue;
-                }
-                let qh = qname_hash(&rec.name);
-                let anchor_mq = sanitize_mapq(rec.mapping_quality);
-                normal_anchor_mq_by_qh
-                    .entry(qh)
-                    .and_modify(|m| *m = (*m).max(anchor_mq))
-                    .or_insert(anchor_mq);
-                let anchor_mate_bits = rec.flags & 0x00C0;
-                if let Some(mates) = normal_unplaced_map.get(&qh) {
-                    for u in mates {
-                        let u_bits = u.flags & 0x00C0;
-                        if anchor_mate_bits != 0 && u_bits != 0 && u_bits == anchor_mate_bits {
-                            continue;
-                        }
-                        if seen_n_unplaced.insert((u.qname_hash, u_bits)) {
-                            paired_normal_unplaced.push((u, anchor_mq));
-                        }
-                    }
-                }
-            }
-
-            let mut asm_reads: Vec<AsmRead<'_>> = Vec::with_capacity(
-                tumor_records
-                    .len()
-                    .saturating_add(normal_records.len())
-                    .saturating_add(paired_tumor_unplaced.len())
-                    .saturating_add(paired_normal_unplaced.len()),
-            );
-            let mut score_reads: Vec<ScoreRead<'_>> = Vec::with_capacity(asm_reads.capacity());
-            let mut metas: Vec<RescuedCandidateMeta<'_>> = Vec::with_capacity(asm_reads.capacity());
-
-            for rec in &tumor_records {
-                let is_oea = (rec.flags & SAM_FLAG_UNMAPPED) != 0;
-                let mq = if is_oea {
-                    0
-                } else {
-                    sanitize_mapq(rec.mapping_quality)
-                };
-                let is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
-                asm_reads.push(AsmRead::new(
-                    &rec.sequence,
-                    QualSlice::Phred33(&rec.quality_scores),
-                    true,
-                    is_oea,
-                ));
-                let mut sr = ScoreRead::tumor(
-                    &rec.sequence,
-                    QualSlice::Phred33(&rec.quality_scores),
-                    is_rev,
-                    mq,
-                );
-                if is_oea {
-                    let eff_anchor_mq = rec.mq.filter(|&m| m != u8::MAX).or_else(|| {
-                        (!rec.name.is_empty())
-                            .then(|| tumor_anchor_mq_by_qh.get(&qname_hash(&rec.name)).copied())
-                            .flatten()
-                    });
-                    sr = sr.with_placed_oea(true, eff_anchor_mq);
-                }
-                score_reads.push(sr);
-                metas.push(RescuedCandidateMeta {
-                    qual_ascii: &rec.quality_scores,
-                    is_unplaced_oea: is_oea,
-                });
-            }
-            for &(u, anchor_mq) in &paired_tumor_unplaced {
-                asm_reads.push(AsmRead::tumor_oea(&u.seq, QualSlice::Phred33(&u.qual)));
-                score_reads.push(
-                    ScoreRead::tumor(
-                        &u.seq,
-                        QualSlice::Phred33(&u.qual),
-                        (u.flags & SAM_FLAG_REVERSE) != 0,
-                        0,
-                    )
-                    .with_placed_oea(true, Some(anchor_mq)),
-                );
-                metas.push(RescuedCandidateMeta {
-                    qual_ascii: &u.qual,
-                    is_unplaced_oea: true,
-                });
-            }
-            for rec in &normal_records {
-                let is_oea = (rec.flags & SAM_FLAG_UNMAPPED) != 0;
-                let mq = if is_oea {
-                    0
-                } else {
-                    sanitize_mapq(rec.mapping_quality)
-                };
-                let is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
-                asm_reads.push(AsmRead::new(
-                    &rec.sequence,
-                    QualSlice::Phred33(&rec.quality_scores),
-                    false,
-                    is_oea,
-                ));
-                let mut sr = ScoreRead::normal(
-                    &rec.sequence,
-                    QualSlice::Phred33(&rec.quality_scores),
-                    is_rev,
-                    mq,
-                );
-                if is_oea {
-                    let eff_anchor_mq = rec.mq.filter(|&m| m != u8::MAX).or_else(|| {
-                        (!rec.name.is_empty())
-                            .then(|| normal_anchor_mq_by_qh.get(&qname_hash(&rec.name)).copied())
-                            .flatten()
-                    });
-                    sr = sr.with_placed_oea(true, eff_anchor_mq);
-                }
-                score_reads.push(sr);
-                metas.push(RescuedCandidateMeta {
-                    qual_ascii: &rec.quality_scores,
-                    is_unplaced_oea: is_oea,
-                });
-            }
-            for &(u, anchor_mq) in &paired_normal_unplaced {
-                asm_reads.push(AsmRead::normal_oea(&u.seq, QualSlice::Phred33(&u.qual)));
-                score_reads.push(
-                    ScoreRead::normal(
-                        &u.seq,
-                        QualSlice::Phred33(&u.qual),
-                        (u.flags & SAM_FLAG_REVERSE) != 0,
-                        0,
-                    )
-                    .with_placed_oea(true, Some(anchor_mq)),
-                );
-                metas.push(RescuedCandidateMeta {
-                    qual_ascii: &u.qual,
-                    is_unplaced_oea: true,
-                });
-            }
-
-            let (mut contigs_out, mut asm_caps) =
-                assemble_local_contigs_with_caps(&ref_seq, ref_start, &asm_reads, &asm_cfg)?;
-            if contigs_out.is_empty() {
-                let (k_contigs, k_caps) = assemble_local_contigs_at_k_with_caps(
-                    &ref_seq,
-                    ref_start,
-                    &asm_reads,
-                    FALLBACK_SHORT_CLIP_K,
-                    &asm_cfg,
+                    Some(cache),
                 )?;
-                contigs_out = k_contigs;
-                asm_caps.merge(k_caps);
-            }
-            if asm_caps.any() {
-                if let Some(tel) = sv_caps {
-                    let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
-                    if asm_caps.graph_kmers_capped {
-                        tel.record(SvCapCategory::AsmGraphKmersCappedWindows, 1, Some(&loc));
+                let normal_scan = if is_somatic && !normal_bam_spec.is_empty() {
+                    stream_oea_window_sample_cached(
+                        normal_bam_spec,
+                        true,
+                        chrom,
+                        *chr_len,
+                        win_start,
+                        win_end,
+                        locus.pos_est,
+                        ref_lo,
+                        ref_hi,
+                        &normal_unplaced_map,
+                        MAX_PASS2_SCAN_READS,
+                        sink_cfg,
+                        config,
+                        sv_caps,
+                        Some(cache),
+                    )?
+                } else {
+                    StreamedOeaSampleWindow {
+                        retained_records: Vec::new(),
+                        pileup_obs: Vec::new(),
+                        scan_truncated: false,
+                        window_reads_capped: false,
                     }
-                    if asm_caps.search_truncated {
-                        tel.record(SvCapCategory::AsmSearchTruncatedWindows, 1, Some(&loc));
-                    }
-                    if asm_caps.candidate_paths_capped {
-                        tel.record(SvCapCategory::AsmCandidatePathsCappedWindows, 1, Some(&loc));
-                    }
-                }
-            }
-
-            let mut best_rescued: Option<(u32, i32, Pass2RescuedIns)> = None;
-            let oea_loc = sv_caps.map(|_| format!("{chrom}:{}-{}", win_start.0, win_end.0));
-            for contig in &contigs_out {
-                let Some(ev) = align_assembled_contig_to_insertion(
-                    &ref_seq,
-                    ref_start,
-                    contig,
-                    sv_caps,
-                    oea_loc.as_deref(),
-                ) else {
-                    continue;
                 };
-                if !unrestricted_bed
-                    && !normalized_bed
-                        .get(&tid)
-                        .is_some_and(|ivs| sorted_disjoint_contains(ivs, ev.pos))
+                if tumor_scan.scan_truncated
+                    || normal_scan.scan_truncated
+                    || tumor_scan.window_reads_capped
+                    || normal_scan.window_reads_capped
                 {
-                    continue;
-                }
-                if is_near_existing_sv_pos(
-                    existing_local_sv_positions.get(&tid),
-                    &rescued,
-                    tid,
-                    ev.pos,
-                ) {
-                    continue;
-                }
-                let Some((ref_hap, alt_hap)) = build_haplotype_pair(
-                    &ref_seq,
-                    ref_start,
-                    ev.pos,
-                    &ev.ref_allele,
-                    &ev.alt_allele,
-                    DEFAULT_HAPLOTYPE_FLANK_BP,
-                ) else {
-                    continue;
-                };
-                let (t_dp, t_rf, t_rr) = summarize_oea_local_depth(&tumor_scan.pileup_obs, ev.pos);
-                let (n_dp, n_rf, n_rr) = summarize_oea_local_depth(&normal_scan.pileup_obs, ev.pos);
-                let Some(cand_ins) = build_rescued_ins_from_scored_haplotypes(
-                    tid,
-                    chrom,
-                    ev.pos,
-                    ev.ref_allele,
-                    ev.alt_allele,
-                    ev.sv_len,
-                    false,
-                    &ref_hap,
-                    &alt_hap,
-                    &score_reads,
-                    &metas,
-                    t_dp,
-                    t_rf,
-                    t_rr,
-                    n_dp,
-                    n_rf,
-                    n_rr,
-                    &score_cfg,
-                    is_somatic,
-                    config,
-                    sv_caps,
-                ) else {
-                    continue;
-                };
-                let key = (cand_ins.vd, cand_ins.sv_len);
-                let replace = match &best_rescued {
-                    None => true,
-                    Some((b_vd, b_len, _)) => key > (*b_vd, *b_len),
-                };
-                if replace {
-                    best_rescued = Some((cand_ins.vd, cand_ins.sv_len, cand_ins));
-                }
-            }
-
-            if let Some((_, _, winner)) = best_rescued {
-                rescued.push(winner);
-                continue;
-            }
-
-            // Fallback for unbridged large novel insertions (`> MAX_CONTIG_LEN` = `4,096 bp`):
-            // Requires bilateral convergent OEA support (`locus.is_bilateral`, `max_mapq >= 20`)
-            // and `>= 4` paired unplaced novel mates (`>= 30` `Q >= min_base_q` `ACGT` bases) that
-            // demonstrably fail to align to `ref_seq` (`< 50%` active-base match ceiling).
-            if locus.is_bilateral
-                && locus.max_mapq >= 20
-                && (unrestricted_bed
-                    || normalized_bed
-                        .get(&tid)
-                        .is_some_and(|ivs| sorted_disjoint_contains(ivs, locus.pos_est)))
-                && !is_near_existing_sv_pos(
-                    existing_local_sv_positions.get(&tid),
-                    &rescued,
-                    tid,
-                    locus.pos_est,
-                )
-            {
-                let mut novel_unplaced_mates = 0u32;
-                let mut u_q_sum = 0.0f64;
-                let mut u_mq_sum = 0u64;
-                let mut u_fwd = 0u32;
-                let mut u_rev = 0u32;
-
-                let mut seen_t_novel: BTreeSet<(u64, u16)> = BTreeSet::new();
-                for &(u, anchor_mq) in &paired_tumor_unplaced {
-                    if anchor_mq < 20
-                        || !seen_t_novel.insert((u.qname_hash, u.flags & 0x00C0))
-                        || !is_verified_novel_unplaced_mate(
-                            u,
-                            anchor_mq,
-                            true,
-                            &ref_seq,
-                            &score_cfg,
-                            sv_caps,
-                            oea_loc.as_deref(),
-                        )
-                    {
-                        continue;
-                    }
-                    novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
-                    u_q_sum += mean_read_phred(&u.qual);
-                    u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
-                    if (u.flags & SAM_FLAG_REVERSE) != 0 {
-                        u_rev = u_rev.saturating_add(1);
-                    } else {
-                        u_fwd = u_fwd.saturating_add(1);
+                    if let Some(tel) = sv_caps {
+                        let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
+                        if tumor_scan.scan_truncated || normal_scan.scan_truncated {
+                            tel.record(SvCapCategory::Pass2ScanTruncatedWindows, 1, Some(&loc));
+                        }
+                        if tumor_scan.window_reads_capped || normal_scan.window_reads_capped {
+                            tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
+                        }
                     }
                 }
+                let tumor_records = tumor_scan.retained_records;
+                let normal_records = normal_scan.retained_records;
+                comp_refined = comp_refined.saturating_add(1);
+
+                let mut tumor_anchor_info_by_qh: BTreeMap<u64, (u8, bool)> = BTreeMap::new();
+                let mut paired_tumor_unplaced: Vec<(&UnplacedOeaRead, u8, bool)> = Vec::new();
+                let mut seen_t_unplaced: BTreeSet<(u64, u16)> = BTreeSet::new();
                 for rec in &tumor_records {
-                    if (rec.flags & SAM_FLAG_UNMAPPED) == 0 || rec.name.is_empty() {
+                    if (rec.flags & SAM_FLAG_UNMAPPED) != 0
+                        || (rec.flags & SAM_FLAG_PAIRED) == 0
+                        || (rec.flags & SAM_FLAG_MATE_UNMAPPED) == 0
+                        || rec.name.is_empty()
+                    {
                         continue;
                     }
                     let qh = qname_hash(&rec.name);
-                    if !seen_t_novel.insert((qh, rec.flags & 0x00C0)) {
-                        continue;
+                    let anchor_mq = sanitize_mapq(rec.mapping_quality);
+                    let anchor_is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
+                    tumor_anchor_info_by_qh
+                        .entry(qh)
+                        .and_modify(|entry| {
+                            if anchor_mq >= entry.0 {
+                                *entry = (anchor_mq, anchor_is_rev);
+                            }
+                        })
+                        .or_insert((anchor_mq, anchor_is_rev));
+                    let anchor_mate_bits = rec.flags & 0x00C0;
+                    if let Some(mates) = tumor_unplaced_map.get(&qh) {
+                        for u in mates {
+                            let u_bits = u.flags & 0x00C0;
+                            if anchor_mate_bits != 0 && u_bits != 0 && u_bits == anchor_mate_bits {
+                                continue;
+                            }
+                            if seen_t_unplaced.insert((u.qname_hash, u_bits)) {
+                                paired_tumor_unplaced.push((u, anchor_mq, anchor_is_rev));
+                            }
+                        }
                     }
-                    let anchor_mq = rec
-                        .mq
-                        .filter(|&m| m != u8::MAX)
-                        .or_else(|| tumor_anchor_mq_by_qh.get(&qh).copied())
-                        .unwrap_or(0);
-                    if anchor_mq < 20
-                        || !is_verified_novel_oea_seq(
-                            &rec.sequence,
-                            &rec.quality_scores,
-                            (rec.flags & SAM_FLAG_REVERSE) != 0,
-                            anchor_mq,
-                            true,
-                            &ref_seq,
-                            &score_cfg,
-                            sv_caps,
-                            oea_loc.as_deref(),
-                        )
+                }
+                let placed_tumor_oea_cnt = tumor_records
+                    .iter()
+                    .filter(|rec| (rec.flags & SAM_FLAG_UNMAPPED) != 0)
+                    .count();
+                if paired_tumor_unplaced
+                    .len()
+                    .saturating_add(placed_tumor_oea_cnt)
+                    < 2
+                {
+                    continue;
+                }
+
+                let mut normal_anchor_info_by_qh: BTreeMap<u64, (u8, bool)> = BTreeMap::new();
+                let mut paired_normal_unplaced: Vec<(&UnplacedOeaRead, u8, bool)> = Vec::new();
+                let mut seen_n_unplaced: BTreeSet<(u64, u16)> = BTreeSet::new();
+                for rec in &normal_records {
+                    if (rec.flags & SAM_FLAG_UNMAPPED) != 0
+                        || (rec.flags & SAM_FLAG_PAIRED) == 0
+                        || (rec.flags & SAM_FLAG_MATE_UNMAPPED) == 0
+                        || rec.name.is_empty()
                     {
                         continue;
                     }
-                    novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
-                    u_q_sum += mean_read_phred(&rec.quality_scores);
-                    u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
-                    if (rec.flags & SAM_FLAG_REVERSE) != 0 {
-                        u_rev = u_rev.saturating_add(1);
-                    } else {
-                        u_fwd = u_fwd.saturating_add(1);
+                    let qh = qname_hash(&rec.name);
+                    let anchor_mq = sanitize_mapq(rec.mapping_quality);
+                    let anchor_is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
+                    normal_anchor_info_by_qh
+                        .entry(qh)
+                        .and_modify(|entry| {
+                            if anchor_mq >= entry.0 {
+                                *entry = (anchor_mq, anchor_is_rev);
+                            }
+                        })
+                        .or_insert((anchor_mq, anchor_is_rev));
+                    let anchor_mate_bits = rec.flags & 0x00C0;
+                    if let Some(mates) = normal_unplaced_map.get(&qh) {
+                        for u in mates {
+                            let u_bits = u.flags & 0x00C0;
+                            if anchor_mate_bits != 0 && u_bits != 0 && u_bits == anchor_mate_bits {
+                                continue;
+                            }
+                            if seen_n_unplaced.insert((u.qname_hash, u_bits)) {
+                                paired_normal_unplaced.push((u, anchor_mq, anchor_is_rev));
+                            }
+                        }
                     }
                 }
 
-                if novel_unplaced_mates >= MIN_IMPRECISE_DP_SUPPORT {
-                    let mut normal_novel_mates = 0u32;
-                    let mut n_fwd = 0u32;
-                    let mut n_rev = 0u32;
-                    let mut n_q_sum = 0.0f64;
-                    let mut n_mq_sum = 0u64;
-                    let mut seen_n_novel: BTreeSet<(u64, u16)> = BTreeSet::new();
-                    for &(u, anchor_mq) in &paired_normal_unplaced {
-                        if !seen_n_novel.insert((u.qname_hash, u.flags & 0x00C0))
+                let mut asm_reads: Vec<AsmRead<'_>> = Vec::with_capacity(
+                    tumor_records
+                        .len()
+                        .saturating_add(normal_records.len())
+                        .saturating_add(paired_tumor_unplaced.len())
+                        .saturating_add(paired_normal_unplaced.len()),
+                );
+                let mut score_reads: Vec<ScoreRead<'_>> = Vec::with_capacity(asm_reads.capacity());
+                let mut metas: Vec<RescuedCandidateMeta<'_>> =
+                    Vec::with_capacity(asm_reads.capacity());
+
+                for rec in &tumor_records {
+                    let is_oea = (rec.flags & SAM_FLAG_UNMAPPED) != 0;
+                    let mq = if is_oea {
+                        0
+                    } else {
+                        sanitize_mapq(rec.mapping_quality)
+                    };
+                    let is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
+                    asm_reads.push(AsmRead::new(
+                        &rec.sequence,
+                        QualSlice::Phred33(&rec.quality_scores),
+                        true,
+                        is_oea,
+                    ));
+                    let mut sr = ScoreRead::tumor(
+                        &rec.sequence,
+                        QualSlice::Phred33(&rec.quality_scores),
+                        is_rev,
+                        mq,
+                    );
+                    if is_oea {
+                        let eff_anchor_mq = rec.mq.filter(|&m| m != u8::MAX).or_else(|| {
+                            (!rec.name.is_empty())
+                                .then(|| {
+                                    tumor_anchor_info_by_qh
+                                        .get(&qname_hash(&rec.name))
+                                        .map(|&(m, _)| m)
+                                })
+                                .flatten()
+                        });
+                        sr = sr.with_placed_oea(true, eff_anchor_mq);
+                    } else if let Some(s) = rec.alignment_start {
+                        let e = rec.alignment_end.unwrap_or(s);
+                        sr = sr.with_span(s, e);
+                    }
+                    score_reads.push(sr);
+                    metas.push(RescuedCandidateMeta {
+                        qual_ascii: &rec.quality_scores,
+                        is_unplaced_oea: is_oea,
+                    });
+                }
+                for &(u, anchor_mq, _) in &paired_tumor_unplaced {
+                    asm_reads.push(AsmRead::tumor_oea(&u.seq, QualSlice::Phred33(&u.qual)));
+                    score_reads.push(
+                        ScoreRead::tumor(
+                            &u.seq,
+                            QualSlice::Phred33(&u.qual),
+                            (u.flags & SAM_FLAG_REVERSE) != 0,
+                            0,
+                        )
+                        .with_placed_oea(true, Some(anchor_mq)),
+                    );
+                    metas.push(RescuedCandidateMeta {
+                        qual_ascii: &u.qual,
+                        is_unplaced_oea: true,
+                    });
+                }
+                for rec in &normal_records {
+                    let is_oea = (rec.flags & SAM_FLAG_UNMAPPED) != 0;
+                    let mq = if is_oea {
+                        0
+                    } else {
+                        sanitize_mapq(rec.mapping_quality)
+                    };
+                    let is_rev = (rec.flags & SAM_FLAG_REVERSE) != 0;
+                    asm_reads.push(AsmRead::new(
+                        &rec.sequence,
+                        QualSlice::Phred33(&rec.quality_scores),
+                        false,
+                        is_oea,
+                    ));
+                    let mut sr = ScoreRead::normal(
+                        &rec.sequence,
+                        QualSlice::Phred33(&rec.quality_scores),
+                        is_rev,
+                        mq,
+                    );
+                    if is_oea {
+                        let eff_anchor_mq = rec.mq.filter(|&m| m != u8::MAX).or_else(|| {
+                            (!rec.name.is_empty())
+                                .then(|| {
+                                    normal_anchor_info_by_qh
+                                        .get(&qname_hash(&rec.name))
+                                        .map(|&(m, _)| m)
+                                })
+                                .flatten()
+                        });
+                        sr = sr.with_placed_oea(true, eff_anchor_mq);
+                    } else if let Some(s) = rec.alignment_start {
+                        let e = rec.alignment_end.unwrap_or(s);
+                        sr = sr.with_span(s, e);
+                    }
+                    score_reads.push(sr);
+                    metas.push(RescuedCandidateMeta {
+                        qual_ascii: &rec.quality_scores,
+                        is_unplaced_oea: is_oea,
+                    });
+                }
+                for &(u, anchor_mq, _) in &paired_normal_unplaced {
+                    asm_reads.push(AsmRead::normal_oea(&u.seq, QualSlice::Phred33(&u.qual)));
+                    score_reads.push(
+                        ScoreRead::normal(
+                            &u.seq,
+                            QualSlice::Phred33(&u.qual),
+                            (u.flags & SAM_FLAG_REVERSE) != 0,
+                            0,
+                        )
+                        .with_placed_oea(true, Some(anchor_mq)),
+                    );
+                    metas.push(RescuedCandidateMeta {
+                        qual_ascii: &u.qual,
+                        is_unplaced_oea: true,
+                    });
+                }
+
+                let (mut contigs_out, mut asm_caps) =
+                    assemble_local_contigs_with_caps(&ref_seq, ref_start, &asm_reads, &asm_cfg)?;
+                if contigs_out.is_empty() {
+                    let (k_contigs, k_caps) = assemble_local_contigs_at_k_with_caps(
+                        &ref_seq,
+                        ref_start,
+                        &asm_reads,
+                        FALLBACK_SHORT_CLIP_K,
+                        &asm_cfg,
+                    )?;
+                    contigs_out = k_contigs;
+                    asm_caps.merge(k_caps);
+                }
+                if asm_caps.any() {
+                    if let Some(tel) = sv_caps {
+                        let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
+                        if asm_caps.graph_kmers_capped {
+                            tel.record(SvCapCategory::AsmGraphKmersCappedWindows, 1, Some(&loc));
+                        }
+                        if asm_caps.search_truncated {
+                            tel.record(SvCapCategory::AsmSearchTruncatedWindows, 1, Some(&loc));
+                        }
+                        if asm_caps.candidate_paths_capped {
+                            tel.record(
+                                SvCapCategory::AsmCandidatePathsCappedWindows,
+                                1,
+                                Some(&loc),
+                            );
+                        }
+                    }
+                }
+
+                let mut best_rescued: Option<(u32, i32, Pass2RescuedIns)> = None;
+                let oea_loc = sv_caps.map(|_| format!("{chrom}:{}-{}", win_start.0, win_end.0));
+                for contig in &contigs_out {
+                    let Some(ev) = align_assembled_contig_to_insertion(
+                        &ref_seq,
+                        ref_start,
+                        contig,
+                        sv_caps,
+                        oea_loc.as_deref(),
+                    ) else {
+                        continue;
+                    };
+                    if !unrestricted_bed
+                        && !normalized_bed
+                            .get(&tid)
+                            .is_some_and(|ivs| sorted_disjoint_contains(ivs, ev.pos))
+                    {
+                        continue;
+                    }
+                    if is_near_existing_sv_pos(
+                        existing_local_sv_positions.get(&tid),
+                        &initial_mei_for_tid,
+                        tid,
+                        ev.pos,
+                    ) || is_near_existing_sv_pos(None, &comp_rescued, tid, ev.pos)
+                    {
+                        continue;
+                    }
+                    let Some((ref_hap, alt_hap)) = build_haplotype_pair(
+                        &ref_seq,
+                        ref_start,
+                        ev.pos,
+                        &ev.ref_allele,
+                        &ev.alt_allele,
+                        DEFAULT_HAPLOTYPE_FLANK_BP,
+                    ) else {
+                        continue;
+                    };
+                    let (t_dp, t_rf, t_rr) =
+                        summarize_oea_local_depth(&tumor_scan.pileup_obs, ev.pos);
+                    let (n_dp, n_rf, n_rr) =
+                        summarize_oea_local_depth(&normal_scan.pileup_obs, ev.pos);
+                    let Some(cand_ins) = build_rescued_ins_inner(
+                        tid,
+                        chrom,
+                        ev.pos,
+                        ev.ref_allele.clone(),
+                        ev.alt_allele.clone(),
+                        ev.sv_len,
+                        false,
+                        &ref_hap,
+                        &alt_hap,
+                        Some((&ev, &ref_seq, ref_start)),
+                        &score_reads,
+                        &metas,
+                        t_dp,
+                        t_rf,
+                        t_rr,
+                        n_dp,
+                        n_rf,
+                        n_rr,
+                        &score_cfg,
+                        is_somatic,
+                        config,
+                        sv_caps,
+                    ) else {
+                        continue;
+                    };
+                    let key = (cand_ins.vd, cand_ins.sv_len);
+                    let replace = match &best_rescued {
+                        None => true,
+                        Some((b_vd, b_len, _)) => key > (*b_vd, *b_len),
+                    };
+                    if replace {
+                        best_rescued = Some((cand_ins.vd, cand_ins.sv_len, cand_ins));
+                    }
+                }
+
+                if let Some((_, _, winner)) = best_rescued {
+                    comp_rescued.push(winner);
+                    continue;
+                }
+
+                // Fallback for unbridged large novel insertions (`> MAX_CONTIG_LEN` = `4,096 bp`).
+                if locus.is_bilateral
+                    && locus.max_mapq >= 20
+                    && (unrestricted_bed
+                        || normalized_bed
+                            .get(&tid)
+                            .is_some_and(|ivs| sorted_disjoint_contains(ivs, locus.pos_est)))
+                    && !is_near_existing_sv_pos(
+                        existing_local_sv_positions.get(&tid),
+                        &initial_mei_for_tid,
+                        tid,
+                        locus.pos_est,
+                    )
+                    && !is_near_existing_sv_pos(None, &comp_rescued, tid, locus.pos_est)
+                {
+                    let mut novel_unplaced_mates = 0u32;
+                    let mut u_q_sum = 0.0f64;
+                    let mut u_mq_sum = 0u64;
+                    let mut u_fwd = 0u32;
+                    let mut u_rev = 0u32;
+
+                    let mut seen_t_novel: BTreeSet<(u64, u16)> = BTreeSet::new();
+                    for &(u, anchor_mq, anchor_is_rev) in &paired_tumor_unplaced {
+                        if anchor_mq < 20
+                            || !seen_t_novel.insert((u.qname_hash, u.flags & 0x00C0))
                             || !is_verified_novel_unplaced_mate(
                                 u,
                                 anchor_mq,
-                                false,
+                                true,
                                 &ref_seq,
                                 &score_cfg,
                                 sv_caps,
@@ -6975,143 +7620,344 @@ fn rescue_eof_unplaced_oea_insertions(
                         {
                             continue;
                         }
-                        normal_novel_mates = normal_novel_mates.saturating_add(1);
-                        n_q_sum += mean_read_phred(&u.qual);
-                        n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
-                        if (u.flags & SAM_FLAG_REVERSE) != 0 {
-                            n_rev = n_rev.saturating_add(1);
+                        novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
+                        u_q_sum += mean_read_phred(&u.qual);
+                        u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
+                        if anchor_is_rev {
+                            u_rev = u_rev.saturating_add(1);
                         } else {
-                            n_fwd = n_fwd.saturating_add(1);
+                            u_fwd = u_fwd.saturating_add(1);
                         }
                     }
-                    for rec in &normal_records {
+                    for rec in &tumor_records {
                         if (rec.flags & SAM_FLAG_UNMAPPED) == 0 || rec.name.is_empty() {
                             continue;
                         }
                         let qh = qname_hash(&rec.name);
-                        if !seen_n_novel.insert((qh, rec.flags & 0x00C0)) {
+                        if !seen_t_novel.insert((qh, rec.flags & 0x00C0)) {
                             continue;
                         }
-                        let Some(anchor_mq) = rec
+                        let anchor_info = tumor_anchor_info_by_qh.get(&qh).copied();
+                        let anchor_mq = rec
                             .mq
                             .filter(|&m| m != u8::MAX)
-                            .or_else(|| normal_anchor_mq_by_qh.get(&qh).copied())
-                        else {
-                            continue;
-                        };
-                        if !is_verified_novel_oea_seq(
-                            &rec.sequence,
-                            &rec.quality_scores,
-                            (rec.flags & SAM_FLAG_REVERSE) != 0,
-                            anchor_mq,
-                            false,
-                            &ref_seq,
-                            &score_cfg,
-                            sv_caps,
-                            oea_loc.as_deref(),
-                        ) {
+                            .or_else(|| anchor_info.map(|(m, _)| m))
+                            .unwrap_or(0);
+                        let anchor_is_rev =
+                            anchor_info.map_or((rec.flags & 0x0020) != 0, |(_, r)| r);
+                        if anchor_mq < 20
+                            || !is_verified_novel_oea_seq(
+                                &rec.sequence,
+                                &rec.quality_scores,
+                                (rec.flags & SAM_FLAG_REVERSE) != 0,
+                                anchor_mq,
+                                true,
+                                &ref_seq,
+                                &score_cfg,
+                                sv_caps,
+                                oea_loc.as_deref(),
+                            )
+                        {
                             continue;
                         }
-                        normal_novel_mates = normal_novel_mates.saturating_add(1);
-                        n_q_sum += mean_read_phred(&rec.quality_scores);
-                        n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
-                        if (rec.flags & SAM_FLAG_REVERSE) != 0 {
-                            n_rev = n_rev.saturating_add(1);
+                        novel_unplaced_mates = novel_unplaced_mates.saturating_add(1);
+                        u_q_sum += mean_read_phred(&rec.quality_scores);
+                        u_mq_sum = u_mq_sum.saturating_add(u64::from(anchor_mq));
+                        if anchor_is_rev {
+                            u_rev = u_rev.saturating_add(1);
                         } else {
-                            n_fwd = n_fwd.saturating_add(1);
+                            u_fwd = u_fwd.saturating_add(1);
                         }
                     }
 
-                    let (t_dp_raw, t_rf, t_rr) =
-                        summarize_oea_local_depth(&tumor_scan.pileup_obs, locus.pos_est);
-                    let (n_dp_raw, n_rf, n_rr) =
-                        summarize_oea_local_depth(&normal_scan.pileup_obs, locus.pos_est);
-                    let vd = novel_unplaced_mates;
-                    let dp = t_dp_raw.max(t_rf.saturating_add(t_rr).saturating_add(vd));
-                    let mean_qual = u_q_sum / f64::from(vd);
-                    let mean_mapq = (u_mq_sum as f64) / f64::from(vd);
-                    let normal_vd = if is_somatic { normal_novel_mates } else { 0 };
-                    let normal_dp = if is_somatic {
-                        n_dp_raw.max(n_rf.saturating_add(n_rr).saturating_add(normal_vd))
-                    } else {
-                        0
-                    };
-                    let normal_mean_qual = if is_somatic && normal_vd > 0 {
-                        n_q_sum / f64::from(normal_vd)
-                    } else {
-                        0.0
-                    };
-                    let normal_mean_mapq = if is_somatic && normal_vd > 0 {
-                        (n_mq_sum as f64) / f64::from(normal_vd)
-                    } else {
-                        0.0
-                    };
-
-                    let status = if !is_somatic {
-                        String::new()
-                    } else if normal_vd >= NORMAL_VETO_MIN_DP
-                        || locus.normal_total_count() >= NORMAL_VETO_MIN_DP
+                    if novel_unplaced_mates >= MIN_IMPRECISE_DP_SUPPORT && u_fwd >= 2 && u_rev >= 2
                     {
-                        "Germline".to_string()
-                    } else {
-                        "LikelySomatic".to_string()
-                    };
-                    let fm = FilterInputMetrics {
-                        dp,
-                        vd,
-                        af: if dp == 0 {
+                        let mut normal_novel_mates = 0u32;
+                        let mut n_fwd = 0u32;
+                        let mut n_rev = 0u32;
+                        let mut n_q_sum = 0.0f64;
+                        let mut n_mq_sum = 0u64;
+                        let mut seen_n_novel: BTreeSet<(u64, u16)> = BTreeSet::new();
+                        for &(u, anchor_mq, anchor_is_rev) in &paired_normal_unplaced {
+                            if !seen_n_novel.insert((u.qname_hash, u.flags & 0x00C0))
+                                || !is_verified_novel_unplaced_mate(
+                                    u,
+                                    anchor_mq,
+                                    false,
+                                    &ref_seq,
+                                    &score_cfg,
+                                    sv_caps,
+                                    oea_loc.as_deref(),
+                                )
+                            {
+                                continue;
+                            }
+                            normal_novel_mates = normal_novel_mates.saturating_add(1);
+                            n_q_sum += mean_read_phred(&u.qual);
+                            n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
+                            if anchor_is_rev {
+                                n_rev = n_rev.saturating_add(1);
+                            } else {
+                                n_fwd = n_fwd.saturating_add(1);
+                            }
+                        }
+                        for rec in &normal_records {
+                            if (rec.flags & SAM_FLAG_UNMAPPED) == 0 || rec.name.is_empty() {
+                                continue;
+                            }
+                            let qh = qname_hash(&rec.name);
+                            if !seen_n_novel.insert((qh, rec.flags & 0x00C0)) {
+                                continue;
+                            }
+                            let anchor_info = normal_anchor_info_by_qh.get(&qh).copied();
+                            let Some(anchor_mq) = rec
+                                .mq
+                                .filter(|&m| m != u8::MAX)
+                                .or_else(|| anchor_info.map(|(m, _)| m))
+                            else {
+                                continue;
+                            };
+                            let anchor_is_rev =
+                                anchor_info.map_or((rec.flags & 0x0020) != 0, |(_, r)| r);
+                            if !is_verified_novel_oea_seq(
+                                &rec.sequence,
+                                &rec.quality_scores,
+                                (rec.flags & SAM_FLAG_REVERSE) != 0,
+                                anchor_mq,
+                                false,
+                                &ref_seq,
+                                &score_cfg,
+                                sv_caps,
+                                oea_loc.as_deref(),
+                            ) {
+                                continue;
+                            }
+                            normal_novel_mates = normal_novel_mates.saturating_add(1);
+                            n_q_sum += mean_read_phred(&rec.quality_scores);
+                            n_mq_sum = n_mq_sum.saturating_add(u64::from(anchor_mq));
+                            if anchor_is_rev {
+                                n_rev = n_rev.saturating_add(1);
+                            } else {
+                                n_fwd = n_fwd.saturating_add(1);
+                            }
+                        }
+
+                        let (t_dp_raw, t_rf, t_rr) =
+                            summarize_oea_local_depth(&tumor_scan.pileup_obs, locus.pos_est);
+                        let (n_dp_raw, n_rf, n_rr) =
+                            summarize_oea_local_depth(&normal_scan.pileup_obs, locus.pos_est);
+                        let vd = novel_unplaced_mates;
+                        let dp = t_dp_raw.max(t_rf.saturating_add(t_rr).saturating_add(vd));
+                        let mean_qual = u_q_sum / f64::from(vd);
+                        let ref_depth = t_rf.saturating_add(t_rr);
+                        let af = if dp == 0 {
                             0.0
                         } else {
                             (f64::from(vd) / f64::from(dp)).clamp(0.0, 1.0)
-                        },
-                        mean_qual,
-                        mean_mapq,
-                        normal_dp,
-                        normal_vd,
-                        normal_af: if normal_dp == 0 {
-                            0.0
+                        };
+                        if reject_unbridged_oea_candidate(ref_depth, mean_qual, af, vd, is_somatic)
+                        {
+                            continue;
+                        }
+                        let mean_mapq = (u_mq_sum as f64) / f64::from(vd);
+                        let normal_vd = if is_somatic { normal_novel_mates } else { 0 };
+                        let normal_dp = if is_somatic {
+                            n_dp_raw.max(n_rf.saturating_add(n_rr).saturating_add(normal_vd))
                         } else {
-                            (f64::from(normal_vd) / f64::from(normal_dp)).clamp(0.0, 1.0)
-                        },
-                    };
-                    let filter = compute_atomic_vcf_filter(fm, None, &status, is_somatic, config);
-                    let qual =
-                        compute_vcf_qual(vd, mean_qual, config.compat.exact_binary_half_even);
-                    let anchor = ref_base_in_slice(&ref_seq, ref_start, locus.pos_est);
+                            0
+                        };
+                        let normal_mean_qual = if is_somatic && normal_vd > 0 {
+                            n_q_sum / f64::from(normal_vd)
+                        } else {
+                            0.0
+                        };
+                        let normal_mean_mapq = if is_somatic && normal_vd > 0 {
+                            (n_mq_sum as f64) / f64::from(normal_vd)
+                        } else {
+                            0.0
+                        };
 
-                    rescued.push(Pass2RescuedIns {
-                        tid,
-                        chrom: chrom.clone(),
-                        pos: locus.pos_est,
-                        ref_allele: vec![anchor],
-                        alt_allele: b"<INS>".to_vec(),
-                        sv_len: SYMBOLIC_LARGE_INS_SVLEN,
-                        imprecise: true,
-                        dp,
-                        vd,
-                        ref_fwd: t_rf,
-                        ref_rev: t_rr,
-                        alt_fwd: u_fwd,
-                        alt_rev: u_rev,
-                        mean_qual,
-                        mean_mapq,
-                        sr: 0,
-                        sp: vd,
-                        normal_dp,
-                        normal_vd,
-                        normal_ref_fwd: if is_somatic { n_rf } else { 0 },
-                        normal_ref_rev: if is_somatic { n_rr } else { 0 },
-                        normal_alt_fwd: if is_somatic { n_fwd } else { 0 },
-                        normal_alt_rev: if is_somatic { n_rev } else { 0 },
-                        normal_mean_qual,
-                        normal_mean_mapq,
-                        normal_sr: 0,
-                        normal_sp: normal_vd,
-                        filter,
-                        status,
-                        qual,
+                        let status = if !is_somatic {
+                            String::new()
+                        } else if normal_vd >= NORMAL_VETO_MIN_DP
+                            || locus.normal_total_count() >= NORMAL_VETO_MIN_DP
+                        {
+                            "Germline".to_string()
+                        } else {
+                            "LikelySomatic".to_string()
+                        };
+                        let fm = FilterInputMetrics {
+                            dp,
+                            vd,
+                            af,
+                            mean_qual,
+                            mean_mapq,
+                            normal_dp,
+                            normal_vd,
+                            normal_af: if normal_dp == 0 {
+                                0.0
+                            } else {
+                                (f64::from(normal_vd) / f64::from(normal_dp)).clamp(0.0, 1.0)
+                            },
+                        };
+                        let filter =
+                            compute_atomic_vcf_filter(fm, None, &status, is_somatic, config);
+                        let qual =
+                            compute_vcf_qual(vd, mean_qual, config.compat.exact_binary_half_even);
+                        let anchor = ref_base_in_slice(&ref_seq, ref_start, locus.pos_est);
+
+                        comp_rescued.push(Pass2RescuedIns {
+                            tid,
+                            chrom: chrom.clone(),
+                            pos: locus.pos_est,
+                            ref_allele: vec![anchor],
+                            alt_allele: b"<INS>".to_vec(),
+                            sv_len: SYMBOLIC_LARGE_INS_SVLEN,
+                            imprecise: true,
+                            dp,
+                            vd,
+                            ref_fwd: t_rf,
+                            ref_rev: t_rr,
+                            alt_fwd: u_fwd,
+                            alt_rev: u_rev,
+                            mean_qual,
+                            mean_mapq,
+                            sr: 0,
+                            sp: vd,
+                            normal_dp,
+                            normal_vd,
+                            normal_ref_fwd: if is_somatic { n_rf } else { 0 },
+                            normal_ref_rev: if is_somatic { n_rr } else { 0 },
+                            normal_alt_fwd: if is_somatic { n_fwd } else { 0 },
+                            normal_alt_rev: if is_somatic { n_rev } else { 0 },
+                            normal_mean_qual,
+                            normal_mean_mapq,
+                            normal_sr: 0,
+                            normal_sp: normal_vd,
+                            filter,
+                            status,
+                            qual,
+                        });
+                    }
+                }
+            }
+            Ok((comp_rescued, comp_refined))
+        };
+
+        let mut comp_iter = components.into_iter();
+        loop {
+            let mut prepared_chunk: Vec<Vec<PreparedOeaLocus>> = Vec::new();
+            for _ in 0..chunk_cap {
+                let Some(comp) = comp_iter.next() else {
+                    break;
+                };
+                let mut prepared_comp: Vec<PreparedOeaLocus> = Vec::with_capacity(comp.len());
+                for locus in comp {
+                    let raw_lo = locus
+                        .window_start
+                        .0
+                        .min(locus.pos_est.0)
+                        .saturating_sub(oea_flank_bp)
+                        .max(1);
+                    let unclamped_hi = locus
+                        .window_end
+                        .0
+                        .max(locus.pos_est.0)
+                        .saturating_add(oea_flank_bp);
+                    let mut win_lo = raw_lo;
+                    let mut win_hi = if *chr_len > 0 {
+                        unclamped_hi.min(*chr_len).max(win_lo)
+                    } else {
+                        unclamped_hi.max(win_lo)
+                    };
+                    if win_hi.saturating_sub(win_lo) > max_oea_span_bp {
+                        if let Some(tel) = sv_caps {
+                            let loc = format!("{chrom}:{win_lo}-{win_hi}");
+                            tel.record(SvCapCategory::Pass2WindowReadsCappedWindows, 1, Some(&loc));
+                        }
+                        let half = max_oea_span_bp / 2;
+                        win_lo = locus.pos_est.0.saturating_sub(half).max(1);
+                        win_hi = win_lo.saturating_add(max_oea_span_bp);
+                        if *chr_len > 0 {
+                            win_hi = win_hi.min(*chr_len).max(win_lo);
+                        }
+                    }
+                    let win_start = Pos1(win_lo);
+                    let win_end = Pos1(win_hi);
+
+                    if window_trips_index_sink(
+                        tumor_bam_spec,
+                        chrom,
+                        win_start,
+                        win_end,
+                        sink_cfg,
+                        config,
+                    ) || (is_somatic
+                        && !normal_bam_spec.is_empty()
+                        && window_trips_index_sink(
+                            normal_bam_spec,
+                            chrom,
+                            win_start,
+                            win_end,
+                            sink_cfg,
+                            config,
+                        ))
+                    {
+                        *windows_sunk = windows_sunk.saturating_add(1);
+                        if let Some(tel) = sv_caps {
+                            let loc = format!("{chrom}:{}-{}", win_start.0, win_end.0);
+                            tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
+                        }
+                        continue;
+                    }
+
+                    let ref_lo = locus.pos_est.0.saturating_sub(OEA_ASM_REF_FLANK_BP).max(1);
+                    let ref_hi = locus.pos_est.0.saturating_add(OEA_ASM_REF_FLANK_BP);
+                    let Some((ref_seq, ref_start)) = load_pinned_reference_window(
+                        reference, chrom, *chr_len, ref_lo, ref_hi, config,
+                    )?
+                    else {
+                        continue;
+                    };
+                    prepared_comp.push(PreparedOeaLocus {
+                        locus,
+                        win_start,
+                        win_end,
+                        ref_lo,
+                        ref_hi,
+                        ref_seq,
+                        ref_start,
                     });
                 }
+                if !prepared_comp.is_empty() {
+                    prepared_chunk.push(prepared_comp);
+                }
+            }
+            if prepared_chunk.is_empty() {
+                break;
+            }
+            let results: Vec<Result<(Vec<Pass2RescuedIns>, usize), VardictError>> =
+                if let (Some(tp), true) = (pool, prepared_chunk.len() > 1) {
+                    tp.install(|| {
+                        prepared_chunk
+                            .into_par_iter()
+                            .map_init(
+                                || Pass2WindowCache::new(effective_threads, max_retained_bytes),
+                                |cache, comp| eval_component(comp, cache),
+                            )
+                            .collect()
+                    })
+                } else {
+                    let mut cache = Pass2WindowCache::new(effective_threads, max_retained_bytes);
+                    prepared_chunk
+                        .into_iter()
+                        .map(|comp| eval_component(comp, &mut cache))
+                        .collect()
+                };
+            for res in results {
+                let (comp_rescued, comp_refined) = res?;
+                *windows_refined = windows_refined.saturating_add(comp_refined);
+                rescued.extend(comp_rescued);
             }
         }
     }
@@ -7149,17 +7995,19 @@ fn is_suppressed_by_local_sv(
         if is_somatic && !local.is_somatic_status && ev.status != "Germline" {
             return false;
         }
+        let span_tol = OEA_LOCAL_SV_DEDUP_RADIUS_BP.max(span / 5);
         match (ev.bp1.orient, local.kind) {
             (BndOrientation::PlusMinus, LocalSvKind::DelLike) => {
-                local.pos.0.abs_diff(ev.bp1.pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
-                    && local.end_pos.0.abs_diff(ev.bp2.pos.0) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                local.pos.0.abs_diff(ev.bp1.pos.0) <= span_tol
+                    && local.end_pos.0.abs_diff(ev.bp2.pos.0) <= span_tol
+                    && local.sv_len_abs.abs_diff(span) <= span_tol
             }
             (BndOrientation::MinusPlus, LocalSvKind::InsDupLike) => {
                 let lo = ev.bp1.pos.0.saturating_sub(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
                 let hi = ev.bp2.pos.0.saturating_add(OEA_LOCAL_SV_DEDUP_RADIUS_BP);
                 local.pos.0 >= lo
                     && local.pos.0 <= hi
-                    && local.sv_len_abs.abs_diff(span) <= OEA_LOCAL_SV_DEDUP_RADIUS_BP
+                    && local.sv_len_abs.abs_diff(span) <= span_tol
             }
             _ => false,
         }
@@ -7390,6 +8238,53 @@ fn suppress_pe_low_mq_low_dp_bnds(events: &mut Vec<PendingBndEvent>, has_paired_
     events.retain(|ev| {
         let min_mq = ev.bp1.mean_mapq.min(ev.bp2.mean_mapq);
         min_mq >= LOW_PARTNER_MAPQ_THRESHOLD || ev.tumor_dp_mols >= MIN_PE_LOW_MQ_TUMOR_DP_MOLS
+    });
+}
+
+/// Returns `true` when an unbridged `4,097` OEA insertion candidate should be rejected as a
+/// ref-covered low-quality phasing-collapse artifact or single-sample low-AF/low-VD FP.
+#[inline]
+fn reject_unbridged_oea_candidate(
+    ref_depth: u32,
+    mean_qual: f64,
+    af: f64,
+    vd: u32,
+    is_somatic: bool,
+) -> bool {
+    let phasing_collapse_fp = ref_depth >= MIN_UNBRIDGED_OEA_REF_DEPTH
+        && (!mean_qual.is_finite() || mean_qual < MIN_UNBRIDGED_OEA_REF_COVERED_MEAN_QUAL);
+    let single_low_af_fp = !is_somatic
+        && ref_depth >= MIN_UNBRIDGED_OEA_REF_DEPTH
+        && af < MIN_SINGLE_UNBRIDGED_OEA_AF
+        && vd < MIN_SINGLE_UNBRIDGED_OEA_LOW_AF_VD;
+    phasing_collapse_fp || single_low_af_fp
+}
+
+/// Aligner-safe single-sample paired-end `PASS` `BND` precision filter (strictly after
+/// `collapse_templated_mei_shadow_bnds`, preserving somatic calls, single-end/long-read
+/// libraries, non-`PASS` records, BWA-MEM `C03-D1`, Onso `C11-D1`, and Bowtie2 `MQ <= 42`).
+fn suppress_single_sample_pe_low_conf_bnds(
+    events: &mut Vec<PendingBndEvent>,
+    is_somatic: bool,
+    has_paired_reads: bool,
+) {
+    if is_somatic || !has_paired_reads {
+        return;
+    }
+    events.retain(|ev| {
+        if ev.filter != "PASS" {
+            return true;
+        }
+        if !ev.bp1.mean_mapq.is_finite() || !ev.bp2.mean_mapq.is_finite() {
+            return false;
+        }
+        let min_mq = ev.bp1.mean_mapq.min(ev.bp2.mean_mapq);
+        let sr = ev.bp1.sr.max(ev.bp2.sr);
+        let sp = ev.bp1.sp.max(ev.bp2.sp);
+        let low_sr_low_mq = sr <= MIN_SINGLE_PE_LOW_SR_MAX_SR && min_mq < MIN_SINGLE_PE_LOW_SR_MAPQ;
+        let very_low_sr_low_mq = sr <= 1 && min_mq < MIN_SINGLE_PE_VERY_LOW_SR_MAPQ;
+        let weak_dp_only = sr == 0 && sp < MIN_SINGLE_PE_DP_ONLY_SP;
+        !(low_sr_low_mq || very_low_sr_low_mq || weak_dp_only)
     });
 }
 
@@ -7921,11 +8816,14 @@ fn collapse_templated_mei_shadow_bnds(
     mei_rescued
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_wave_b_batch(
     pending_batch: &mut Vec<(usize, SideWindowEvidence)>,
     retained_byte_budget: &mut usize,
     reference: &mut Reference,
     ctx: &WaveBFlushCtx<'_>,
+    pool: Option<&rayon::ThreadPool>,
+    effective_threads: usize,
     windows_sunk: &mut usize,
     windows_refined: &mut usize,
     deduped_events: &mut DedupedBndEventsMap,
@@ -7950,6 +8848,25 @@ fn flush_wave_b_batch(
     }
     *retained_byte_budget = 0;
 
+    let chunk_cap = (effective_threads.saturating_mul(2)).clamp(1, PASS2_MAX_PARALLEL_CHUNK_LEN);
+    struct PreparedWaveBItem {
+        idx: usize,
+        ev1: SideWindowEvidence,
+        win_start: Pos1,
+        win_end: Pos1,
+        ref_seq2: Vec<u8>,
+        ref_start2: Pos1,
+    }
+    type WaveBResult = Result<
+        (
+            usize,
+            Option<PendingBndEvent>,
+            BTreeSet<SomaticPolyATsdMark>,
+            bool,
+        ),
+        VardictError,
+    >;
+
     for (tid2, items) in wave_b_by_tid2 {
         let Some((chrom2, chr2_len)) = ctx.contigs.get(&tid2) else {
             continue;
@@ -7971,67 +8888,24 @@ fn flush_wave_b_batch(
         let _pin_n = (ctx.is_somatic && !ctx.normal_bam_spec.is_empty())
             .then(|| pin_cram_contig_for_spec(ctx.normal_bam_spec, chrom2, ctx.config));
 
-        for (idx, ev1) in items {
-            let Some(cand) = ctx.candidates.get(idx) else {
-                continue;
+        let eval_wave_b = |item: PreparedWaveBItem, cache: &mut Pass2WindowCache| -> WaveBResult {
+            let Some(cand) = ctx.candidates.get(item.idx) else {
+                return Ok((item.idx, None, BTreeSet::new(), false));
             };
             let Some((chrom1, _)) = ctx.contigs.get(&cand.tid1) else {
-                continue;
+                return Ok((item.idx, None, BTreeSet::new(), false));
             };
-
-            let flank_bp = dynamic_pass2_window_flank_bp(ctx.max_normal_tlen);
-            let win_lo = cand.bp2_est.0.saturating_sub(flank_bp).max(1);
-            let unclamped_hi = cand.bp2_est.0.saturating_add(flank_bp);
-            let win_hi = if *chr2_len > 0 {
-                unclamped_hi.min(*chr2_len).max(win_lo)
-            } else {
-                unclamped_hi.max(win_lo)
-            };
-            let win_start = Pos1(win_lo);
-            let win_end = Pos1(win_hi);
-
-            if window_trips_crai_sink(
-                ctx.tumor_bam_spec,
-                chrom2,
-                win_start,
-                win_end,
-                ctx.sink_cfg,
-                ctx.config,
-            ) || (ctx.is_somatic
-                && !ctx.normal_bam_spec.is_empty()
-                && window_trips_crai_sink(
-                    ctx.normal_bam_spec,
-                    chrom2,
-                    win_start,
-                    win_end,
-                    ctx.sink_cfg,
-                    ctx.config,
-                ))
-            {
-                *windows_sunk = windows_sunk.saturating_add(1);
-                if let Some(tel) = sv_caps {
-                    let loc = format!("{chrom2}:{}-{}", win_start.0, win_end.0);
-                    tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
-                }
-                continue;
-            }
-
-            let Some((ref_seq2, ref_start2)) = load_pinned_reference_window(
-                reference, chrom2, *chr2_len, win_lo, win_hi, ctx.config,
-            )?
-            else {
-                continue;
-            };
-
+            let mut local_paired = false;
             let ev2 = stream_and_analyze_side_window_with_caps(
                 false,
                 cand,
                 chrom1,
                 chrom2,
-                win_start,
-                win_end,
-                ref_seq2,
-                ref_start2,
+                *chr2_len,
+                item.win_start,
+                item.win_end,
+                item.ref_seq2,
+                item.ref_start2,
                 ctx.tumor_bam_spec,
                 ctx.normal_bam_spec,
                 ctx.is_somatic,
@@ -8039,25 +8913,122 @@ fn flush_wave_b_batch(
                 ctx.max_normal_tlen,
                 MAX_PASS2_SCAN_READS,
                 ctx.max_window_bytes,
+                ctx.sink_cfg,
                 ctx.config,
                 sv_caps,
-                Some(any_window_paired_reads),
+                Some(&mut local_paired),
+                Some(cache),
             )?;
-            *windows_refined = windows_refined.saturating_add(1);
-
-            if let Some(pending) = evaluate_and_build_bnd_event_with_marks(
+            let mut local_marks = BTreeSet::new();
+            let pending = evaluate_and_build_bnd_event_with_marks(
                 cand,
                 chrom1,
                 chrom2,
-                &ev1,
+                &item.ev1,
                 &ev2,
                 ctx.normalized_bed,
                 ctx.unrestricted_bed,
                 ctx.is_somatic,
                 ctx.config,
-                polya_marks,
+                &mut local_marks,
                 sv_caps,
-            ) {
+            );
+            Ok((item.idx, pending, local_marks, local_paired))
+        };
+
+        let mut iter = items.into_iter();
+        loop {
+            let mut chunk: Vec<PreparedWaveBItem> = Vec::with_capacity(chunk_cap);
+            for _ in 0..chunk_cap {
+                let Some((idx, ev1)) = iter.next() else {
+                    break;
+                };
+                let Some(cand) = ctx.candidates.get(idx) else {
+                    continue;
+                };
+                if !ctx.contigs.contains_key(&cand.tid1) {
+                    continue;
+                }
+                let flank_bp = dynamic_pass2_window_flank_bp(ctx.max_normal_tlen);
+                let win_lo = cand.bp2_est.0.saturating_sub(flank_bp).max(1);
+                let unclamped_hi = cand.bp2_est.0.saturating_add(flank_bp);
+                let win_hi = if *chr2_len > 0 {
+                    unclamped_hi.min(*chr2_len).max(win_lo)
+                } else {
+                    unclamped_hi.max(win_lo)
+                };
+                let win_start = Pos1(win_lo);
+                let win_end = Pos1(win_hi);
+
+                if window_trips_index_sink(
+                    ctx.tumor_bam_spec,
+                    chrom2,
+                    win_start,
+                    win_end,
+                    ctx.sink_cfg,
+                    ctx.config,
+                ) || (ctx.is_somatic
+                    && !ctx.normal_bam_spec.is_empty()
+                    && window_trips_index_sink(
+                        ctx.normal_bam_spec,
+                        chrom2,
+                        win_start,
+                        win_end,
+                        ctx.sink_cfg,
+                        ctx.config,
+                    ))
+                {
+                    *windows_sunk = windows_sunk.saturating_add(1);
+                    if let Some(tel) = sv_caps {
+                        let loc = format!("{chrom2}:{}-{}", win_start.0, win_end.0);
+                        tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
+                    }
+                    continue;
+                }
+
+                let Some((ref_seq2, ref_start2)) = load_pinned_reference_window(
+                    reference, chrom2, *chr2_len, win_lo, win_hi, ctx.config,
+                )?
+                else {
+                    continue;
+                };
+                chunk.push(PreparedWaveBItem {
+                    idx,
+                    ev1,
+                    win_start,
+                    win_end,
+                    ref_seq2,
+                    ref_start2,
+                });
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            let results: Vec<WaveBResult> = if let (Some(tp), true) = (pool, chunk.len() > 1) {
+                tp.install(|| {
+                    chunk
+                        .into_par_iter()
+                        .map_init(
+                            || Pass2WindowCache::new(effective_threads, ctx.max_window_bytes),
+                            |cache, item| eval_wave_b(item, cache),
+                        )
+                        .collect()
+                })
+            } else {
+                let mut cache = Pass2WindowCache::new(effective_threads, ctx.max_window_bytes);
+                chunk
+                    .into_iter()
+                    .map(|item| eval_wave_b(item, &mut cache))
+                    .collect()
+            };
+            for res in results {
+                let (idx, pending_opt, local_marks, local_paired) = res?;
+                *windows_refined = windows_refined.saturating_add(1);
+                *any_window_paired_reads |= local_paired;
+                polya_marks.extend(local_marks);
+                let Some(pending) = pending_opt else {
+                    continue;
+                };
                 if is_suppressed_by_local_sv(
                     &pending,
                     ctx.existing_local_sv_positions,
@@ -8228,6 +9199,58 @@ fn run_pass2_internal_with_caps(
         config,
     };
 
+    let effective_threads = config.threads.max(1);
+    let worker_stack = crate::runner::worker_thread_stack_bytes_for_bam(tumor_bam_spec).max(
+        crate::runner::worker_thread_stack_bytes_for_bam(normal_bam_spec),
+    );
+    let mut pool: Option<rayon::ThreadPool> = None;
+    let mut pool_build_failed = false;
+    fn ensure_pass2_pool<'a>(
+        pool: &'a mut Option<rayon::ThreadPool>,
+        failed: &mut bool,
+        threads: usize,
+        stack: usize,
+    ) -> Option<&'a rayon::ThreadPool> {
+        if threads <= 1 || *failed {
+            return None;
+        }
+        if pool.is_none() {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(stack)
+                .build()
+            {
+                Ok(built) => *pool = Some(built),
+                Err(e) => {
+                    let msg = format!(
+                        "vardictrust: warning: Pass 2 rayon pool build failed ({e}); continuing sequentially\n"
+                    );
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = std::io::Write::write_all(&mut stderr, msg.as_bytes())
+                        .and_then(|()| std::io::Write::flush(&mut stderr));
+                    *failed = true;
+                    return None;
+                }
+            }
+        }
+        pool.as_ref()
+    }
+
+    let base_chunk =
+        if effective_threads <= 1 || max_retained_bytes < PASS2_MULTI_ITEM_MIN_RETAINED_BYTES {
+            1
+        } else {
+            (effective_threads.saturating_mul(2)).clamp(1, PASS2_MAX_PARALLEL_CHUNK_LEN)
+        };
+
+    struct PreparedWaveAItem {
+        idx: usize,
+        win1_start: Pos1,
+        win1_end: Pos1,
+        ref_seq: Vec<u8>,
+        ref_start: Pos1,
+    }
+
     let mut pending_batch: Vec<(usize, SideWindowEvidence)> = Vec::new();
     let mut deduped_events: DedupedBndEventsMap = BTreeMap::new();
     let mut polya_marks: BTreeSet<SomaticPolyATsdMark> = BTreeSet::new();
@@ -8248,71 +9271,118 @@ fn run_pass2_internal_with_caps(
             continue;
         }
         let mut active_pins = None;
+        let mut iter = indices.into_iter();
+        let trips_sink = |chrom: &str, w_start: Pos1, w_end: Pos1| {
+            window_trips_index_sink(tumor_bam_spec, chrom, w_start, w_end, &sink_cfg, config)
+                || (is_somatic
+                    && !normal_bam_spec.is_empty()
+                    && window_trips_index_sink(
+                        normal_bam_spec,
+                        chrom,
+                        w_start,
+                        w_end,
+                        &sink_cfg,
+                        config,
+                    ))
+        };
 
-        for idx in indices {
-            let Some(cand) = candidates.get(idx) else {
-                continue;
-            };
-            let Some((chrom2, chr2_len)) = contigs.get(&cand.tid2) else {
-                continue;
-            };
-            if !has_reference_contig(chrom2, reference, fasta_contigs.as_ref()) {
-                if let Some(tel) = sv_caps {
-                    tel.record(
-                        SvCapCategory::Pass2OffFastaPartnersSkipped,
-                        1,
-                        Some(chrom2.as_str()),
-                    );
+        loop {
+            // Pre-check off-FASTA and Side-1/Side-2 sinks BEFORE pinning `chrom1`.
+            let mut surviving_meta: Vec<(usize, Pos1, Pos1)> = Vec::with_capacity(base_chunk);
+            let mut exhausted = false;
+            while surviving_meta.len() < base_chunk {
+                let Some(idx) = iter.next() else {
+                    exhausted = true;
+                    break;
+                };
+                let Some(cand) = candidates.get(idx) else {
+                    continue;
+                };
+                let Some((chrom2, chr2_len)) = contigs.get(&cand.tid2) else {
+                    continue;
+                };
+                if !has_reference_contig(chrom2, reference, fasta_contigs.as_ref()) {
+                    if let Some(tel) = sv_caps {
+                        tel.record(
+                            SvCapCategory::Pass2OffFastaPartnersSkipped,
+                            1,
+                            Some(chrom2.as_str()),
+                        );
+                    }
+                    continue;
+                }
+
+                let flank_bp = dynamic_pass2_window_flank_bp(max_normal_tlen);
+                let win1_lo = cand.bp1_est.0.saturating_sub(flank_bp).max(1);
+                let unclamped1_hi = cand.bp1_est.0.saturating_add(flank_bp);
+                let win1_hi = if *chr1_len > 0 {
+                    unclamped1_hi.min(*chr1_len).max(win1_lo)
+                } else {
+                    unclamped1_hi.max(win1_lo)
+                };
+                let win1_start = Pos1(win1_lo);
+                let win1_end = Pos1(win1_hi);
+
+                let win2_lo = cand.bp2_est.0.saturating_sub(flank_bp).max(1);
+                let unclamped2_hi = cand.bp2_est.0.saturating_add(flank_bp);
+                let win2_hi = if *chr2_len > 0 {
+                    unclamped2_hi.min(*chr2_len).max(win2_lo)
+                } else {
+                    unclamped2_hi.max(win2_lo)
+                };
+                let win2_start = Pos1(win2_lo);
+                let win2_end = Pos1(win2_hi);
+
+                let win1_sunk = trips_sink(chrom1, win1_start, win1_end);
+                if win1_sunk || trips_sink(chrom2, win2_start, win2_end) {
+                    windows_sunk = windows_sunk.saturating_add(1);
+                    if let Some(tel) = sv_caps {
+                        let loc = if win1_sunk {
+                            format!("{chrom1}:{}-{}", win1_start.0, win1_end.0)
+                        } else {
+                            format!("{chrom2}:{}-{}", win2_start.0, win2_end.0)
+                        };
+                        tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
+                    }
+                    continue;
+                }
+                surviving_meta.push((idx, win1_start, win1_end));
+            }
+            if surviving_meta.is_empty() {
+                if exhausted {
+                    break;
                 }
                 continue;
             }
 
-            let flank_bp = dynamic_pass2_window_flank_bp(max_normal_tlen);
-            let win1_lo = cand.bp1_est.0.saturating_sub(flank_bp).max(1);
-            let unclamped1_hi = cand.bp1_est.0.saturating_add(flank_bp);
-            let win1_hi = if *chr1_len > 0 {
-                unclamped1_hi.min(*chr1_len).max(win1_lo)
-            } else {
-                unclamped1_hi.max(win1_lo)
-            };
-            let win1_start = Pos1(win1_lo);
-            let win1_end = Pos1(win1_hi);
-
-            let win2_lo = cand.bp2_est.0.saturating_sub(flank_bp).max(1);
-            let unclamped2_hi = cand.bp2_est.0.saturating_add(flank_bp);
-            let win2_hi = if *chr2_len > 0 {
-                unclamped2_hi.min(*chr2_len).max(win2_lo)
-            } else {
-                unclamped2_hi.max(win2_lo)
-            };
-            let win2_start = Pos1(win2_lo);
-            let win2_end = Pos1(win2_hi);
-
-            let trips_sink = |chrom: &str, w_start: Pos1, w_end: Pos1| {
-                window_trips_crai_sink(tumor_bam_spec, chrom, w_start, w_end, &sink_cfg, config)
-                    || (is_somatic
-                        && !normal_bam_spec.is_empty()
-                        && window_trips_crai_sink(
-                            normal_bam_spec,
-                            chrom,
-                            w_start,
-                            w_end,
-                            &sink_cfg,
-                            config,
-                        ))
-            };
-            let win1_sunk = trips_sink(chrom1, win1_start, win1_end);
-            if win1_sunk || trips_sink(chrom2, win2_start, win2_end) {
-                windows_sunk = windows_sunk.saturating_add(1);
-                if let Some(tel) = sv_caps {
-                    let loc = if win1_sunk {
-                        format!("{chrom1}:{}-{}", win1_start.0, win1_end.0)
-                    } else {
-                        format!("{chrom2}:{}-{}", win2_start.0, win2_end.0)
-                    };
-                    tel.record(SvCapCategory::SinkGuardPass2Windows, 1, Some(&loc));
-                }
-                continue;
+            // Flush `pending_batch` when remaining headroom drops below `max(max_retained/4, 4 MiB)`
+            // so a multi-item Wave A chunk fits cleanly without thrashing Wave B contig batching.
+            let chunk_headroom = (max_retained_bytes / 4).max(PASS2_MULTI_ITEM_MIN_RETAINED_BYTES);
+            if base_chunk > 1
+                && !pending_batch.is_empty()
+                && max_retained_bytes.saturating_sub(retained_byte_budget) < chunk_headroom
+            {
+                active_pins = None;
+                flush_wave_b_batch(
+                    &mut pending_batch,
+                    &mut retained_byte_budget,
+                    reference,
+                    &flush_ctx,
+                    ensure_pass2_pool(
+                        &mut pool,
+                        &mut pool_build_failed,
+                        effective_threads,
+                        worker_stack,
+                    ),
+                    effective_threads,
+                    &mut windows_sunk,
+                    &mut windows_refined,
+                    &mut deduped_events,
+                    &mut polya_marks,
+                    &mut any_window_paired_reads,
+                    sv_caps,
+                )?;
+                stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
             }
 
             if active_pins.is_none() {
@@ -8325,56 +9395,151 @@ fn run_pass2_internal_with_caps(
                 active_pins = Some((pt, pn));
             }
 
-            let Some((ref_seq, ref_start)) = load_pinned_reference_window(
-                reference, chrom1, *chr1_len, win1_lo, win1_hi, config,
-            )?
-            else {
-                continue;
-            };
-
-            let ev1 = stream_and_analyze_side_window_with_caps(
-                true,
-                cand,
-                chrom1,
-                chrom2,
-                win1_start,
-                win1_end,
-                ref_seq,
-                ref_start,
-                tumor_bam_spec,
-                normal_bam_spec,
-                is_somatic,
-                cluster_radius,
-                max_normal_tlen,
-                MAX_PASS2_SCAN_READS,
-                max_retained_bytes,
-                config,
-                sv_caps,
-                Some(&mut any_window_paired_reads),
-            )?;
-            windows_refined = windows_refined.saturating_add(1);
-            let ev1_bytes = ev1.approx_bytes();
-            if !pending_batch.is_empty()
-                && retained_byte_budget.saturating_add(ev1_bytes) > max_retained_bytes
-            {
-                active_pins = None;
-                flush_wave_b_batch(
-                    &mut pending_batch,
-                    &mut retained_byte_budget,
+            let mut chunk: Vec<PreparedWaveAItem> = Vec::with_capacity(surviving_meta.len());
+            for (idx, win1_start, win1_end) in surviving_meta {
+                let Some((ref_seq, ref_start)) = load_pinned_reference_window(
                     reference,
-                    &flush_ctx,
-                    &mut windows_sunk,
-                    &mut windows_refined,
-                    &mut deduped_events,
-                    &mut polya_marks,
-                    &mut any_window_paired_reads,
-                    sv_caps,
-                )?;
-                stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
+                    chrom1,
+                    *chr1_len,
+                    win1_start.0,
+                    win1_end.0,
+                    config,
+                )?
+                else {
+                    continue;
+                };
+                chunk.push(PreparedWaveAItem {
+                    idx,
+                    win1_start,
+                    win1_end,
+                    ref_seq,
+                    ref_start,
+                });
             }
-            retained_byte_budget = retained_byte_budget.saturating_add(ev1_bytes);
-            stats.peak_retained_bytes = stats.peak_retained_bytes.max(retained_byte_budget);
-            pending_batch.push((idx, ev1));
+            if chunk.is_empty() {
+                if exhausted {
+                    break;
+                }
+                continue;
+            }
+
+            let eval_wave_a =
+                |item: PreparedWaveAItem,
+                 cache: &mut Pass2WindowCache|
+                 -> Result<(usize, SideWindowEvidence, bool), VardictError> {
+                    let cand = candidates.get(item.idx).ok_or_else(|| {
+                        VardictError::Io(std::io::Error::other("missing Wave A candidate"))
+                    })?;
+                    let (chrom2, _) = contigs.get(&cand.tid2).ok_or_else(|| {
+                        VardictError::Io(std::io::Error::other("missing Wave A mate contig"))
+                    })?;
+                    let mut local_paired = false;
+                    let ev1 = stream_and_analyze_side_window_with_caps(
+                        true,
+                        cand,
+                        chrom1,
+                        chrom2,
+                        *chr1_len,
+                        item.win1_start,
+                        item.win1_end,
+                        item.ref_seq,
+                        item.ref_start,
+                        tumor_bam_spec,
+                        normal_bam_spec,
+                        is_somatic,
+                        cluster_radius,
+                        max_normal_tlen,
+                        MAX_PASS2_SCAN_READS,
+                        max_retained_bytes,
+                        &sink_cfg,
+                        config,
+                        sv_caps,
+                        Some(&mut local_paired),
+                        Some(cache),
+                    )?;
+                    Ok((item.idx, ev1, local_paired))
+                };
+
+            let results: Vec<Result<(usize, SideWindowEvidence, bool), VardictError>> =
+                if chunk.len() > 1 {
+                    if let Some(tp) = ensure_pass2_pool(
+                        &mut pool,
+                        &mut pool_build_failed,
+                        effective_threads,
+                        worker_stack,
+                    ) {
+                        tp.install(|| {
+                            chunk
+                                .into_par_iter()
+                                .map_init(
+                                    || Pass2WindowCache::new(effective_threads, max_retained_bytes),
+                                    |cache, item| eval_wave_a(item, cache),
+                                )
+                                .collect()
+                        })
+                    } else {
+                        let mut cache =
+                            Pass2WindowCache::new(effective_threads, max_retained_bytes);
+                        chunk
+                            .into_iter()
+                            .map(|item| eval_wave_a(item, &mut cache))
+                            .collect()
+                    }
+                } else {
+                    let mut cache = Pass2WindowCache::new(effective_threads, max_retained_bytes);
+                    chunk
+                        .into_iter()
+                        .map(|item| eval_wave_a(item, &mut cache))
+                        .collect()
+                };
+
+            if results.len() > 1 {
+                let mut chunk_bytes = 0usize;
+                for (_, ev1, _) in results.iter().flatten() {
+                    chunk_bytes = chunk_bytes.saturating_add(ev1.approx_bytes());
+                }
+                stats.peak_retained_bytes = stats
+                    .peak_retained_bytes
+                    .max(retained_byte_budget.saturating_add(chunk_bytes));
+            }
+
+            for res in results {
+                let (idx, ev1, local_paired) = res?;
+                windows_refined = windows_refined.saturating_add(1);
+                any_window_paired_reads |= local_paired;
+                let ev1_bytes = ev1.approx_bytes();
+                if !pending_batch.is_empty()
+                    && retained_byte_budget.saturating_add(ev1_bytes) > max_retained_bytes
+                {
+                    active_pins = None;
+                    flush_wave_b_batch(
+                        &mut pending_batch,
+                        &mut retained_byte_budget,
+                        reference,
+                        &flush_ctx,
+                        ensure_pass2_pool(
+                            &mut pool,
+                            &mut pool_build_failed,
+                            effective_threads,
+                            worker_stack,
+                        ),
+                        effective_threads,
+                        &mut windows_sunk,
+                        &mut windows_refined,
+                        &mut deduped_events,
+                        &mut polya_marks,
+                        &mut any_window_paired_reads,
+                        sv_caps,
+                    )?;
+                    stats.wave_b_flushes = stats.wave_b_flushes.saturating_add(1);
+                }
+                retained_byte_budget = retained_byte_budget.saturating_add(ev1_bytes);
+                stats.peak_retained_bytes = stats.peak_retained_bytes.max(retained_byte_budget);
+                pending_batch.push((idx, ev1));
+            }
+            if exhausted {
+                break;
+            }
         }
     }
 
@@ -8384,6 +9549,13 @@ fn run_pass2_internal_with_caps(
             &mut retained_byte_budget,
             reference,
             &flush_ctx,
+            ensure_pass2_pool(
+                &mut pool,
+                &mut pool_build_failed,
+                effective_threads,
+                worker_stack,
+            ),
+            effective_threads,
             &mut windows_sunk,
             &mut windows_refined,
             &mut deduped_events,
@@ -8410,6 +9582,7 @@ fn run_pass2_internal_with_caps(
     );
     suppress_subordinate_low_mq_shadow_bnds(&mut accepted_events, is_somatic);
     suppress_pe_low_mq_low_dp_bnds(&mut accepted_events, has_paired_reads);
+    suppress_single_sample_pe_low_conf_bnds(&mut accepted_events, is_somatic, has_paired_reads);
 
     let bnd_pairs: Vec<Pass2BndPair> = accepted_events
         .into_iter()
@@ -8430,6 +9603,14 @@ fn run_pass2_internal_with_caps(
         mei_rescued,
         reference,
         &sink_cfg,
+        ensure_pass2_pool(
+            &mut pool,
+            &mut pool_build_failed,
+            effective_threads,
+            worker_stack,
+        ),
+        effective_threads,
+        max_retained_bytes,
         config,
         &mut windows_sunk,
         &mut windows_refined,
@@ -8679,6 +9860,7 @@ mod tests {
                 ps: None,
                 mm: None,
                 ml: None,
+                platform: None,
             }
         }
 
@@ -11545,6 +12727,7 @@ mod tests {
                     mate_is_rev: Some(true),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -11561,6 +12744,7 @@ mod tests {
                         mean_qual: 35.0,
                         mapq: 60,
                         is_rev: false,
+                        platform: None,
                     });
                 }
                 for i in 0..n_rev {
@@ -11573,6 +12757,7 @@ mod tests {
                         mean_qual: 35.0,
                         mapq: 60,
                         is_rev: true,
+                        platform: None,
                     });
                 }
                 v
@@ -12093,6 +13278,7 @@ mod tests {
             normal_sr: 0,
             normal_sp: 0,
             qual: 100.0,
+            plat_stats: None,
         };
         let mk_pending = |bp1_tid: u32,
                           bp1_pos: u32,
@@ -12375,32 +13561,60 @@ mod tests {
             true
         ));
 
-        // 5. `> 1,000 bp` intra-chr & `HG008 SV_1` inter-chr (`chr1:23272628 <-> chr5:52747359`) never suppressed:
+        // 5. `> MAX_LOCAL_COLLINEAR_BND_DEDUP_SPAN_BP` (`4,096 bp`) intra-chr & `HG008 SV_1`
+        // inter-chr (`chr1:23272628 <-> chr5:52747359`) never suppressed; `1,393 bp` collinear
+        // `<DUP>` (`chr19:54964248..54965641` vs `1,239 bp`) IS suppressed:
         let mut long_and_inter_map = BTreeMap::new();
         long_and_inter_map.insert(
             3u32,
             vec![ExistingLocalSv {
                 pos: Pos1(23_272_628),
-                end_pos: Pos1(23_273_629),
-                sv_len_abs: 1_001,
+                end_pos: Pos1(23_276_725),
+                sv_len_abs: 4_097,
                 kind: LocalSvKind::DelLike,
                 is_pass: true,
                 is_somatic_status: true,
             }],
         );
-        let ev_1001 = mk_pending(
+        let ev_4097 = mk_pending(
             3,
             23_272_628,
             3,
-            23_273_629,
+            23_276_725,
             BndOrientation::PlusMinus,
             "PASS",
             "StrongSomatic",
         );
         assert!(!is_suppressed_by_local_sv(
-            &ev_1001,
+            &ev_4097,
             &long_and_inter_map,
             true
+        ));
+        let mut dup_1239_map = BTreeMap::new();
+        dup_1239_map.insert(
+            18u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(54_964_361),
+                end_pos: Pos1(54_965_600),
+                sv_len_abs: 1_239,
+                kind: LocalSvKind::InsDupLike,
+                is_pass: true,
+                is_somatic_status: false,
+            }],
+        );
+        let ev_dup_1393 = mk_pending(
+            18,
+            54_964_248,
+            18,
+            54_965_641,
+            BndOrientation::MinusPlus,
+            "PASS",
+            "",
+        );
+        assert!(is_suppressed_by_local_sv(
+            &ev_dup_1393,
+            &dup_1239_map,
+            false
         ));
         let ev_sv1_inter = mk_pending(
             3,
@@ -12415,6 +13629,33 @@ mod tests {
             &ev_sv1_inter,
             &long_and_inter_map,
             true
+        ));
+        // Distinct 4,000 bp `PlusMinus` BND must not be suppressed by a 2,600 bp local DEL
+        // whose breakends fall within `span_tol` (800 bp) but whose length differs by 1,400 bp.
+        let del_2600_map = BTreeMap::from([(
+            18u32,
+            vec![ExistingLocalSv {
+                pos: Pos1(10_700),
+                end_pos: Pos1(13_300),
+                sv_len_abs: 2_600,
+                kind: LocalSvKind::DelLike,
+                is_pass: true,
+                is_somatic_status: false,
+            }],
+        )]);
+        let ev_del_4000 = mk_pending(
+            18,
+            10_000,
+            18,
+            14_000,
+            BndOrientation::PlusMinus,
+            "PASS",
+            "",
+        );
+        assert!(!is_suppressed_by_local_sv(
+            &ev_del_4000,
+            &del_2600_map,
+            false
         ));
     }
 
@@ -12708,6 +13949,7 @@ mod tests {
                     mate_is_rev: Some(false),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -12896,6 +14138,7 @@ mod tests {
         let single_sub_scan = stream_bnd_side_sample(
             b1_path.to_str().unwrap(),
             "chr1",
+            0,
             Pos1(305),
             Pos1(1_005),
             true,
@@ -12906,7 +14149,9 @@ mod tests {
             1_000,
             1_000,
             120,
+            &SinkGuardConfig::default(),
             &cfg,
+            None,
             None,
         )
         .unwrap();
@@ -12986,6 +14231,7 @@ mod tests {
         let n_scan = stream_bnd_side_sample(
             n_noisy_bam.to_str().unwrap(),
             "chr1",
+            0,
             Pos1(305),
             Pos1(1_005),
             false,
@@ -12996,7 +14242,9 @@ mod tests {
             1_000,
             1_000,
             500,
+            &SinkGuardConfig::default(),
             &cfg,
+            None,
             None,
         )
         .unwrap();
@@ -14970,6 +16218,7 @@ mod tests {
                     mate_is_rev: Some(true),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
             ss4_frags2.insert(
@@ -14983,6 +16232,7 @@ mod tests {
                     mate_is_rev: Some(true),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -15051,6 +16301,7 @@ mod tests {
                 mate_is_rev: Some(true),
                 mate_mapq: Some(60),
                 mean_qual: 36.0,
+                platform: None,
             },
         );
         ss5_frags2.insert(
@@ -15064,6 +16315,7 @@ mod tests {
                 mate_is_rev: Some(true),
                 mate_mapq: Some(60),
                 mean_qual: 36.0,
+                platform: None,
             },
         );
         let mut cand_5dp = cand_4d;
@@ -15463,6 +16715,7 @@ mod tests {
                     lead_total: 0,
                     trail_total: 0,
                     is_rev: i % 2 == 1,
+                    platform: None,
                     mapq: 60,
                     mean_qual: 36.0,
                 })
@@ -15477,6 +16730,7 @@ mod tests {
             mate_is_rev: Some(false),
             mate_mapq: Some(60),
             mean_qual: 36.0,
+            platform: None,
         };
 
         let mut t_frags_34 = BTreeMap::new();
@@ -15850,6 +17104,7 @@ mod tests {
                     mate_is_rev: Some(qh % 2 == 1),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -16040,6 +17295,7 @@ mod tests {
                 normal_sr: 0,
                 normal_sp: 0,
                 qual: 120.0,
+                plat_stats: None,
             }
         };
         let mut events = vec![
@@ -16322,6 +17578,7 @@ mod tests {
                 normal_sr: 0,
                 normal_sp: 0,
                 qual: 140.0,
+                plat_stats: None,
             };
         let mk_ev = |s1: PendingBndSide, s2: PendingBndSide| {
             let dp_mols = s1.sp.max(s2.sp);
@@ -16589,6 +17846,7 @@ mod tests {
                     mate_is_rev: Some(rev),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
             frags2.insert(
@@ -16602,6 +17860,7 @@ mod tests {
                     mate_is_rev: Some(rev),
                     mate_mapq: Some(60),
                     mean_qual: 36.0,
+                    platform: None,
                 },
             );
         }
@@ -16731,6 +17990,7 @@ mod tests {
                     normal_sr: 0,
                     normal_sp: 0,
                     qual: 120.0,
+                    plat_stats: None,
                 }
             };
 
@@ -16937,6 +18197,7 @@ mod tests {
                 ps: None,
                 mm: None,
                 ml: None,
+                platform: None,
             };
             sk.observe_record(&rec, true, false, false, |c| match c {
                 "chr1" => Some(0),
@@ -17010,6 +18271,7 @@ mod tests {
             mate_is_rev: Some(false),
             mate_mapq: Some(60),
             mean_qual: 36.0,
+            platform: None,
         };
         let mk_wt = |n_wt: u32, base_qh: u64| -> Vec<CompactPileupObs> {
             (0..n_wt)
@@ -17022,6 +18284,7 @@ mod tests {
                     mean_qual: 36.0,
                     mapq: 60,
                     is_rev: i % 2 == 1,
+                    platform: None,
                 })
                 .collect()
         };
@@ -17226,6 +18489,7 @@ mod tests {
             normal_sr: 0,
             normal_sp: 0,
             qual: 147.0,
+            plat_stats: None,
         };
 
         let mut events = vec![
@@ -17919,5 +19183,355 @@ mod tests {
 
         assert_eq!(dynamic_max_oea_window_span_bp(600), 2_400);
         assert_eq!(dynamic_max_oea_window_span_bp(1_500), 4_200);
+    }
+
+    /// Real-data provenance (`AGENTS.md §0c`):
+    /// - `HG002.GRCh38.2x250.bam` + `GRCh38_GIABv3.fasta`:
+    ///   - FP `chr1:1134010` (`QUAL=23.9, VD=10, RD=43, AF=0.1887`, post-Alu-poly-A phasing collapse)
+    ///   - Het TP `chr9:79122682` (`unrounded mean_qual=27.9787, VD=6, RD=29, AF=0.1714`)
+    ///   - `VRBND_20` (`chr1:3643808`, `SR=0, SP=7, MQ=70`)
+    ///   - `VRBND_8245` (`chr5:99504185`, `SR=15, MQ=25.4/70.0`)
+    /// - `C03-D1_HG008_T_195x.cram`: `VRBND_46` (`SR=50, SP=17`) and `VRBND_91` (`SR=30, SP=1`).
+    #[test]
+    fn pr5_pillar3_oea_and_single_sample_pe_bnd_filters_and_window_cache_determinism() {
+        // 1. Pillar 3b single-sample PE PASS BND boundary matrix:
+        let mk_bnd = |id: &str, mq1: f64, mq2: f64, sr: u32, sp: u32, filter: &str| {
+            let side = |chrom: &str, tid: u32, pos: u32, mq: f64| PendingBndSide {
+                tid,
+                chrom: chrom.to_string(),
+                pos: Pos1(pos),
+                ref_base: b'C',
+                alt: "C[chr1:3644205[".to_string(),
+                orient: BndOrientation::PlusMinus,
+                offtarget_mate: false,
+                dp: 30,
+                vd: sr + sp,
+                ref_fwd: 10,
+                ref_rev: 10,
+                alt_fwd: sr + sp,
+                alt_rev: 0,
+                mean_qual: 35.0,
+                mean_mapq: mq,
+                sr,
+                sp,
+                normal_dp: 0,
+                normal_vd: 0,
+                normal_ref_fwd: 0,
+                normal_ref_rev: 0,
+                normal_alt_fwd: 0,
+                normal_alt_rev: 0,
+                normal_mean_qual: 0.0,
+                normal_mean_mapq: 0.0,
+                normal_sr: 0,
+                normal_sp: 0,
+                qual: 35.0,
+                plat_stats: None,
+            };
+            PendingBndEvent {
+                bp1: side("chr1", 0, 3_643_808, mq1),
+                bp2: side(id, 0, 3_644_205, mq2),
+                imprecise: sr == 0,
+                tumor_dp_mols: sp,
+                filter: filter.to_string(),
+                status: String::new(),
+            }
+        };
+        let mut events = vec![
+            mk_bnd("drop_sr4_mq34", 34.9, 70.0, 4, 2, "PASS"),
+            mk_bnd("keep_sr4_mq35", 35.0, 60.0, 4, 2, "PASS"),
+            mk_bnd("drop_sr1_mq39", 39.9, 60.0, 1, 5, "PASS"),
+            mk_bnd("keep_sr1_mq40", 40.0, 60.0, 1, 5, "PASS"),
+            mk_bnd("drop_sr0_sp5", 70.0, 70.0, 0, 5, "PASS"),
+            mk_bnd("keep_vrbnd20_sr0_sp7", 70.0, 70.0, 0, 7, "PASS"),
+            mk_bnd("keep_vrbnd8245_sr15_mq25", 25.4, 70.0, 15, 0, "PASS"),
+            mk_bnd("keep_non_pass", 20.0, 70.0, 0, 3, "Q30"),
+            mk_bnd("drop_nan_mq", f64::NAN, 70.0, 2, 0, "PASS"),
+        ];
+        // Somatic & single-end exemptions preserve all 9 events.
+        let mut somatic_copy = events.clone();
+        suppress_single_sample_pe_low_conf_bnds(&mut somatic_copy, true, true);
+        assert_eq!(somatic_copy.len(), 9);
+        let mut se_copy = events.clone();
+        suppress_single_sample_pe_low_conf_bnds(&mut se_copy, false, false);
+        assert_eq!(se_copy.len(), 9);
+
+        suppress_single_sample_pe_low_conf_bnds(&mut events, false, true);
+        let kept: Vec<&str> = events.iter().map(|e| e.bp2.chrom.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                "keep_sr4_mq35",
+                "keep_sr1_mq40",
+                "keep_vrbnd20_sr0_sp7",
+                "keep_vrbnd8245_sr15_mq25",
+                "keep_non_pass",
+            ]
+        );
+
+        // 2. Pillar 3a OEA 4,097 phasing-collapse / low-AF threshold checks (via production helper):
+        assert!(reject_unbridged_oea_candidate(
+            43,
+            23.9,
+            10.0 / 53.0,
+            10,
+            false
+        )); // HG002 FP chr1:1134010
+        assert!(!reject_unbridged_oea_candidate(
+            29,
+            27.9787,
+            6.0 / 35.0,
+            6,
+            false
+        )); // HG002 het TP chr9:79122682
+        assert!(!reject_unbridged_oea_candidate(0, 24.1, 1.0, 5, false)); // HG002 hom TP chr8:21043489
+        assert!(reject_unbridged_oea_candidate(40, 31.0, 0.10, 5, false)); // single low-AF low-VD
+        assert!(!reject_unbridged_oea_candidate(40, 31.0, 0.10, 5, true)); // somatic exempt from single low-AF
+        assert!(reject_unbridged_oea_candidate(10, f64::NAN, 0.5, 6, false)); // NaN qual rejected
+
+        // 3. `Pass2WindowCache` + `-th 1 == -th 4` byte-identical Wave A/B on real HG008 reads:
+        let dir = tempfile::tempdir().unwrap();
+        let contigs_raw: &[(&'static str, &[u8])] =
+            &[("chr1", HG008_SV1_CHR1_201), ("chr5", HG008_SV1_CHR5_201)];
+        let fa_path = dir.path().join("hg008_par.fa");
+        write_fasta_and_fai(&fa_path, contigs_raw);
+        let t_bam = dir.path().join("hg008_par_t.bam");
+        let sr1 = TestReadSpec {
+            qname: "A00433:815:HM22JDSX7:2:1367:14425:29982",
+            flags: 147,
+            rname: Some("chr1"),
+            pos1: Some(17),
+            mapq: Some(60),
+            cigar: "85M66S",
+            rnext: Some("chr1"),
+            pnext1: Some(1),
+            tlen: -101,
+            seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA",
+            qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let sr2 = TestReadSpec {
+            qname: "A00900:594:HJVHNDSX7:1:1106:20491:3474",
+            flags: 129,
+            rname: Some("chr1"),
+            pos1: Some(15),
+            mapq: Some(60),
+            cigar: "87M64S",
+            rnext: Some("chr5"),
+            pnext1: Some(1),
+            tlen: 0,
+            seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG",
+            qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F",
+            sa: Some("chr5,38,-,64M87S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let sr3 = TestReadSpec {
+            qname: "A00433:815:HM22JDSX7:2:1367:14425:29983",
+            flags: 129,
+            rname: Some("chr1"),
+            pos1: Some(100),
+            mapq: Some(60),
+            cigar: "66S85M",
+            rnext: Some("chr5"),
+            pnext1: Some(36),
+            tlen: 0,
+            seq: b"AACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGGAA",
+            qual: b"FFFF,FFF:FF:FFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF:FFFFFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let sr4 = TestReadSpec {
+            qname: "A00900:594:HJVHNDSX7:1:1106:20491:3475",
+            flags: 129,
+            rname: Some("chr1"),
+            pos1: Some(100),
+            mapq: Some(60),
+            cigar: "66S85M",
+            rnext: Some("chr5"),
+            pnext1: Some(36),
+            tlen: 0,
+            seq: b"ACAACTTCTTTTCAGAAATGTCTACTCAGATCTTTTGTCCATTTTTAAATTGGATTATTAGATTTTTTTCCTATTGAGTTGTCTGAGATTACAATCTTATTAAAAGAAGTAAAGTATAATTTATTGAGGTTACTTTCTTAATGGTAGTTGG",
+            qual: b"FFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFF:F:FF:FFFF:FFF:F,FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF:FFFFFFFFFF:F,FFF:F:FF:FFF:F",
+            sa: Some("chr5,36,+,66M85S,60,0;".to_string()),
+            mc: Some("151M"),
+            mq: None,
+        };
+        let tumor_reads = vec![sr1, sr2, sr3, sr4];
+        write_indexed_bam(&t_bam, contigs_raw, tumor_reads.clone());
+        let n_bam = dir.path().join("hg008_par_n.bam");
+        write_indexed_bam(&n_bam, contigs_raw, Vec::new());
+
+        let contig_table = contig_table_from_slice(&[
+            ("chr1".to_string(), HG008_SV1_CHR1_201.len() as u32),
+            ("chr5".to_string(), HG008_SV1_CHR5_201.len() as u32),
+        ]);
+        let tid_of = |c: &str| match c {
+            "chr1" => Some(0),
+            "chr5" => Some(1),
+            _ => None,
+        };
+        let mut graph = GlobalSvGraph::new();
+        for (tid, &(cn, cs)) in contigs_raw.iter().enumerate() {
+            let mut sk = TileSvSketch::new(tid as u32, Pos1(1), Pos1(cs.len() as u32));
+            for r in &tumor_reads {
+                if r.rname == Some(cn) {
+                    sk.observe_record(&r.to_sam_record(), true, false, false, tid_of);
+                }
+            }
+            graph.merge_tile_sketch(sk);
+        }
+
+        // `Pass2WindowCache` with `chr_len == 0` guard + LRU hit + `include_placed_oea` key separation:
+        let sink_cfg = SinkGuardConfig::default();
+        let cfg1 = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            threads: 1,
+            ..Config::default()
+        };
+        let mut cache = Pass2WindowCache::new(4, MAX_PASS2_RETAINED_READ_BYTES);
+        let mut c1 = 0usize;
+        let _ = stream_window_records_cached(
+            t_bam.to_str().unwrap(),
+            false,
+            "chr1",
+            0, // chr_len == 0 must not collapse slab_end to 0!
+            Pos1(1),
+            Pos1(201),
+            Pos1(101),
+            64,
+            false,
+            MAX_PASS2_SCAN_READS,
+            &sink_cfg,
+            &cfg1,
+            None,
+            Some(&mut cache),
+            |_, _, _| c1 += 1,
+        )
+        .unwrap();
+        assert_eq!(c1, 4);
+        assert_eq!(cache.entries.len(), 1);
+        let mut c2 = 0usize;
+        let _ = stream_window_records_cached(
+            t_bam.to_str().unwrap(),
+            false,
+            "chr1",
+            0,
+            Pos1(1),
+            Pos1(201),
+            Pos1(101),
+            64,
+            false,
+            MAX_PASS2_SCAN_READS,
+            &sink_cfg,
+            &cfg1,
+            None,
+            Some(&mut cache),
+            |_, _, _| c2 += 1,
+        )
+        .unwrap();
+        assert_eq!(c2, 4);
+        // Different `include_placed_oea` creates distinct cache key!
+        let mut c3 = 0usize;
+        let _ = stream_window_records_cached(
+            t_bam.to_str().unwrap(),
+            false,
+            "chr1",
+            0,
+            Pos1(1),
+            Pos1(201),
+            Pos1(101),
+            64,
+            true,
+            MAX_PASS2_SCAN_READS,
+            &sink_cfg,
+            &cfg1,
+            None,
+            Some(&mut cache),
+            |_, _, _| c3 += 1,
+        )
+        .unwrap();
+        assert_eq!(c3, 4);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Pass 1 `single_bam_trips_crai_sink` stays CRAM-only (returns `false` for `.bam`).
+        assert!(!single_bam_trips_crai_sink(
+            &t_bam,
+            "chr1",
+            Pos1(1),
+            Pos1(201),
+            &sink_cfg,
+            &cfg1
+        ));
+
+        assert!(
+            graph
+                .finalize_clusters_with_mode(&BTreeMap::new(), true)
+                .len()
+                >= 2,
+            "expected >= 2 distinct candidates on tid1->tid2 so -th 4 executes chunk.len() > 1"
+        );
+        let cfg4 = Config {
+            threads: 4,
+            ..cfg1.clone()
+        };
+        let mut r1 = Reference::new();
+        let mut r4 = Reference::new();
+        let out1 = run_pass2_somatic(
+            &graph,
+            t_bam.to_str().unwrap(),
+            n_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut r1,
+            &cfg1,
+        )
+        .unwrap();
+        let out4 = run_pass2_somatic(
+            &graph,
+            t_bam.to_str().unwrap(),
+            n_bam.to_str().unwrap(),
+            &contig_table,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut r4,
+            &cfg4,
+        )
+        .unwrap();
+        assert_eq!(
+            out1, out4,
+            "-th 1 and -th 4 Pass 2 output must be identical"
+        );
+    }
+
+    #[test]
+    fn gap_b_validate_pass2_streamed_record_respects_reject_dup() {
+        let mut mapped_dup = SamRecord::new();
+        mapped_dup.flags = 99 | SAM_FLAG_DUP;
+        mapped_dup.alignment_start = Some(Pos1(100));
+        mapped_dup.sequence = b"ACGTACGTAC".to_vec();
+        mapped_dup.quality_scores = vec![30; 10];
+        assert_eq!(
+            validate_pass2_streamed_record(&mapped_dup, false, true),
+            None
+        );
+        assert_eq!(
+            validate_pass2_streamed_record(&mapped_dup, false, false),
+            Some(Pos1(100))
+        );
+
+        let mut oea_dup = mapped_dup;
+        oea_dup.flags = 0x0001 | 0x0004 | 0x0040 | SAM_FLAG_DUP;
+        assert_eq!(validate_pass2_streamed_record(&oea_dup, true, true), None);
+        assert_eq!(
+            validate_pass2_streamed_record(&oea_dup, true, false),
+            Some(Pos1(100))
+        );
+        assert_eq!(validate_pass2_streamed_record(&oea_dup, false, false), None);
     }
 }

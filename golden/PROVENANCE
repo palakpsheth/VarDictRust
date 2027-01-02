@@ -175,3 +175,14 @@ harness/ratchets/rwd_clinical_confusion_ratchet.json Multi-chromosome Truvari SV
     rwd_sv_hg008_slices_v06_local: 1/1, FP=1, FN=2, TN=4013361, eval=4018521, truth=4995, fp_span=165
     rwd_sv_hg008_slices_v06_graph: 3/3, FP=3, FN=0, TN=4013361, eval=4018521, truth=4995, fp_span=167
     rwd_sv_hg008_slices_v06_full: 3/3, FP=3, FN=0, TN=4013361, eval=4018521, truth=4995, fp_span=167
+
+harness/ratchets/rwd_clinical_confusion_ratchet.json Multi-chromosome Truvari SV 4-quadrant monotonic tightening (#245 PR-2b, 2026-12-30)
+  Scope: Monotonically tightened 21 quadrants across 6 active-tier (`compat_tier=off`, `lock_policy=monotonic`) GIAB HG002 `v5.0q_stvar` SV cells; all 33 non-SV cells, all 3 HG008 V0.6 SV cells, all frozen tiers (`vardictjava`/`v1.1`/`v1.2`/`v1.3`), and all `input_sha256` digests remain unchanged.
+  Command: PATH="/home/palak/miniconda3/envs/g4-tools/bin:/home/palak/miniconda3/bin:$PATH" TRUVARI_BIN=/home/palak/miniconda3/envs/truvari-env/bin/truvari nice -n 19 ionice -c 3 python3 harness/verify_public_data.py --suite all --jobs 2 --threads 4 --emit-rwd-ratchet /tmp/pr2b_rwd_observed.json && python3 harness/confusion_ratchet.py --tighten harness/ratchets/rwd_clinical_confusion_ratchet.json --observed /tmp/pr2b_rwd_observed.json
+  Tightened quadrants (before -> after):
+    rwd_sv_hg002_chr21_15m_25m_local: FP 202 -> 105, TN_bases 9966873 -> 9967007, TN_sites 9982518 -> 9982615, fp_span 16072 -> 15935 (TP=52/52, FN=57)
+    rwd_sv_hg002_chr21_15m_25m_graph: FP 210 -> 113, TN_bases 9966868 -> 9967002, TN_sites 9982510 -> 9982607, fp_span 16080 -> 15943 (TP=54/54, FN=55)
+    rwd_sv_hg002_chr21_15m_25m_full:  FP 294 -> 181, TN_bases 9966687 -> 9966900, TN_sites 9982426 -> 9982539, fp_span 16263 -> 16045 (TP=55/55, FN=54)
+    rwd_sv_hg002_multichrom_local:    FP 699 -> 597, TN_bases 11007066 -> 11007338, TN_sites 11086769 -> 11086871, fp_span 91688 -> 90993 (TP=208/208, FN=608)
+    rwd_sv_hg002_multichrom_graph:    FP 745 -> 641, TN_bases 11006914 -> 11007187, TN_sites 11086723 -> 11086827, fp_span 92379 -> 91683 (TP=212/212, FN=604)
+    rwd_sv_hg002_multichrom_full:     TP 218/218 -> 219/219, FN 598 -> 597, FP 937 -> 776, TN_bases 11006552 -> 11006860, TN_sites 11086531 -> 11086692, fp_span 92750 -> 92016

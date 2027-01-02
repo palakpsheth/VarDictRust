@@ -1362,7 +1362,7 @@ fuzz_target!(|data: &[u8]| {
     let unimodal_target_row = usize::from(cur.u8()) % num_rows;
 
     // Exercise pure `COMPAT_VARDICTJAVA_1_8_3`, pure `COMPAT_OFF`, single-switch, leave-one-out,
-    // and full 63-bit `CompatProfile::from_mask(mask64)` across all 63 switches (`0..63`).
+    // and full 64-bit `CompatProfile::from_mask(u128::from(mask64))` across all 68 switches (`0..68`).
     let fuzz_compat = {
         let sel = cur.u8();
         let mask64 = cur.u64();
@@ -1376,19 +1376,20 @@ fuzz_target!(|data: &[u8]| {
                 .unwrap_or(COMPAT_OFF),
             6 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
                 .unwrap_or(COMPAT_OFF),
-            _ => CompatProfile::from_mask(mask64),
+            _ => CompatProfile::from_mask(u128::from(mask64)),
         }
     };
     let fuzz_preset = if fuzz_compat != COMPAT_VARDICTJAVA_1_8_3 {
         use vardictrust_core::config::WorkflowPreset;
-        match cur.u8() % 7 {
+        match cur.u8() % 8 {
             0 => None,
             1 => Some(WorkflowPreset::Wgs),
             2 => Some(WorkflowPreset::Wes),
             3 => Some(WorkflowPreset::Amplicon),
             4 => Some(WorkflowPreset::Ctdna),
             5 => Some(WorkflowPreset::Hifi),
-            _ => Some(WorkflowPreset::Ont),
+            6 => Some(WorkflowPreset::Ont),
+            _ => Some(WorkflowPreset::Ultima),
         }
     } else {
         None

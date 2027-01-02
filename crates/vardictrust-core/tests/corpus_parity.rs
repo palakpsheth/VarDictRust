@@ -178,13 +178,14 @@ fn verify_vcf_output_and_collect_keys(
     vcf_text: &str,
     paired: bool,
     cfg: &Config,
-) -> HashSet<SurvivalKey> {
+) -> (HashSet<SurvivalKey>, HashSet<SurvivalKey>) {
     let expected_cols = if paired { 11usize } else { 10usize };
     let compat_non_default = cfg.compat != COMPAT_VARDICTJAVA_1_8_3;
     let mut has_chrom_hdr = false;
     let mut compat_hdr_count = 0usize;
     let mut seen_full_rows: HashSet<(String, i32, Option<i32>, String, String)> = HashSet::new();
     let mut survival_keys: HashSet<SurvivalKey> = HashSet::new();
+    let mut pre_vcf_drop_keys: HashSet<SurvivalKey> = HashSet::new();
 
     for line in vcf_text.lines() {
         if line == "##VarDictRustCompat=off" {
@@ -386,13 +387,32 @@ fn verify_vcf_output_and_collect_keys(
         let sym_end = is_symbolic_sv_alt_token(alt_col)
             .then_some(info_end)
             .flatten();
-        survival_keys.insert((
-            chrom.to_string(),
-            pos,
-            sym_end,
-            ref_col.to_string(),
-            alt_col.to_string(),
-        ));
+        let is_pre_vcf_drop = cols[6].split(';').any(|f| f == "PreVcfDrop");
+        if is_pre_vcf_drop {
+            assert_ne!(
+                cols[6], "PASS",
+                "PreVcfDrop row must never carry FILTER=PASS on {fname}: {line}"
+            );
+            assert!(
+                cfg.compat.soft_filter_pre_vcf_drops,
+                "PreVcfDrop row leaked while soft_filter_pre_vcf_drops=false on {fname}: {line}"
+            );
+            pre_vcf_drop_keys.insert((
+                chrom.to_string(),
+                pos,
+                sym_end,
+                ref_col.to_string(),
+                alt_col.to_string(),
+            ));
+        } else {
+            survival_keys.insert((
+                chrom.to_string(),
+                pos,
+                sym_end,
+                ref_col.to_string(),
+                alt_col.to_string(),
+            ));
+        }
     }
 
     assert!(has_chrom_hdr, "VCF output missing #CHROM header on {fname}");
@@ -408,7 +428,7 @@ fn verify_vcf_output_and_collect_keys(
         );
     }
 
-    survival_keys
+    (survival_keys, pre_vcf_drop_keys)
 }
 
 fn xfail_registry() -> &'static HashMap<String, String> {
@@ -777,7 +797,7 @@ fn run_corpus_case(fname: &str) {
             let single_vcf_out = run_core_vcf(&single_vcf_cfg).unwrap_or_else(|e| {
                 panic!("VCF single-allele companion ({compat:?}) failed on {fname}: {e}")
             });
-            let single_keys =
+            let (single_reg, single_pvd) =
                 verify_vcf_output_and_collect_keys(fname, &single_vcf_out, paired, &single_vcf_cfg);
 
             let mut all_vcf_cfg = single_vcf_cfg.clone();
@@ -785,12 +805,18 @@ fn run_corpus_case(fname: &str) {
             let all_vcf_out = run_core_vcf(&all_vcf_cfg).unwrap_or_else(|e| {
                 panic!("VCF --vcf-all-alleles companion ({compat:?}) failed on {fname}: {e}")
             });
-            let all_keys =
+            let (all_reg, all_pvd) =
                 verify_vcf_output_and_collect_keys(fname, &all_vcf_out, paired, &all_vcf_cfg);
 
             assert!(
-                single_keys.is_subset(&all_keys),
-                "single-allele VCF keys not a subset of --vcf-all-alleles VCF keys ({compat:?}) on {fname}: single={single_keys:?}, all={all_keys:?}"
+                single_reg.is_subset(&all_reg),
+                "single-allele VCF regular keys not a subset of --vcf-all-alleles regular keys ({compat:?}) on {fname}: single={single_reg:?}, all={all_reg:?}"
+            );
+            let single_union: HashSet<&SurvivalKey> = single_reg.union(&single_pvd).collect();
+            let all_union: HashSet<&SurvivalKey> = all_reg.union(&all_pvd).collect();
+            assert!(
+                single_union.is_subset(&all_union),
+                "single-allele VCF keys (with PreVcfDrop) not a subset of --vcf-all-alleles keys ({compat:?}) on {fname}"
             );
 
             if compat == COMPAT_OFF {
@@ -805,10 +831,19 @@ fn run_corpus_case(fname: &str) {
                     &COMPAT_OFF,
                 );
                 assert_eq!(
-                    all_keys, expected_survival,
+                    all_reg, expected_survival,
                     "COMPAT_OFF .var <-> --vcf-all-alleles survival mismatch on {fname}"
                 );
+                assert!(
+                    all_pvd.is_disjoint(&expected_survival),
+                    "COMPAT_OFF PreVcfDrop shadow collided with surviving .var calls on {fname}: {:?}",
+                    all_pvd.intersection(&expected_survival).collect::<Vec<_>>()
+                );
             } else {
+                assert!(
+                    single_pvd.is_empty() && all_pvd.is_empty(),
+                    "PreVcfDrop leaked into COMPAT_VARDICTJAVA_1_8_3 on {fname}"
+                );
                 let expected_vj_survival = collect_expected_var_survival_keys(
                     &actual_str,
                     mode,
@@ -816,7 +851,7 @@ fn run_corpus_case(fname: &str) {
                     &COMPAT_VARDICTJAVA_1_8_3,
                 );
                 assert_eq!(
-                    all_keys, expected_vj_survival,
+                    all_reg, expected_vj_survival,
                     "COMPAT_VARDICTJAVA_1_8_3 .var <-> --vcf-all-alleles survival mismatch on {fname}"
                 );
             }

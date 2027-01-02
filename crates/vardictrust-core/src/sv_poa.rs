@@ -155,8 +155,10 @@ const LARGE_DEL_COALESCE_GAP_DIV: u32 = crate::sv::LARGE_DEL_COALESCE_GAP_DIV as
 const MAX_LARGE_DEL_COALESCE_GAP_BP: u32 = crate::sv::MAX_LARGE_DEL_COALESCE_GAP_BP as u32;
 /// Maximum internal query scar bases (`100 bp`) permitted inside a coalesced deletion component.
 const MAX_COALESCED_DEL_INTERNAL_QSPAN_BP: usize = 100;
-/// SAM flag mask (`0x4 | 0x100 | 0x200 | 0x400`) rejecting unmapped, secondary, QC-fail, and PCR-dup reads.
-const REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200 | 0x0400;
+/// SAM flag mask (`0x4 | 0x100 | 0x200`) rejecting unmapped, secondary, and QC-fail reads.
+const REJECT_UNMAPPED_NONPRIMARY_QC_MASK: u16 = 0x0004 | 0x0100 | 0x0200;
+/// SAM duplicate flag (`0x400`), rejected when [`LongReadCollectorConfig::reject_dup`] is `true`.
+const SAM_FLAG_DUP: u16 = 0x0400;
 
 /// Struct footprint of [`LongReadCluster`] inside [`LongReadSvCollector`]'s `Vec` buffer.
 const CLUSTER_BASE_OVERHEAD_BYTES: usize = std::mem::size_of::<LongReadCluster>();
@@ -2170,6 +2172,8 @@ pub struct LongReadSvObs {
     pub hp: u8,
     /// Optional `PS:i` phase-set identifier (`0` when absent).
     pub ps: u32,
+    /// Optional sequencing platform tag (`Some` strictly when `config.hybrid_active()`).
+    pub platform: Option<crate::hybrid::PlatformTag>,
     /// 1-based genomic coordinate of the first base of the extracted POA window.
     pub ref_window_start: Pos1,
     /// 1-based genomic coordinate of the last base of the extracted POA window.
@@ -2489,7 +2493,7 @@ pub fn extract_long_read_sv_obs(
     max_coalesce_gap_bp: u32,
     flank_bp: usize,
 ) -> Vec<LongReadSvObs> {
-    extract_long_read_sv_obs_phased(read, min_sv_bp, max_coalesce_gap_bp, flank_bp, 0, 0)
+    extract_long_read_sv_obs_phased(read, min_sv_bp, max_coalesce_gap_bp, flank_bp, 0, 0, None)
 }
 
 fn extract_long_read_sv_obs_phased(
@@ -2499,6 +2503,7 @@ fn extract_long_read_sv_obs_phased(
     flank_bp: usize,
     hp: u8,
     ps: u32,
+    platform: Option<crate::hybrid::PlatformTag>,
 ) -> Vec<LongReadSvObs> {
     if read.seq.is_empty()
         || read.seq == b"*"
@@ -2776,6 +2781,7 @@ fn extract_long_read_sv_obs_phased(
                     right_flank_bp,
                     hp,
                     ps,
+                    platform,
                     ref_window_start,
                     ref_window_end,
                     payload: LongReadPoaPayload::Explicit {
@@ -2842,6 +2848,7 @@ fn extract_long_read_sv_obs_phased(
                         right_flank_bp,
                         hp,
                         ps,
+                        platform,
                         ref_window_start,
                         ref_window_end,
                         payload: LongReadPoaPayload::Explicit {
@@ -2929,6 +2936,7 @@ fn extract_long_read_sv_obs_phased(
                         right_flank_bp,
                         hp,
                         ps,
+                        platform,
                         ref_window_start,
                         ref_window_end,
                         payload: LongReadPoaPayload::SplitJunction {
@@ -3116,6 +3124,10 @@ pub struct LongReadCluster {
     pub tumor_stats: ClusterSampleStats,
     /// Full `qname_hash`-deduplicated Normal read statistics.
     pub normal_stats: ClusterSampleStats,
+    /// Per-platform Tumor supporting read counts (`Some` strictly when `obs.platform.is_some()`).
+    pub tumor_plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
+    /// Per-platform Normal supporting read counts (`Some` strictly when `obs.platform.is_some()`).
+    pub normal_plat_counts: Option<Box<crate::hybrid::PlatformCounts>>,
     pos_sum: u64,
     end_pos_sum: u64,
     sv_len_sum: u64,
@@ -3139,6 +3151,8 @@ impl LongReadCluster {
             ref_window_end: obs.ref_window_end,
             tumor_stats: ClusterSampleStats::default(),
             normal_stats: ClusterSampleStats::default(),
+            tumor_plat_counts: None,
+            normal_plat_counts: None,
             pos_sum: 0,
             end_pos_sum: 0,
             sv_len_sum: 0,
@@ -3459,6 +3473,10 @@ fn canonical_cluster_sort_key(c: &LongReadCluster) -> (Pos1, Pos1, LongReadSvKin
 /// Groups alleles by `(kind, pos_tol_bp, len_ratio >= min_len_ratio)` while tracking full
 /// deduplicated Tumor/Normal support counts and downsampling retained POA sequences to `<= 24` per cluster.
 ///
+/// Note: this standalone batch helper retains at most [`MAX_LONG_READ_CLUSTERS`] (`1,024`)
+/// clusters; the production [`LongReadSvCollector`] scales `config.max_clusters` dynamically
+/// (`1..=HARD_MAX_LONG_READ_CLUSTERS`) and records drops in `sv_obs_dropped_cluster_cap`.
+///
 /// # Errors
 /// Returns [`VardictError::Parse`] if `min_len_ratio` is not in `(0.0, 1.0]`.
 pub fn cluster_long_read_sv_obs(
@@ -3524,15 +3542,33 @@ pub fn cluster_long_read_sv_obs(
             min_dist_from_read_end: obs.min_dist_from_read_end,
         };
 
-        let (seen_map, stats_ref) = match obs.color {
-            SampleColor::Tumor => (&mut cl.tumor_seen, &mut cl.tumor_stats),
-            SampleColor::Normal => (&mut cl.normal_seen, &mut cl.normal_stats),
+        let (seen_map, stats_ref, plat_slot) = match obs.color {
+            SampleColor::Tumor => (
+                &mut cl.tumor_seen,
+                &mut cl.tumor_stats,
+                &mut cl.tumor_plat_counts,
+            ),
+            SampleColor::Normal => (
+                &mut cl.normal_seen,
+                &mut cl.normal_stats,
+                &mut cl.normal_plat_counts,
+            ),
         };
 
         let mut is_first_for_qname = false;
         match seen_map.entry(obs.qname_hash) {
             std::collections::btree_map::Entry::Vacant(vac) => {
                 LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                if let Some(tag) = obs.platform {
+                    let pc = plat_slot.get_or_insert_with(Box::default);
+                    let idx = tag.idx();
+                    if let Some(v) = pc.vd.get_mut(idx) {
+                        *v = v.saturating_add(1);
+                    }
+                    if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                        *m = m.saturating_add(u64::from(obs.mapq));
+                    }
+                }
                 LongReadCluster::record_phasing_once(
                     stats_ref,
                     &mut meta.recorded_hp,
@@ -3668,7 +3704,7 @@ pub struct LongReadCollectorConfig {
     /// Whether supplementary (`0x800`) split alignments contribute inline CIGAR `>= 30 bp` indels
     /// (deduplicated by `qname_hash` per cluster; never counted twice in 1-D `read_spans`).
     pub allow_supplementary_cigar: bool,
-    /// Maximum SV allele clusters retained per tile (`1..=MAX_LONG_READ_CLUSTERS`, default: `1,024`).
+    /// Maximum SV allele clusters retained per tile (`1..=HARD_MAX_LONG_READ_CLUSTERS`, default: `1,024`).
     pub max_clusters: usize,
     /// Maximum accounted heap bytes across the tile (`1..=MAX_LONG_READ_TILE_BYTES`, default: `16 MiB`).
     pub max_tile_bytes: usize,
@@ -3676,6 +3712,10 @@ pub struct LongReadCollectorConfig {
     pub max_spans: usize,
     /// Fixed 64-bit deterministic hash reservoir seed.
     pub reservoir_seed: u64,
+    /// Whether to reject PCR/optical duplicate reads (`FLAG & 0x400`, default: `true`).
+    /// Pipeline callers set `(config.flag_filter & 0x400) != 0` so `-F 0x104` / `-F 0`
+    /// rescue `0x400`-marked alignments consistently on long-read POA paths.
+    pub reject_dup: bool,
 }
 
 /// Default `M0`-calibrated [`LongReadCollectorConfig`].
@@ -3692,6 +3732,7 @@ pub const DEFAULT_LONG_READ_COLLECTOR_CONFIG: LongReadCollectorConfig = LongRead
     max_tile_bytes: MAX_LONG_READ_TILE_BYTES,
     max_spans: MAX_LONG_READ_TILE_SPANS,
     reservoir_seed: DEFAULT_RESERVOIR_SEED,
+    reject_dup: true,
 };
 
 impl Default for LongReadCollectorConfig {
@@ -3760,7 +3801,7 @@ impl LongReadCollectorConfig {
 pub enum LongReadObserveOutcome {
     /// Accepted mapping; `sv_events_recorded` inline `>= 30 bp` SV observations fell in tile bounds.
     Accepted { sv_events_recorded: u32 },
-    /// Rejected due to SAM flags (`0x4`/`0x100`/`0x200`/`0x400`, or `0x800` when disabled).
+    /// Rejected due to SAM flags (`0x4`/`0x100`/`0x200`, `0x400` when `reject_dup == true`, or `0x800` when disabled).
     FilteredFlagsOrUnmapped,
     /// Rejected because `mapq < config.min_mapq`.
     FilteredLowMapq,
@@ -4276,13 +4317,31 @@ impl LongReadSvCollector {
         }
 
         if let Some(cl) = self.clusters.get_mut(c_idx) {
-            let (seen_map, stats_ref) = match obs.color {
-                SampleColor::Tumor => (&mut cl.tumor_seen, &mut cl.tumor_stats),
-                SampleColor::Normal => (&mut cl.normal_seen, &mut cl.normal_stats),
+            let (seen_map, stats_ref, plat_slot) = match obs.color {
+                SampleColor::Tumor => (
+                    &mut cl.tumor_seen,
+                    &mut cl.tumor_stats,
+                    &mut cl.tumor_plat_counts,
+                ),
+                SampleColor::Normal => (
+                    &mut cl.normal_seen,
+                    &mut cl.normal_stats,
+                    &mut cl.normal_plat_counts,
+                ),
             };
             match seen_map.entry(obs.qname_hash) {
                 std::collections::btree_map::Entry::Vacant(vac) => {
                     LongReadCluster::add_meta_to_stats(stats_ref, &meta);
+                    if let Some(tag) = obs.platform {
+                        let pc = plat_slot.get_or_insert_with(Box::default);
+                        let idx = tag.idx();
+                        if let Some(v) = pc.vd.get_mut(idx) {
+                            *v = v.saturating_add(1);
+                        }
+                        if let Some(m) = pc.alt_mq_sum.get_mut(idx) {
+                            *m = m.saturating_add(u64::from(obs.mapq));
+                        }
+                    }
                     LongReadCluster::record_phasing_once(
                         stats_ref,
                         &mut meta.recorded_hp,
@@ -4490,6 +4549,7 @@ impl LongReadSvCollector {
             },
             hp,
             ps,
+            record.platform,
         )
     }
 
@@ -4497,7 +4557,7 @@ impl LongReadSvCollector {
     /// and clustering any inline `>= min_sv_bp` coalesced CIGAR insertions/deletions overlapping
     /// `[tile_start, tile_end]` (with `cluster_pos_tol_bp` seam margin).
     pub fn observe_long_read(&mut self, read: BorrowedLongRead<'_>) -> LongReadObserveOutcome {
-        self.observe_long_read_inner(read, 0, 0)
+        self.observe_long_read_inner(read, 0, 0, None)
     }
 
     fn observe_long_read_inner(
@@ -4505,10 +4565,16 @@ impl LongReadSvCollector {
         read: BorrowedLongRead<'_>,
         hp: u8,
         ps: u32,
+        platform: Option<crate::hybrid::PlatformTag>,
     ) -> LongReadObserveOutcome {
         self.stats.records_observed = self.stats.records_observed.saturating_add(1);
 
-        if (read.flags & REJECT_UNMAPPED_NONPRIMARY_DUP_QC_MASK) != 0 {
+        let reject_mask = if self.config.reject_dup {
+            REJECT_UNMAPPED_NONPRIMARY_QC_MASK | SAM_FLAG_DUP
+        } else {
+            REJECT_UNMAPPED_NONPRIMARY_QC_MASK
+        };
+        if (read.flags & reject_mask) != 0 {
             self.stats.records_filtered_or_outside =
                 self.stats.records_filtered_or_outside.saturating_add(1);
             return LongReadObserveOutcome::FilteredFlagsOrUnmapped;
@@ -4565,6 +4631,7 @@ impl LongReadSvCollector {
             self.config.flank_bp,
             hp,
             ps,
+            platform,
         );
 
         let capture_lo = self
@@ -6209,6 +6276,20 @@ mod tests {
         dup_rec.flags = 0x0400;
         assert_eq!(
             col.observe_sam_record(&dup_rec, SampleColor::Tumor),
+            LongReadObserveOutcome::FilteredFlagsOrUnmapped
+        );
+        let mut col_keep_dup = LongReadSvCollector::new(
+            "chr1",
+            Pos1(1),
+            Pos1(50_000),
+            LongReadCollectorConfig {
+                reject_dup: false,
+                ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
+            },
+        )
+        .expect("keep-dup long-read collector");
+        assert_ne!(
+            col_keep_dup.observe_sam_record(&dup_rec, SampleColor::Tumor),
             LongReadObserveOutcome::FilteredFlagsOrUnmapped
         );
 

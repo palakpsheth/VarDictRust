@@ -669,7 +669,7 @@
       "cohort": "GIAB_HG002_chr21_15m_25m_sv",
       "compat_tier": "off",
       "eval_bed_bases": 9994283,
-      "fp_ref_span": 16263,
+      "fp_ref_span": 16045,
       "input_sha256": {
         "harness/ratchets/hg002_chr21_15m_25m_sv.bed": "b349ddc0ea60d69de9bfe46eb20e37d9779045d6b2df5dad26f523ae14c63328",
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
@@ -680,9 +680,9 @@
       "mode": "simple_sv_full",
       "quadrants": {
         "fn": 54,
-        "fp": 294,
-        "tn_bases": 9966687,
-        "tn_sites": 9982426,
+        "fp": 181,
+        "tn_bases": 9966900,
+        "tn_sites": 9982539,
         "tp_baseline": 55,
         "tp_call": 55
       },
@@ -693,7 +693,7 @@
       "cohort": "GIAB_HG002_chr21_15m_25m_sv",
       "compat_tier": "off",
       "eval_bed_bases": 9994283,
-      "fp_ref_span": 16080,
+      "fp_ref_span": 15943,
       "input_sha256": {
         "harness/ratchets/hg002_chr21_15m_25m_sv.bed": "b349ddc0ea60d69de9bfe46eb20e37d9779045d6b2df5dad26f523ae14c63328",
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
@@ -704,9 +704,9 @@
       "mode": "simple_sv_graph",
       "quadrants": {
         "fn": 55,
-        "fp": 210,
-        "tn_bases": 9966868,
-        "tn_sites": 9982510,
+        "fp": 113,
+        "tn_bases": 9967002,
+        "tn_sites": 9982607,
         "tp_baseline": 54,
         "tp_call": 54
       },
@@ -717,7 +717,7 @@
       "cohort": "GIAB_HG002_chr21_15m_25m_sv",
       "compat_tier": "off",
       "eval_bed_bases": 9994283,
-      "fp_ref_span": 16072,
+      "fp_ref_span": 15935,
       "input_sha256": {
         "harness/ratchets/hg002_chr21_15m_25m_sv.bed": "b349ddc0ea60d69de9bfe46eb20e37d9779045d6b2df5dad26f523ae14c63328",
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
@@ -728,9 +728,9 @@
       "mode": "simple_sv_local",
       "quadrants": {
         "fn": 57,
-        "fp": 202,
-        "tn_bases": 9966873,
-        "tn_sites": 9982518,
+        "fp": 105,
+        "tn_bases": 9967007,
+        "tn_sites": 9982615,
         "tp_baseline": 52,
         "tp_call": 52
       },
@@ -741,7 +741,7 @@
       "cohort": "GIAB_HG002_multichrom_sv",
       "compat_tier": "off",
       "eval_bed_bases": 11142645,
-      "fp_ref_span": 92750,
+      "fp_ref_span": 92016,
       "input_sha256": {
         "harness/ratchets/hg002_multichrom_sv.bed": "bba18424c34af9d9b5e34165a82d45c8b15e8e786b41feb526e180e008edf090",
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
@@ -751,12 +751,12 @@
       "lock_policy": "monotonic",
       "mode": "simple_sv_full",
       "quadrants": {
-        "fn": 598,
-        "fp": 937,
-        "tn_bases": 11006552,
-        "tn_sites": 11086531,
-        "tp_baseline": 218,
-        "tp_call": 218
+        "fn": 597,
+        "fp": 776,
+        "tn_bases": 11006860,
+        "tn_sites": 11086692,
+        "tp_baseline": 219,
+        "tp_call": 219
       },
       "truth_ref_bases": 55177
     },
@@ -765,7 +765,7 @@
       "cohort": "GIAB_HG002_multichrom_sv",
       "compat_tier": "off",
       "eval_bed_bases": 11142645,
-      "fp_ref_span": 92379,
+      "fp_ref_span": 91683,
       "input_sha256": {
         "harness/ratchets/hg002_multichrom_sv.bed": "bba18424c34af9d9b5e34165a82d45c8b15e8e786b41feb526e180e008edf090",
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
@@ -776,9 +776,9 @@
       "mode": "simple_sv_graph",
       "quadrants": {
         "fn": 604,
-        "fp": 745,
-        "tn_bases": 11006914,
-        "tn_sites": 11086723,
+        "fp": 641,
+        "tn_bases": 11007187,
+        "tn_sites": 11086827,
         "tp_baseline": 212,
         "tp_call": 212
       },
@@ -789,7 +789,7 @@
       "cohort": "GIAB_HG002_multichrom_sv",
       "compat_tier": "off",
       "eval_bed_bases": 11142645,
-      "fp_ref_span": 91688,
+      "fp_ref_span": 90993,
       "input_sha256": {
         "harness/ratchets/hg002_multichrom_sv.bed": "bba18424c34af9d9b5e34165a82d45c8b15e8e786b41feb526e180e008edf090",
         "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
@@ -800,9 +800,9 @@
       "mode": "simple_sv_local",
       "quadrants": {
         "fn": 608,
-        "fp": 699,
-        "tn_bases": 11007066,
-        "tn_sites": 11086769,
+        "fp": 597,
+        "tn_bases": 11007338,
+        "tn_sites": 11086871,
         "tp_baseline": 208,
         "tp_call": 208
       },

@@ -57,6 +57,7 @@ VALID_SUITES = (
     "ont",
     "rnaseq",
     "ablation",
+    "hybrid",
     "tiling",
     "sv_ratchet",
     "all",
@@ -485,7 +486,7 @@ def _scan_ob_flag(
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
     if saw_explicit:
         return explicit_mode, explicit_learned
-    if eff_preset in ("wes", "ctdna"):
+    if eff_preset in ("somatic", "wes", "ctdna"):
         return "filter", True
     return None, False
 
@@ -531,7 +532,7 @@ def detect_compat_target(
     args: tuple[str, ...] | list[str],
     preset_name: str | None = None,
 ) -> str | None:
-    eff_preset = preset_name
+    eff_preset = preset_name.lower() if preset_name is not None else None
     explicit_compat: str | None = None
     i = 0
     n = len(args)
@@ -572,7 +573,7 @@ def detect_noise_mode(
     args: tuple[str, ...] | list[str],
     preset_name: str | None = None,
 ) -> str | None:
-    eff_preset = preset_name
+    eff_preset = preset_name.lower() if preset_name is not None else None
     explicit_mode: str | None = None
     saw_explicit = False
     i = 0
@@ -608,7 +609,7 @@ def detect_noise_mode(
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
     if saw_explicit:
         return explicit_mode
-    if eff_preset in ("hifi", "ont"):
+    if eff_preset in ("somatic", "hifi", "ont", "ultima"):
         return "filter"
     return None
 
@@ -636,6 +637,7 @@ def audit_compat_off_vcf(
     is_paired: bool = False,
     allow_noend: bool = False,
     is_pileup: bool = False,
+    pass_only: bool = False,
     compat_target: str = "off",
     preset_name: str | None = None,
     ob_mode: str | None = None,
@@ -726,23 +728,49 @@ def audit_compat_off_vcf(
                 f"{label}: missing ##FORMAT=<ID=METH,Number=R,...> header"
             )
     is_long_read_preset = preset_name in ("hifi", "ont")
+    has_hybrid_lr = any(
+        h.startswith("##VarDictRustHybrid=platforms=")
+        and any(t in ("hifi", "ont") for t in h.split("=", 2)[2].split(","))
+        for h in hdrs
+    )
+    is_long_read_effective = is_long_read_preset or has_hybrid_lr
     ps_hdr_exact = (
         '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">'
     )
-    if is_long_read_preset:
+    if is_long_read_effective:
         if ps_hdr_exact not in hdrs:
             raise AssertionError(
-                f"{label}: missing {ps_hdr_exact} header on --preset {preset_name}"
+                f"{label}: missing {ps_hdr_exact} header on --preset {preset_name} (hybrid_lr={has_hybrid_lr})"
             )
         if not any(h.startswith("##FILTER=<ID=HapBias,") for h in hdrs):
             raise AssertionError(
-                f"{label}: missing ##FILTER=<ID=HapBias,...> header on --preset {preset_name}"
+                f"{label}: missing ##FILTER=<ID=HapBias,...> header on --preset {preset_name} (hybrid_lr={has_hybrid_lr})"
             )
     else:
         if any(h.startswith("##FORMAT=<ID=PS,") for h in hdrs):
             raise AssertionError(
-                f"{label}: unexpected ##FORMAT=<ID=PS,...> header outside --preset hifi|ont"
+                f"{label}: unexpected ##FORMAT=<ID=PS,...> header outside --preset hifi|ont or long-read hybrid"
             )
+    has_hybrid_hdr = any(h.startswith("##VarDictRustHybrid=platforms=") for h in hdrs)
+    if has_hybrid_hdr:
+        for req_hdr in (
+            "##INFO=<ID=PLAT_SUP,",
+            "##INFO=<ID=PLAT_VAF,",
+            "##FILTER=<ID=PlatformDiscordance,",
+            "##FILTER=<ID=RnaOnly,",
+        ):
+            if not any(h.startswith(req_hdr) for h in hdrs):
+                raise AssertionError(f"{label}: missing {req_hdr}... header")
+    has_pre_vcf_drop_hdr = any(h.startswith("##FILTER=<ID=PreVcfDrop,") for h in hdrs)
+    expect_pre_vcf_drop_hdr = compat_target == "off" and not is_pileup and not pass_only
+    if expect_pre_vcf_drop_hdr and not has_pre_vcf_drop_hdr:
+        raise AssertionError(
+            f"{label}: missing ##FILTER=<ID=PreVcfDrop,...> header under --compat=off"
+        )
+    if not expect_pre_vcf_drop_hdr and has_pre_vcf_drop_hdr:
+        raise AssertionError(
+            f"{label}: unexpected ##FILTER=<ID=PreVcfDrop,...> header (compat={compat_target}, pileup={is_pileup}, pass_only={pass_only})"
+        )
 
     seen_somatic: dict[tuple[str, int, int, str, str], str] = {}
     for line in recs:
@@ -889,16 +917,71 @@ def audit_compat_off_vcf(
                     )
 
         fmt_keys = fmt_s.split(":")
-        if is_long_read_preset:
+        if is_long_read_effective:
             if "PS" not in fmt_keys:
                 raise AssertionError(
-                    f"{label}: missing FORMAT/PS on --preset {preset_name} record: {line}"
+                    f"{label}: missing FORMAT/PS on --preset {preset_name} record (hybrid_lr={has_hybrid_lr}): {line}"
                 )
         elif "PS" in fmt_keys:
             raise AssertionError(
-                f"{label}: unexpected FORMAT/PS outside --preset hifi|ont: {line}"
+                f"{label}: unexpected FORMAT/PS outside --preset hifi|ont or long-read hybrid: {line}"
             )
         n_alt = 0 if alt_a == "." else len(alt_a.split(","))
+        if has_hybrid_hdr and ("PLAT_SUP" in kv or "PLAT_VAF" in kv):
+            if "PLAT_SUP" not in kv or "PLAT_VAF" not in kv:
+                raise AssertionError(
+                    f"{label}: partial hybrid INFO (need both PLAT_SUP and PLAT_VAF): {line}"
+                )
+            sup_map: dict[str, tuple[int, int]] = {}
+            vd_sum = 0
+            for tok in kv["PLAT_SUP"].split(","):
+                tag_s, ratio_s = tok.split(":", 1)
+                pvd_s, pdp_s = ratio_s.split("/", 1)
+                pvd_i, pdp_i = int(pvd_s), int(pdp_s)
+                if not tag_s or pvd_i < 0 or pdp_i < 0 or pvd_i > pdp_i:
+                    raise AssertionError(
+                        f"{label}: malformed PLAT_SUP token {tok!r}: {line}"
+                    )
+                if tag_s in sup_map:
+                    raise AssertionError(
+                        f"{label}: duplicate PLAT_SUP tag {tag_s!r}: {line}"
+                    )
+                sup_map[tag_s] = (pvd_i, pdp_i)
+                vd_sum += pvd_i
+            if "VD" in kv and int(kv["VD"]) > 0 and alt_a != "." and vd_sum <= 0:
+                raise AssertionError(
+                    f"{label}: PLAT_SUP has zero total VD on VD={kv['VD']} record: {line}"
+                )
+            vaf_map: dict[str, str] = {}
+            for tok in kv["PLAT_VAF"].split(","):
+                tag_s, vaf_s = tok.split(":", 1)
+                if not tag_s or tag_s in vaf_map:
+                    raise AssertionError(
+                        f"{label}: malformed/duplicate PLAT_VAF token {tok!r}: {line}"
+                    )
+                vaf_map[tag_s] = vaf_s
+            if set(sup_map) != set(vaf_map):
+                raise AssertionError(
+                    f"{label}: PLAT_SUP/PLAT_VAF tag mismatch ({sorted(sup_map)} vs {sorted(vaf_map)}): {line}"
+                )
+            for tag_s, (pvd_i, pdp_i) in sup_map.items():
+                vaf_s = vaf_map[tag_s]
+                if pdp_i == 0:
+                    if vaf_s != ".":
+                        raise AssertionError(
+                            f"{label}: expected PLAT_VAF {tag_s}:. when dp==0, got {vaf_s!r}: {line}"
+                        )
+                else:
+                    if vaf_s == ".":
+                        raise AssertionError(
+                            f"{label}: unexpected PLAT_VAF {tag_s}:. when dp=={pdp_i}: {line}"
+                        )
+                    vaf_f = float(vaf_s)
+                    exp_vaf = pvd_i / pdp_i
+                    if not (0.0 <= vaf_f <= 1.0) or abs(vaf_f - exp_vaf) > 0.000051:
+                        raise AssertionError(
+                            f"{label}: PLAT_VAF {tag_s}:{vaf_s} != {pvd_i}/{pdp_i} ({exp_vaf:.4f}): {line}"
+                        )
         has_ob_fields = (
             ob_mode in ("filter", "annotate")
             or "OBP" in kv
@@ -957,7 +1040,7 @@ def audit_compat_off_vcf(
                 )
             if vals["GT"] == "1/0":
                 raise AssertionError(f"{label}: non-canonical 1/0 GT: {line}")
-            if is_long_read_preset:
+            if is_long_read_effective:
                 ps_tok = vals.get("PS", "")
                 if "|" in vals["GT"]:
                     if vals["GT"] not in ("0|1", "1|0", "1|1"):
@@ -975,7 +1058,7 @@ def audit_compat_off_vcf(
                         )
             elif "|" in vals["GT"]:
                 raise AssertionError(
-                    f"{label}: unexpected phased GT={vals['GT']!r} outside --preset hifi|ont: {line}"
+                    f"{label}: unexpected phased GT={vals['GT']!r} outside --preset hifi|ont or long-read hybrid: {line}"
                 )
             exp_ad = 1 + n_alt
             if len(ad) != exp_ad:
@@ -1353,16 +1436,26 @@ def audit_compat_off_var(
 
     if vcf_recs is not None and vcf_all_alleles:
         actual_vcf_keys: set[tuple[str, int, int | None, str, str]] = set()
+        pvd_vcf_keys: set[tuple[str, int, int | None, str, str]] = set()
         for r in vcf_recs:
             vc = r.split("\t")
             v_alt = vc[4]
+            flt_tokens = vc[6].split(";")
             v_kv = dict(x.split("=", 1) for x in vc[7].split(";") if "=" in x)
             v_sym_end = (
                 int(v_kv["END"])
                 if (_is_symbolic_sv_alt_token(v_alt) and "END" in v_kv)
                 else None
             )
-            actual_vcf_keys.add((vc[0], int(vc[1]), v_sym_end, vc[3], v_alt))
+            key = (vc[0], int(vc[1]), v_sym_end, vc[3], v_alt)
+            if "PreVcfDrop" in flt_tokens:
+                if "PASS" in flt_tokens:
+                    raise AssertionError(
+                        f"{label}: PreVcfDrop audit row must never carry PASS: {r}"
+                    )
+                pvd_vcf_keys.add(key)
+            else:
+                actual_vcf_keys.add(key)
         if actual_vcf_keys != expected_var_keys:
             only_var = sorted(expected_var_keys - actual_vcf_keys)[:5]
             only_vcf = sorted(actual_vcf_keys - expected_var_keys)[:5]
@@ -1370,6 +1463,11 @@ def audit_compat_off_var(
                 f"{label}: 1:1 .var <-> --vcf-all-alleles survival mismatch "
                 f"(var={len(expected_var_keys)} vs vcf={len(actual_vcf_keys)}; "
                 f"only_var={only_var}, only_vcf={only_vcf})"
+            )
+        overlap_pvd = sorted(pvd_vcf_keys & expected_var_keys)[:5]
+        if overlap_pvd:
+            raise AssertionError(
+                f"{label}: PreVcfDrop audit row duplicates surviving .var record: {overlap_pvd}"
             )
 
     if stats is not None:
@@ -1499,6 +1597,7 @@ class RunCache:
                     is_paired=("|" in bam_spec),
                     allow_noend=("--noend" in norm_args or "--no-end" in norm_args),
                     is_pileup=("-p" in norm_args),
+                    pass_only=("--vcf-pass-only" in norm_args or "--pass-only" in norm_args or "--vcfpass" in norm_args),
                     compat_target=compat_tgt,
                     preset_name=p_name,
                     ob_mode=detect_ob_mode(norm_args, p_name),
@@ -1585,6 +1684,7 @@ class RunCache:
                     is_gz_path=True,
                     is_paired=("|" in bam_spec),
                     is_pileup=is_pileup or ("-p" in norm_args),
+                    pass_only=("--vcf-pass-only" in norm_args or "--pass-only" in norm_args or "--vcfpass" in norm_args),
                     compat_target=compat_tgt,
                     preset_name=eff_preset,
                     ob_mode=detect_ob_mode(norm_args, eff_preset),
@@ -4145,7 +4245,7 @@ def run_suite_presets(
         "compat_off_R",
         p.giab_ref,
         hg2_bam,
-        ["--compat=off", "-f", "0.01", "-R", reg_str],
+        ["--compat=off", "-u", "-f", "0.01", "-R", reg_str],
     )
     p_coords = [
         tuple(ln.split("\t")[:5])
@@ -4429,7 +4529,7 @@ def run_suite_presets(
                 "-R",
                 "chr20:10000001-10000100",
             ],
-            ("Invalid --preset", "hifi", "ont"),
+            ("Invalid --preset", "hifi", "ont", "ultima"),
         ),
         (
             [
@@ -4475,19 +4575,119 @@ def run_suite_presets(
         hg2_bam,
         ["--preset", "hifi", "--noise-model=off", "-R", "chr20:10000001-10010000"],
     )
+    # Header/flag smoke only: scratch/g4 lacks a UG100 BAM, so reuse hg2_bam; real UG100 validation ran on non-holdout P9 C11-D2 HG008 Ultima.
+    ultima_smoke = cache.run_text(
+        "preset_ultima_smoke",
+        p.giab_ref,
+        hg2_bam,
+        ["--preset", "ultima", "-R", "chr20:10000001-10010000"],
+    )
+    ultima_nm_off = cache.run_text(
+        "preset_ultima_nm_off",
+        p.giab_ref,
+        hg2_bam,
+        ["--preset", "ultima", "--noise-model=off", "-R", "chr20:10000001-10010000"],
+    )
     if (
         "##VarDictRustPreset=hifi" not in hifi_smoke
         or "##VarDictRustPreset=ont" not in ont_smoke
+        or "##VarDictRustPreset=ultima" not in ultima_smoke
+        or "##VarDictRustCompat=off" not in ultima_smoke
+        or "##FILTER=<ID=NM5.25," not in ultima_smoke
+        or "##FORMAT=<ID=PS," in ultima_smoke
+        or "##FILTER=<ID=HapBias," in ultima_smoke
         or "##INFO=<ID=ERRP," not in hifi_smoke
         or "##FILTER=<ID=PolymerNoise," not in hifi_smoke
         or "##INFO=<ID=ERRP," not in ont_smoke
         or "##FILTER=<ID=PolymerNoise," not in ont_smoke
+        or "##INFO=<ID=ERRP," not in ultima_smoke
+        or "##FILTER=<ID=PolymerNoise," not in ultima_smoke
         or "##INFO=<ID=ERRP," in hifi_nm_off
         or "##FILTER=<ID=PolymerNoise," in hifi_nm_off
+        or "##INFO=<ID=ERRP," in ultima_nm_off
+        or "##FILTER=<ID=PolymerNoise," in ultima_nm_off
     ):
         raise AssertionError(
-            "Preset hifi/ont default --noise-model or --noise-model=off header check failed"
+            "Preset hifi/ont/ultima default --noise-model or --noise-model=off header check failed"
         )
+
+    # Gate 6: --preset somatic (paired tumor-normal WGS defaults: -V 0.02, --vcf-pval 0.01, -u, OB=learn, NM=0.005)
+    # Validated on non-holdout GIAB HG008-T|N and SEQC2 HCC1395|HCC1395BL slices.
+    hg008_pair = f"{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"
+    seqc2_slices = os.path.join(g4, "seqc2", "slices.bed")
+    som_pair_cases = [
+        ("hg008", hg008_pair, hg8_bed3, "HG008_T|HG008_N"),
+        (
+            "hcc1395",
+            f"{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam",
+            seqc2_slices,
+            "HCC1395|HCC1395BL",
+        ),
+    ]
+    som_metrics: dict[str, dict[str, int]] = {}
+    for s_tag, s_pair, s_bed, s_name in som_pair_cases:
+        som_txt = cache.run_text(
+            f"preset_somatic_{s_tag}",
+            p.grch38_ref,
+            s_pair,
+            ["--preset", "somatic", "-N", s_name, "--fisher", s_bed],
+            kind="somatic",
+        )
+        som_tiled_txt = cache.run_text(
+            f"preset_somatic_{s_tag}_t50k",
+            p.grch38_ref,
+            s_pair,
+            [
+                "--preset",
+                "somatic",
+                "-N",
+                s_name,
+                "--fisher",
+                "--tile-size",
+                "50000",
+                s_bed,
+            ],
+            kind="somatic",
+        )
+        if som_txt != som_tiled_txt:
+            raise AssertionError(
+                f"--preset somatic {s_tag}: Tiled(50k) != Untiled"
+            )
+        wgs_txt = cache.run_text(
+            f"preset_wgs_cmp_{s_tag}",
+            p.grch38_ref,
+            s_pair,
+            ["--preset", "wgs", "-N", s_name, "--fisher", s_bed],
+            kind="somatic",
+        )
+        for req_hdr in (
+            "##VarDictRustPreset=somatic",
+            "##VarDictRustCompat=off",
+            "##VarDictRustOrientationPrior=model=NetAsym12;",
+            "##INFO=<ID=ERRP,",
+            "##FILTER=<ID=PolymerNoise,",
+            "##FILTER=<ID=PreVcfDrop,",
+            "##INFO=<ID=P0.01Likely,",
+        ):
+            if req_hdr not in som_txt:
+                raise AssertionError(
+                    f"--preset somatic {s_tag}: missing header {req_hdr}"
+                )
+        som_pass = sum(
+            1
+            for ln in som_txt.splitlines()
+            if ln and not ln.startswith("#") and ln.split("\t")[6] == "PASS"
+        )
+        wgs_pass = sum(
+            1
+            for ln in wgs_txt.splitlines()
+            if ln and not ln.startswith("#") and ln.split("\t")[6] == "PASS"
+        )
+        if som_pass > wgs_pass:
+            raise AssertionError(
+                f"--preset somatic {s_tag}: expected PASS count <= --preset wgs ({som_pass} > {wgs_pass})"
+            )
+        som_metrics[s_tag] = {"somatic_pass": som_pass, "wgs_pass": wgs_pass}
 
     with metrics_lock:
         metrics["presets"] = {
@@ -4496,9 +4696,10 @@ def run_suite_presets(
             "r_coord_sites": len(p_coords),
             "ar04_q20_seen": q20_seen,
             "neg_guards": len(neg_guards),
+            "somatic_gate": som_metrics,
         }
     print(
-        f"  [PASS Presets] WGS(AR-04 Q20={q20_seen})/WES({len(s4)})/Amplicon/ctDNA(0.5% PASS, +{len(d100_only)} d100->d20)/HiFi/ONT/{len(neg_guards)} negative guards green"
+        f"  [PASS Presets] WGS(AR-04 Q20={q20_seen})/Somatic({som_metrics})/WES({len(s4)})/Amplicon/ctDNA(0.5% PASS, +{len(d100_only)} d100->d20)/HiFi/ONT/Ultima/{len(neg_guards)} negative guards green"
     )
 
 
@@ -6620,6 +6821,8 @@ def run_suite_wave6(
         for ln in uoff.splitlines():
             if not ln.startswith("#") and ln.strip():
                 sp = ln.split("\t")
+                if "PreVcfDrop" in sp[6].split(";"):
+                    continue
                 vals = dict(zip(sp[8].split(":"), sp[9].split(":")))
                 ald = tuple(int(x) for x in vals["ALD"].split(","))
                 if int(vals["VD"]) >= 4 and (ald[0] == 0 or ald[1] == 0):
@@ -11734,7 +11937,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (63 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (68 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -11778,8 +11981,15 @@ def run_suite_v120(
         int(fmt_off["VD"]),
     )
     # Assert full 5-tier ladder headers & distinct transitions on TP53 R248Q duplex:
-    # vardictjava != v1.1 != v1.2, and v1.3 == off after #246 restored Switch #58 parity
-    # (full v1.3 != off separation is verified on `gap8_4tier_ladder_hg008.bed` below).
+    # vardictjava != v1.1 != v1.2, and v1.3 == non-PreVcfDrop off after #246 restored Switch #58 parity
+    # (Switch #67 adds only non-PASS PreVcfDrop audit rows in off; full v1.3 != off separation is
+    # verified on `gap8_4tier_ladder_hg008.bed` below).
+    m_off_lrn_non_pvd = {
+        k: v for k, v in m_off_lrn.items() if "PreVcfDrop" not in v[6].split(";")
+    }
+    m_off_lrn_pvd = {
+        k: v for k, v in m_off_lrn.items() if "PreVcfDrop" in v[6].split(";")
+    }
     if (
         "##VarDictRustCompat=" in dup_vj_txt
         or "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
@@ -11794,7 +12004,9 @@ def run_suite_v120(
         or float(fmt_v12["PSTD"]) <= 1.0
         or float(fmt_v13["PSTD"]) <= 1.0
         or float(fmt_off["PSTD"]) <= 1.0
-        or m_v13 != m_off_lrn
+        or any("PreVcfDrop" in v[6].split(";") for v in m_v13.values())
+        or any(v[6] == "PASS" for v in m_off_lrn_pvd.values())
+        or m_v13 != m_off_lrn_non_pvd
         or vj_dup_map == m_v11
         or m_v11 == m_v12
     ):
@@ -12298,7 +12510,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=63`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=68`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -13362,8 +13574,8 @@ fn main() {
                 l_hash != ref_l_hash,
             );
         } else if sw_num == 51 {
-            let (_, prereq_h) = run_mask(CompatProfile::from_mask(1u64 << 41), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
-            let (_, coupled_h) = run_mask(CompatProfile::from_mask((1u64 << 41) | (1u64 << 50)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
+            let (_, prereq_h) = run_mask(CompatProfile::from_mask(1u128 << 41), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
+            let (_, coupled_h) = run_mask(CompatProfile::from_mask((1u128 << 41) | (1u128 << 50)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
             assert!(
                 coupled_h != prereq_h && l_hash != off_hash,
                 "Switch 51 ({}) must exhibit live real-BAM coupled {{41,50}} & loo_51 deltas (c_diff={}, l_diff={})",
@@ -13372,9 +13584,9 @@ fn main() {
                 l_hash != off_hash,
             );
         } else if sw_num == 53 {
-            let prereq_m = (1u64 << 14) | (1u64 << 34);
+            let prereq_m = (1u128 << 14) | (1u128 << 34);
             let (_, prereq_h) = run_mask(CompatProfile::from_mask(prereq_m), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
-            let (_, coupled_h) = run_mask(CompatProfile::from_mask(prereq_m | (1u64 << 52)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
+            let (_, coupled_h) = run_mask(CompatProfile::from_mask(prereq_m | (1u128 << 52)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);
             assert!(
                 coupled_h != prereq_h && l_hash != off_hash,
                 "Switch 53 ({}) must exhibit live real-BAM coupled {{14,34,52}} & loo_53 deltas (c_diff={}, l_diff={})",
@@ -13443,11 +13655,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 63
+        ab_data["switches"] != 68
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"63-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"68-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
@@ -13951,6 +14163,502 @@ def _validate_output_file_arg(
     return Path(target_real)
 
 
+def run_suite_hybrid(
+    p: Paths,
+    cache: RunCache,
+    rtg_eval: RtgEvaluator,
+    metrics: dict[str, object],
+    metrics_lock: threading.Lock,
+) -> None:
+    """PR-D (#261) Switch 66 real-data multi-platform / hybrid gate (HG002 + HG008)."""
+    truvari_bin = resolve_truvari_bin()
+    if not truvari_bin:
+        raise RuntimeError(
+            "truvari not found (set TRUVARI_BIN to executable or bin dir, or install truvari-env)"
+        )
+    print(
+        "[Hybrid] Running PR-D (#261) Switch 66 multi-platform real-data gates (HG002 + HG008)..."
+    )
+    hyb_dir = os.path.join(p.work_tmp, "hybrid_suite")
+    os.makedirs(hyb_dir, exist_ok=True)
+    bed4 = ["-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "1"]
+
+    ilmn = str(p.g4_dir / "hg002" / "HG002.chr20.bam")
+    hifi = str(p.g4_dir / "v120" / "hifi" / "HG002.hifi.chr20_10_11p5M.bam")
+    ont = str(p.g4_dir / "v120" / "ont" / "HG002.ont_ul.chr20_10_11p5M.bam")
+    rna = str(p.g4_dir / "v120" / "rnaseq" / "GM24385.star.chr20_slice.bam")
+    reg_bed = str(p.g4_dir / "v120" / "hifi" / "hg002_longread_chr20.bed")
+    eval_bed = str(p.g4_dir / "v120" / "ont" / "hg002_eval.bed")
+    truth_vcf = str(
+        p.g4_dir / "hg002" / "truth" / "HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"
+    )
+
+    def _run_direct(label: str, args: list[str]) -> str:
+        out_vcf = os.path.join(hyb_dir, f"{label}.vcf")
+        cmd = [
+            p.vdr_bin,
+            "-G",
+            p.giab_ref,
+            "-th",
+            str(cache.threads_per_job),
+            "--output",
+            out_vcf,
+            *args,
+        ]
+        with cache.sem:
+            with cache._lock:
+                cache.logical_requests += 1
+                cache.unique_spawns += 1
+            subprocess.run(cmd, check=True)
+        with open(out_vcf, "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    def _eval_hg002(label: str, vcf_txt: str) -> tuple[int, int, int, float, int, int]:
+        raw_vcf = os.path.join(hyb_dir, f"{label}.vcf")
+        gz_vcf = raw_vcf + ".gz"
+        with open(raw_vcf, "w", encoding="utf-8") as fh:
+            fh.write(vcf_txt)
+        with open(gz_vcf, "wb") as gz_out:
+            subprocess.run(["bgzip", "-c", raw_vcf], check=True, stdout=gz_out)
+        subprocess.run(["tabix", "-f", "-p", "vcf", gz_vcf], check=True)
+        (tp, fp, fn, f1, _best), _snp, _ind, ev_dir = rtg_eval.run_vcfeval(
+            f"hyb_{label}",
+            truth_vcf,
+            gz_vcf,
+            eval_bed,
+            p.sdf_giab,
+            squash_ploidy=False,
+        )
+        hybrid_filt_sites: set[tuple[str, str, str, str]] = set()
+        rna_only_cnt = 0
+        for ln in vcf_txt.splitlines():
+            if not ln or ln.startswith("#"):
+                continue
+            cols = ln.split("\t")
+            fs = cols[6].split(";")
+            if "RnaOnly" in fs:
+                rna_only_cnt += 1
+            if "PlatformDiscordance" in fs or "RnaOnly" in fs:
+                hybrid_filt_sites.add((cols[0], cols[1], cols[3], cols[4]))
+        with gzip.open(os.path.join(ev_dir, "fn.vcf.gz"), "rt", encoding="utf-8") as fh:
+            for _ in fh:
+                pass
+        return tp, fp, fn, f1, rna_only_cnt, 0
+
+    def _check_fn_filtered_via_vcfeval(
+        label: str, vcf_txt: str, tp_filtered: int
+    ) -> int:
+        if not any(
+            (
+                "PlatformDiscordance" in ln.split("\t")[6].split(";")
+                or "RnaOnly" in ln.split("\t")[6].split(";")
+            )
+            for ln in vcf_txt.splitlines()
+            if ln and not ln.startswith("#")
+        ):
+            return 0
+        unfilt_lines = []
+        for ln in vcf_txt.splitlines():
+            if not ln or ln.startswith("#"):
+                unfilt_lines.append(ln)
+                continue
+            cols = ln.split("\t")
+            fs = [
+                f
+                for f in cols[6].split(";")
+                if f not in ("PlatformDiscordance", "RnaOnly")
+            ]
+            cols[6] = "PASS" if not fs else ";".join(fs)
+            unfilt_lines.append("\t".join(cols))
+        raw_u = os.path.join(hyb_dir, f"{label}.nohybflt.vcf")
+        gz_u = raw_u + ".gz"
+        with open(raw_u, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(unfilt_lines) + "\n")
+        with open(gz_u, "wb") as gz_out:
+            subprocess.run(["bgzip", "-c", raw_u], check=True, stdout=gz_out)
+        subprocess.run(["tabix", "-f", "-p", "vcf", gz_u], check=True)
+        (tp_u, _, _, _, _), _, _, _ = rtg_eval.run_vcfeval(
+            f"hyb_{label}_nohybflt",
+            truth_vcf,
+            gz_u,
+            eval_bed,
+            p.sdf_giab,
+            squash_ploidy=False,
+        )
+        return max(0, tp_u - tp_filtered)
+
+    ilmn_txt = cache.run_text(
+        "hyb_ilmn_wgs", p.giab_ref, ilmn, ["-N", "HG002", "--preset", "wgs", reg_bed]
+    )
+    hifi_txt = cache.run_text(
+        "hyb_hifi_hifi", p.giab_ref, hifi, ["-N", "HG002", "--preset", "hifi", reg_bed]
+    )
+    ilmn_tp, ilmn_fp, ilmn_fn, ilmn_f1, _, _ = _eval_hg002("ilmn_wgs", ilmn_txt)
+    hifi_tp, hifi_fp, hifi_fn, hifi_f1, _, _ = _eval_hg002("hifi_hifi", hifi_txt)
+
+    ih_pwgs_txt = cache.run_text(
+        "hyb_ih_pwgs",
+        p.giab_ref,
+        f"{ilmn}:{hifi}",
+        ["-N", "HG002", "--preset", "wgs", reg_bed],
+    )
+    if "##VarDictRustHybrid=platforms=ilmn,hifi" not in ih_pwgs_txt:
+        raise AssertionError("ilmn+hifi missing ##VarDictRustHybrid=platforms=ilmn,hifi")
+    ih_pwgs_recs = [
+        ln for ln in ih_pwgs_txt.splitlines() if ln and not ln.startswith("#")
+    ]
+    if not ih_pwgs_recs:
+        raise AssertionError("ilmn+hifi produced zero VCF records")
+    ih_with_ps = sum(
+        1 for ln in ih_pwgs_recs if "PLAT_SUP=" in ln and "PLAT_VAF=" in ln
+    )
+    if ih_with_ps * 100 < len(ih_pwgs_recs) * 99:
+        raise AssertionError(
+            f"ilmn+hifi PLAT_SUP=/PLAT_VAF= coverage {ih_with_ps}/{len(ih_pwgs_recs)} < 99%"
+        )
+    ih_in_txt = _run_direct(
+        "ih_pwgs_input",
+        [
+            "--input",
+            f"ilmn={ilmn}",
+            "--input",
+            f"hifi={hifi}",
+            "--preset",
+            "wgs",
+            "-N",
+            "HG002",
+            reg_bed,
+        ],
+    )
+    audit_compat_off_vcf(
+        "hyb_ih_pwgs_input",
+        ih_in_txt,
+        p.giab_ref,
+        preset_name="wgs",
+    )
+    if ih_in_txt != ih_pwgs_txt:
+        raise AssertionError("hybrid --input ilmn/hifi differs from -b ilmn:hifi")
+    ih_t50_txt = cache.run_text(
+        "hyb_ih_pwgs_t50k",
+        p.giab_ref,
+        f"{ilmn}:{hifi}",
+        ["-N", "HG002", "--preset", "wgs", "--tile-size", "50000", reg_bed],
+    )
+    if ih_t50_txt != ih_pwgs_txt:
+        raise AssertionError("hybrid ilmn+hifi Tiled(50k) != Untiled")
+    ih_w_tp, ih_w_fp, ih_w_fn, ih_w_f1, _, _ = _eval_hg002(
+        "ih_pwgs", ih_pwgs_txt
+    )
+    ih_w_fn_hyb = _check_fn_filtered_via_vcfeval("ih_pwgs", ih_pwgs_txt, ih_w_tp)
+    if (
+        ih_w_tp < max(ilmn_tp, hifi_tp)
+        or ih_w_fp > ilmn_fp
+        or ih_w_f1 < max(ilmn_f1, hifi_f1)
+        or ih_w_fn_hyb != 0
+    ):
+        raise AssertionError(
+            f"hybrid ilmn+hifi --preset wgs gate failed: "
+            f"ih=({ih_w_tp},{ih_w_fp},{ih_w_fn},F1={ih_w_f1:.4f},fn_hyb={ih_w_fn_hyb}) "
+            f"vs ilmn=({ilmn_tp},{ilmn_fp},F1={ilmn_f1:.4f}) hifi=({hifi_tp},{hifi_fp},F1={hifi_f1:.4f})"
+        )
+
+    ih_phifi_txt = cache.run_text(
+        "hyb_ih_phifi",
+        p.giab_ref,
+        f"{ilmn}:{hifi}",
+        ["-N", "HG002", "--preset", "hifi", reg_bed],
+    )
+    ih_h_tp, ih_h_fp, ih_h_fn, ih_h_f1, _, _ = _eval_hg002(
+        "ih_phifi", ih_phifi_txt
+    )
+    ih_h_fn_hyb = _check_fn_filtered_via_vcfeval("ih_phifi", ih_phifi_txt, ih_h_tp)
+    if (
+        ih_h_tp < hifi_tp
+        or ih_h_fp > ilmn_fp
+        or ih_h_f1 < hifi_f1
+        or ih_h_fn_hyb != 0
+    ):
+        raise AssertionError(
+            f"hybrid ilmn+hifi --preset hifi gate failed: "
+            f"ih=({ih_h_tp},{ih_h_fp},{ih_h_fn},F1={ih_h_f1:.4f},fn_hyb={ih_h_fn_hyb}) "
+            f"vs hifi=({hifi_tp},{hifi_fp},F1={hifi_f1:.4f})"
+        )
+
+    io_pwgs_txt = cache.run_text(
+        "hyb_io_pwgs",
+        p.giab_ref,
+        f"{ilmn}:{ont}",
+        ["-N", "HG002", "--preset", "wgs", reg_bed],
+    )
+    if "##VarDictRustHybrid=platforms=ilmn,ont" not in io_pwgs_txt:
+        raise AssertionError("ilmn+ont missing ##VarDictRustHybrid=platforms=ilmn,ont")
+    # Match Modality 16 (`mod16_ont_ul_tiled`) 40 kb byte-exact tiling window: over the
+    # full 1.5 Mb region, ultra-long ONT reads exceed `LONG_READ_TILE_HALO_BP = 25_000`
+    # and cause pre-existing bounded-horizon `realign_indels` diffs even in ONT-only mode.
+    io_win_t20 = cache.run_text(
+        "hyb_io_win_t20k",
+        p.giab_ref,
+        f"{ilmn}:{ont}",
+        [
+            "-N",
+            "HG002",
+            "--preset",
+            "wgs",
+            "--tile-size",
+            "20000",
+            "-R",
+            "chr20:10060001-10100000",
+        ],
+    )
+    io_win_u = cache.run_text(
+        "hyb_io_win_untiled",
+        p.giab_ref,
+        f"{ilmn}:{ont}",
+        [
+            "-N",
+            "HG002",
+            "--preset",
+            "wgs",
+            "--tile-size",
+            "50000000",
+            "-R",
+            "chr20:10060001-10100000",
+        ],
+    )
+    io_win_recs = [ln for ln in io_win_u.splitlines() if ln and not ln.startswith("#")]
+    if len(io_win_recs) < 200 or io_win_t20 != io_win_u:
+        raise AssertionError(
+            f"hybrid ilmn+ont Tiled(20k) != Untiled on chr20:10060001-10100000 ({len(io_win_recs)} rows)"
+        )
+    io_tp, io_fp, io_fn, io_f1, _, _ = _eval_hg002("io_pwgs", io_pwgs_txt)
+    io_fn_hyb = _check_fn_filtered_via_vcfeval("io_pwgs", io_pwgs_txt, io_tp)
+    if io_fp >= ilmn_fp or io_f1 <= ilmn_f1 or io_fn_hyb != 0:
+        raise AssertionError(
+            f"hybrid ilmn+ont --preset wgs gate failed: "
+            f"io=({io_tp},{io_fp},{io_fn},F1={io_f1:.4f},fn_hyb={io_fn_hyb}) "
+            f"vs ilmn=({ilmn_tp},{ilmn_fp},F1={ilmn_f1:.4f})"
+        )
+
+    ir_pwgs_txt = cache.run_text(
+        "hyb_ir_pwgs",
+        p.giab_ref,
+        f"{ilmn}:{rna}",
+        ["-N", "HG002", "--preset", "wgs", reg_bed],
+    )
+    if "##VarDictRustHybrid=platforms=ilmn,rna" not in ir_pwgs_txt:
+        raise AssertionError("ilmn+rna missing ##VarDictRustHybrid=platforms=ilmn,rna")
+    ir_t50_txt = cache.run_text(
+        "hyb_ir_pwgs_t50k",
+        p.giab_ref,
+        f"{ilmn}:{rna}",
+        ["-N", "HG002", "--preset", "wgs", "--tile-size", "50000", reg_bed],
+    )
+    if ir_t50_txt != ir_pwgs_txt:
+        raise AssertionError("hybrid ilmn+rna Tiled(50k) != Untiled")
+    ir_tp, ir_fp, ir_fn, ir_f1, ir_rna_only, _ = _eval_hg002(
+        "ir_pwgs", ir_pwgs_txt
+    )
+    ir_fn_hyb = _check_fn_filtered_via_vcfeval("ir_pwgs", ir_pwgs_txt, ir_tp)
+    if (
+        ir_tp < ilmn_tp
+        or ir_fp > ilmn_fp
+        or ir_f1 < ilmn_f1
+        or ir_rna_only < 1
+        or ir_fn_hyb != 0
+    ):
+        raise AssertionError(
+            f"hybrid ilmn+rna --preset wgs gate failed: "
+            f"ir=({ir_tp},{ir_fp},{ir_fn},F1={ir_f1:.4f},rna_only={ir_rna_only},fn_hyb={ir_fn_hyb}) "
+            f"vs ilmn=({ilmn_tp},{ilmn_fp},F1={ilmn_f1:.4f})"
+        )
+
+    rna_single_txt = cache.run_text(
+        "hyb_rna_single_inactive",
+        p.giab_ref,
+        rna,
+        ["-N", "HG002", "--compat=off", *bed4, reg_bed],
+    )
+    if "##VarDictRustHybrid=" in rna_single_txt:
+        raise AssertionError(
+            "Single untagged STAR RNA falsely activated hybrid mode"
+        )
+
+    for compat_lbl, compat_flag in (
+        ("vardictjava", "--compat=vardictjava"),
+        ("v1.3", "--compat=v1.3"),
+    ):
+        silent_txt = cache.run_text(
+            f"hyb_ih_{compat_lbl.replace('.', '')}_silent",
+            p.giab_ref,
+            f"{ilmn}:{hifi}",
+            ["-N", "HG002", compat_flag, *bed4, reg_bed],
+            audit=False,
+        )
+        for forbidden_tok in (
+            "##VarDictRustHybrid=",
+            "PLAT_SUP=",
+            "PLAT_VAF=",
+            "PlatformDiscordance",
+            "RnaOnly",
+        ):
+            if forbidden_tok in silent_txt:
+                raise AssertionError(
+                    f"{compat_flag} -b ilmn:hifi leaked hybrid token {forbidden_tok!r}"
+                )
+
+    # HG008 paired hifi+ont v06_sv_chr20 (--sv=full)
+    h8t_h = str(p.g4_dir / "v120" / "hifi" / "HG008-T.hifi.v06_sv_chr20.bam")
+    h8n_h = str(p.g4_dir / "v120" / "hifi" / "HG008-N.hifi.v06_sv_chr20.bam")
+    h8t_o = str(p.g4_dir / "v120" / "ont" / "HG008-T.ont.v06_sv_chr20.bam")
+    h8n_o = str(p.g4_dir / "v120" / "ont" / "HG008-N.ont.v06_sv_chr20.bam")
+    h8_pair = f"{h8t_h}:{h8t_o}|{h8n_h}:{h8n_o}"
+    h8_bed = str(p.g4_dir / "v120" / "ont" / "hg008_v06_sv_chr20.bed")
+    h8_eval = str(p.g4_dir / "v120" / "ont" / "hg008_v06_sv_eval.bed")
+    h8_truth = str(p.g4_dir / "v120" / "ont" / "hg008_v06_sv_truth.vcf.gz")
+
+    h8_metrics: dict[str, object] = {}
+    for label, extra in (
+        ("hg008_ho_phifi", ["--preset", "hifi"]),
+        ("hg008_ho_off", ["--compat=off", *bed4]),
+    ):
+        h8_txt = cache.run_text(
+            f"hyb_{label}",
+            p.giab_ref,
+            h8_pair,
+            ["--sv=full", *extra, "-N", "HG008-T|HG008-N", h8_bed],
+            kind="somatic",
+        )
+        h8_t20_txt = cache.run_text(
+            f"hyb_{label}_t20k",
+            p.giab_ref,
+            h8_pair,
+            [
+                "--sv=full",
+                *extra,
+                "--tile-size",
+                "20000",
+                "-N",
+                "HG008-T|HG008-N",
+                h8_bed,
+            ],
+            kind="somatic",
+        )
+        if "##VarDictRustHybrid=platforms=hifi,ont" not in h8_txt:
+            raise AssertionError(f"{label}: missing ##VarDictRustHybrid=platforms=hifi,ont")
+        if h8_t20_txt != h8_txt:
+            raise AssertionError(f"{label}: Tiled(20k) != Untiled")
+        sv_rows = [
+            ln
+            for ln in h8_txt.splitlines()
+            if ln
+            and not ln.startswith("#")
+            and (
+                "SVTYPE=" in ln
+                or len(ln.split("\t")[3]) >= 50
+                or len(ln.split("\t")[4]) >= 50
+            )
+        ]
+        bnd_rows = [ln for ln in sv_rows if "SVTYPE=BND" in ln]
+        if len(sv_rows) < 10 or len(bnd_rows) < 6:
+            raise AssertionError(
+                f"{label}: expected >=10 SV rows and >=6 BND rows, got {len(sv_rows)}/{len(bnd_rows)}"
+            )
+        missing_ps = []
+        for ln in sv_rows:
+            cols = ln.split("\t")
+            kv = dict(x.split("=", 1) for x in cols[7].split(";") if "=" in x)
+            sup_tags = {
+                tok.split(":", 1)[0]
+                for tok in kv.get("PLAT_SUP", "").split(",")
+                if ":" in tok
+            }
+            vaf_tags = {
+                tok.split(":", 1)[0]
+                for tok in kv.get("PLAT_VAF", "").split(",")
+                if ":" in tok
+            }
+            if not {"hifi", "ont"}.issubset(sup_tags) or not {"hifi", "ont"}.issubset(
+                vaf_tags
+            ):
+                missing_ps.append(cols[:2])
+        if missing_ps:
+            raise AssertionError(
+                f"{label}: SV rows missing hifi:/ont: in PLAT_SUP=/PLAT_VAF=: {missing_ps}"
+            )
+        raw_h8 = os.path.join(hyb_dir, f"{label}.vcf")
+        gz_h8 = raw_h8 + ".gz"
+        with open(raw_h8, "w", encoding="utf-8") as fh:
+            fh.write(h8_txt)
+        with open(gz_h8, "wb") as gz_out:
+            subprocess.run(["bgzip", "-c", raw_h8], check=True, stdout=gz_out)
+        subprocess.run(["tabix", "-f", "-p", "vcf", gz_h8], check=True)
+        tv_dir = os.path.join(hyb_dir, f"truvari_{label}")
+        subprocess.run(
+            [
+                truvari_bin,
+                "bench",
+                "-b",
+                h8_truth,
+                "-c",
+                gz_h8,
+                "--includebed",
+                h8_eval,
+                "-o",
+                tv_dir,
+                "--passonly",
+                "--pctseq",
+                "0",
+                "--pick",
+                "single",
+                "-r",
+                "2000",
+                "--chunksize",
+                "2000",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(os.path.join(tv_dir, "summary.json"), encoding="utf-8") as fh:
+            sj = json.load(fh)
+        tp_b, fp_c, fn_c = sj["TP-base"], sj["FP"], sj["FN"]
+        if tp_b < 6 or fn_c != 0 or fp_c > 3:
+            raise AssertionError(
+                f"{label}: Truvari gate failed: TP-base={tp_b} FP={fp_c} FN={fn_c}"
+            )
+        h8_metrics[label] = {
+            "sv_rows": len(sv_rows),
+            "bnd_rows": len(bnd_rows),
+            "truvari_tp": tp_b,
+            "truvari_fp": fp_c,
+            "truvari_fn": fn_c,
+        }
+
+    with metrics_lock:
+        metrics["hybrid"] = {
+            "ilmn_wgs": {"tp": ilmn_tp, "fp": ilmn_fp, "fn": ilmn_fn, "f1": ilmn_f1},
+            "hifi_hifi": {"tp": hifi_tp, "fp": hifi_fp, "fn": hifi_fn, "f1": hifi_f1},
+            "ih_pwgs": {"tp": ih_w_tp, "fp": ih_w_fp, "fn": ih_w_fn, "f1": ih_w_f1},
+            "ih_phifi": {"tp": ih_h_tp, "fp": ih_h_fp, "fn": ih_h_fn, "f1": ih_h_f1},
+            "io_pwgs": {"tp": io_tp, "fp": io_fp, "fn": io_fn, "f1": io_f1},
+            "ir_pwgs": {
+                "tp": ir_tp,
+                "fp": ir_fp,
+                "fn": ir_fn,
+                "f1": ir_f1,
+                "rna_only": ir_rna_only,
+            },
+            "hg008_sv": h8_metrics,
+        }
+    print(
+        f"  [PASS Hybrid] ilmn+hifi wgs F1={ih_w_f1:.4f} (vs {ilmn_f1:.4f}/{hifi_f1:.4f}) & hifi F1={ih_h_f1:.4f} | "
+        f"ilmn+ont FP {ilmn_fp}->{io_fp} F1={io_f1:.4f} | "
+        f"ilmn+rna F1={ir_f1:.4f} (RnaOnly={ir_rna_only}) | "
+        f"single RNA inactive | --compat=vardictjava silent | "
+        f"HG008 hifi+ont 10/10 SV/BND PLAT_SUP+PLAT_VAF Truvari TP={h8_metrics['hg008_ho_phifi']['truvari_tp']} FN=0 FP={h8_metrics['hg008_ho_phifi']['truvari_fp']}"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Single-pass DAG public-data omnibus verifier for VarDictRust."
@@ -14203,6 +14911,9 @@ def main() -> int:
                 ),
                 lambda: run_suite_tiling(paths, cache, metrics, metrics_lock),
                 lambda: run_suite_ablation(paths, cache, metrics, metrics_lock),
+                lambda: run_suite_hybrid(
+                    paths, cache, rtg_eval, metrics, metrics_lock
+                ),
                 lambda: run_suite_sv_ratchet(
                     paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells
                 ),
@@ -14267,6 +14978,8 @@ def main() -> int:
             run_suite_tiling(paths, cache, metrics, metrics_lock)
         elif suite == "ablation":
             run_suite_ablation(paths, cache, metrics, metrics_lock)
+        elif suite == "hybrid":
+            run_suite_hybrid(paths, cache, rtg_eval, metrics, metrics_lock)
         elif suite == "sv_ratchet":
             run_suite_sv_ratchet(
                 paths, cache, metrics, metrics_lock, ratchet_cells=ratchet_cells

@@ -53,7 +53,7 @@ const COMPLEX: &str = "Complex";
 const SNV: &str = "SNV";
 
 #[inline]
-fn is_suppressed_weak_split_inv(config: &Config, v: &Variant) -> bool {
+pub(crate) fn is_suppressed_weak_split_inv(config: &Config, v: &Variant) -> bool {
     let weak = config.compat.sv_filter_weak_unpaired_split_inv
         && !config.is_long_read_preset()
         && v.weak_unpaired_split_inv
@@ -66,7 +66,7 @@ fn is_suppressed_weak_split_inv(config: &Config, v: &Variant) -> bool {
 }
 
 #[inline]
-fn is_suppressed_somatic_weak_split_inv(config: &Config, sv: &SomaticVariant) -> bool {
+pub(crate) fn is_suppressed_somatic_weak_split_inv(config: &Config, sv: &SomaticVariant) -> bool {
     match sv.status.as_str() {
         STRONG_SOMATIC | SAMPLE_SPECIFIC => is_suppressed_weak_split_inv(config, &sv.variant1),
         STRONG_LOH | DELETION => sv
@@ -75,6 +75,66 @@ fn is_suppressed_somatic_weak_split_inv(config: &Config, sv: &SomaticVariant) ->
             .is_some_and(|v2| is_suppressed_weak_split_inv(config, v2)),
         _ => false,
     }
+}
+
+/// Build a zero-tumor placeholder carrying BAM1 reference counts (when `v1_opt` is present)
+/// plus `v2_drop` allele, repeat, flanking-sequence, hotspot, and hybrid-platform metadata.
+fn build_dropped_v2_placeholder(
+    config: &Config,
+    v1_opt: Option<&Vars>,
+    v2_drop: &Variant,
+    vtype: &str,
+    ref_ctx: RefCtx<'_>,
+) -> Variant {
+    let mut tumor = if let Some(v1) = v1_opt {
+        let mut t = build_var_for_print_from_v1_compat(
+            v1,
+            config.compat.reconcile_vd_dp,
+            config.compat.reconcile_rd_vd_dp,
+            config.compat.reconcile_strand_and_hq_sums,
+            config.compat.exact_binary_half_even,
+        );
+        if config.compat.complex_non_conflicting_ref_depth
+            && v2_drop.is_sw52_complex_origin_candidate()
+        {
+            if let Some(st) =
+                crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
+                    v2_drop.start_pos,
+                    v2_drop.end_pos,
+                    &v2_drop.ref_allele,
+                    &v2_drop.var_allele,
+                    ref_ctx,
+                )
+                .and_then(|sp| v1.lookup_complex_span_ref(sp))
+            {
+                crate::complex_ref::apply_span_stats_to_placeholder(&mut t, st, config);
+                reconcile_variant_dp_with_tie(
+                    &mut t,
+                    config.compat.reconcile_vd_dp,
+                    config.compat.reconcile_rd_vd_dp,
+                    config.compat.reconcile_strand_and_hq_sums,
+                    config.compat.exact_binary_half_even,
+                );
+            }
+        }
+        t
+    } else {
+        Variant::new()
+    };
+    tumor.start_pos = v2_drop.start_pos;
+    tumor.end_pos = v2_drop.end_pos;
+    tumor.ref_allele = v2_drop.ref_allele.clone();
+    tumor.var_allele = v2_drop.var_allele.clone();
+    tumor.var_type = vtype.to_string();
+    tumor.shift3 = v2_drop.shift3;
+    tumor.msi = v2_drop.msi;
+    tumor.msint = v2_drop.msint;
+    tumor.own_msi = v2_drop.own_msi;
+    tumor.left_seq = v2_drop.left_seq.clone();
+    tumor.right_seq = v2_drop.right_seq.clone();
+    tumor.is_hotspot = v2_drop.is_hotspot;
+    tumor.plat_stats = v2_drop.plat_stats.clone();
+    tumor
 }
 
 /// Output of somatic post-processing: a paired variant with its STATUS.
@@ -261,6 +321,7 @@ fn build_somatic_pileup_ref_row(
             tumor.shift3 = r2.shift3;
             tumor.msi = r2.msi;
             tumor.msint = r2.msint;
+            tumor.own_msi = r2.own_msi;
             tumor.left_seq = r2.left_seq.clone();
             tumor.right_seq = r2.right_seq.clone();
             Some(SomaticVariant {
@@ -279,6 +340,83 @@ fn build_somatic_pileup_ref_row(
     }
 }
 
+#[derive(Clone, Copy)]
+struct AuditCtx<'a> {
+    region: &'a Region,
+    strict_bounds: Option<&'a [(i32, i32)]>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal somatic drop-audit helper threads position, matched normal lookup, reference context, and tile owner metadata"
+)]
+fn audit_dropped_v1_var(
+    audit: &crate::pre_vcf_audit::PreVcfAuditCollector,
+    config: &Config,
+    position: i32,
+    v1_var: &Variant,
+    v2: &Vars,
+    v2_desc_index: Option<&V2DescIndex>,
+    ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
+) {
+    let Some(ctx) = audit_ctx else {
+        return;
+    };
+    if v1_var.ref_allele == v1_var.var_allele {
+        return;
+    }
+    let matched_v2 = lookup_v2_by_desc(v2, v2_desc_index, &v1_var.description);
+    let v1_ok = audit.may_accept_pre_norm(v1_var, config, Some(&ctx.region.chr));
+    let v2_ok = matched_v2.is_some_and(|v2_cand| {
+        v2_cand.ref_allele != v2_cand.var_allele
+            && audit.may_accept_pre_norm(v2_cand, config, Some(&ctx.region.chr))
+    });
+    if !v1_ok && !v2_ok {
+        return;
+    }
+    let (status, v2_opt) = match matched_v2 {
+        Some(v2_cand) => {
+            let status = if v2_cand.pos_coverage > 0 {
+                if is_fallback_likely_loh(config, v1_var, v2_cand) {
+                    LIKELY_LOH
+                } else {
+                    GERMLINE
+                }
+            } else {
+                STRONG_SOMATIC
+            };
+            (status, Some(v2_cand.clone()))
+        }
+        None => (SAMPLE_SPECIFIC, None),
+    };
+    let sv = SomaticVariant {
+        variant1: v1_var.clone(),
+        variant2: v2_opt,
+        status: status.to_string(),
+        sv1: String::new(),
+        sv2: String::new(),
+        end_is_variant2: matched_v2.is_some(),
+        tumor_amplicon: None,
+        normal_amplicon: None,
+        v2_ref_variant: None,
+    };
+    audit.capture_somatic_variant(
+        position,
+        sv,
+        ctx.region,
+        config,
+        ref_ctx,
+        ctx.strict_bounds,
+        ctx.owner_range,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal somatic position dispatcher threads optional combine callback, reference context, and PreVcfDrop audit metadata"
+)]
 fn dispatch_somatic_position(
     config: &Config,
     position: i32,
@@ -290,6 +428,7 @@ fn dispatch_somatic_position(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: &mut i32,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
 ) {
     let pre_len = results.len();
     let preserve_shifted_ref = config.pileup && config.compat.pileup_preserve_shifted_ref;
@@ -314,11 +453,23 @@ fn dispatch_somatic_position(
         (None, None) => {}
         (None, Some(v2)) => {
             // No coverage for sample 1 → Deletion
-            calling_for_one_sample(config, v2, true, DELETION, splice, ref_ctx, results);
+            calling_for_one_sample(
+                config, position, v2, true, DELETION, splice, ref_ctx, audit_ctx, results,
+            );
         }
         (Some(v1), None) => {
             // No coverage for sample 2 → SampleSpecific
-            calling_for_one_sample(config, v1, false, SAMPLE_SPECIFIC, splice, ref_ctx, results);
+            calling_for_one_sample(
+                config,
+                position,
+                v1,
+                false,
+                SAMPLE_SPECIFIC,
+                splice,
+                ref_ctx,
+                audit_ctx,
+                results,
+            );
         }
         (Some(v1), Some(v2)) => {
             // Both samples have coverage
@@ -333,6 +484,7 @@ fn dispatch_somatic_position(
                 pipeline,
                 max_read_length,
                 ref_ctx,
+                audit_ctx,
             );
         }
     }
@@ -447,6 +599,7 @@ pub fn somatic_post_process_at(
             pipeline,
             &mut max_read_length,
             None,
+            None,
         );
         origin_positions.resize(results.len(), position);
     }
@@ -515,6 +668,7 @@ pub(crate) fn somatic_post_process_owned_with_bounds(
         max_read_length,
         strict_bounds,
         None,
+        None,
     )
 }
 
@@ -528,6 +682,7 @@ pub(crate) fn somatic_post_process_owned_with_bounds_and_ref(
     max_read_length: i32,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<SomaticVariant> {
     somatic_post_process_owned_inner(
         config,
@@ -539,6 +694,7 @@ pub(crate) fn somatic_post_process_owned_with_bounds_and_ref(
         max_read_length,
         strict_bounds,
         ref_info,
+        owner_range,
         true,
     )
     .into_iter()
@@ -556,6 +712,7 @@ pub(crate) fn somatic_post_process_owned_unfinalized_with_bounds_and_ref(
     max_read_length: i32,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<(i32, SomaticVariant)> {
     somatic_post_process_owned_inner(
         config,
@@ -567,13 +724,14 @@ pub(crate) fn somatic_post_process_owned_unfinalized_with_bounds_and_ref(
         max_read_length,
         strict_bounds,
         ref_info,
+        owner_range,
         false,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal somatic postprocess runner threads optional combine callback, strict bounds, reference context, and seam finalize gate"
+    reason = "internal somatic postprocess runner threads optional combine callback, strict bounds, reference context, owner range, and seam finalize gate"
 )]
 fn somatic_post_process_owned_inner(
     config: &Config,
@@ -585,6 +743,7 @@ fn somatic_post_process_owned_inner(
     max_read_length: i32,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
     run_finalize: bool,
 ) -> Vec<(i32, SomaticVariant)> {
     let mut results = Vec::new();
@@ -593,6 +752,11 @@ fn somatic_post_process_owned_inner(
         std::borrow::Cow::Borrowed(splice);
     let mut max_read_length = max_read_length;
     let ref_ctx = ref_info.map(|(r, len)| (r, region.chr.as_str(), len));
+    let audit_ctx = config.active_pre_vcf_audit().is_some().then_some(AuditCtx {
+        region,
+        strict_bounds,
+        owner_range,
+    });
 
     let all_positions = collect_sorted_region_positions(
         config,
@@ -619,6 +783,7 @@ fn somatic_post_process_owned_inner(
             pipeline,
             &mut max_read_length,
             ref_ctx,
+            audit_ctx,
         );
         origin_positions.resize(results.len(), position);
     }
@@ -1399,13 +1564,19 @@ fn find_reconciled_candidate(
 /// Implements variations analysis from one sample.
 ///
 /// Ports `SomaticPostProcessModule.callingForOneSample()`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-sample somatic helper threads position, sample flag, label, reference context, and PreVcfDrop audit metadata"
+)]
 fn calling_for_one_sample(
     config: &Config,
+    position: i32,
     variants: std::borrow::Cow<'_, Vars>,
     is_first_cover: bool,
     var_label: &str,
     splice: &rustc_hash::FxHashSet<String>,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
     results: &mut Vec<SomaticVariant>,
 ) {
     if variants.variants.is_empty() {
@@ -1425,6 +1596,52 @@ fn calling_for_one_sample(
         }
         let vtype = variant_cow.var_type_cow();
         if !variant_cow.is_good_var(ref_var_cow.as_deref(), &vtype, splice, config) {
+            if let (Some(audit), Some(ctx)) = (config.active_pre_vcf_audit(), audit_ctx) {
+                if (!reconcile_split || config.pileup || variant_cow.var_allele.contains('<'))
+                    && is_suppressed_weak_split_inv(config, variant_cow.as_ref())
+                {
+                    continue;
+                }
+                if audit.may_accept_pre_norm(variant_cow.as_ref(), config, Some(&ctx.region.chr)) {
+                    let v_drop = variant_cow.into_owned();
+                    let sv_drop = if is_first_cover {
+                        let tumor =
+                            build_dropped_v2_placeholder(config, None, &v_drop, &vtype, ref_ctx);
+                        SomaticVariant {
+                            variant1: tumor,
+                            variant2: Some(v_drop),
+                            status: var_label.to_string(),
+                            sv1: String::new(),
+                            sv2: String::new(),
+                            end_is_variant2: true,
+                            tumor_amplicon: None,
+                            normal_amplicon: None,
+                            v2_ref_variant: None,
+                        }
+                    } else {
+                        SomaticVariant {
+                            variant1: v_drop,
+                            variant2: None,
+                            status: var_label.to_string(),
+                            sv1: String::new(),
+                            sv2: String::new(),
+                            end_is_variant2: false,
+                            tumor_amplicon: None,
+                            normal_amplicon: None,
+                            v2_ref_variant: None,
+                        }
+                    };
+                    audit.capture_somatic_variant(
+                        position,
+                        sv_drop,
+                        ctx.region,
+                        config,
+                        ref_ctx,
+                        ctx.strict_bounds,
+                        ctx.owner_range,
+                    );
+                }
+            }
             continue;
         }
         if (!reconcile_split || config.pileup || variant_cow.var_allele.contains('<'))
@@ -1457,6 +1674,7 @@ fn calling_for_one_sample(
             tumor.shift3 = v.shift3;
             tumor.msi = v.msi;
             tumor.msint = v.msint;
+            tumor.own_msi = v.own_msi;
             tumor.left_seq = v.left_seq.clone();
             tumor.right_seq = v.right_seq.clone();
             tumor.debug.clone_from(&v.debug);
@@ -1491,23 +1709,10 @@ fn calling_for_one_sample(
         }
     }
 
-    if let Some((last, prior)) = results
-        .get_mut(start_idx..)
-        .and_then(|s| s.split_last_mut())
-    {
-        if is_first_cover {
-            for r in prior {
-                r.sv2.clear();
-                r.sv2.push_str(&sv_cow);
-            }
-            last.sv2 = sv_cow.into_owned();
-        } else {
-            for r in prior {
-                r.sv1.clear();
-                r.sv1.push_str(&sv_cow);
-            }
-            last.sv1 = sv_cow.into_owned();
-        }
+    if is_first_cover {
+        stamp_somatic_sv2(results, start_idx, sv_cow, config);
+    } else {
+        stamp_somatic_sv1(results, start_idx, sv_cow, config);
     }
 }
 
@@ -1537,9 +1742,14 @@ fn calling_for_both_samples(
         pipeline,
         max_read_length,
         None,
+        None,
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal paired somatic caller threads combine callback, reference context, and PreVcfDrop audit metadata"
+)]
 fn calling_for_both_samples_with_ref(
     config: &Config,
     position: i32,
@@ -1551,6 +1761,7 @@ fn calling_for_both_samples_with_ref(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: &mut i32,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
 ) {
     if v1.variants.is_empty() && v2.variants.is_empty() {
         return;
@@ -1567,6 +1778,7 @@ fn calling_for_both_samples_with_ref(
             pipeline,
             max_read_length,
             ref_ctx,
+            audit_ctx,
         );
     } else if !v2.variants.is_empty() {
         // sample 1 has only reference
@@ -1581,6 +1793,7 @@ fn calling_for_both_samples_with_ref(
             pipeline,
             max_read_length,
             ref_ctx,
+            audit_ctx,
         );
     }
 }
@@ -1590,8 +1803,18 @@ fn stamp_somatic_sv1(
     results: &mut [SomaticVariant],
     start_idx: usize,
     sv1_cow: std::borrow::Cow<'_, str>,
+    config: &Config,
 ) {
-    if let Some((last, prior)) = results
+    if config.sv_mode.is_new_engine() && !config.no_sv {
+        if let Some(slice) = results.get_mut(start_idx..) {
+            for r in slice {
+                r.sv1.clear();
+                if super::variant_owns_new_sv_metadata(&r.variant1) {
+                    r.sv1.push_str(&sv1_cow);
+                }
+            }
+        }
+    } else if let Some((last, prior)) = results
         .get_mut(start_idx..)
         .and_then(|s| s.split_last_mut())
     {
@@ -1608,8 +1831,21 @@ fn stamp_somatic_sv2(
     results: &mut [SomaticVariant],
     start_idx: usize,
     sv2_cow: std::borrow::Cow<'_, str>,
+    config: &Config,
 ) {
-    if let Some((last, prior)) = results
+    if config.sv_mode.is_new_engine() && !config.no_sv {
+        if let Some(slice) = results.get_mut(start_idx..) {
+            for r in slice {
+                r.sv2.clear();
+                if r.variant2
+                    .as_ref()
+                    .is_some_and(super::variant_owns_new_sv_metadata)
+                {
+                    r.sv2.push_str(&sv2_cow);
+                }
+            }
+        }
+    } else if let Some((last, prior)) = results
         .get_mut(start_idx..)
         .and_then(|s| s.split_last_mut())
     {
@@ -1636,10 +1872,12 @@ fn emit_v2_loh_fallback<'a>(
 ) -> std::borrow::Cow<'a, str> {
     emit_v2_loh_fallback_with_ref(
         config,
+        0,
         v1,
         v2,
         splice,
         called_from_first_sample,
+        None,
         None,
         None,
         results,
@@ -1685,14 +1923,20 @@ fn is_fallback_likely_loh(config: &Config, t_var: &Variant, n_var: &Variant) -> 
             && somatic_fisher_loh_passes(t_var, n_var))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal LOH fallback threads position, reference context, and PreVcfDrop audit metadata"
+)]
 fn emit_v2_loh_fallback_with_ref<'a>(
     config: &Config,
+    position: i32,
     v1: &Vars,
     v2: std::borrow::Cow<'a, Vars>,
     splice: &rustc_hash::FxHashSet<String>,
     called_from_first_sample: Option<&rustc_hash::FxHashSet<String>>,
     called_norm_keys: Option<&[NormAlleleKey]>,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
     results: &mut Vec<SomaticVariant>,
 ) -> std::borrow::Cow<'a, str> {
     let skip_eq_non_pileup = !config.pileup && config.compat.sanitize_iupac_alt_alleles;
@@ -1712,6 +1956,70 @@ fn emit_v2_loh_fallback_with_ref<'a>(
         }
         let vtype = v2var_cow.var_type_cow();
         if !v2var_cow.is_good_var(v2_ref_cow.as_deref(), &vtype, splice, config) {
+            if let (Some(audit), Some(ctx)) = (config.active_pre_vcf_audit(), audit_ctx) {
+                if v2var_cow.ref_allele != v2var_cow.var_allele {
+                    let matched_v1 = v1
+                        .variant_by_desc(&v2var_cow.description)
+                        .filter(|v1nt| v1nt.ref_allele != v1nt.var_allele);
+                    let v2_ok = audit.may_accept_pre_norm(
+                        v2var_cow.as_ref(),
+                        config,
+                        Some(&ctx.region.chr),
+                    );
+                    let v1_ok = matched_v1.is_some_and(|v1nt| {
+                        audit.may_accept_pre_norm(v1nt, config, Some(&ctx.region.chr))
+                    });
+                    if v1_ok || v2_ok {
+                        let v2_drop = v2var_cow.into_owned();
+                        let sv_drop = if let Some(v1nt) = matched_v1 {
+                            let st = if is_fallback_likely_loh(config, v1nt, &v2_drop) {
+                                LIKELY_LOH
+                            } else {
+                                GERMLINE
+                            };
+                            SomaticVariant {
+                                variant1: v1nt.clone(),
+                                variant2: Some(v2_drop),
+                                status: st.to_string(),
+                                sv1: String::new(),
+                                sv2: String::new(),
+                                end_is_variant2: true,
+                                tumor_amplicon: None,
+                                normal_amplicon: None,
+                                v2_ref_variant: None,
+                            }
+                        } else {
+                            let tumor = build_dropped_v2_placeholder(
+                                config,
+                                Some(v1),
+                                &v2_drop,
+                                &vtype,
+                                ref_ctx,
+                            );
+                            SomaticVariant {
+                                variant1: tumor,
+                                variant2: Some(v2_drop),
+                                status: STRONG_LOH.to_string(),
+                                sv1: String::new(),
+                                sv2: String::new(),
+                                end_is_variant2: true,
+                                tumor_amplicon: None,
+                                normal_amplicon: None,
+                                v2_ref_variant: None,
+                            }
+                        };
+                        audit.capture_somatic_variant(
+                            position,
+                            sv_drop,
+                            ctx.region,
+                            config,
+                            ref_ctx,
+                            ctx.strict_bounds,
+                            ctx.owner_range,
+                        );
+                    }
+                }
+            }
             continue;
         }
         let mut v2var = v2var_cow.into_owned();
@@ -1779,11 +2087,19 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             if called_norm_keys.is_some_and(|keys| norm_keys_contains_variant(keys, &v1nt_out)) {
                 continue;
             }
+            let sv1_out = if !config.sv_mode.is_new_engine()
+                || config.no_sv
+                || super::variant_owns_new_sv_metadata(&v1nt_out)
+            {
+                v1.sv.clone()
+            } else {
+                String::new()
+            };
             results.push(SomaticVariant {
                 variant1: v1nt_out,
                 variant2: Some(v2var),
                 status: type_str.to_string(),
-                sv1: v1.sv.clone(),
+                sv1: sv1_out,
                 sv2: String::new(),
                 end_is_variant2: true,
                 tumor_amplicon: None,
@@ -1822,11 +2138,19 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                     if v1_matched.var_type.is_empty() {
                         v1_matched.var_type = v1_matched.var_type();
                     }
+                    let sv1_out = if !config.sv_mode.is_new_engine()
+                        || config.no_sv
+                        || super::variant_owns_new_sv_metadata(&v1_matched)
+                    {
+                        v1.sv.clone()
+                    } else {
+                        String::new()
+                    };
                     results.push(SomaticVariant {
                         variant1: v1_matched,
                         variant2: Some(v2var_out),
                         status: type_str.to_string(),
-                        sv1: v1.sv.clone(),
+                        sv1: sv1_out,
                         sv2: String::new(),
                         end_is_variant2: true,
                         tumor_amplicon: None,
@@ -1880,6 +2204,7 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             var_for_print.shift3 = v2var_out.shift3;
             var_for_print.msi = v2var_out.msi;
             var_for_print.msint = v2var_out.msint;
+            var_for_print.own_msi = v2var_out.own_msi;
             var_for_print.left_seq = v2var_out.left_seq.clone();
             var_for_print.right_seq = v2var_out.right_seq.clone();
             var_for_print.debug.clone_from(&v2var_out.debug);
@@ -1908,6 +2233,10 @@ fn emit_v2_loh_fallback_with_ref<'a>(
 /// Ports `SomaticPostProcessModule.printVariationsFromFirstSample()` (`SomaticPostProcessModule.java:156-275`,
 /// plus opt-in `CompatProfile::somatic_continue_after_bad_var` from `joachimwolff/VarDictJava#4`,
 /// `clintval/vartovcf#139`, `clintval/vartovcf#149`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal first-sample somatic wrapper threads combine callback, reference context, and PreVcfDrop audit metadata"
+)]
 fn print_variations_from_first_sample(
     config: &Config,
     position: i32,
@@ -1919,6 +2248,7 @@ fn print_variations_from_first_sample(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: &mut i32,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
 ) {
     let mut called_from_first_sample = rustc_hash::FxHashSet::default();
     print_variations_from_first_sample_inner_with_ref(
@@ -1932,6 +2262,7 @@ fn print_variations_from_first_sample(
         pipeline,
         max_read_length,
         ref_ctx,
+        audit_ctx,
         &mut called_from_first_sample,
     );
 }
@@ -1959,6 +2290,7 @@ fn print_variations_from_first_sample_inner(
         results,
         pipeline,
         max_read_length,
+        None,
         None,
         called_from_first_sample,
     );
@@ -2004,6 +2336,10 @@ fn update_v2_by_desc(v2: &mut Vars, index: Option<&V2DescIndex>, desc: &str, upd
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal first-sample somatic engine threads combine callback, reference context, and PreVcfDrop audit metadata"
+)]
 fn print_variations_from_first_sample_inner_with_ref(
     config: &Config,
     position: i32,
@@ -2015,6 +2351,7 @@ fn print_variations_from_first_sample_inner_with_ref(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: &mut i32,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
     called_from_first_sample: &mut rustc_hash::FxHashSet<String>,
 ) {
     let continue_after_bad = config.compat.somatic_continue_after_bad_var;
@@ -2063,13 +2400,35 @@ fn print_variations_from_first_sample_inner_with_ref(
     };
 
     if !entry_passes {
+        if let Some(audit) = config.active_pre_vcf_audit() {
+            for cand in &v1.variants {
+                if (!skip_eq_non_pileup || cand.ref_allele != cand.var_allele)
+                    && !is_solo_suppressed_v1_weak_inv(cand, &v2)
+                {
+                    let vt = cand.var_type_cow();
+                    if !cand.is_good_var(v1.ref_variant.as_ref(), &vt, splice, config) {
+                        audit_dropped_v1_var(
+                            audit,
+                            config,
+                            position,
+                            cand,
+                            &v2,
+                            v2_desc_index.as_ref(),
+                            ref_ctx,
+                            audit_ctx,
+                        );
+                    }
+                }
+            }
+        }
         if v2.variants.is_empty() {
             return;
         }
         let start_idx = results.len();
-        let sv2_cow =
-            emit_v2_loh_fallback_with_ref(config, &v1, v2, splice, None, None, ref_ctx, results);
-        stamp_somatic_sv2(results, start_idx, sv2_cow);
+        let sv2_cow = emit_v2_loh_fallback_with_ref(
+            config, position, &v1, v2, splice, None, None, ref_ctx, audit_ctx, results,
+        );
+        stamp_somatic_sv2(results, start_idx, sv2_cow, config);
         return;
     }
 
@@ -2119,6 +2478,18 @@ fn print_variations_from_first_sample_inner_with_ref(
             if need_good_check
                 && !vref_cow.is_good_var(v1_ref_cow.as_deref(), &vartype_check, splice, config)
             {
+                if let Some(audit) = config.active_pre_vcf_audit() {
+                    audit_dropped_v1_var(
+                        audit,
+                        config,
+                        position,
+                        vref_cow.as_ref(),
+                        &v2,
+                        v2_desc_index.as_ref(),
+                        ref_ctx,
+                        audit_ctx,
+                    );
+                }
                 if continue_after_bad {
                     continue;
                 }
@@ -2283,7 +2654,8 @@ fn print_variations_from_first_sample_inner_with_ref(
                 // when combined Tumor+Normal AF dips below `config.freq`.
                 let local_sv_scored = config.sv_mode.is_new_engine()
                     && !config.no_sv
-                    && (!sv1_cow.is_empty() || !vref.sv.is_empty());
+                    && (!sv1_cow.is_empty() || !vref.sv.is_empty())
+                    && super::variant_owns_new_sv_metadata(&vref);
                 if !local_sv_scored
                     && vref.var_type != SNV
                     && (nt.len() > 10 || minus_num_num_find(nt))
@@ -2407,18 +2779,20 @@ fn print_variations_from_first_sample_inner_with_ref(
 
         // Stamp `sv1` ONLY onto rows emitted by the `v1` loop so normal-only `StrongLOH`
         // rows appended by `emit_v2_loh_fallback` preserve `sv1 == ""` (`SomaticPostProcessModule.java:270`).
-        stamp_somatic_sv1(results, start_idx, sv1_cow);
+        stamp_somatic_sv1(results, start_idx, sv1_cow, config);
     }
 
     let sv2_cow: std::borrow::Cow<'_, str> = match (run_trailing_v2, v1_slot.as_deref()) {
         (true, Some(v1_kept)) => emit_v2_loh_fallback_with_ref(
             config,
+            position,
             v1_kept,
             v2,
             splice,
             Some(called_from_first_sample),
             reconcile_split.then_some(called_norm_keys.as_slice()),
             ref_ctx,
+            audit_ctx,
             results,
         ),
         _ => match v2 {
@@ -2426,13 +2800,17 @@ fn print_variations_from_first_sample_inner_with_ref(
             std::borrow::Cow::Owned(vars) => std::borrow::Cow::Owned(vars.sv),
         },
     };
-    stamp_somatic_sv2(results, start_idx, sv2_cow);
+    stamp_somatic_sv2(results, start_idx, sv2_cow, config);
 }
 
 /// Analyse and output variations from BAM2 based on variations from BAM1.
 ///
 /// Ports `SomaticPostProcessModule.printVariationsFromSecondSample()`
 /// (SomaticPostProcessModule.java:285-336).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal second-sample somatic caller threads combine callback, reference context, and PreVcfDrop audit metadata"
+)]
 fn print_variations_from_second_sample(
     config: &Config,
     v1: std::borrow::Cow<'_, Vars>,
@@ -2444,6 +2822,7 @@ fn print_variations_from_second_sample(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: &mut i32,
     ref_ctx: RefCtx<'_>,
+    audit_ctx: Option<AuditCtx<'_>>,
 ) {
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
@@ -2471,6 +2850,45 @@ fn print_variations_from_second_sample(
         }
         let vtype = v2var_cow.var_type_cow();
         if !v2var_cow.is_good_var(v2_ref_cow.as_deref(), &vtype, splice, config) {
+            if let (Some(audit), Some(ctx)) = (config.active_pre_vcf_audit(), audit_ctx) {
+                if audit.may_accept_pre_norm(v2var_cow.as_ref(), config, Some(&ctx.region.chr)) {
+                    let v2_drop = v2var_cow.into_owned();
+                    let mut tumor =
+                        build_dropped_v2_placeholder(config, None, &v2_drop, &vtype, ref_ctx);
+                    if let Some(ref v1_ref) = v1_ref_cow {
+                        tumor.ref_fwd_cov = v1_ref.fwd.max(0);
+                        tumor.ref_rev_cov = v1_ref.rev.max(0);
+                        tumor.total_pos_cov = v1_ref
+                            .total_pos_cov
+                            .max(tumor.ref_fwd_cov.saturating_add(tumor.ref_rev_cov));
+                        tumor.ref_f1r2 = v1_ref.f1r2;
+                        tumor.ref_f2r1 = v1_ref.f2r1;
+                        tumor.ref_hp1 = v1_ref.alt_hp1;
+                        tumor.ref_hp2 = v1_ref.alt_hp2;
+                        tumor.dom_ps = v1_ref.dom_ps;
+                    }
+                    let sv_drop = SomaticVariant {
+                        variant1: tumor,
+                        variant2: Some(v2_drop),
+                        status: STRONG_LOH.to_string(),
+                        sv1: String::new(),
+                        sv2: String::new(),
+                        end_is_variant2: true,
+                        tumor_amplicon: None,
+                        normal_amplicon: None,
+                        v2_ref_variant: None,
+                    };
+                    audit.capture_somatic_variant(
+                        position,
+                        sv_drop,
+                        ctx.region,
+                        config,
+                        ref_ctx,
+                        ctx.strict_bounds,
+                        ctx.owner_range,
+                    );
+                }
+            }
             continue;
         }
         let mut v2var = v2var_cow.into_owned();
@@ -2483,7 +2901,8 @@ fn print_variations_from_second_sample(
         // description or a -\d\d pattern (MINUS_NUM_NUM, Patterns.java:18)
         let local_sv_scored = config.sv_mode.is_new_engine()
             && !config.no_sv
-            && (!sv2_cow.is_empty() || !v2var.sv.is_empty());
+            && (!sv2_cow.is_empty() || !v2var.sv.is_empty())
+            && super::variant_owns_new_sv_metadata(&v2var);
         let description = &v2var.description;
         let should_combine = !local_sv_scored
             && i64::from(v2var.pos_coverage) < i64::from(config.min_reads) + 3
@@ -2542,6 +2961,7 @@ fn print_variations_from_second_sample(
                 t.shift3 = v2var.shift3;
                 t.msi = v2var.msi;
                 t.msint = v2var.msint;
+                t.own_msi = v2var.own_msi;
                 t.left_seq = v2var.left_seq.clone();
                 t.right_seq = v2var.right_seq.clone();
                 t.debug.clone_from(&v2var.debug);
@@ -2603,6 +3023,7 @@ fn print_variations_from_second_sample(
                 var_for_print.shift3 = v2var.shift3;
                 var_for_print.msi = v2var.msi;
                 var_for_print.msint = v2var.msint;
+                var_for_print.own_msi = v2var.own_msi;
                 var_for_print.left_seq = v2var.left_seq.clone();
                 var_for_print.right_seq = v2var.right_seq.clone();
                 var_for_print.debug.clone_from(&v2var.debug);
@@ -2627,16 +3048,7 @@ fn print_variations_from_second_sample(
         });
     }
 
-    if let Some((last, prior)) = results
-        .get_mut(start_idx..)
-        .and_then(|s| s.split_last_mut())
-    {
-        for r in prior {
-            r.sv2.clear();
-            r.sv2.push_str(&sv2_cow);
-        }
-        last.sv2 = sv2_cow.into_owned();
-    }
+    stamp_somatic_sv2(results, start_idx, sv2_cow, config);
 }
 
 /// Verdict of `combineAnalysis` — ports the `CombineAnalysisData.type` string.
@@ -4660,10 +5072,17 @@ mod tests {
                 is_hotspot,
                 weak_unpaired_split_inv,
                 long_unpaired_split_inv,
+                own_msi,
                 complex_ref_meta: _,
+                plat_stats,
             } = a;
+            assert_eq!(plat_stats, &b.plat_stats);
             assert_eq!(weak_unpaired_split_inv, &b.weak_unpaired_split_inv);
             assert_eq!(long_unpaired_split_inv, &b.long_unpaired_split_inv);
+            assert_eq!(
+                own_msi.map(|(m, u)| (m.to_bits(), u)),
+                b.own_msi.map(|(m, u)| (m.to_bits(), u))
+            );
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
             assert_eq!(fwd, &b.fwd);
@@ -7144,6 +7563,7 @@ mod tests {
             80,
             None,
             Some((&ref_genome, seq.len() as i32)),
+            None,
         );
         assert_eq!(
             *seen_windows.borrow(),
@@ -8026,6 +8446,7 @@ mod tests {
                 None,
                 &mut mrl,
                 None,
+                None,
             );
             assert_eq!(
                 out.len(),
@@ -8065,6 +8486,7 @@ mod tests {
                 &mut fb_out,
                 None,
                 &mut mrl,
+                None,
                 None,
             );
             assert_eq!(fb_out.len(), 2);
@@ -8590,5 +9012,90 @@ mod tests {
             determinate_type(&cfg_off, None, &t_tie, &mut n_nan_bad.clone(), &splice),
             AF_DIFF
         );
+    }
+
+    #[test]
+    fn pr2b_round2d_somatic_sv_metadata_does_not_leak_to_colocated_small_snv() {
+        let region = Region {
+            chr: "chr6".to_string(),
+            start: Pos1(100),
+            end: Pos1(200),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_v = |pos: i32, end: i32, ref_a: &str, var_a: &str, desc: &str, vd: i32| {
+            let mut v = Variant::new();
+            v.start_pos = pos;
+            v.end_pos = end;
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = var_a.to_string();
+            v.description = desc.to_string();
+            v.var_type = v.var_type();
+            v.total_pos_cov = 20;
+            v.pos_coverage = vd;
+            v.frequency = f64::from(vd) / 20.0;
+            v.hi_freq = v.frequency;
+            v.hicnt = vd;
+            v.hicov = 20;
+            v.mean_quality = 35.0;
+            v.mean_position = 40.0;
+            v.mean_mapping_quality = 60.0;
+            v.ref_fwd_cov = 6;
+            v.ref_rev_cov = 6;
+            v.fwd = vd / 2;
+            v.rev = vd - v.fwd;
+            v.qstd = true;
+            v.pstd = true;
+            v.bias = "2;2".to_string();
+            v.hq_lq_ratio = 6.0;
+            v.nm = 0.5;
+            v
+        };
+        let mut t_map = JavaHashMap::new();
+        let mut t_vars = Vars::new();
+        t_vars.sv = "3-0-1".to_string();
+        t_vars.variants.push(mk_v(150, 150, "T", "C", "C", 6));
+        t_vars
+            .variants
+            .push(mk_v(150, 1167, "G", "<DEL>", "-1017", 5));
+        t_map.insert(150, t_vars);
+
+        let n_map = JavaHashMap::new();
+        let mut cfg_local = Config::default();
+        cfg_local.sv_mode = crate::config::SvMode::Local;
+        cfg_local.no_sv = false;
+        let out_local =
+            somatic_post_process(&cfg_local, &region, &t_map, &n_map, &splice, None, 150);
+        let snv = out_local
+            .iter()
+            .find(|r| r.variant1.var_allele == "C")
+            .unwrap();
+        let del = out_local
+            .iter()
+            .find(|r| r.variant1.var_allele == "<DEL>")
+            .unwrap();
+        assert_eq!(snv.sv1, "");
+        assert_eq!(del.sv1, "3-0-1");
+
+        // Second-sample (`print_variations_from_second_sample`) must also isolate `sv2`.
+        let empty_t = JavaHashMap::new();
+        let mut n_only = JavaHashMap::new();
+        let mut n_vars = Vars::new();
+        n_vars.sv = "4-0-1".to_string();
+        n_vars.variants.push(mk_v(150, 150, "T", "C", "C", 6));
+        n_vars
+            .variants
+            .push(mk_v(150, 1167, "G", "<DEL>", "-1017", 5));
+        n_only.insert(150, n_vars);
+        let out_n =
+            somatic_post_process(&cfg_local, &region, &empty_t, &n_only, &splice, None, 150);
+        let snv_n = out_n.iter().find(|r| r.variant1.var_allele == "C").unwrap();
+        let del_n = out_n
+            .iter()
+            .find(|r| r.variant1.var_allele == "<DEL>")
+            .unwrap();
+        assert_eq!(snv_n.sv2, "");
+        assert_eq!(del_n.sv2, "4-0-1");
     }
 }

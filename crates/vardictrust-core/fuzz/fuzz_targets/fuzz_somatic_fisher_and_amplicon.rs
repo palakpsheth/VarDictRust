@@ -89,7 +89,7 @@ fn decode_compat(sel: u8, mask64: u64) -> CompatProfile {
             .unwrap_or(COMPAT_OFF),
         6 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        _ => CompatProfile::from_mask(mask64),
+        _ => CompatProfile::from_mask(u128::from(mask64)),
     }
 }
 
@@ -1443,6 +1443,7 @@ fuzz_target!(|data: &[u8]| {
         base_cfg.preset = match cur.u8() % 4 {
             1 => Some(WorkflowPreset::Hifi),
             2 => Some(WorkflowPreset::Ont),
+            3 => Some(WorkflowPreset::Ultima),
             _ => None,
         };
     }

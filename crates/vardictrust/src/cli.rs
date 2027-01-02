@@ -73,6 +73,7 @@ const GNU_ONLY_LONG_FLAGS_SINGLE_DASH: &[&str] = &[
     "-manpage",
     "-reference",
     "-bam",
+    "-input",
     "-af-threshold",
     "-name",
     "-region",
@@ -242,6 +243,7 @@ fn takes_mandatory_next_token(arg: &str, next: Option<&str>) -> bool {
         arg,
         "--reference"
             | "--bam"
+            | "--input"
             | "--af-threshold"
             | "--name"
             | "--region"
@@ -896,12 +898,23 @@ pub struct Cli {
     #[arg(
         short = 'b',
         long = "bam",
-        required_unless_present_any = ["completions", "manpage"],
+        required_unless_present_any = ["completions", "manpage", "input"],
         num_args = 1,
         allow_hyphen_values = true,
         help_heading = "Core Inputs & Outputs"
     )]
     pub bam: Vec<String>,
+
+    /// Repeatable multi-platform input spec (requires --compat=off; e.g. --input ilmn=a.cram --input ont=b.cram, or paired --input tumor:ilmn=t.bam --input normal:ilmn=n.bam). Cannot be combined with -b/--bam.
+    #[arg(
+        long = "input",
+        value_name = "SPEC",
+        action = clap::ArgAction::Append,
+        num_args = 1,
+        allow_hyphen_values = true,
+        help_heading = "Core Inputs & Outputs"
+    )]
+    pub input: Vec<String>,
 
     /// Sample name (somatic: "tumor|normal"). Alias: --name.
     #[arg(
@@ -959,7 +972,7 @@ pub struct Cli {
     #[arg(long = "csi", help_heading = "Core Inputs & Outputs")]
     pub index_csi: bool,
 
-    /// Write run telemetry (mode, threads, regions_count, tiles_count, elapsed_ms, peak_rss_kb, exceptions_caught) as JSON to PATH
+    /// Write run telemetry (mode, threads, regions_count, tiles_count, elapsed_ms, peak_rss_kb, exceptions_caught, upstream_dup_reads_filtered, upstream_dup_rate) as JSON to PATH
     #[arg(
         long = "stats-json",
         value_name = "PATH",
@@ -972,7 +985,7 @@ pub struct Cli {
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
-    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin immutable v1.2.x series switches (1..=53; stamps ##VarDictRustCompat=v1.2), 'v1.3' [alias: '1.3'] to pin immutable v1.3.x series switches (1..=57; stamps ##VarDictRustCompat=v1.3), or 'off' to enable 63 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, sv_downstream_vcf_interop [palakpsheth/VarDictRust#160], tile_span_100k, consensus_n_exempt_with_include_n [palakpsheth/VarDictRust#190], complex_non_conflicting_ref_depth [palakpsheth/VarDictRust#188], pileup_left_align_sort_and_seam [palakpsheth/VarDictRust#190], cigar_rescue_anchored_dual_sclip [palakpsheth/VarDictRust#199], cigar_mnv_no_plus5_qcliff [palakpsheth/VarDictRust#199], somatic_is_noise_indel_strong [palakpsheth/VarDictRust#199], paired_pstd_respects_vcf_filter [palakpsheth/VarDictRust#220], adjust_mnp_sclip_min_span_support [palakpsheth/VarDictRust#240, #246], sv_filter_proper_pair_and_dovetail_dup [palakpsheth/VarDictRust#231, #214 Group 1], sv_filter_weak_unpaired_split_inv [palakpsheth/VarDictRust#231, #214 Group 2], hi_check_bounded_by_af [palakpsheth/VarDictRust#231], sv_filter_long_unpaired_split_inv [palakpsheth/VarDictRust#231], and somatic_likely_requires_tumor_af_gt_normal [palakpsheth/VarDictRust#246, #231]; stamps ##VarDictRustCompat=off). [default: vardictjava]
+    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin immutable v1.2.x series switches (1..=53; stamps ##VarDictRustCompat=v1.2), 'v1.3' [alias: '1.3'] to pin immutable v1.3.x series switches (1..=57; stamps ##VarDictRustCompat=v1.3), or 'off' to enable 68 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx/hybrid/audit fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, sv_downstream_vcf_interop [palakpsheth/VarDictRust#160], tile_span_100k, consensus_n_exempt_with_include_n [palakpsheth/VarDictRust#190], complex_non_conflicting_ref_depth [palakpsheth/VarDictRust#188], pileup_left_align_sort_and_seam [palakpsheth/VarDictRust#190], cigar_rescue_anchored_dual_sclip [palakpsheth/VarDictRust#199], cigar_mnv_no_plus5_qcliff [palakpsheth/VarDictRust#199], somatic_is_noise_indel_strong [palakpsheth/VarDictRust#199], paired_pstd_respects_vcf_filter [palakpsheth/VarDictRust#220], adjust_mnp_sclip_min_span_support [palakpsheth/VarDictRust#240, #246], sv_filter_proper_pair_and_dovetail_dup [palakpsheth/VarDictRust#231, #214 Group 1], sv_filter_weak_unpaired_split_inv [palakpsheth/VarDictRust#231, #214 Group 2], hi_check_bounded_by_af [palakpsheth/VarDictRust#231], sv_filter_long_unpaired_split_inv [palakpsheth/VarDictRust#231], somatic_likely_requires_tumor_af_gt_normal [palakpsheth/VarDictRust#246, #231], sv_rescan_sink_guard [palakpsheth/VarDictRust#229], homopolymer_indel_noise_model [palakpsheth/VarDictRust#232], hybrid_multi_platform [palakpsheth/VarDictRust#261], soft_filter_pre_vcf_drops [palakpsheth/VarDictRust#185], and orientation_bias_rc_deamination_coupling [palakpsheth/VarDictRust#233]; stamps ##VarDictRustCompat=off). [default: vardictjava]
     #[arg(
         long = "compat",
         value_name = "TARGET",
@@ -981,7 +994,7 @@ pub struct Cli {
     )]
     pub compat: Vec<String>,
 
-    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off by default (accepts explicit --compat=v1.1|v1.2|v1.3|off; conflicts with --parity and --compat=vardictjava; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults; 'hifi'/'ont' emit phased FORMAT/GT + FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias).
+    /// Clinical workflow preset ('wgs', 'somatic', 'wes', 'amplicon', 'ctdna', 'hifi', 'ont', or 'ultima'): enables --compat=off by default (accepts explicit --compat=v1.1|v1.2|v1.3|off; conflicts with --parity and --compat=vardictjava; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults; 'wgs' enables -u; 'somatic' enables paired tumor-normal WGS defaults [-V 0.02, --vcf-pval 0.01, -u, --orientation-bias=learn, --noise-model=0.005]; 'hifi'/'ont' emit phased FORMAT/GT + FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias; 'ultima' enables flow-chemistry homopolymer --noise-model=0.005 by default).
     #[arg(
         long = "preset",
         value_name = "PRESET",
@@ -1208,7 +1221,7 @@ pub struct Cli {
     )]
     pub vcf_cluster_dist: Vec<vardictrust_core::config::VcfThreshold<i32>>,
 
-    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias (omitted defaults to off, or =learn in --preset wes|ctdna; bare --orientation-bias uses fixed 0.10:0.80:0.01; =learn[:MAX_FDR] trains 12-channel NetAsym MAP EM prior [default MAX_FDR: 0.05] and stamps ##VarDictRustOrientationPrior; =annotate disables filtering; =off disables both) [default when omitted: off; bare flag: 0.10:0.80:0.01]
+    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias (omitted defaults to off, or =learn in --preset somatic|wes|ctdna; bare --orientation-bias uses fixed 0.10:0.80:0.01; =learn[:MAX_FDR] trains 12-channel NetAsym MAP EM prior [default MAX_FDR: 0.05] and stamps ##VarDictRustOrientationPrior; =annotate disables filtering; =off disables both) [default when omitted: off; bare flag: 0.10:0.80:0.01]
     #[arg(
         long = "orientation-bias",
         value_name = "PRIOR|learn[:FDR]|annotate|off",
@@ -1219,7 +1232,7 @@ pub struct Cli {
     )]
     pub orientation_bias: Vec<String>,
 
-    /// Annotate repeat-unit polymer stutter p-value INFO/ERRP and optionally apply FILTER=PolymerNoise (omitted defaults to off, or 0.005 in --preset hifi|ont; bare --noise-model uses 0.005; =annotate disables filtering; =off disables both) [default when omitted: off; bare flag: 0.005]
+    /// Annotate repeat-unit polymer stutter p-value INFO/ERRP and optionally apply FILTER=PolymerNoise (omitted defaults to off, or 0.005 in --preset somatic|hifi|ont|ultima; bare --noise-model uses 0.005; =annotate disables filtering; =off disables both) [default when omitted: off; bare flag: 0.005]
     #[arg(
         long = "noise-model",
         value_name = "MAX_ERRP|annotate|off",
@@ -1435,7 +1448,7 @@ pub struct Cli {
     )]
     pub out_mapq: Vec<f64>,
 
-    /// SAM flag filter. [default: 0x504]
+    /// SAM flag filter. [default: 0x504; 0x104 under --preset amplicon]
     #[arg(
         short = 'F',
         num_args = 1,
@@ -1834,7 +1847,7 @@ impl Cli {
             .flag_filter
             .first()
             .map(|s| s.as_str())
-            .unwrap_or("0x504");
+            .unwrap_or(base.samfilter_raw.as_str());
         let decoded_flag =
             vardictrust_core::config::java_integer_decode(flag_filter_raw).map_err(|e| {
                 vardictrust_core::types::VardictError::Parse(format!(
@@ -1910,7 +1923,115 @@ impl Cli {
                 .map(|_| raw.clone()),
             None => None,
         };
-        let bam_str = self.bam.first().cloned().unwrap_or_default();
+        if !self.bam.is_empty() && !self.input.is_empty() {
+            return Err(vardictrust_core::types::VardictError::Parse(
+                "Conflicting configuration: -b/--bam and --input cannot be combined".to_string(),
+            ));
+        }
+        let mut hybrid_bam1_inputs: Vec<vardictrust_core::hybrid::TaggedBamPath> = Vec::new();
+        let mut hybrid_bam2_inputs: Vec<vardictrust_core::hybrid::TaggedBamPath> = Vec::new();
+        let (bam_str, has_explicit_platform_inputs) = if !self.input.is_empty() {
+            let strip_side_prefix =
+                |raw_side: &str,
+                 is_normal: bool|
+                 -> Result<String, vardictrust_core::types::VardictError> {
+                    let s = raw_side.trim();
+                    if s.is_empty() {
+                        return Err(vardictrust_core::types::VardictError::Parse(
+                            "Invalid --input: empty path".to_string(),
+                        ));
+                    }
+                    if std::path::Path::new(s).exists() {
+                        return Ok(s.to_string());
+                    }
+                    let stripped = if is_normal {
+                        s.strip_prefix("normal:")
+                            .or_else(|| s.strip_prefix("NORMAL:"))
+                    } else {
+                        s.strip_prefix("tumor:")
+                            .or_else(|| s.strip_prefix("TUMOR:"))
+                    };
+                    match stripped {
+                        Some(rest) => {
+                            let r = rest.trim();
+                            if r.is_empty() {
+                                return Err(vardictrust_core::types::VardictError::Parse(format!(
+                                    "Invalid --input '{s}': missing path after side prefix"
+                                )));
+                            }
+                            Ok(r.to_string())
+                        }
+                        None => Ok(s.to_string()),
+                    }
+                };
+            for raw in &self.input {
+                let s = raw.trim();
+                if s.is_empty() {
+                    return Err(vardictrust_core::types::VardictError::Parse(
+                        "Invalid --input: empty value".to_string(),
+                    ));
+                }
+                if !std::path::Path::new(s).exists() && s.contains('|') {
+                    let mut sides = s.split('|');
+                    let t_raw = sides.next().unwrap_or("");
+                    let n_raw = sides.next().unwrap_or("");
+                    if sides.next().is_some() {
+                        return Err(vardictrust_core::types::VardictError::Parse(format!(
+                            "Invalid --input '{s}': at most one '|' tumor|normal separator is allowed"
+                        )));
+                    }
+                    let t_clean = strip_side_prefix(t_raw, false)?;
+                    let n_clean = strip_side_prefix(n_raw, true)?;
+                    hybrid_bam1_inputs.push(vardictrust_core::hybrid::parse_single_tagged_input(
+                        &t_clean,
+                    )?);
+                    hybrid_bam2_inputs.push(vardictrust_core::hybrid::parse_single_tagged_input(
+                        &n_clean,
+                    )?);
+                } else if !std::path::Path::new(s).exists()
+                    && (s.starts_with("tumor:") || s.starts_with("TUMOR:"))
+                {
+                    let clean = strip_side_prefix(s, false)?;
+                    hybrid_bam1_inputs
+                        .push(vardictrust_core::hybrid::parse_single_tagged_input(&clean)?);
+                } else if !std::path::Path::new(s).exists()
+                    && (s.starts_with("normal:") || s.starts_with("NORMAL:"))
+                {
+                    let clean = strip_side_prefix(s, true)?;
+                    hybrid_bam2_inputs
+                        .push(vardictrust_core::hybrid::parse_single_tagged_input(&clean)?);
+                } else {
+                    hybrid_bam1_inputs
+                        .push(vardictrust_core::hybrid::parse_single_tagged_input(s)?);
+                }
+            }
+            if hybrid_bam1_inputs.is_empty() {
+                return Err(vardictrust_core::types::VardictError::Parse(
+                    "Invalid --input: at least one single-sample or tumor input is required"
+                        .to_string(),
+                ));
+            }
+            let t_disp = hybrid_bam1_inputs
+                .iter()
+                .map(|t| t.path.as_str())
+                .collect::<Vec<_>>()
+                .join(":");
+            let joined = if hybrid_bam2_inputs.is_empty() {
+                t_disp
+            } else {
+                let n_disp = hybrid_bam2_inputs
+                    .iter()
+                    .map(|t| t.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(":");
+                format!("{t_disp}|{n_disp}")
+            };
+            (joined, true)
+        } else {
+            let b = self.bam.first().cloned().unwrap_or_default();
+            let explicit = vardictrust_core::hybrid::spec_has_explicit_platform_tags(&b);
+            (b, explicit)
+        };
         let region_opt = self.region.first().cloned();
         if resolved_preset == Some(vardictrust_core::config::WorkflowPreset::Amplicon) {
             if region_opt.is_some() {
@@ -1999,7 +2120,7 @@ impl Cli {
             && region_opt.is_none()
         {
             return Err(vardictrust_core::types::VardictError::Parse(
-                "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"
+                "--amplicon-single-primer (-sp) with --preset wgs|somatic|wes|ctdna|hifi|ont|ultima requires explicit -a (or use --preset amplicon)"
                     .to_string(),
             ));
         }
@@ -2270,6 +2391,11 @@ impl Cli {
                 }
                 first_nm.unwrap_or(base.noise_model)
             },
+            noise_model_explicit_off: self
+                .noise_model
+                .iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("off"))
+                || base.noise_model_explicit_off,
             hotspot: {
                 let mut first_hs: Option<Option<vardictrust_core::hotspot::HotspotConfig>> = None;
                 for raw_hs in &self.hotspot {
@@ -2281,6 +2407,20 @@ impl Cli {
                 first_hs.unwrap_or(base.hotspot)
             },
             hotspot_catalog: base.hotspot_catalog,
+            hybrid_plan: base.hybrid_plan,
+            has_explicit_platform_inputs: has_explicit_platform_inputs
+                || base.has_explicit_platform_inputs,
+            hybrid_bam1_inputs: if !hybrid_bam1_inputs.is_empty() {
+                hybrid_bam1_inputs
+            } else {
+                base.hybrid_bam1_inputs
+            },
+            hybrid_bam2_inputs: if !hybrid_bam2_inputs.is_empty() {
+                hybrid_bam2_inputs
+            } else {
+                base.hybrid_bam2_inputs
+            },
+            pre_vcf_audit: None,
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;
@@ -2536,7 +2676,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 98);
+        assert_eq!(cmd.get_arguments().count(), 99);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -2559,7 +2699,9 @@ mod tests {
             "expected --compat=off in short help:\n{rendered_help}"
         );
         assert!(
-            rendered_help.contains("63 CompatProfile")
+            rendered_help.contains("68 CompatProfile")
+                && !rendered_help.contains("66 CompatProfile")
+                && !rendered_help.contains("65 CompatProfile")
                 && !rendered_help.contains("61 CompatProfile")
                 && !rendered_help.contains("60 CompatProfile")
                 && !rendered_help.contains("59 CompatProfile")
@@ -2580,7 +2722,7 @@ mod tests {
                 && !rendered_help.contains("21 CompatProfile")
                 && !rendered_help.contains("17 CompatProfile")
                 && !rendered_help.contains("13 CompatProfile"),
-            "expected 63 CompatProfile switches in short help:\n{rendered_help}"
+            "expected 68 CompatProfile switches in short help:\n{rendered_help}"
         );
         assert!(
             rendered_help.contains("-h / --header"),
@@ -2588,7 +2730,10 @@ mod tests {
         );
         let rendered_long_help = cmd.render_long_help().to_string();
         assert!(
-            rendered_long_help.contains("63 CompatProfile")
+            rendered_long_help.contains("68 CompatProfile")
+                && rendered_long_help.contains("soft_filter_pre_vcf_drops")
+                && rendered_long_help.contains("orientation_bias_rc_deamination_coupling")
+                && rendered_long_help.contains("hybrid_multi_platform")
                 && rendered_long_help.contains("sv_filter_proper_pair_and_dovetail_dup")
                 && rendered_long_help.contains("sv_filter_weak_unpaired_split_inv")
                 && rendered_long_help.contains("hi_check_bounded_by_af")
@@ -2614,7 +2759,7 @@ mod tests {
                 && !rendered_long_help.contains("21 CompatProfile")
                 && !rendered_long_help.contains("17 CompatProfile")
                 && !rendered_long_help.contains("13 CompatProfile"),
-            "expected 63 CompatProfile switches in long help:\n{rendered_long_help}"
+            "expected 68 CompatProfile switches in long help:\n{rendered_long_help}"
         );
         assert!(
             rendered_long_help.contains("18/18 var2vcf"),
@@ -2764,7 +2909,7 @@ mod tests {
             r"\-\-noise\-model",
             r"\-\-methylation",
             r"\-\-compat=off",
-            "63 CompatProfile",
+            "68 CompatProfile",
             r"\-\-completions",
             r"\-H",
             r"\-h",
@@ -5199,7 +5344,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 98);
+        assert_eq!(Cli::command().get_arguments().count(), 99);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5417,9 +5562,9 @@ mod tests {
             "8-col amplicon BED must auto-satisfy -sp without -a, got: {run_err_8}"
         );
 
-        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 98
+        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 99
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 98);
+        assert_eq!(cmd.get_arguments().count(), 99);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {
@@ -5756,6 +5901,57 @@ mod tests {
         assert_eq!(ont.vcf_max_nm, None);
         assert_eq!(ont.vcf_msi, Some(VcfThreshold::new(16.0)));
 
+        let ultima =
+            parse_res(&["-G", "r.fa", "-b", "a.bam", "--preset", "Ultima", "u.bed"]).unwrap();
+        assert_eq!(ultima.preset, Some(WorkflowPreset::Ultima));
+        assert_eq!(ultima.compat, COMPAT_OFF);
+        assert!(ultima.zero_based);
+        assert_eq!(ultima.col_gene, Some(3));
+        assert_eq!(ultima.column_for_chromosome, Some(0));
+        assert!((ultima.freq - 0.05).abs() < f64::EPSILON);
+        assert_eq!(ultima.vcf_af, Some(VcfThreshold::new(0.05)));
+        assert_eq!(ultima.vcf_min_depth, Some(VcfThreshold::new(10)));
+        assert_eq!(ultima.vcf_min_vd, Some(VcfThreshold::new(3)));
+        assert_eq!(
+            ultima.noise_model,
+            Some(vardictrust_core::noise::NoiseModelConfig::default())
+        );
+        let ultima_nm_off = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "ultima",
+            "--noise-model=off",
+            "u.bed",
+        ])
+        .unwrap();
+        assert_eq!(ultima_nm_off.noise_model, None);
+        assert!(parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "ultima",
+            "--compat=vardictjava",
+            "u.bed",
+        ])
+        .is_err());
+        let ultima_v13 = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "ultima",
+            "--compat=v1.3",
+            "u.bed",
+        ])
+        .unwrap();
+        assert_eq!(ultima_v13.compat, vardictrust_core::config::COMPAT_V1_3);
+
         // 2. Explicit -f clears preset vcf_af unless --vcf-af is also explicitly passed (AR-10)
         let wgs_f = parse_res(&[
             "-G",
@@ -5859,6 +6055,27 @@ mod tests {
         .unwrap();
         assert_eq!(refgene_cols.col_gene, Some(12));
 
+        let amp_default = parse_res(&[
+            "-G", "r.fa", "-b", "a.bam", "--preset", "amplicon", "amp.bed",
+        ])
+        .unwrap();
+        assert_eq!(amp_default.flag_filter, 0x104);
+        assert_eq!(amp_default.samfilter_raw, "0x104");
+
+        let amp_explicit_504 = parse_res(&[
+            "-G", "r.fa", "-b", "a.bam", "--preset", "amplicon", "-F", "0x504", "amp.bed",
+        ])
+        .unwrap();
+        assert_eq!(amp_explicit_504.flag_filter, 0x504);
+        assert_eq!(amp_explicit_504.samfilter_raw, "0x504");
+
+        let amp_explicit_0 = parse_res(&[
+            "-G", "r.fa", "-b", "a.bam", "--preset", "amplicon", "-F", "0", "amp.bed",
+        ])
+        .unwrap();
+        assert_eq!(amp_explicit_0.flag_filter, 0);
+        assert_eq!(amp_explicit_0.samfilter_raw, "0");
+
         let redundant_bed_cols = parse_res(&[
             "-G",
             "r.fa",
@@ -5877,7 +6094,7 @@ mod tests {
         .unwrap();
         assert_eq!(redundant_bed_cols.col_gene, Some(3));
 
-        for non_amp_preset in ["wgs", "wes", "ctdna", "hifi", "ont"] {
+        for non_amp_preset in ["wgs", "somatic", "wes", "ctdna", "hifi", "ont", "ultima"] {
             let sp_err = parse_res(&[
                 "-G",
                 "r.fa",
@@ -5892,7 +6109,7 @@ mod tests {
             assert!(
                 sp_err
                     .to_string()
-                    .contains("--preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"),
+                    .contains("--preset wgs|somatic|wes|ctdna|hifi|ont|ultima requires explicit -a (or use --preset amplicon)"),
                 "unexpected error for {non_amp_preset}: {sp_err}"
             );
         }
@@ -5980,7 +6197,9 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(unknown_preset_err, VardictError::Parse(_)));
-        assert!(unknown_preset_err.to_string().contains("'hifi', or 'ont'"));
+        assert!(unknown_preset_err
+            .to_string()
+            .contains("'hifi', 'ont', or 'ultima'"));
 
         for bad_combo in [
             &[
@@ -6053,13 +6272,13 @@ mod tests {
             assert!(matches!(err, VardictError::Parse(_)), "got {err:?}");
         }
 
-        // 6. Completions & manpage include --preset and wgs wes amplicon ctdna hifi ont
+        // 6. Completions & manpage include --preset and wgs somatic wes amplicon ctdna hifi ont ultima
         let mut bash_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Bash, &mut bash_buf).unwrap();
         let bash_txt = String::from_utf8(bash_buf).unwrap();
         assert!(
             bash_txt.contains("--preset)")
-                && bash_txt.contains("\"wgs wes amplicon ctdna hifi ont\""),
+                && bash_txt.contains("\"wgs somatic wes amplicon ctdna hifi ont ultima\""),
             "bash completions missing --preset arm:\n{bash_txt}"
         );
 
@@ -6068,7 +6287,7 @@ mod tests {
         let zsh_txt = String::from_utf8(zsh_buf).unwrap();
         assert!(
             zsh_txt.contains("--preset[")
-                && zsh_txt.contains(":PRESET:(wgs wes amplicon ctdna hifi ont)"),
+                && zsh_txt.contains(":PRESET:(wgs somatic wes amplicon ctdna hifi ont ultima)"),
             "zsh completions missing --preset spec:\n{zsh_txt}"
         );
 
@@ -6076,7 +6295,8 @@ mod tests {
         completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
         let fish_txt = String::from_utf8(fish_buf).unwrap();
         assert!(
-            fish_txt.contains("-l preset -r -f -a 'wgs wes amplicon ctdna hifi ont'"),
+            fish_txt
+                .contains("-l preset -r -f -a 'wgs somatic wes amplicon ctdna hifi ont ultima'"),
             "fish completions missing --preset spec:\n{fish_txt}"
         );
 
@@ -6104,15 +6324,17 @@ mod tests {
                 cli.to_config()
             };
 
-        // 1. Explicit -r 1 and -r 2 clamp preset vcf_min_vd downward across all 6 presets
+        // 1. Explicit -r 1 and -r 2 clamp preset vcf_min_vd downward across all 7 presets
         //    (without resetting to None, which would fall back to v2/v3!).
         for (preset_str, exp_preset) in [
             ("wgs", WorkflowPreset::Wgs),
+            ("somatic", WorkflowPreset::Somatic),
             ("wes", WorkflowPreset::Wes),
             ("amplicon", WorkflowPreset::Amplicon),
             ("ctdna", WorkflowPreset::Ctdna),
             ("hifi", WorkflowPreset::Hifi),
             ("ont", WorkflowPreset::Ont),
+            ("ultima", WorkflowPreset::Ultima),
         ] {
             let r1 = parse_res(&[
                 "-G",

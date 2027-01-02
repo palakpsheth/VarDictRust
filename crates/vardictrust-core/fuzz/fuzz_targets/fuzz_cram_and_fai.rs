@@ -465,7 +465,7 @@ fn decode_compat_from_slice(selector: u8, bytes: &[u8]) -> CompatProfile {
             .unwrap_or(COMPAT_OFF),
         6 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        _ => CompatProfile::from_mask(mask64),
+        _ => CompatProfile::from_mask(u128::from(mask64)),
     }
 }
 
@@ -791,6 +791,7 @@ fn exercise_alignment_and_runner(
         config.preset = match sub_mode & 3 {
             1 => Some(WorkflowPreset::Hifi),
             2 => Some(WorkflowPreset::Ont),
+            3 => Some(WorkflowPreset::Ultima),
             _ => None,
         };
     }

@@ -722,6 +722,8 @@ pub(crate) fn apply_span_stats_to_placeholder(
 )]
 pub(crate) fn refresh_complex_ref_depths(
     bam_paths: &[String],
+    is_bam2: bool,
+    combined_bam1_len: Option<usize>,
     chr: &str,
     orig_region: &Region,
     amp_region: Option<&Region>,
@@ -793,14 +795,15 @@ pub(crate) fn refresh_complex_ref_depths(
     let eff_rl = bam_max_rl.max(150);
     let rebalance_u_enabled =
         config.unique_mode_alignment_enabled && config.compat.mate_overlap_both_strands;
-    let lookback = if config.is_long_read_preset() {
+    let is_long_read_ctx = config.effective_long_read_mode();
+    let lookback = if is_long_read_ctx {
         eff_rl.min(crate::cigar::parse::MAX_LONG_READ_SCLIP_BASES as i32 + 512)
     } else if rebalance_u_enabled {
         eff_rl.saturating_mul(2).saturating_add(64)
     } else {
         eff_rl.saturating_add(64)
     };
-    let lookahead = if config.is_long_read_preset() {
+    let lookahead = if is_long_read_ctx {
         eff_rl.min(crate::cigar::parse::MAX_LONG_READ_SCLIP_BASES as i32 + 512)
     } else {
         eff_rl.saturating_add(64)
@@ -928,7 +931,27 @@ pub(crate) fn refresh_complex_ref_depths(
             let mut preprocessor = RecordPreprocessor::new();
             let q_start = Pos1(u32::try_from(win_lo.max(1)).unwrap_or(1)).to_zero_based();
             let q_end = Pos0(u32::try_from(win_hi.max(1)).unwrap_or(1));
-            let mut feed = query_region_feed(bam_path, chr, q_start, q_end, config, prefilter)?;
+            let plat_binding = if config.hybrid_active() {
+                config
+                    .hybrid_plan
+                    .as_ref()
+                    .and_then(|plan| match combined_bam1_len {
+                        Some(n) if bam_idx >= n => plan.binding(true, bam_idx - n).cloned(),
+                        Some(_) => plan.binding(false, bam_idx).cloned(),
+                        None => plan.binding(is_bam2, bam_idx).cloned(),
+                    })
+            } else {
+                None
+            };
+            let mut feed = query_region_feed(
+                bam_path,
+                chr,
+                q_start,
+                q_end,
+                config,
+                prefilter,
+                plat_binding.as_ref(),
+            )?;
 
             if !feed.next_into(&mut rec)? {
                 continue;
@@ -955,6 +978,7 @@ pub(crate) fn refresh_complex_ref_depths(
                     chr,
                     config,
                     prefilter,
+                    plat_binding.as_ref(),
                     |ext_rec| {
                         if preprocessor.preprocess_record(ext_rec, config) {
                             any_passed_in_bam = true;
@@ -992,7 +1016,7 @@ pub(crate) fn refresh_complex_ref_depths(
             let full_qs = orig_region.start.to_zero_based();
             let full_qe = Pos0(orig_region.end.0);
             let mut probe_feed =
-                query_region_feed(bam_path, chr, full_qs, full_qe, config, prefilter)?;
+                query_region_feed(bam_path, chr, full_qs, full_qe, config, prefilter, None)?;
             let mut probe_pp = RecordPreprocessor::new();
             let mut probe_has_any = false;
             while probe_feed.next_into(&mut rec)? {
@@ -1099,6 +1123,7 @@ impl PreWindowDedupHydrator {
         chr: &str,
         config: &Config,
         prefilter: BamPreFilter,
+        plat_binding: Option<&crate::hybrid::BamPlatformBinding>,
         mut on_record: F,
     ) -> Result<bool, VardictError>
     where
@@ -1150,6 +1175,7 @@ impl PreWindowDedupHydrator {
                 ext_q_end,
                 config,
                 prefilter,
+                plat_binding,
             )?);
             self.peeked_ext = None;
         }
@@ -1224,15 +1250,20 @@ fn query_region_feed(
     q_end: Pos0,
     config: &Config,
     prefilter: BamPreFilter,
+    plat_binding: Option<&crate::hybrid::BamPlatformBinding>,
 ) -> Result<RecordFeed, VardictError> {
-    crate::bam::query_region_iter_with_prefilter(
+    let mut feed = crate::bam::query_region_iter_with_prefilter(
         Path::new(bam_path),
         chr,
         q_start,
         q_end,
         config,
         prefilter,
-    )
+    )?;
+    if let Some(binding) = plat_binding {
+        feed.set_platform_binding(Some(binding.clone()));
+    }
+    Ok(feed)
 }
 
 #[derive(Clone, Copy)]
@@ -1426,8 +1457,10 @@ fn gate_and_realign_record(
         adjusted_nm = adjusted_nm.saturating_sub(n_cnt).max(0);
     }
     if record.nm.is_some() {
-        let eff_max_mm =
-            config.effective_max_mismatches(u32::try_from(ref_span_u64).unwrap_or(u32::MAX));
+        let eff_max_mm = config.effective_max_mismatches_for_platform(
+            u32::try_from(ref_span_u64).unwrap_or(u32::MAX),
+            record.platform,
+        );
         if adjusted_nm > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
             return Ok(None);
         }
@@ -1516,7 +1549,7 @@ fn gate_and_realign_record(
         }
     }
 
-    if config.is_long_read_preset() && !config.reference.is_empty() {
+    if config.effective_long_read_mode() && !config.reference.is_empty() {
         let need_lo = u32::try_from(read_start.max(1))
             .unwrap_or(1)
             .saturating_sub(lead_clip_u32)
@@ -2226,7 +2259,7 @@ fn score_and_accumulate_spans(
 
     if !scratch.hit_spans.is_empty() {
         let phys_orient = classify_physical_read_orientation(record);
-        let (hp, ps) = if config.is_long_read_preset() {
+        let (hp, ps) = if config.effective_long_read_mode() {
             (record.hp.unwrap_or(0), record.ps.unwrap_or(0))
         } else {
             (0, 0)

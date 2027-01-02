@@ -11204,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 63);
+        assert_eq!(COMPAT_SWITCH_COUNT, 68);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -15232,11 +15232,463 @@ mod vcf_all_alleles_and_compat_off {
             (fa63, bam63_t, bam63_n)
         };
 
+        // Switch 64 (index 63, `sv_rescan_sink_guard`):
+        // Discordant `svrdup` pair anchored at clean euchromatin chr2:100..200 with mate in
+        // a >=64-slice `.crai` collapsed-repeat sink at chr2:10,200..10,300.
+        let (fa64, cram64) = {
+            let ref64_len = 15_000usize;
+            let motif64 = b"ACGTTGCAAGCTTAGCGATCGATCCGTAAGCT";
+            let ref64: Vec<u8> = (0..ref64_len).map(|k| motif64[k % motif64.len()]).collect();
+            let fa64 = write_multi_contig_fasta(dir.path(), "m_w64_sink", &[("chr2", &ref64)]);
+            let fai64 = fa64.with_extension("fa.fai");
+            let cram64 = dir.path().join("m_w64_sink.cram");
+            let header64 = noodles::sam::Header::builder()
+                .add_reference_sequence(
+                    "chr2",
+                    noodles::sam::header::record::value::Map::<
+                        noodles::sam::header::record::value::map::ReferenceSequence,
+                    >::builder()
+                    .set_length(std::num::NonZeroUsize::new(ref64_len).unwrap())
+                    .build()
+                    .unwrap(),
+                )
+                .build();
+            let cigar64: noodles::sam::alignment::record_buf::Cigar =
+                [noodles::sam::alignment::record::cigar::Op::new(
+                    Kind::Match,
+                    100,
+                )]
+                .into_iter()
+                .collect();
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&fa64).unwrap()),
+                noodles::fasta::fai::fs::read(&fai64).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram64)
+                .unwrap();
+            cw.write_alignment_header(&header64).unwrap();
+            for k in 0..8usize {
+                let rec = noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(format!("w64_r{k}"))
+                    .set_flags(
+                        Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT,
+                    )
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(100 + k).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(cigar64.clone())
+                    .set_sequence(ref64[(99 + k)..(199 + k)].to_vec().into())
+                    .set_quality_scores(vec![35u8; 100].into())
+                    .set_mate_reference_sequence_id(0)
+                    .set_mate_alignment_start(
+                        noodles::core::Position::try_from(10_200usize).unwrap(),
+                    )
+                    .set_template_length(10_200)
+                    .build();
+                cw.write_alignment_record(&header64, &rec).unwrap();
+            }
+            let mate_rec = noodles::sam::alignment::record_buf::RecordBuf::builder()
+                .set_name("w64_mate")
+                .set_flags(Flags::SEGMENTED | Flags::LAST_SEGMENT)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(noodles::core::Position::try_from(10_200usize).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                )
+                .set_cigar(cigar64)
+                .set_sequence(ref64[10_199..10_299].to_vec().into())
+                .set_quality_scores(vec![35u8; 100].into())
+                .build();
+            cw.write_alignment_record(&header64, &mate_rec).unwrap();
+            cw.try_finish(&header64).unwrap();
+            let base_crai = noodles::cram::fs::index(&cram64).unwrap();
+            let mut sink_crai = base_crai.clone();
+            let cont_off = base_crai[0].offset();
+            let base_lm = base_crai[0].landmark();
+            for k in 1..=70u64 {
+                sink_crai.push(noodles::cram::crai::Record::new(
+                    Some(0),
+                    noodles::core::Position::new(10_200),
+                    100,
+                    cont_off,
+                    base_lm.saturating_add(k),
+                    1024,
+                ));
+            }
+            noodles::cram::crai::fs::write(cram64.with_extension("cram.crai"), &sink_crai).unwrap();
+            (fa64, cram64)
+        };
+
+        // Switch 65 (index 64, `homopolymer_indel_noise_model`):
+        // Short-read `MSI=10` 1-bp GC monomer DEL (`GC>G`, `VD=3/60`, `AF=0.05`) with
+        // `noise_model=0.005` and `preset: None` (so all 4 matrix laws can toggle `compat`
+        // including `COMPAT_VARDICTJAVA_1_8_3`): legacy `v1.3` yields `ERRP~0.0028 < 0.005`
+        // (`PASS`) while Switch 65 yields `ERRP~0.0186 >= 0.005` (`PolymerNoise`).
+        // HiFi `MSI=3..4` GC/AT DEL asymmetry is covered in `noise::tests` and live `P10a` checks.
+        let (fa65, bam65) = {
+            let mut ref65: Vec<u8> = b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGGATTTTTGCTAGCTAGCGATCGTTAGCATCGTAGCGATCGTAGCTAGCGATCGTTAGCATCGATCGTAGC".to_vec();
+            // Guarantee a clean 10-bp `CCCCCCCCCC` homopolymer flanked by non-C bases (`GCCCCCCCCCCA` at 0-based 64..76).
+            ref65[64..76].copy_from_slice(b"GCCCCCCCCCCA");
+            let fa65 = write_multi_contig_fasta(dir.path(), "m_w65_hpdel", &[("chr20", &ref65)]);
+            let mut recs = Vec::with_capacity(60);
+            let cigar_ref = [(ref65.len(), Kind::Match)];
+            let cigar_del = [
+                (65usize, Kind::Match),
+                (1usize, Kind::Deletion),
+                (ref65.len() - 66, Kind::Match),
+            ];
+            let mut del_seq = Vec::with_capacity(ref65.len() - 1);
+            del_seq.extend_from_slice(&ref65[..65]);
+            del_seq.extend_from_slice(&ref65[66..]);
+            for k in 0..60usize {
+                let is_del = k < 3;
+                let ops: &[(usize, Kind)] = if is_del { &cigar_del } else { &cigar_ref };
+                let cigar: noodles::sam::alignment::record_buf::Cigar = ops
+                    .iter()
+                    .map(|&(len, kind)| noodles::sam::alignment::record::cigar::Op::new(kind, len))
+                    .collect();
+                let seq = if is_del {
+                    del_seq.clone()
+                } else {
+                    ref65.clone()
+                };
+                let qual_len = seq.len();
+                let rec = noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(format!("w65_{k}"))
+                    .set_flags(if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    })
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(1usize).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(cigar)
+                    .set_sequence(seq.into())
+                    .set_quality_scores(vec![40u8; qual_len].into())
+                    .build();
+                recs.push(rec);
+            }
+            let bam65 = dir.path().join("m_w65_hpdel.bam");
+            write_multi_contig_bam(&bam65, &[("chr20", ref65.len())], recs)
+                .expect("write m_w65_hpdel.bam");
+            (fa65, bam65)
+        };
+
+        // Switch 66 (index 65, `hybrid_multi_platform`):
+        // Short-read (`PL:ILLUMINA`, 25 REF reads, MAPQ 60) + HiFi (`PL:PACBIO`, 8 REF + 10 1-bp
+        // homopolymer DEL reads in `GAAAAAAG`, MAPQ 60) via `-b ilmn:hifi`.
+        let (fa66, bam66_ilmn, bam66_hifi) = {
+            use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
+            use noodles::sam::header::record::value::map::ReadGroup;
+            let mut ref66: Vec<u8> = b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGGATTTTTGCTAGCTAGCGATCGTTAGCATCGTAGCGATCGTAGCTAGCGATCGTTAGCATCGATCGTAGC".to_vec();
+            ref66[64..72].copy_from_slice(b"GAAAAAAG");
+            let fa66 = write_multi_contig_fasta(dir.path(), "m_w66_hybrid", &[("chr20", &ref66)]);
+            let write_rg_bam =
+                |path: &std::path::Path,
+                 rg_id: &str,
+                 pl: &str,
+                 recs: Vec<noodles::sam::alignment::record_buf::RecordBuf>| {
+                    let rs = noodles::sam::header::record::value::Map::<
+                        noodles::sam::header::record::value::map::ReferenceSequence,
+                    >::builder()
+                    .set_length(ref66.len().try_into().unwrap())
+                    .build()
+                    .unwrap();
+                    let mut rg = noodles::sam::header::record::value::Map::<ReadGroup>::default();
+                    rg.other_fields_mut().insert(rg_tag::PLATFORM, pl.into());
+                    let hd = noodles::sam::Header::builder()
+                        .add_reference_sequence("chr20", rs)
+                        .add_read_group(rg_id, rg)
+                        .build();
+                    let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(path).unwrap());
+                    let mut w = noodles::bam::io::Writer::from(bgzf);
+                    w.write_alignment_header(&hd).unwrap();
+                    let mut indexer = noodles::csi::binning_index::Indexer::<
+                        noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+                    >::new(14, 5)
+                    .unwrap();
+                    for rec in &recs {
+                        let vstart = w.get_ref().virtual_position();
+                        w.write_alignment_record(&hd, rec).unwrap();
+                        let vend = w.get_ref().virtual_position();
+                        let s = rec.alignment_start().unwrap();
+                        let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+                        let e = noodles::core::Position::new(s.get() + span).unwrap();
+                        indexer
+                        .add_record(
+                            Some((0, s, e, true)),
+                            noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(vstart, vend),
+                        )
+                        .unwrap();
+                    }
+                    w.try_finish().unwrap();
+                    let mut bai_p = path.to_path_buf();
+                    bai_p.set_extension("bam.bai");
+                    noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_p).unwrap())
+                        .write_index(&indexer.build(1))
+                        .unwrap();
+                };
+            let cigar_ref: noodles::sam::alignment::record_buf::Cigar =
+                [(ref66.len(), Kind::Match)]
+                    .iter()
+                    .map(|&(l, k)| noodles::sam::alignment::record::cigar::Op::new(k, l))
+                    .collect();
+            let cigar_del: noodles::sam::alignment::record_buf::Cigar = [
+                (65usize, Kind::Match),
+                (1usize, Kind::Deletion),
+                (ref66.len() - 66, Kind::Match),
+            ]
+            .iter()
+            .map(|&(l, k)| noodles::sam::alignment::record::cigar::Op::new(k, l))
+            .collect();
+            let mut del_seq = Vec::with_capacity(ref66.len() - 1);
+            del_seq.extend_from_slice(&ref66[..65]);
+            del_seq.extend_from_slice(&ref66[66..]);
+            let mk_r = |name: String, rev: bool, is_del: bool| {
+                let seq = if is_del {
+                    del_seq.clone()
+                } else {
+                    ref66.clone()
+                };
+                let qlen = seq.len();
+                noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(name)
+                    .set_flags(if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    })
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(1usize).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(if is_del {
+                        cigar_del.clone()
+                    } else {
+                        cigar_ref.clone()
+                    })
+                    .set_sequence(seq.into())
+                    .set_quality_scores(vec![40u8; qlen].into())
+                    .build()
+            };
+            let ilmn_recs = (0..25usize)
+                .map(|k| mk_r(format!("ilmn_{k}"), k % 2 == 1, false))
+                .collect();
+            let hifi_recs = (0..18usize)
+                .map(|k| mk_r(format!("hifi_{k}"), k % 2 == 1, k < 10))
+                .collect();
+            let p_ilmn = dir.path().join("m_w66_ilmn.bam");
+            let p_hifi = dir.path().join("m_w66_hifi.bam");
+            write_rg_bam(&p_ilmn, "rg_i", "ILLUMINA", ilmn_recs);
+            write_rg_bam(&p_hifi, "rg_h", "PACBIO", hifi_recs);
+            (fa66, p_ilmn, p_hifi)
+        };
+
+        // Switch 68 (index 67, `orientation_bias_rc_deamination_coupling`):
+        // Real-data provenance: FDA SEQC2 `FFX_IL_T_24h_1` (`seqc2_ffpe_6983641` in
+        // `fixtures/v120/v120_real_loci.tsv.gz`, 471 bp `chr12:6983350-6983820`, 126 verbatim
+        // reads with F1R2-skewed `G>A` at local 292). Tile 25 verbatim forward copies (stride
+        // 500 bp) to build a strong `G>A` `F1R2` prior, plus 1 exact reverse-complement copy at
+        // offset 12,500 (converting `G>A` `F1R2` -> `C>T` `F2R1` at pos `12500 + 471 - 292 + 1 = 12680`)
+        // keeping all verbatim reads so uncoupled `C>T` has `pi_f2 << 0.30` while Switch #68
+        // couples `G>A` `pi_f1` onto `C>T` `pi_f2`.
+        let (fa67, bam67) = {
+            fn rc_byte(b: u8) -> u8 {
+                match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    b'a' => b't',
+                    b'c' => b'g',
+                    b'g' => b'c',
+                    b't' => b'a',
+                    _ => b'N',
+                }
+            }
+            fn parse_cigar_ops(cig: &str) -> Vec<(usize, char)> {
+                let mut ops = Vec::new();
+                let mut n = 0usize;
+                for ch in cig.bytes() {
+                    if ch.is_ascii_digit() {
+                        n = n * 10 + usize::from(ch - b'0');
+                    } else {
+                        ops.push((n, ch as char));
+                        n = 0;
+                    }
+                }
+                ops
+            }
+            fn cigar_ref_span(ops: &[(usize, char)]) -> usize {
+                ops.iter()
+                    .filter(|&&(_, op)| matches!(op, 'M' | 'D' | 'N' | '=' | 'X'))
+                    .map(|&(len, _)| len)
+                    .sum()
+            }
+            let loci = common::v120_real_loci();
+            let ffpe_ref = loci
+                .refs
+                .get("seqc2_ffpe_6983641")
+                .expect("seqc2_ffpe_6983641 ref");
+            let ffpe_sams = loci
+                .sam_groups
+                .get("seqc2_ffpe_6983641")
+                .expect("seqc2_ffpe_6983641 sams");
+            let wlen = ffpe_ref.seq.len();
+            let stride = 500usize;
+            let n_fwd = 25usize;
+            let rc_offset = n_fwd * stride;
+            let rc_ref: Vec<u8> = ffpe_ref.seq.iter().rev().map(|&b| rc_byte(b)).collect();
+            let mut cat_ref = Vec::with_capacity(rc_offset + stride);
+            for _ in 0..n_fwd {
+                cat_ref.extend_from_slice(&ffpe_ref.seq);
+                cat_ref.extend_from_slice(&ffpe_ref.seq[..(stride - wlen)]);
+            }
+            cat_ref.extend_from_slice(&rc_ref);
+            cat_ref.extend_from_slice(&rc_ref[..(stride - wlen)]);
+            let fa67 = write_multi_contig_fasta(dir.path(), "m_w68_rc", &[("chr12", &cat_ref)]);
+
+            let offset_g = ffpe_ref.start1 - 1;
+            let mut seen_rgs = std::collections::BTreeSet::new();
+            for line in ffpe_sams {
+                for tok in line.split('\t').skip(11) {
+                    if let Some(rg_id) = tok.strip_prefix("RG:Z:") {
+                        seen_rgs.insert(rg_id.to_string());
+                    }
+                }
+            }
+            let mut sam_text = format!(
+                "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr12\tLN:{}\n",
+                cat_ref.len()
+            );
+            for rg_id in &seen_rgs {
+                sam_text.push_str(&format!("@RG\tID:{rg_id}\tSM:FFX_IL_T_24h_1\n"));
+            }
+            let mut rows: Vec<(usize, String)> = Vec::with_capacity(ffpe_sams.len() * (n_fwd + 1));
+            for c_idx in 0..n_fwd {
+                let shift = c_idx * stride;
+                for line in ffpe_sams {
+                    let mut cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+                    cols[0] = format!("c{c_idx}_{}", cols[0]);
+                    let pos_g: usize = cols[3].parse().expect("SAM POS");
+                    let pos_local = pos_g - offset_g;
+                    let new_pos = shift + pos_local;
+                    cols[3] = new_pos.to_string();
+                    let pnext_g: usize = cols[7].parse().unwrap_or(0);
+                    if pnext_g > 0 {
+                        let pnext_local = pnext_g.saturating_sub(offset_g).clamp(1, wlen);
+                        cols[7] = (shift + pnext_local).to_string();
+                    }
+                    let rg_tok = cols
+                        .iter()
+                        .skip(11)
+                        .find(|t| t.starts_with("RG:Z:"))
+                        .cloned();
+                    cols.truncate(11);
+                    if let Some(rg) = rg_tok {
+                        cols.push(rg);
+                    }
+                    rows.push((new_pos, cols.join("\t")));
+                }
+            }
+            for line in ffpe_sams {
+                let mut cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+                let flag: u16 = cols[1].parse().expect("SAM flag");
+                let pos_g: usize = cols[3].parse().expect("SAM POS");
+                let pos_local = pos_g - offset_g;
+                let ops = parse_cigar_ops(&cols[5]);
+                let span = cigar_ref_span(&ops);
+                cols[0] = format!("rc_{}", cols[0]);
+                // Flip 0x10 (rev) and 0x20 (mate rev), preserving 0x40/0x80 (R1/R2) to map F1R2 <-> F2R1.
+                cols[1] = (flag ^ 0x30).to_string();
+                let pos_rc_local = wlen + 2 - pos_local - span;
+                let new_pos = rc_offset + pos_rc_local;
+                cols[3] = new_pos.to_string();
+                cols[5] = ops
+                    .iter()
+                    .rev()
+                    .map(|&(len, op)| format!("{len}{op}"))
+                    .collect::<String>();
+                let pnext_g: usize = cols[7].parse().unwrap_or(0);
+                if pnext_g > 0 {
+                    let pnext_local = pnext_g.saturating_sub(offset_g).clamp(1, wlen);
+                    let pnext_rc_local = (wlen + 1 - pnext_local).clamp(1, wlen);
+                    cols[7] = (rc_offset + pnext_rc_local).to_string();
+                }
+                let tlen: i32 = cols[8].parse().unwrap_or(0);
+                cols[8] = (-tlen).to_string();
+                cols[9] = cols[9].bytes().rev().map(|b| rc_byte(b) as char).collect();
+                cols[10] = cols[10].chars().rev().collect();
+                let rg_tok = cols
+                    .iter()
+                    .skip(11)
+                    .find(|t| t.starts_with("RG:Z:"))
+                    .cloned();
+                cols.truncate(11);
+                if let Some(rg) = rg_tok {
+                    cols.push(rg);
+                }
+                rows.push((new_pos, cols.join("\t")));
+            }
+            rows.sort_by_key(|(p, _)| *p);
+            for (_, r) in &rows {
+                sam_text.push_str(r);
+                sam_text.push('\n');
+            }
+            let mut sam_reader =
+                noodles::sam::io::Reader::new(std::io::Cursor::new(sam_text.into_bytes()));
+            let hd = sam_reader.read_header().expect("parse m_w68_rc header");
+            let bam67 = dir.path().join("m_w68_rc.bam");
+            let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(&bam67).unwrap());
+            let mut bw = noodles::bam::io::Writer::from(bgzf);
+            bw.write_alignment_header(&hd).unwrap();
+            let mut indexer = noodles::csi::binning_index::Indexer::<
+                noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+            >::new(14, 5)
+            .unwrap();
+            for res in sam_reader.record_bufs(&hd) {
+                let rec = res.expect("parse m_w68_rc record");
+                let vstart = bw.get_ref().virtual_position();
+                bw.write_alignment_record(&hd, &rec).unwrap();
+                let vend = bw.get_ref().virtual_position();
+                if let Some(s) = rec.alignment_start() {
+                    let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+                    let e = noodles::core::Position::new(s.get() + span).unwrap();
+                    indexer
+                        .add_record(
+                            Some((0, s, e, true)),
+                            noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                                vstart, vend,
+                            ),
+                        )
+                        .unwrap();
+                }
+            }
+            bw.try_finish().unwrap();
+            noodles::bam::bai::io::Writer::new(
+                std::fs::File::create(bam67.with_extension("bam.bai")).unwrap(),
+            )
+            .write_index(&indexer.build(1))
+            .unwrap();
+            (fa67, bam67)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 63 switches across the 4 laws!
+        // Exhaustively execute all 68 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
-        let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
+        let full_mask = (1u128 << COMPAT_SWITCH_COUNT) - 1;
 
         for spec in &specs {
             let i = spec.index;
@@ -15938,6 +16390,83 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                63 => Config {
+                    reference: fa64.to_string_lossy().into_owned(),
+                    bam: cram64.to_string_lossy().into_owned(),
+                    sample: "S_W64".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr2:50-350".to_string()),
+                    min_reads: 2,
+                    sv_min_len: 100,
+                    vcf_min_splitreads: 0,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                64 => Config {
+                    reference: fa65.to_string_lossy().into_owned(),
+                    bam: bam65.to_string_lossy().into_owned(),
+                    sample: "S_W65".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr20:50-85".to_string()),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    min_reads: 2,
+                    realign: 0,
+                    noise_model: Some(vardictrust_core::noise::NoiseModelConfig::default()),
+                    ..Config::default()
+                },
+                65 => Config {
+                    reference: fa66.to_string_lossy().into_owned(),
+                    bam: format!(
+                        "{}:{}",
+                        bam66_ilmn.to_string_lossy(),
+                        bam66_hifi.to_string_lossy()
+                    ),
+                    sample: "S_W66".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr20:50-85".to_string()),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    min_reads: 2,
+                    realign: 0,
+                    ..Config::default()
+                },
+                66 => {
+                    ensure_fastas_converted();
+                    let droot = data_root();
+                    Config {
+                        reference: droot
+                            .join("VarDictJava/testdata/fastas/hg19.fa")
+                            .to_string_lossy()
+                            .into_owned(),
+                        bam: droot
+                            .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DELSV3Happy.bam")
+                            .to_string_lossy()
+                            .into_owned(),
+                        sample: "S_W67".to_string(),
+                        sample_explicit: true,
+                        region: Some("chr20:5023101-5026046".to_string()),
+                        freq: 0.001,
+                        af_threshold: 0.001,
+                        min_reads: 2,
+                        ..Config::default()
+                    }
+                }
+                67 => Config {
+                    reference: fa67.to_string_lossy().into_owned(),
+                    bam: bam67.to_string_lossy().into_owned(),
+                    sample: "S_W68".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr12:1-13000".to_string()),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    min_reads: 2,
+                    orientation_bias: Some(
+                        vardictrust_core::config::OrientationBiasConfig::learned(),
+                    ),
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -16344,6 +16873,77 @@ mod vcf_all_alleles_and_compat_off {
                                 && !r.contains("STATUS=LikelySomatic;")
                         })
                     }
+                    63 => {
+                        // Switch 64 vetoes legacy `sv.rs` remote mate-window re-scans targeting a
+                        // >=64-slice `.crai` sink, suppressing the spurious remote `<DUP>`.
+                        !rows
+                            .iter()
+                            .any(|r| r.contains("SVTYPE=DUP") || r.contains("\t<DUP>\t"))
+                            && !var_s.lines().any(|l| l.contains("<dup"))
+                    }
+                    64 => {
+                        // Switch 65 applies homopolymer-stratified `PolymerNoise` on `MSI=10`
+                        // short-read 1-bp monomer DEL (`GC>G`, `VD=3/60`, `AF=0.05`), where
+                        // legacy `v1.3` yields `ERRP~0.0028 < 0.005` while Switch 65 yields
+                        // `ERRP~0.0186 >= 0.005`.
+                        rows.iter().any(|r| {
+                            let cols: Vec<&str> = r.split('\t').collect();
+                            cols.len() >= 8
+                                && cols[0] == "chr20"
+                                && cols[3] == "GC"
+                                && cols[4] == "G"
+                                && cols[6].split(';').any(|f| f == "PolymerNoise")
+                        })
+                    }
+                    65 => {
+                        // Switch 66 activates native multi-platform hybrid calling (`##VarDictRustHybrid=`,
+                        // `INFO/PLAT_SUP=ilmn:0/25,hifi:10/18`, and `FILTER=PlatformDiscordance` on
+                        // HiFi homopolymer DEL contradicted by clean Illumina).
+                        vcf_s.contains("##VarDictRustHybrid=platforms=ilmn,hifi\n")
+                            && rows.iter().any(|r| {
+                                let cols: Vec<&str> = r.split('\t').collect();
+                                cols.len() >= 8
+                                    && cols[0] == "chr20"
+                                    && cols[6].split(';').any(|f| f == "PlatformDiscordance")
+                                    && cols[7].contains("PLAT_SUP=ilmn:0/25,hifi:10/18")
+                            })
+                    }
+                    66 => {
+                        // Switch 67 retains clean post-realignment `is_good_var` hard-dropped
+                        // candidates (on real `Colo829.chr20.DELSV3Happy.bam`, `-f 0.001`) as soft
+                        // `FILTER=PreVcfDrop` (never `PASS`).
+                        vcf_s.contains("##FILTER=<ID=PreVcfDrop,")
+                            && rows.iter().any(|r| {
+                                let cols: Vec<&str> = r.split('\t').collect();
+                                cols.len() >= 7
+                                    && cols[6] != "PASS"
+                                    && cols[6].split(';').any(|f| f == "PreVcfDrop")
+                            })
+                    }
+                    67 => {
+                        // Switch 68 couples Watson-Crick `G>A` `F1R2` prior into `C>T` `F2R1`
+                        // (`pi_f2 >= 0.30`) and filters the reverse-complement `C>T` site at
+                        // `chr12:12680` as `OrientationBias`.
+                        let ct_f2 = vcf_s
+                            .lines()
+                            .find_map(|l| l.strip_prefix("##VarDictRustOrientationPrior="))
+                            .and_then(|hdr| {
+                                hdr.split(';').find_map(|kv| kv.strip_prefix("C>T="))
+                            })
+                            .and_then(|pair| pair.split_once(':'))
+                            .and_then(|(_, f2)| f2.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        ct_f2 >= 0.30
+                            && rows.iter().any(|r| {
+                                let cols: Vec<&str> = r.split('\t').collect();
+                                cols.len() >= 7
+                                    && cols[0] == "chr12"
+                                    && cols[1] == "12680"
+                                    && cols[3] == "C"
+                                    && cols[4] == "T"
+                                    && cols[6].split(';').any(|f| f == "OrientationBias")
+                            })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -16361,9 +16961,9 @@ mod vcf_all_alleles_and_compat_off {
                     !target_holds(&var_only, &vcf_only),
                     "{sw_label}: Law 2a only_switch(50) without Switch 42 must remain a gated no-op"
                 );
-                let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(1u64 << 41));
+                let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(1u128 << 41));
                 let (var_coupled, vcf_coupled) =
-                    run_pair(CompatProfile::from_mask((1u64 << 41) | (1u64 << 50)));
+                    run_pair(CompatProfile::from_mask((1u128 << 41) | (1u128 << 50)));
                 assert!(
                     !target_holds(&var_prereq, &vcf_prereq)
                         && target_holds(&var_coupled, &vcf_coupled),
@@ -16378,10 +16978,10 @@ mod vcf_all_alleles_and_compat_off {
                     !target_holds(&var_only, &vcf_only),
                     "{sw_label}: Law 2a only_switch(52) without Switches 15+35 must remain non-monotonic"
                 );
-                let prereq_mask = (1u64 << 14) | (1u64 << 34);
+                let prereq_mask = (1u128 << 14) | (1u128 << 34);
                 let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(prereq_mask));
                 let (var_coupled, vcf_coupled) =
-                    run_pair(CompatProfile::from_mask(prereq_mask | (1u64 << 52)));
+                    run_pair(CompatProfile::from_mask(prereq_mask | (1u128 << 52)));
                 assert!(
                     !target_holds(&var_prereq, &vcf_prereq)
                         && target_holds(&var_coupled, &vcf_coupled),
@@ -16414,7 +17014,7 @@ mod vcf_all_alleles_and_compat_off {
                 cfg_loo_chk.compat = loo_i;
                 assert_compat_off_universal_laws(&sw_label, &cfg_loo_chk, &var_loo, &vcf_loo);
                 let closure_loo = CompatProfile::from_mask(
-                    full_mask & !((1u64 << 1) | (1u64 << 19) | (1u64 << 26)),
+                    full_mask & !((1u128 << 1) | (1u128 << 19) | (1u128 << 26)),
                 );
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
@@ -16436,7 +17036,7 @@ mod vcf_all_alleles_and_compat_off {
                 cfg_loo_chk.compat = loo_i;
                 assert_compat_off_universal_laws(&sw_label, &cfg_loo_chk, &var_loo, &vcf_loo);
                 let closure_loo =
-                    CompatProfile::from_mask(full_mask & !((1u64 << 13) | (1u64 << 24)));
+                    CompatProfile::from_mask(full_mask & !((1u128 << 13) | (1u128 << 24)));
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
@@ -16481,7 +17081,7 @@ mod vcf_all_alleles_and_compat_off {
                     COMPAT_SWITCH_COUNT - 1
                 );
                 let closure_loo =
-                    CompatProfile::from_mask(full_mask & !((1u64 << 25) | (1u64 << 29)));
+                    CompatProfile::from_mask(full_mask & !((1u128 << 25) | (1u128 << 29)));
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
@@ -16730,6 +17330,42 @@ mod vcf_all_alleles_and_compat_off {
                     vcf_v13.contains("##VarDictRustCompat=v1.3\n")
                         && !target_holds(&var_v13, &vcf_v13),
                     "{sw_label}: frozen COMPAT_V1_3 must retain legacy T_AF<=N_AF LikelySomatic, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 65 {
+                const {
+                    assert!(!COMPAT_V1_3.hybrid_multi_platform);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must remain free of hybrid headers/arbitration, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 66 {
+                const {
+                    assert!(!COMPAT_V1_3.soft_filter_pre_vcf_drops);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must omit PreVcfDrop header and rows, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 67 {
+                const {
+                    assert!(!COMPAT_V1_3.orientation_bias_rc_deamination_coupling);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must keep C>T and G>A orientation priors uncoupled, got:\n{vcf_v13}"
                 );
             }
         }
@@ -20986,6 +21622,259 @@ mod vcf_all_alleles_and_compat_off {
         );
     }
 
+    /// Synthetic end-to-end fixture calibrated to `C11-D2` UG100 flow-homopolymer parameters
+    /// (`Issue #232`): validates `--preset ultima` (`##VarDictRustCompat=off`,
+    /// `##VarDictRustPreset=ultima`, `##FILTER=<ID=NM5.25,`, absence of `FORMAT/PS`/`HapBias`),
+    /// default `--noise-model=0.005` 1-bp homopolymer DEL `PolymerNoise` filtering, non-homopolymer
+    /// flanking-repeat `tmsi` immunity (`own_msi=1`), exact `ERRP=0` SNV immunity,
+    /// `--noise-model=annotate`, `--noise-model=off`, `Tiled == Untiled`, and `BAM == CRAM` parity.
+    #[test]
+    fn preset_ultima_tiled_cram_and_noise_model_off_e2e() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        // 160 bp synthetic reference with a clean `CC` (`MSI=2`) homopolymer at 0-based 70..72,
+        // a clean SNV site at 0-based 40 (`A -> G`), and a non-homopolymer `C` right after `AAAA`
+        // at 0-based 105..113 (`GAAAACGT`). Stagger 140 bp read starts across 1..=15 so PSTD=1.
+        let mut ref_seq: Vec<u8> = b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGTAGTATGGCCATAGTAGCGATCGTTAGCATCGTAGCGATCGTAGCTAGCGATCGTTAGCATCGATCGTAGCATCGTAAGCGATCCGTTAGCATCGATC".to_vec();
+        ref_seq[40] = b'A';
+        ref_seq[69..73].copy_from_slice(b"GCCA");
+        ref_seq[105..113].copy_from_slice(b"GAAAACGT");
+        let fa_path = write_multi_contig_fasta(dir.path(), "ultima_e2e", &[("chr1", &ref_seq)]);
+        let mut snv_ref = ref_seq.clone();
+        snv_ref[40] = b'G';
+        let read_span = 140usize;
+        let mut recs = Vec::with_capacity(50);
+        for k in 0..50usize {
+            let start0 = k % 15; // 0-based 0..=14; covers 14..=140 (all 3 sites: 40, 70, 110)
+            let end0 = start0 + read_span;
+            let flags = if k % 2 == 1 {
+                Flags::REVERSE_COMPLEMENTED
+            } else {
+                Flags::empty()
+            };
+            let (name, cigar_ops, seq, q, nm): (String, Vec<(usize, Kind)>, Vec<u8>, u8, i32) =
+                if k < 4 {
+                    let left_m = 70 - start0;
+                    let right_m = end0 - 71;
+                    let mut dseq = Vec::with_capacity(read_span - 1);
+                    dseq.extend_from_slice(&ref_seq[start0..70]);
+                    dseq.extend_from_slice(&ref_seq[71..end0]);
+                    (
+                        format!("ult_del_{k}"),
+                        vec![
+                            (left_m, Kind::Match),
+                            (1usize, Kind::Deletion),
+                            (right_m, Kind::Match),
+                        ],
+                        dseq,
+                        30,
+                        1,
+                    )
+                } else if k < 10 {
+                    (
+                        format!("ult_snv_{k}"),
+                        vec![(read_span, Kind::Match)],
+                        snv_ref[start0..end0].to_vec(),
+                        35,
+                        1,
+                    )
+                } else if k < 14 {
+                    let left_m = 110 - start0;
+                    let right_m = end0 - 111;
+                    let mut dseq = Vec::with_capacity(read_span - 1);
+                    dseq.extend_from_slice(&ref_seq[start0..110]);
+                    dseq.extend_from_slice(&ref_seq[111..end0]);
+                    (
+                        format!("ult_adj_{k}"),
+                        vec![
+                            (left_m, Kind::Match),
+                            (1usize, Kind::Deletion),
+                            (right_m, Kind::Match),
+                        ],
+                        dseq,
+                        35,
+                        1,
+                    )
+                } else {
+                    (
+                        format!("ult_ref_{k}"),
+                        vec![(read_span, Kind::Match)],
+                        ref_seq[start0..end0].to_vec(),
+                        35,
+                        0,
+                    )
+                };
+            let cigar: noodles::sam::alignment::record_buf::Cigar = cigar_ops
+                .into_iter()
+                .map(|(len, kind)| noodles::sam::alignment::record::cigar::Op::new(kind, len))
+                .collect();
+            let qual_len = seq.len();
+            let mut data = noodles::sam::alignment::record_buf::Data::default();
+            data.insert(
+                noodles::sam::alignment::record::data::field::Tag::EDIT_DISTANCE,
+                noodles::sam::alignment::record_buf::data::field::Value::from(nm),
+            );
+            recs.push(
+                noodles::sam::alignment::record_buf::RecordBuf::builder()
+                    .set_name(name)
+                    .set_flags(flags)
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(noodles::core::Position::try_from(start0 + 1).unwrap())
+                    .set_mapping_quality(
+                        noodles::sam::alignment::record::MappingQuality::new(60).unwrap(),
+                    )
+                    .set_cigar(cigar)
+                    .set_sequence(seq.into())
+                    .set_quality_scores(vec![q; qual_len].into())
+                    .set_data(data)
+                    .build(),
+            );
+        }
+        let bam_path = dir.path().join("ultima_e2e.bam");
+        let cram_path = dir.path().join("ultima_e2e.cram");
+        write_multi_contig_bam(&bam_path, &[("chr1", ref_seq.len())], recs.clone())
+            .expect("write ultima BAM");
+        let ref_str = ref_seq.clone();
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence(
+                "chr1",
+                noodles::sam::header::record::value::Map::<
+                    noodles::sam::header::record::value::map::ReferenceSequence,
+                >::new(std::num::NonZeroUsize::new(ref_seq.len()).unwrap()),
+            )
+            .build();
+        let repo = noodles::fasta::Repository::new(vec![noodles::fasta::Record::new(
+            noodles::fasta::record::Definition::new("chr1", None),
+            noodles::fasta::record::Sequence::from(ref_str),
+        )]);
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &recs {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+        }
+        let crai = noodles::cram::fs::index(&cram_path).unwrap();
+        noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+
+        let mut cfg = Config::from_preset(WorkflowPreset::Ultima);
+        cfg.reference = fa_path.to_string_lossy().into_owned();
+        cfg.bam = bam_path.to_string_lossy().into_owned();
+        cfg.sample = "ULTIMA_S".to_string();
+        cfg.sample_explicit = true;
+        cfg.region = Some("chr1:30-125".to_string());
+        cfg.realign = 0;
+
+        let vcf_bam = run_core_vcf(&cfg).expect("ultima BAM");
+        let mut cfg_tiled = cfg.clone();
+        cfg_tiled.tile_size = Some(25);
+        let vcf_tiled = run_core_vcf(&cfg_tiled).expect("ultima tiled");
+        let mut cfg_cram = cfg.clone();
+        cfg_cram.bam = cram_path.to_string_lossy().into_owned();
+        let vcf_cram = run_core_vcf(&cfg_cram).expect("ultima CRAM");
+
+        assert!(vcf_bam.contains("##VarDictRustCompat=off\n"));
+        assert!(vcf_bam.contains("##VarDictRustPreset=ultima\n"));
+        assert!(vcf_bam.contains("##FILTER=<ID=NM5.25,"));
+        assert!(vcf_bam.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(vcf_bam.contains("##FILTER=<ID=PolymerNoise,"));
+        assert!(!vcf_bam.contains("##FORMAT=<ID=PS,"));
+        assert!(!vcf_bam.contains("##FILTER=<ID=HapBias,"));
+        assert_eq!(
+            extract_variants(&vcf_bam),
+            extract_variants(&vcf_tiled),
+            "Tiled == Untiled required for --preset ultima"
+        );
+        assert_eq!(
+            extract_variants(&vcf_bam),
+            extract_variants(&vcf_cram),
+            "BAM == CRAM required for --preset ultima"
+        );
+
+        let info_val = |row: &str, key: &str| -> String {
+            row.split('\t')
+                .nth(7)
+                .unwrap()
+                .split(';')
+                .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+                .unwrap_or("")
+                .to_string()
+        };
+        let rows = extract_variants(&vcf_bam);
+        let snv_row = rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t41\t.\tA\tG\t"))
+            .expect("SNV row at chr1:41");
+        assert_eq!(snv_row.split('\t').nth(6).unwrap(), "PASS");
+        assert_eq!(info_val(snv_row, "ERRP"), "0");
+
+        let del_row = rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t70\t.\tGC\tG\t"))
+            .expect("1-bp flow-homopolymer DEL row at chr1:70");
+        assert_eq!(
+            del_row.split('\t').nth(6).unwrap(),
+            "PolymerNoise",
+            "Ultima MSI=2 1-bp DEL must trigger exact PolymerNoise: {del_row}"
+        );
+        let del_errp: f64 = info_val(del_row, "ERRP").parse().expect("del ERRP float");
+        assert!(
+            del_errp >= 0.005,
+            "expected DEL ERRP >= 0.005, got {del_errp}"
+        );
+
+        // Non-homopolymer C DEL immediately 3' of AAAA (`INFO/MSI=4` from flanking `tmsi`,
+        // `own_msi=1`): must stay PASS with exact `ERRP=0`.
+        let adj_row = rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t110\t.\tAC\tA\t"))
+            .expect("non-homopolymer flanking-repeat DEL row at chr1:110");
+        assert_eq!(
+            adj_row.split('\t').nth(6).unwrap(),
+            "PASS",
+            "non-homopolymer DEL next to AAAA must stay PASS: {adj_row}"
+        );
+        assert_eq!(
+            info_val(adj_row, "ERRP"),
+            "0",
+            "non-homopolymer DEL next to AAAA must emit exact ERRP=0: {adj_row}"
+        );
+
+        // `--noise-model=annotate`: emits ERRP >= 0.005 while keeping FILTER=PASS.
+        let mut cfg_ann = cfg.clone();
+        cfg_ann.noise_model = Some(vardictrust_core::noise::NoiseModelConfig::annotate());
+        let vcf_ann = run_core_vcf(&cfg_ann).expect("ultima noise_model=annotate");
+        assert!(vcf_ann.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(!vcf_ann.contains("ID=PolymerNoise,"));
+        let ann_rows = extract_variants(&vcf_ann);
+        let ann_del = ann_rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t70\t.\tGC\tG\t"))
+            .expect("annotate DEL row");
+        assert_eq!(ann_del.split('\t').nth(6).unwrap(), "PASS");
+        let ann_errp: f64 = info_val(ann_del, "ERRP").parse().expect("ann ERRP float");
+        assert!(ann_errp >= 0.005);
+
+        let mut cfg_off = cfg.clone();
+        cfg_off.noise_model = None;
+        let vcf_off = run_core_vcf(&cfg_off).expect("ultima noise_model=off");
+        assert!(!vcf_off.contains("ID=ERRP,"));
+        assert!(!vcf_off.contains("ID=PolymerNoise,"));
+        assert!(!vcf_off.contains(";ERRP="));
+        let off_rows = extract_variants(&vcf_off);
+        let off_del = off_rows
+            .iter()
+            .find(|r| r.starts_with("chr1\t70\t.\tGC\tG\t"))
+            .expect("noise_model=off DEL row");
+        assert_eq!(off_del.split('\t').nth(6).unwrap(), "PASS");
+    }
+
     /// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969`
     /// (`chr20:10020969 C>A`, `PS:i:8903002`, `9` `HP=2` `REF=C` hypermethylated CCS reads vs
     /// `6` `HP=1` `ALT=A` hypomethylated CCS reads, plus homozygous `chr20:10020980 G>A` across
@@ -22259,9 +23148,9 @@ mod vcf_all_alleles_and_compat_off {
         );
         let na_v12 = find_na24385_row(vardictrust_core::config::COMPAT_V1_2);
         let na_off = find_na24385_row(COMPAT_OFF);
-        let full_53_mask = (1u64 << vardictrust_core::config::COMPAT_SWITCH_COUNT) - 1;
+        let full_53_mask = (1u128 << vardictrust_core::config::COMPAT_SWITCH_COUNT) - 1;
         let na_no_sw43_sw52 = find_na24385_row(vardictrust_core::config::CompatProfile::from_mask(
-            full_53_mask & !((1u64 << 42) | (1u64 << 51)),
+            full_53_mask & !((1u128 << 42) | (1u128 << 51)),
         ));
         let na_vj_cols: Vec<&str> = na_vj.split('\t').collect();
         let na_sw43_cols: Vec<&str> = na_only_sw43.split('\t').collect();
@@ -28767,8 +29656,8 @@ mod issue231_switches_59_60 {
         );
 
         let pre_sw59_62 = CompatProfile::from_mask(
-            ((1u64 << COMPAT_SWITCH_COUNT) - 1)
-                & !((1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61)),
+            ((1u128 << COMPAT_SWITCH_COUNT) - 1)
+                & !((1u128 << 58) | (1u128 << 59) | (1u128 << 60) | (1u128 << 61)),
         );
 
         for (lbl, fa_p, bam_p, reg) in [
@@ -29263,6 +30152,136 @@ mod issue231_sw61_sw62_fixtures {
                 "poly-A opposite clip must NOT rescue long INV ({lbl}), got:\n{vcf}"
             );
         }
+    }
+
+    #[test]
+    fn issue234_suppressed_long_unpaired_split_inv_does_not_inflate_dp() {
+        let dir = TempDir::new().expect("tempdir");
+        let fa_hg8 =
+            write_multi_contig_fasta(dir.path(), "i234_hg008", &[("chr21", SW62_HG008_REF)]);
+        // Real HG008 clipped tumor reads swap p3=780 / bp=164 to internal anchor p3_adj=165 (VD=6).
+        // Add 3 ref + 3 SNV reads centered across 165 (pos 90, 151M -> 90..=240, PMEAN=75) in Tumor
+        // and 6 ref reads in Normal so Tumor DP=6 is observable directly at the exact anchor.
+        let mut t_reads: Vec<RawReadTuple> = SW62_HG008_T_CLIP.to_vec();
+        let ref_slice = &SW62_HG008_REF[89..240];
+        let mut snv_seq = ref_slice.to_vec();
+        snv_seq[75] = if ref_slice[75] == b'A' { b'G' } else { b'A' };
+        let qual = vec![b'F'; ref_slice.len()];
+        let ref_seq_s: &'static [u8] = Box::leak(ref_slice.to_vec().into_boxed_slice());
+        let snv_seq_s: &'static [u8] = Box::leak(snv_seq.into_boxed_slice());
+        let qual_s: &'static [u8] = Box::leak(qual.into_boxed_slice());
+        static CIG_151M: &[(usize, Kind)] = &[(151, Kind::Match)];
+        let mut n_reads: Vec<RawReadTuple> = SW62_HG008_N_REF.to_vec();
+        for (i, fl) in [(1, 99u16), (2, 163u16), (3, 99u16)] {
+            let rn_r: &'static str = Box::leak(format!("t_ref_{i}").into_boxed_str());
+            let rn_s: &'static str = Box::leak(format!("t_snv_{i}").into_boxed_str());
+            let rn_nr1: &'static str = Box::leak(format!("n_ref_a_{i}").into_boxed_str());
+            let rn_nr2: &'static str = Box::leak(format!("n_ref_b_{i}").into_boxed_str());
+            t_reads.push((
+                rn_r, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+            t_reads.push((
+                rn_s, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, snv_seq_s, qual_s,
+            ));
+            n_reads.push((
+                rn_nr1, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+            n_reads.push((
+                rn_nr2, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+        }
+        let b_t = dir.path().join("i234_t.bam");
+        let b_n = dir.path().join("i234_n.bam");
+        write_raw_tuple_bam(&b_t, "chr21", SW62_HG008_REF.len(), &t_reads, false);
+        write_raw_tuple_bam(&b_n, "chr21", SW62_HG008_REF.len(), &n_reads, false);
+        let mk = |compat: CompatProfile| Config {
+            reference: fa_hg8.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", b_t.display(), b_n.display()),
+            sample: "T|N".to_string(),
+            sample_explicit: true,
+            region: Some("chr21:1-902".to_string()),
+            sv_min_len: 250,
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat,
+            ..Config::default()
+        };
+        let extract_tumor_dp = |vcf: &str, pos: &str| -> u32 {
+            let row = extract_variants(vcf)
+                .into_iter()
+                .find(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() > 9 && c[1] == pos && c[3].len() == 1 && c[4].len() == 1
+                })
+                .unwrap_or_else(|| panic!("expected SNV at {pos} in:\n{vcf}"));
+            let cols: Vec<&str> = row.split('\t').collect();
+            let fk: Vec<&str> = cols[8].split(':').collect();
+            let fv: Vec<&str> = cols[9].split(':').collect();
+            let di = fk.iter().position(|k| *k == "DP").expect("DP key");
+            fv[di].parse::<u32>().expect("DP int")
+        };
+        let has_inv = |vcf: &str| {
+            extract_variants(vcf)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("SVTYPE=INV"))
+        };
+        let vcf_off = run_core_vcf(&mk(COMPAT_OFF)).expect("i234 COMPAT_OFF");
+        let vcf_v13 = run_core_vcf(&mk(COMPAT_V1_3)).expect("i234 COMPAT_V1_3");
+        let dp_off = extract_tumor_dp(&vcf_off, "165");
+        let dp_v13 = extract_tumor_dp(&vcf_v13, "165");
+        assert!(
+            !has_inv(&vcf_off),
+            "solo Tumor long unpaired INV must be suppressed under COMPAT_OFF"
+        );
+        assert!(
+            has_inv(&vcf_v13),
+            "frozen COMPAT_V1_3 must retain solo Tumor long unpaired INV"
+        );
+        assert!(
+            dp_off < dp_v13,
+            "COMPAT_OFF DP ({dp_off}) must not be inflated by suppressed long_unpaired_split_inv (COMPAT_V1_3 DP={dp_v13})"
+        );
+        assert_eq!(
+            dp_off, 6,
+            "only the 6 covering reads should contribute to DP at 165"
+        );
+
+        // Paired Germline long <INV> with p3_cov > 0: STATUS=Germline persists and Tumor SNV keeps DP=6.
+        let mut n_clip_reads: Vec<RawReadTuple> = SW62_HG008_N_CLIP.to_vec();
+        for (i, fl) in [(1, 99u16), (2, 163u16), (3, 99u16)] {
+            let rn_nr1: &'static str = Box::leak(format!("ng_ref_a_{i}").into_boxed_str());
+            let rn_nr2: &'static str = Box::leak(format!("ng_ref_b_{i}").into_boxed_str());
+            n_clip_reads.push((
+                rn_nr1, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+            n_clip_reads.push((
+                rn_nr2, fl, 90usize, 60u8, CIG_151M, 90usize, 151i32, ref_seq_s, qual_s,
+            ));
+        }
+        let b_n_clip = dir.path().join("i234_n_clip.bam");
+        write_raw_tuple_bam(
+            &b_n_clip,
+            "chr21",
+            SW62_HG008_REF.len(),
+            &n_clip_reads,
+            false,
+        );
+        let vcf_germ = run_core_vcf(&Config {
+            bam: format!("{}|{}", b_t.display(), b_n_clip.display()),
+            ..mk(COMPAT_OFF)
+        })
+        .expect("i234 paired Germline COMPAT_OFF");
+        assert!(
+            extract_variants(&vcf_germ)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t") && r.contains("STATUS=Germline;")),
+            "paired Germline INV with p3_cov > 0 must persist under COMPAT_OFF, got:\n{vcf_germ}"
+        );
+        assert_eq!(
+            extract_tumor_dp(&vcf_germ, "165"),
+            6,
+            "paired Germline long_unpaired_split_inv must not inflate Tumor SNV DP at 165"
+        );
     }
 }
 
@@ -34362,11 +35381,942 @@ fn sv_cap_transparency_stderr_stats_json_clean_silence_and_legacy_invariance() {
             !stats_leg.contains("sv_caps"),
             "{legacy_mode} --stats-json MUST NOT contain sv_caps:\n{stats_leg}"
         );
-        let expected_legacy_json = "{\n  \"mode\": \"Simple\",\n  \"threads\": 2,\n  \"regions_count\": 4,\n  \"tiles_count\": 4,\n  \"elapsed_ms\": 0,\n  \"peak_rss_kb\": 0,\n  \"exceptions_caught\": 0\n}";
+        let expected_legacy_json = "{\n  \"mode\": \"Simple\",\n  \"threads\": 2,\n  \"regions_count\": 4,\n  \"tiles_count\": 4,\n  \"elapsed_ms\": 0,\n  \"peak_rss_kb\": 0,\n  \"exceptions_caught\": 0,\n  \"upstream_dup_reads_filtered\": 0,\n  \"upstream_dup_rate\": 0\n}";
         assert_eq!(
             normalize_timing_and_rss(&stats_leg),
             expected_legacy_json,
             "{legacy_mode} --stats-json must remain 100% byte-identical to Legacy schema"
         );
+    }
+}
+
+#[test]
+fn hybrid_multi_platform_snv_indel_rna_and_sv_e2e() {
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::Op;
+    use noodles::sam::alignment::record::data::field::Tag;
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::data::field::Value;
+    use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+    use noodles::sam::header::record::value::map::program::tag as pg_tag;
+    use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
+    use noodles::sam::header::record::value::map::{Program, ReadGroup, ReferenceSequence};
+    use noodles::sam::header::record::value::Map;
+    use std::path::Path;
+    use vardictrust_core::config::COMPAT_OFF;
+    use vcf_all_alleles_and_compat_off::write_multi_contig_fasta;
+
+    let dir = TempDir::new().expect("tempdir");
+    // 220-bp deterministic non-repetitive base + clean 6-bp `AAAAAA` homopolymer at 0-based 65..71,
+    // `A` at 0-based 110 (for A>G RNA editing test), `G` at 0-based 140 (for NMD DNA dilution rescue).
+    let mut seq_ref: Vec<u8> =
+        b"ATGCTGACGTTAGCATCGATCGTAAGCTTGCATAGCGATCCGTTAGCATCGATCGTAGCTAGGAT".to_vec();
+    seq_ref.extend_from_slice(b"AAAAAAGCTTACGTTAGCATCGTAGCGATCGATGCTAGCATCGATGCATAGCGATGCTAGCTAG");
+    seq_ref.extend_from_slice(b"CTAGCATCGATCGTTACGTAGCATCGATGCTAGCGTAGCTAGCATCGATCGTAGCATCGATGCA");
+    seq_ref.extend_from_slice(b"GCTAGCTAGCATCGATCGTAGCATGCTAGCATCGATC");
+    assert!(seq_ref.len() >= 200);
+    seq_ref[64..72].copy_from_slice(b"GAAAAAAG");
+    seq_ref[110] = b'A';
+    seq_ref[140] = b'G';
+    let fa = write_multi_contig_fasta(dir.path(), "hybrid_e2e", &[("chr20", &seq_ref)]);
+
+    let write_hdr_bam = |path: &Path,
+                         rgs: &[(&str, &str)],
+                         pgs: &[(&str, Option<&str>, Option<&str>)],
+                         mut recs: Vec<RecordBuf>| {
+        recs.sort_by_key(|r| r.alignment_start().map_or(0, |p| p.get()));
+        let rs = Map::<ReferenceSequence>::builder()
+            .set_length(seq_ref.len().try_into().unwrap())
+            .build()
+            .unwrap();
+        let mut hb = noodles::sam::Header::builder().add_reference_sequence("chr20", rs);
+        for &(id, pl) in rgs {
+            let mut rg = Map::<ReadGroup>::default();
+            if !pl.is_empty() {
+                rg.other_fields_mut().insert(rg_tag::PLATFORM, pl.into());
+            }
+            hb = hb.add_read_group(id, rg);
+        }
+        for &(id, pn, cl) in pgs {
+            let mut pg = Map::<Program>::default();
+            if let Some(p) = pn {
+                pg.other_fields_mut().insert(pg_tag::NAME, p.into());
+            }
+            if let Some(c) = cl {
+                pg.other_fields_mut().insert(pg_tag::COMMAND_LINE, c.into());
+            }
+            hb = hb.add_program(id, pg);
+        }
+        let hd = hb.build();
+        let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(path).unwrap());
+        let mut w = noodles::bam::io::Writer::from(bgzf);
+        w.write_alignment_header(&hd).unwrap();
+        let mut indexer = noodles::csi::binning_index::Indexer::<
+            noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+        >::new(14, 5)
+        .unwrap();
+        for rec in &recs {
+            let vstart = w.get_ref().virtual_position();
+            w.write_alignment_record(&hd, rec).unwrap();
+            let vend = w.get_ref().virtual_position();
+            let s = rec.alignment_start().unwrap();
+            let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+            let e = noodles::core::Position::new(s.get() + span).unwrap();
+            indexer
+                .add_record(
+                    Some((0, s, e, true)),
+                    noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                        vstart, vend,
+                    ),
+                )
+                .unwrap();
+        }
+        w.try_finish().unwrap();
+        let mut bai_p = path.to_path_buf();
+        bai_p.set_extension("bam.bai");
+        noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_p).unwrap())
+            .write_index(&indexer.build(1))
+            .unwrap();
+    };
+
+    let cigar_full: Cigar = [Op::new(Kind::Match, seq_ref.len())].into_iter().collect();
+    let cigar_del1: Cigar = [
+        Op::new(Kind::Match, 65),
+        Op::new(Kind::Deletion, 1),
+        Op::new(Kind::Match, seq_ref.len() - 66),
+    ]
+    .into_iter()
+    .collect();
+    let mut del_seq = Vec::with_capacity(seq_ref.len() - 1);
+    del_seq.extend_from_slice(&seq_ref[..65]);
+    del_seq.extend_from_slice(&seq_ref[66..]);
+    let mut ag_seq = seq_ref.clone();
+    ag_seq[110] = b'G';
+    let mut gt_seq = seq_ref.clone();
+    gt_seq[140] = b'T';
+    let mut snv_c90 = seq_ref.clone();
+    snv_c90[90] = if seq_ref[90] == b'C' { b'G' } else { b'C' };
+
+    let mk = |name: String, rev: bool, mapq: u8, s: &[u8], c: &Cigar, rg: Option<&str>| {
+        let mut b = RecordBuf::builder()
+            .set_name(name)
+            .set_flags(if rev {
+                Flags::REVERSE_COMPLEMENTED
+            } else {
+                Flags::empty()
+            })
+            .set_reference_sequence_id(0)
+            .set_alignment_start(noodles::core::Position::try_from(1usize).unwrap())
+            .set_mapping_quality(MappingQuality::new(mapq).unwrap())
+            .set_cigar(c.clone())
+            .set_sequence(s.to_vec().into())
+            .set_quality_scores(vec![40u8; s.len()].into());
+        if let Some(id) = rg {
+            let mut data = noodles::sam::alignment::record_buf::Data::default();
+            data.insert(Tag::READ_GROUP, Value::String(id.into()));
+            b = b.set_data(data);
+        }
+        b.build()
+    };
+
+    let run_vcf =
+        |bam: String, compat: vardictrust_core::config::CompatProfile, ts: Option<u32>| {
+            let cfg = Config {
+                reference: fa.to_string_lossy().into_owned(),
+                bam,
+                sample: "HYB".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:1-190".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                min_reads: 2,
+                realign: 0,
+                tile_size: ts,
+                compat,
+                ..Config::default()
+            };
+            run_core_vcf(&cfg).expect("run_vcf hybrid")
+        };
+
+    // 1. Single untagged STAR RNA BAM MUST stay inactive (no ##VarDictRustHybrid= header).
+    let p_star = dir.path().join("star_only.bam");
+    let star_recs: Vec<RecordBuf> = (0..12)
+        .map(|k| {
+            mk(
+                format!("rna_{k}"),
+                k % 2 == 1,
+                60,
+                &ag_seq,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(
+        &p_star,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        star_recs,
+    );
+    let star_vcf = run_vcf(p_star.to_string_lossy().into_owned(), COMPAT_OFF, None);
+    assert!(
+        !star_vcf.contains("##VarDictRustHybrid="),
+        "single untagged STAR RNA must not activate hybrid mode:\n{star_vcf}"
+    );
+
+    // 2. ILMN + ONT: ONT-only SNV at 0-based 90 (1-based 91) gets PlatformDiscordance when clean ILMN disagrees.
+    let p_ilmn = dir.path().join("ilmn.bam");
+    let ilmn_recs: Vec<RecordBuf> = (0..25)
+        .map(|k| {
+            mk(
+                format!("il_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(&p_ilmn, &[("rg_i", "ILLUMINA")], &[], ilmn_recs);
+    let p_ont = dir.path().join("ont.bam");
+    let ont_recs: Vec<RecordBuf> = (0..15)
+        .map(|k| {
+            let s = if k < 8 { &snv_c90 } else { &seq_ref };
+            mk(format!("on_{k}"), k % 2 == 1, 60, s, &cigar_full, None)
+        })
+        .collect();
+    write_hdr_bam(&p_ont, &[("rg_o", "NANOPORE")], &[], ont_recs);
+    let io_vcf = run_vcf(
+        format!("{}:{}", p_ilmn.to_string_lossy(), p_ont.to_string_lossy()),
+        COMPAT_OFF,
+        None,
+    );
+    assert!(io_vcf.contains("##VarDictRustHybrid=platforms=ilmn,ont\n"));
+    let snv_row = io_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some("91"))
+        .expect("ONT-only SNV row at 91");
+    assert!(
+        snv_row.contains("PlatformDiscordance") && snv_row.contains("PLAT_SUP=ilmn:0/25,ont:8/15"),
+        "expected ONT-only PlatformDiscordance, got: {snv_row}"
+    );
+
+    // 3. ILMN + RNA: RNA-only/A>G editing gets RnaOnly, DNA NMD allele (pos 141, 10/25 DNA vs 0/60 RNA) stays PASS.
+    let p_dna_nmd = dir.path().join("dna_nmd.bam");
+    let mut dna_recs = Vec::new();
+    for k in 0..25usize {
+        let s = if k < 10 {
+            &gt_seq
+        } else if k == 10 {
+            &ag_seq
+        } else {
+            &seq_ref
+        };
+        dna_recs.push(mk(format!("dn_{k}"), k % 2 == 1, 60, s, &cigar_full, None));
+    }
+    write_hdr_bam(&p_dna_nmd, &[("rg_d", "ILLUMINA")], &[], dna_recs);
+    let p_rna = dir.path().join("rna_mix.bam");
+    let mut rna_recs = Vec::new();
+    for k in 0..60usize {
+        let s = if k < 30 { &ag_seq } else { &seq_ref };
+        rna_recs.push(mk(format!("rm_{k}"), k % 2 == 1, 60, s, &cigar_full, None));
+    }
+    write_hdr_bam(
+        &p_rna,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --genomeDir g"))],
+        rna_recs,
+    );
+    let ir_vcf = run_vcf(
+        format!(
+            "{}:{}",
+            p_dna_nmd.to_string_lossy(),
+            p_rna.to_string_lossy()
+        ),
+        COMPAT_OFF,
+        None,
+    );
+    assert!(ir_vcf.contains("##VarDictRustHybrid=platforms=ilmn,rna\n"));
+    let edit_row = ir_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some("111"))
+        .expect("A>G editing row at 111");
+    assert!(
+        edit_row.contains("RnaOnly"),
+        "A>G RNA-editing site must carry RnaOnly: {edit_row}"
+    );
+    let nmd_row = ir_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split('\t').nth(1) == Some("141"))
+        .expect("DNA NMD site at 141");
+    assert_eq!(
+        nmd_row.split('\t').nth(6),
+        Some("PASS"),
+        "DNA allele diluted by RNA depth must remain PASS via dna_vaf floor: {nmd_row}"
+    );
+
+    // 4. Mixed @RG PL: single BAM + Tiled == Untiled byte-identical VCF.
+    let p_mixed = dir.path().join("mixed_rg.bam");
+    let mut mixed_recs = Vec::new();
+    for k in 0..20usize {
+        mixed_recs.push(mk(
+            format!("mi_{k}"),
+            k % 2 == 1,
+            60,
+            &seq_ref,
+            &cigar_full,
+            Some("rg_i"),
+        ));
+    }
+    for k in 0..14usize {
+        let (s, c) = if k < 8 {
+            (&del_seq[..], &cigar_del1)
+        } else {
+            (&seq_ref[..], &cigar_full)
+        };
+        mixed_recs.push(mk(format!("mh_{k}"), k % 2 == 1, 60, s, c, Some("rg_h")));
+    }
+    write_hdr_bam(
+        &p_mixed,
+        &[("rg_i", "ILLUMINA"), ("rg_h", "PACBIO")],
+        &[],
+        mixed_recs,
+    );
+    let mixed_untiled = run_vcf(p_mixed.to_string_lossy().into_owned(), COMPAT_OFF, None);
+    let mixed_tiled = run_vcf(p_mixed.to_string_lossy().into_owned(), COMPAT_OFF, Some(80));
+    assert_eq!(
+        mixed_untiled, mixed_tiled,
+        "mixed-@RG hybrid Tiled(80) must equal Untiled byte-for-byte"
+    );
+    assert!(mixed_untiled.contains("##VarDictRustHybrid=platforms=ilmn,hifi\n"));
+    let mixed_del = mixed_untiled
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP=ilmn:0/20,hifi:8/14"))
+        .expect("mixed-@RG homopolymer DEL with per-RG PLAT_SUP");
+    assert!(mixed_del.contains("PlatformDiscordance"));
+
+    // 5. Paired somatic hybrid (tumor: ilmn+hifi | normal: ilmn+hifi) checking PLAT_SUP/PLAT_VAF & somatic arbitration.
+    let p_t_ilmn = dir.path().join("som_t_ilmn.bam");
+    let p_t_hifi = dir.path().join("som_t_hifi.bam");
+    let p_n_ilmn = dir.path().join("som_n_ilmn.bam");
+    let p_n_hifi = dir.path().join("som_n_hifi.bam");
+    let t_ilmn_recs: Vec<RecordBuf> = (0..20usize)
+        .map(|k| {
+            mk(
+                format!("ti_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    let t_hifi_recs: Vec<RecordBuf> = (0..18usize)
+        .map(|k| {
+            let (s, c) = if k < 10 {
+                (&del_seq[..], &cigar_del1)
+            } else {
+                (&seq_ref[..], &cigar_full)
+            };
+            mk(format!("th_{k}"), k % 2 == 1, 60, s, c, None)
+        })
+        .collect();
+    let n_ilmn_recs: Vec<RecordBuf> = (0..20usize)
+        .map(|k| {
+            mk(
+                format!("ni_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    let n_hifi_recs: Vec<RecordBuf> = (0..12usize)
+        .map(|k| {
+            mk(
+                format!("nh_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(&p_t_ilmn, &[("rg_i", "ILLUMINA")], &[], t_ilmn_recs);
+    write_hdr_bam(&p_t_hifi, &[("rg_h", "PACBIO")], &[], t_hifi_recs);
+    write_hdr_bam(&p_n_ilmn, &[("rg_i", "ILLUMINA")], &[], n_ilmn_recs);
+    write_hdr_bam(&p_n_hifi, &[("rg_h", "PACBIO")], &[], n_hifi_recs);
+    let som_cfg = Config {
+        reference: fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}:{}|{}:{}",
+            p_t_ilmn.to_string_lossy(),
+            p_t_hifi.to_string_lossy(),
+            p_n_ilmn.to_string_lossy(),
+            p_n_hifi.to_string_lossy()
+        ),
+        sample: "TUM|NRM".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-190".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        realign: 0,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    };
+    let som_vcf = run_core_vcf(&som_cfg).expect("run somatic hybrid");
+    assert!(som_vcf.contains("##VarDictRustHybrid=platforms=ilmn,hifi\n"));
+    let som_del = som_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP=ilmn:0/20,hifi:10/18"))
+        .expect("paired somatic hybrid DEL row with tumor PLAT_SUP");
+    assert!(
+        som_del.contains("PLAT_VAF=ilmn:0,hifi:0.5556") && som_del.contains("PlatformDiscordance"),
+        "paired somatic hybrid must emit PLAT_VAF and PlatformDiscordance: {som_del}"
+    );
+
+    // 6. Hybrid --sv=local: ilmn + hifi (60-bp DEL -> POA consensus) + rna (60-bp DEL -> skipped from SV).
+    let mut sv_ref = Vec::with_capacity(360);
+    let mut rng_st = 0x51A0_2610_CAFE_BABEu64;
+    for _ in 0..360 {
+        rng_st ^= rng_st << 13;
+        rng_st ^= rng_st >> 7;
+        rng_st ^= rng_st << 17;
+        sv_ref.push(b"ACGT"[(rng_st & 3) as usize]);
+    }
+    let sv_fa = write_multi_contig_fasta(dir.path(), "hybrid_sv", &[("chr20", &sv_ref)]);
+    let sv_cigar_ref: Cigar = [Op::new(Kind::Match, sv_ref.len())].into_iter().collect();
+    let sv_cigar_del60: Cigar = [
+        Op::new(Kind::Match, 150),
+        Op::new(Kind::Deletion, 60),
+        Op::new(Kind::Match, sv_ref.len() - 210),
+    ]
+    .into_iter()
+    .collect();
+    let mut sv_del_seq = Vec::with_capacity(sv_ref.len() - 60);
+    sv_del_seq.extend_from_slice(&sv_ref[..150]);
+    sv_del_seq.extend_from_slice(&sv_ref[210..]);
+    let write_sv_bam = |path: &Path,
+                        rgs: &[(&str, &str)],
+                        pgs: &[(&str, Option<&str>, Option<&str>)],
+                        mut recs: Vec<RecordBuf>| {
+        recs.sort_by_key(|r| r.alignment_start().map_or(0, |p| p.get()));
+        let rs = Map::<ReferenceSequence>::builder()
+            .set_length(sv_ref.len().try_into().unwrap())
+            .build()
+            .unwrap();
+        let mut hb = noodles::sam::Header::builder().add_reference_sequence("chr20", rs);
+        for &(id, pl) in rgs {
+            let mut rg = Map::<ReadGroup>::default();
+            if !pl.is_empty() {
+                rg.other_fields_mut().insert(rg_tag::PLATFORM, pl.into());
+            }
+            hb = hb.add_read_group(id, rg);
+        }
+        for &(id, pn, cl) in pgs {
+            let mut pg = Map::<Program>::default();
+            if let Some(p) = pn {
+                pg.other_fields_mut().insert(pg_tag::NAME, p.into());
+            }
+            if let Some(c) = cl {
+                pg.other_fields_mut().insert(pg_tag::COMMAND_LINE, c.into());
+            }
+            hb = hb.add_program(id, pg);
+        }
+        let hd = hb.build();
+        let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(path).unwrap());
+        let mut w = noodles::bam::io::Writer::from(bgzf);
+        w.write_alignment_header(&hd).unwrap();
+        let mut indexer = noodles::csi::binning_index::Indexer::<
+            noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+        >::new(14, 5)
+        .unwrap();
+        for rec in &recs {
+            let vstart = w.get_ref().virtual_position();
+            w.write_alignment_record(&hd, rec).unwrap();
+            let vend = w.get_ref().virtual_position();
+            let s = rec.alignment_start().unwrap();
+            let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+            let e = noodles::core::Position::new(s.get() + span).unwrap();
+            indexer
+                .add_record(
+                    Some((0, s, e, true)),
+                    noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                        vstart, vend,
+                    ),
+                )
+                .unwrap();
+        }
+        w.try_finish().unwrap();
+        let mut bai_p = path.to_path_buf();
+        bai_p.set_extension("bam.bai");
+        noodles::bam::bai::io::Writer::new(std::fs::File::create(bai_p).unwrap())
+            .write_index(&indexer.build(1))
+            .unwrap();
+    };
+    let p_sv_ilmn = dir.path().join("sv_ilmn.bam");
+    let p_sv_hifi = dir.path().join("sv_hifi.bam");
+    let p_sv_rna = dir.path().join("sv_rna.bam");
+    write_sv_bam(
+        &p_sv_ilmn,
+        &[("rg_i", "ILLUMINA")],
+        &[],
+        (0..10usize)
+            .map(|k| {
+                mk(
+                    format!("si_{k}"),
+                    k % 2 == 1,
+                    60,
+                    &sv_ref,
+                    &sv_cigar_ref,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    write_sv_bam(
+        &p_sv_hifi,
+        &[("rg_h", "PACBIO")],
+        &[],
+        (0..12usize)
+            .map(|k| {
+                let (s, c) = if k < 8 {
+                    (&sv_del_seq[..], &sv_cigar_del60)
+                } else {
+                    (&sv_ref[..], &sv_cigar_ref)
+                };
+                mk(format!("sh_{k}"), k % 2 == 1, 60, s, c, None)
+            })
+            .collect(),
+    );
+    write_sv_bam(
+        &p_sv_rna,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        (0..6usize)
+            .map(|k| {
+                mk(
+                    format!("sr_{k}"),
+                    k % 2 == 1,
+                    60,
+                    &sv_del_seq,
+                    &sv_cigar_del60,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let sv_cfg = Config {
+        reference: sv_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}:{}:{}",
+            p_sv_ilmn.to_string_lossy(),
+            p_sv_hifi.to_string_lossy(),
+            p_sv_rna.to_string_lossy()
+        ),
+        sample: "HYB_SV".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-350".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        sv_mode: vardictrust_core::config::SvMode::Local,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    };
+    let sv_vcf = run_core_vcf(&sv_cfg).expect("run hybrid sv=local");
+    assert!(sv_vcf.contains("##VarDictRustHybrid=platforms=ilmn,hifi,rna\n"));
+    let sv_del_row = sv_vcf
+        .lines()
+        .find(|l| {
+            !l.starts_with('#')
+                && (l.contains("SVLEN=-60")
+                    || l.contains("SVTYPE=DEL")
+                    || l.split('\t').nth(3).is_some_and(|r| r.len() == 61))
+        })
+        .unwrap_or_else(|| panic!("hybrid --sv=local 60-bp DEL row missing; vcf:\n{sv_vcf}"));
+    assert!(
+        sv_del_row.contains("PLAT_SUP=ilmn:0/10,hifi:8/12,rna:6/6")
+            && sv_del_row.contains("PLAT_VAF=ilmn:0,hifi:0.6667,rna:1"),
+        "hybrid --sv=local DEL must report exact 3-platform PLAT_SUP/PLAT_VAF: {sv_del_row}\nvcf:\n{sv_vcf}"
+    );
+
+    // 6b. Confirm RNA-only soft-clipped/SA:Z split reads NEVER trigger --sv=local assembly calls.
+    let p_sv_rna_split = dir.path().join("sv_rna_split.bam");
+    let mut split_seq = sv_ref[..140].to_vec();
+    split_seq.extend_from_slice(&sv_ref[250..]);
+    let split_cigar: Cigar = [
+        Op::new(Kind::Match, 140),
+        Op::new(Kind::SoftClip, sv_ref.len() - 250),
+    ]
+    .into_iter()
+    .collect();
+    write_sv_bam(
+        &p_sv_rna_split,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        (0..8usize)
+            .map(|k| {
+                mk(
+                    format!("srs_{k}"),
+                    k % 2 == 1,
+                    60,
+                    &split_seq,
+                    &split_cigar,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    let sv_rna_only_cfg = Config {
+        reference: sv_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}:{}",
+            p_sv_ilmn.to_string_lossy(),
+            p_sv_rna_split.to_string_lossy()
+        ),
+        sample: "HYB_SV_RNA".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-350".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        sv_mode: vardictrust_core::config::SvMode::Local,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    };
+    let sv_rna_only_vcf = run_core_vcf(&sv_rna_only_cfg).expect("run hybrid sv=local rna skip");
+    assert!(
+        !sv_rna_only_vcf
+            .lines()
+            .any(|l| !l.starts_with('#') && (l.contains("SVTYPE=") || l.contains("SPLITREAD="))
+                && !l.contains("SPLITREAD=0")),
+        "RNA soft-clipped split reads must never emit SV calls under --sv=local:\n{sv_rna_only_vcf}"
+    );
+
+    // 6c. RNA SA:Z split-read tag must also be excluded from long-read/SA discovery under hybrid --sv=legacy.
+    let p_sv_rna_sa = dir.path().join("sv_rna_sa.bam");
+    let sa_rec = {
+        let mut r = mk(
+            "rna_sa_1".to_string(),
+            false,
+            60,
+            &split_seq,
+            &split_cigar,
+            None,
+        );
+        r.data_mut().insert(
+            noodles::sam::alignment::record::data::field::Tag::new(b'S', b'A'),
+            noodles::sam::alignment::record_buf::data::field::Value::String(
+                "chr20,250,+,140S110M,60,0;".into(),
+            ),
+        );
+        r
+    };
+    write_sv_bam(
+        &p_sv_rna_sa,
+        &[("rg_r", "")],
+        &[("STAR", Some("STAR"), Some("STAR --twopassMode Basic"))],
+        (0..6usize)
+            .map(|k| {
+                let mut r = sa_rec.clone();
+                *r.name_mut() = Some(format!("rna_sa_{k}").into());
+                r
+            })
+            .collect(),
+    );
+    let sv_rna_sa_vcf = run_core_vcf(&Config {
+        reference: sv_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "ilmn={}:rna={}",
+            p_sv_ilmn.to_string_lossy(),
+            p_sv_rna_sa.to_string_lossy()
+        ),
+        sample: "HYB_RNA_SA".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-350".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        sv_mode: vardictrust_core::config::SvMode::Legacy,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    })
+    .expect("run hybrid sv=legacy rna sa exclusion");
+    assert!(
+        !sv_rna_sa_vcf.lines().any(|l| !l.starts_with('#')
+            && (l.contains("SVTYPE=") || l.contains("SPLITREAD="))
+            && !l.contains("SPLITREAD=0")),
+        "RNA SA:Z records must never emit SV calls under --sv=legacy:\n{sv_rna_sa_vcf}"
+    );
+
+    // 7. Somatic --sv=legacy binding isolation (tumor:ilmn | normal:ont) uses explicit is_bam2,
+    //    NOT LocalSvPipelineMode::SomaticDeferred inference.
+    let p_n_ont = dir.path().join("som_n_ont.bam");
+    let n_ont_recs: Vec<RecordBuf> = (0..12usize)
+        .map(|k| {
+            mk(
+                format!("no_{k}"),
+                k % 2 == 1,
+                60,
+                &seq_ref,
+                &cigar_full,
+                None,
+            )
+        })
+        .collect();
+    write_hdr_bam(&p_n_ont, &[("rg_o", "ONT")], &[], n_ont_recs);
+    let som_leg_vcf = run_core_vcf(&Config {
+        reference: fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "ilmn={}|ont={}",
+            p_t_hifi.to_string_lossy(),
+            p_n_ont.to_string_lossy()
+        ),
+        sample: "TUM|NRM".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-190".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        realign: 0,
+        sv_mode: vardictrust_core::config::SvMode::Legacy,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    })
+    .expect("run somatic --sv=legacy explicit tags");
+    assert!(
+        som_leg_vcf.contains("##VarDictRustHybrid=platforms=ilmn,ont\n"),
+        "expected ##VarDictRustHybrid=platforms=ilmn,ont:\n{som_leg_vcf}"
+    );
+    let som_leg_del = som_leg_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP="))
+        .expect("somatic --sv=legacy DEL must carry tumor ilmn PLAT_SUP");
+    assert!(
+        som_leg_del.contains("PLAT_SUP=ilmn:10/18,ont:0/0"),
+        "somatic --sv=legacy must bind tumor as ilmn (not ont): {som_leg_del}"
+    );
+
+    // 8. Default realign: 1 homopolymer DEL on mixed-@RG BAM retains non-zero PLAT_SUP.
+    let mixed_realign_vcf = run_core_vcf(&Config {
+        reference: fa.to_string_lossy().into_owned(),
+        bam: p_mixed.to_string_lossy().into_owned(),
+        sample: "HYB".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:1-190".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        realign: 1,
+        compat: COMPAT_OFF,
+        ..Config::default()
+    })
+    .expect("run mixed-@RG realign=1");
+    let mr_del = mixed_realign_vcf
+        .lines()
+        .find(|l| !l.starts_with('#') && l.contains("PLAT_SUP=ilmn:") && l.contains(",hifi:"))
+        .expect("realign=1 mixed-@RG homopolymer DEL must retain PLAT_SUP");
+    assert!(
+        mr_del.contains("hifi:8/14"),
+        "realign=1 mixed-@RG homopolymer DEL lost hifi VD: {mr_del}"
+    );
+}
+
+/// Real-data provenance:
+/// - Switch #67 (`soft_filter_pre_vcf_drops`):
+///   - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DELSV3Happy.bam`
+///     against `hg19.fa` (`chr20:5023101-5026046`, `-f 0.001`, natural `is_good_var` hard drop).
+///   - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/HCC2218_BL_realigins.bam`
+///     and `HCC2218_C_realigins.bam` against `hg19.fa` (`chrX:7811670-7811868`, `-f 0.001`).
+/// - Switch #68 (`orientation_bias_rc_deamination_coupling`):
+///   - Empirical `C14-D1 24h` / `G>A` `F2R1` count profile `(229, 49, 0, 10)` coupled onto
+///     opposite-channel `C>T` `F1R2` `(82, 171, 6, 0)` (see `orientation.rs` unit test for full
+///     `SBS7` cancellation, swap equivariance, and `0.99` clamp verification).
+#[test]
+fn switch_67_soft_filter_pre_vcf_drops_and_switch_68_rc_deamination_coupling() {
+    use std::collections::BTreeSet;
+    use vardictrust_core::config::{
+        CompatProfile, COMPAT_OFF, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
+    };
+
+    ensure_fastas_converted();
+    let droot = data_root();
+    let fa_hg19 = droot
+        .join("VarDictJava/testdata/fastas/hg19.fa")
+        .to_string_lossy()
+        .into_owned();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let bam_colo = bam_dir
+        .join("Colo829.chr20.DELSV3Happy.bam")
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. Single-sample Switch #67 on real Colo829 locus (`chr20:5023101-5026046`, `-f 0.001`).
+    let run_cfg = |compat: CompatProfile, pileup: bool, pass_only: bool| {
+        run_core_vcf(&Config {
+            reference: fa_hg19.clone(),
+            bam: bam_colo.clone(),
+            sample: "Colo829".to_string(),
+            sample_explicit: true,
+            region: Some("chr20:5023101-5026046".to_string()),
+            freq: 0.001,
+            af_threshold: 0.001,
+            min_reads: 2,
+            pileup,
+            vcf_pass_only: pass_only,
+            compat,
+            ..Config::default()
+        })
+        .expect("run sw67 single config")
+    };
+
+    let only_67 = run_cfg(CompatProfile::only_switch(66).unwrap(), false, false);
+    let without_67 = run_cfg(CompatProfile::without_switch(66).unwrap(), false, false);
+    let v13 = run_cfg(COMPAT_V1_3, false, false);
+    let sw67_pileup = run_cfg(CompatProfile::only_switch(66).unwrap(), true, false);
+    let sw67_pass_only = run_cfg(CompatProfile::only_switch(66).unwrap(), false, true);
+
+    assert!(only_67.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!without_67.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!v13.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!sw67_pileup.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!sw67_pass_only.contains("##FILTER=<ID=PreVcfDrop,"));
+
+    let pass_keys = |vcf: &str| -> Vec<String> {
+        vcf.lines()
+            .filter(|l| !l.starts_with('#') && l.split('\t').nth(6) == Some("PASS"))
+            .map(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                cols[..5].join("\t")
+            })
+            .collect()
+    };
+    assert_eq!(
+        pass_keys(&only_67),
+        pass_keys(&run_cfg(COMPAT_VARDICTJAVA_1_8_3, false, false)),
+        "Switch #67 must keep PASS rows identical to baseline"
+    );
+    assert!(
+        only_67.lines().any(|l| !l.starts_with('#')
+            && l.split('\t')
+                .nth(6)
+                .is_some_and(|f| f != "PASS" && f.split(';').any(|x| x == "PreVcfDrop"))),
+        "expected at least one non-PASS PreVcfDrop row on Colo829.chr20.DELSV3Happy.bam in:\n{only_67}"
+    );
+    assert!(
+        !without_67
+            .lines()
+            .any(|l| !l.starts_with('#') && l.contains("PreVcfDrop")),
+        "without_switch(66) must emit zero PreVcfDrop rows"
+    );
+
+    // 2. Paired somatic Switch #67 on real HCC2218 pair (`chrX:7811670-7811868`, `-f 0.001`):
+    // verify zero shadow collision with primary rows and unchanged `.var` output.
+    let som_pair = format!(
+        "{}|{}",
+        bam_dir.join("HCC2218_BL_realigins.bam").display(),
+        bam_dir.join("HCC2218_C_realigins.bam").display()
+    );
+    let som_cfg = |compat: CompatProfile| Config {
+        reference: fa_hg19.clone(),
+        bam: som_pair.clone(),
+        sample: "HCC2218_BL|HCC2218_C".to_string(),
+        sample_explicit: true,
+        region: Some("chrX:7811670-7811868".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        min_reads: 2,
+        fisher: true,
+        compat,
+        ..Config::default()
+    };
+    let som_var_only = run_core_var(&som_cfg(CompatProfile::only_switch(66).unwrap())).unwrap();
+    let som_var_base = run_core_var(&som_cfg(COMPAT_VARDICTJAVA_1_8_3)).unwrap();
+    assert_eq!(som_var_only, som_var_base, "Switch #67 must not alter .var");
+    let som_vcf_off = run_core_vcf(&som_cfg(COMPAT_OFF)).unwrap();
+    let mut primary_keys: BTreeSet<String> = BTreeSet::new();
+    let mut pvd_keys: BTreeSet<String> = BTreeSet::new();
+    for line in som_vcf_off
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let key = format!("{}:{}:{}>{}", cols[0], cols[1], cols[3], cols[4]);
+        if cols[6].split(';').any(|f| f == "PreVcfDrop") {
+            assert_ne!(cols[6], "PASS");
+            assert!(
+                pvd_keys.insert(key.clone()),
+                "duplicate PreVcfDrop key {key}"
+            );
+        } else {
+            primary_keys.insert(key);
+        }
+    }
+    assert!(
+        !pvd_keys.is_empty(),
+        "expected >=1 paired somatic PreVcfDrop row on HCC2218 chrX:7811670-7811868"
+    );
+    assert!(
+        primary_keys.is_disjoint(&pvd_keys),
+        "PreVcfDrop must not shadow primary paired somatic rows: {:?}",
+        primary_keys.intersection(&pvd_keys).collect::<Vec<_>>()
+    );
+
+    // 3. Switch #68: RC-coupled C>T <-> G>A orientation-bias prior changes OBP/filter
+    // on an opposite-channel C>T F1R2 skew when G>A F2R1 carries the artifact signal.
+    let mut agg_rc = vardictrust_core::orientation::SampleOrientationAggregator::new();
+    for _ in 0..40 {
+        agg_rc.observe_snv(b'G', b'A', 229, 49, 0, 10, false);
+    }
+    let pr_uncoupled = agg_rc.fit_with_rc_deamination_coupling(
+        CompatProfile::without_switch(67)
+            .unwrap()
+            .orientation_bias_rc_deamination_coupling,
+    );
+    let pr_coupled = agg_rc.fit_with_rc_deamination_coupling(
+        CompatProfile::only_switch(67)
+            .unwrap()
+            .orientation_bias_rc_deamination_coupling,
+    );
+    let (_, fire_uncoupled) = vardictrust_core::orientation::evaluate_learned_obp(
+        &pr_uncoupled,
+        "C",
+        "T",
+        82,
+        171,
+        6,
+        0,
+        false,
+        0.05,
+        true,
+    );
+    let (obp_coupled, fire_coupled) = vardictrust_core::orientation::evaluate_learned_obp(
+        &pr_coupled,
+        "C",
+        "T",
+        82,
+        171,
+        6,
+        0,
+        false,
+        0.05,
+        true,
+    );
+    assert!(!fire_uncoupled);
+    assert!(
+        fire_coupled && obp_coupled < 0.05,
+        "Switch #68 must couple G>A F2R1 onto C>T F1R2 (obp={obp_coupled})"
+    );
+    const {
+        assert!(!COMPAT_V1_3.orientation_bias_rc_deamination_coupling);
+        assert!(COMPAT_OFF.orientation_bias_rc_deamination_coupling);
     }
 }
