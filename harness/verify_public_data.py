@@ -486,7 +486,7 @@ def _scan_ob_flag(
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
     if saw_explicit:
         return explicit_mode, explicit_learned
-    if eff_preset in ("wes", "ctdna"):
+    if eff_preset in ("somatic", "wes", "ctdna"):
         return "filter", True
     return None, False
 
@@ -609,7 +609,7 @@ def detect_noise_mode(
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
     if saw_explicit:
         return explicit_mode
-    if eff_preset in ("hifi", "ont", "ultima"):
+    if eff_preset in ("somatic", "hifi", "ont", "ultima"):
         return "filter"
     return None
 
@@ -637,6 +637,7 @@ def audit_compat_off_vcf(
     is_paired: bool = False,
     allow_noend: bool = False,
     is_pileup: bool = False,
+    pass_only: bool = False,
     compat_target: str = "off",
     preset_name: str | None = None,
     ob_mode: str | None = None,
@@ -760,6 +761,16 @@ def audit_compat_off_vcf(
         ):
             if not any(h.startswith(req_hdr) for h in hdrs):
                 raise AssertionError(f"{label}: missing {req_hdr}... header")
+    has_pre_vcf_drop_hdr = any(h.startswith("##FILTER=<ID=PreVcfDrop,") for h in hdrs)
+    expect_pre_vcf_drop_hdr = compat_target == "off" and not is_pileup and not pass_only
+    if expect_pre_vcf_drop_hdr and not has_pre_vcf_drop_hdr:
+        raise AssertionError(
+            f"{label}: missing ##FILTER=<ID=PreVcfDrop,...> header under --compat=off"
+        )
+    if not expect_pre_vcf_drop_hdr and has_pre_vcf_drop_hdr:
+        raise AssertionError(
+            f"{label}: unexpected ##FILTER=<ID=PreVcfDrop,...> header (compat={compat_target}, pileup={is_pileup}, pass_only={pass_only})"
+        )
 
     seen_somatic: dict[tuple[str, int, int, str, str], str] = {}
     for line in recs:
@@ -1425,16 +1436,26 @@ def audit_compat_off_var(
 
     if vcf_recs is not None and vcf_all_alleles:
         actual_vcf_keys: set[tuple[str, int, int | None, str, str]] = set()
+        pvd_vcf_keys: set[tuple[str, int, int | None, str, str]] = set()
         for r in vcf_recs:
             vc = r.split("\t")
             v_alt = vc[4]
+            flt_tokens = vc[6].split(";")
             v_kv = dict(x.split("=", 1) for x in vc[7].split(";") if "=" in x)
             v_sym_end = (
                 int(v_kv["END"])
                 if (_is_symbolic_sv_alt_token(v_alt) and "END" in v_kv)
                 else None
             )
-            actual_vcf_keys.add((vc[0], int(vc[1]), v_sym_end, vc[3], v_alt))
+            key = (vc[0], int(vc[1]), v_sym_end, vc[3], v_alt)
+            if "PreVcfDrop" in flt_tokens:
+                if "PASS" in flt_tokens:
+                    raise AssertionError(
+                        f"{label}: PreVcfDrop audit row must never carry PASS: {r}"
+                    )
+                pvd_vcf_keys.add(key)
+            else:
+                actual_vcf_keys.add(key)
         if actual_vcf_keys != expected_var_keys:
             only_var = sorted(expected_var_keys - actual_vcf_keys)[:5]
             only_vcf = sorted(actual_vcf_keys - expected_var_keys)[:5]
@@ -1442,6 +1463,11 @@ def audit_compat_off_var(
                 f"{label}: 1:1 .var <-> --vcf-all-alleles survival mismatch "
                 f"(var={len(expected_var_keys)} vs vcf={len(actual_vcf_keys)}; "
                 f"only_var={only_var}, only_vcf={only_vcf})"
+            )
+        overlap_pvd = sorted(pvd_vcf_keys & expected_var_keys)[:5]
+        if overlap_pvd:
+            raise AssertionError(
+                f"{label}: PreVcfDrop audit row duplicates surviving .var record: {overlap_pvd}"
             )
 
     if stats is not None:
@@ -1571,6 +1597,7 @@ class RunCache:
                     is_paired=("|" in bam_spec),
                     allow_noend=("--noend" in norm_args or "--no-end" in norm_args),
                     is_pileup=("-p" in norm_args),
+                    pass_only=("--vcf-pass-only" in norm_args or "--pass-only" in norm_args or "--vcfpass" in norm_args),
                     compat_target=compat_tgt,
                     preset_name=p_name,
                     ob_mode=detect_ob_mode(norm_args, p_name),
@@ -1657,6 +1684,7 @@ class RunCache:
                     is_gz_path=True,
                     is_paired=("|" in bam_spec),
                     is_pileup=is_pileup or ("-p" in norm_args),
+                    pass_only=("--vcf-pass-only" in norm_args or "--pass-only" in norm_args or "--vcfpass" in norm_args),
                     compat_target=compat_tgt,
                     preset_name=eff_preset,
                     ob_mode=detect_ob_mode(norm_args, eff_preset),
@@ -4217,7 +4245,7 @@ def run_suite_presets(
         "compat_off_R",
         p.giab_ref,
         hg2_bam,
-        ["--compat=off", "-f", "0.01", "-R", reg_str],
+        ["--compat=off", "-u", "-f", "0.01", "-R", reg_str],
     )
     p_coords = [
         tuple(ln.split("\t")[:5])
@@ -4583,6 +4611,84 @@ def run_suite_presets(
             "Preset hifi/ont/ultima default --noise-model or --noise-model=off header check failed"
         )
 
+    # Gate 6: --preset somatic (paired tumor-normal WGS defaults: -V 0.02, --vcf-pval 0.01, -u, OB=learn, NM=0.005)
+    # Validated on non-holdout GIAB HG008-T|N and SEQC2 HCC1395|HCC1395BL slices.
+    hg008_pair = f"{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"
+    seqc2_slices = os.path.join(g4, "seqc2", "slices.bed")
+    som_pair_cases = [
+        ("hg008", hg008_pair, hg8_bed3, "HG008_T|HG008_N"),
+        (
+            "hcc1395",
+            f"{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam",
+            seqc2_slices,
+            "HCC1395|HCC1395BL",
+        ),
+    ]
+    som_metrics: dict[str, dict[str, int]] = {}
+    for s_tag, s_pair, s_bed, s_name in som_pair_cases:
+        som_txt = cache.run_text(
+            f"preset_somatic_{s_tag}",
+            p.grch38_ref,
+            s_pair,
+            ["--preset", "somatic", "-N", s_name, "--fisher", s_bed],
+            kind="somatic",
+        )
+        som_tiled_txt = cache.run_text(
+            f"preset_somatic_{s_tag}_t50k",
+            p.grch38_ref,
+            s_pair,
+            [
+                "--preset",
+                "somatic",
+                "-N",
+                s_name,
+                "--fisher",
+                "--tile-size",
+                "50000",
+                s_bed,
+            ],
+            kind="somatic",
+        )
+        if som_txt != som_tiled_txt:
+            raise AssertionError(
+                f"--preset somatic {s_tag}: Tiled(50k) != Untiled"
+            )
+        wgs_txt = cache.run_text(
+            f"preset_wgs_cmp_{s_tag}",
+            p.grch38_ref,
+            s_pair,
+            ["--preset", "wgs", "-N", s_name, "--fisher", s_bed],
+            kind="somatic",
+        )
+        for req_hdr in (
+            "##VarDictRustPreset=somatic",
+            "##VarDictRustCompat=off",
+            "##VarDictRustOrientationPrior=model=NetAsym12;",
+            "##INFO=<ID=ERRP,",
+            "##FILTER=<ID=PolymerNoise,",
+            "##FILTER=<ID=PreVcfDrop,",
+            "##INFO=<ID=P0.01Likely,",
+        ):
+            if req_hdr not in som_txt:
+                raise AssertionError(
+                    f"--preset somatic {s_tag}: missing header {req_hdr}"
+                )
+        som_pass = sum(
+            1
+            for ln in som_txt.splitlines()
+            if ln and not ln.startswith("#") and ln.split("\t")[6] == "PASS"
+        )
+        wgs_pass = sum(
+            1
+            for ln in wgs_txt.splitlines()
+            if ln and not ln.startswith("#") and ln.split("\t")[6] == "PASS"
+        )
+        if som_pass > wgs_pass:
+            raise AssertionError(
+                f"--preset somatic {s_tag}: expected PASS count <= --preset wgs ({som_pass} > {wgs_pass})"
+            )
+        som_metrics[s_tag] = {"somatic_pass": som_pass, "wgs_pass": wgs_pass}
+
     with metrics_lock:
         metrics["presets"] = {
             "wes_sites": len(s4),
@@ -4590,9 +4696,10 @@ def run_suite_presets(
             "r_coord_sites": len(p_coords),
             "ar04_q20_seen": q20_seen,
             "neg_guards": len(neg_guards),
+            "somatic_gate": som_metrics,
         }
     print(
-        f"  [PASS Presets] WGS(AR-04 Q20={q20_seen})/WES({len(s4)})/Amplicon/ctDNA(0.5% PASS, +{len(d100_only)} d100->d20)/HiFi/ONT/Ultima/{len(neg_guards)} negative guards green"
+        f"  [PASS Presets] WGS(AR-04 Q20={q20_seen})/Somatic({som_metrics})/WES({len(s4)})/Amplicon/ctDNA(0.5% PASS, +{len(d100_only)} d100->d20)/HiFi/ONT/Ultima/{len(neg_guards)} negative guards green"
     )
 
 
@@ -6714,6 +6821,8 @@ def run_suite_wave6(
         for ln in uoff.splitlines():
             if not ln.startswith("#") and ln.strip():
                 sp = ln.split("\t")
+                if "PreVcfDrop" in sp[6].split(";"):
+                    continue
                 vals = dict(zip(sp[8].split(":"), sp[9].split(":")))
                 ald = tuple(int(x) for x in vals["ALD"].split(","))
                 if int(vals["VD"]) >= 4 and (ald[0] == 0 or ald[1] == 0):
@@ -11828,7 +11937,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 5-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (66 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (57 switches, frozen) -> `off` (68 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -11872,8 +11981,15 @@ def run_suite_v120(
         int(fmt_off["VD"]),
     )
     # Assert full 5-tier ladder headers & distinct transitions on TP53 R248Q duplex:
-    # vardictjava != v1.1 != v1.2, and v1.3 == off after #246 restored Switch #58 parity
-    # (full v1.3 != off separation is verified on `gap8_4tier_ladder_hg008.bed` below).
+    # vardictjava != v1.1 != v1.2, and v1.3 == non-PreVcfDrop off after #246 restored Switch #58 parity
+    # (Switch #67 adds only non-PASS PreVcfDrop audit rows in off; full v1.3 != off separation is
+    # verified on `gap8_4tier_ladder_hg008.bed` below).
+    m_off_lrn_non_pvd = {
+        k: v for k, v in m_off_lrn.items() if "PreVcfDrop" not in v[6].split(";")
+    }
+    m_off_lrn_pvd = {
+        k: v for k, v in m_off_lrn.items() if "PreVcfDrop" in v[6].split(";")
+    }
     if (
         "##VarDictRustCompat=" in dup_vj_txt
         or "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
@@ -11888,7 +12004,9 @@ def run_suite_v120(
         or float(fmt_v12["PSTD"]) <= 1.0
         or float(fmt_v13["PSTD"]) <= 1.0
         or float(fmt_off["PSTD"]) <= 1.0
-        or m_v13 != m_off_lrn
+        or any("PreVcfDrop" in v[6].split(";") for v in m_v13.values())
+        or any(v[6] == "PASS" for v in m_off_lrn_pvd.values())
+        or m_v13 != m_off_lrn_non_pvd
         or vj_dup_map == m_v11
         or m_v11 == m_v12
     ):
@@ -12392,7 +12510,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=66`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` `1..=57` frozen / `--compat=off` `1..=68`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -13537,11 +13655,11 @@ fn main() {
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
     if (
-        ab_data["switches"] != 66
+        ab_data["switches"] != 68
         or ab_data["off_rows"] < 60
         or ab_data["active_deltas"] < 30
     ):
-        raise AssertionError(f"66-switch real-data ablation check failed: {ab_data}")
+        raise AssertionError(f"68-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")

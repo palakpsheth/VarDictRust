@@ -439,10 +439,15 @@ pub fn amplicon_post_process_streaming<R: std::borrow::Borrow<Region>, C: AsRef<
         positions,
         splice,
         None,
+        None,
         emit,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal amplicon streaming runner threads optional FASTA context and strict target bounds for PreVcfDrop audit"
+)]
 pub(crate) fn amplicon_post_process_streaming_with_ref<
     R: std::borrow::Borrow<Region>,
     C: AsRef<[(usize, R)]>,
@@ -453,6 +458,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
     positions: impl IntoIterator<Item = (i32, C)>,
     splice: &rustc_hash::FxHashSet<String>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    strict_bounds: Option<&[(i32, i32)]>,
     emit: &mut dyn FnMut(AmpliconVariant) -> Result<(), crate::types::VardictError>,
 ) -> Result<(), crate::types::VardictError> {
     let skip_eq_non_pileup = !config.pileup && config.compat.sanitize_iupac_alt_alleles;
@@ -554,6 +560,21 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                             );
                             gvs.push((tv, amplicon_number));
                             good_vars.push(tv);
+                        } else if !config.pileup {
+                            if let Some(audit) = config.active_pre_vcf_audit() {
+                                if audit.may_accept_pre_norm(tv, config, Some(&amp_region.chr)) {
+                                    audit.capture_variant(
+                                        position,
+                                        tv.clone(),
+                                        amp_region,
+                                        config,
+                                        ref_ctx,
+                                        strict_bounds,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
                         }
                     }
                     if !good_vars.is_empty() {

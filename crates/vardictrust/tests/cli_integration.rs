@@ -522,3 +522,194 @@ fn cli_multi_platform_input_flags_conflicts_and_parity_guard() {
         );
     }
 }
+
+/// Real-data provenance:
+/// - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/HCC2218_BL_realigins.bam`
+///   and `HCC2218_C_realigins.bam` against `VarDictJava/testdata/fastas/hg19.fa`
+///   (`chrX:7811670-7811868`, real paired tumor/normal indel & SNV locus).
+#[test]
+fn test_cli_preset_somatic_headers_defaults_and_overrides() {
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let fa = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+    let pair = format!(
+        "{}|{}",
+        bam_dir.join("HCC2218_BL_realigins.bam").display(),
+        bam_dir.join("HCC2218_C_realigins.bam").display()
+    );
+
+    let out_def = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(&pair)
+        .args([
+            "--preset",
+            "somatic",
+            "-N",
+            "TUM|NRM",
+            "--fisher",
+            "-R",
+            "chrX:7811670-7811868",
+        ])
+        .output()
+        .expect("run --preset somatic");
+    assert!(
+        out_def.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_def.stderr)
+    );
+    let vcf = String::from_utf8(out_def.stdout).unwrap();
+    for req in [
+        "##VarDictRustCompat=off",
+        "##VarDictRustPreset=somatic",
+        "##VarDictRustOrientationPrior=model=NetAsym12;",
+        "##INFO=<ID=ERRP,",
+        "##FILTER=<ID=PolymerNoise,",
+        "##FILTER=<ID=PreVcfDrop,",
+        "##INFO=<ID=P0.01Likely,",
+        "##FILTER=<ID=d10,",
+        "##FILTER=<ID=v3,",
+        "##FILTER=<ID=f0.05,",
+        "##FILTER=<ID=P0.01,",
+    ] {
+        assert!(vcf.contains(req), "missing {req} in:\n{vcf}");
+    }
+    let data_rows: Vec<&str> = vcf
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    assert!(
+        data_rows.iter().any(|l| l.starts_with("chrX\t")),
+        "expected >=1 somatic variant row on chrX in:\n{vcf}"
+    );
+    for row in &data_rows {
+        let cols: Vec<&str> = row.split('\t').collect();
+        if cols.len() >= 7 && cols[6].split(';').any(|f| f == "PreVcfDrop") {
+            assert_ne!(cols[6], "PASS", "PreVcfDrop row must not be PASS: {row}");
+        }
+    }
+
+    // Prove `-u` is enabled by default on `--preset somatic`.
+    let out_u = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(&pair)
+        .args([
+            "--preset",
+            "somatic",
+            "-u",
+            "-N",
+            "TUM|NRM",
+            "--fisher",
+            "-R",
+            "chrX:7811670-7811868",
+        ])
+        .output()
+        .expect("run --preset somatic -u");
+    assert!(
+        out_u.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_u.stderr)
+    );
+    let vcf_u = String::from_utf8(out_u.stdout).unwrap();
+    assert_eq!(
+        vcf, vcf_u,
+        "--preset somatic must produce identical output to --preset somatic -u"
+    );
+
+    // Override check: --orientation-bias=off, --noise-model=off, --paired-strict, --pass-only.
+    let out_ov = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(&pair)
+        .args([
+            "--preset",
+            "somatic",
+            "--orientation-bias=off",
+            "--noise-model=off",
+            "--paired-strict",
+            "--pass-only",
+            "-N",
+            "TUM|NRM",
+            "--fisher",
+            "-R",
+            "chrX:7811670-7811868",
+        ])
+        .output()
+        .expect("run --preset somatic overrides");
+    assert!(
+        out_ov.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ov.stderr)
+    );
+    let vcf_ov = String::from_utf8(out_ov.stdout).unwrap();
+    assert!(!vcf_ov.contains("##VarDictRustOrientationPrior="));
+    assert!(!vcf_ov.contains("##FILTER=<ID=PolymerNoise,"));
+    assert!(!vcf_ov.contains("##FILTER=<ID=PreVcfDrop,"));
+    for row in vcf_ov
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let cols: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            cols.get(6).copied(),
+            Some("PASS"),
+            "expected PASS only under --pass-only: {row}"
+        );
+    }
+
+    // Explicit -V and -P overrides take precedence over preset defaults.
+    let out_vp = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(&pair)
+        .args([
+            "--preset",
+            "somatic",
+            "-V",
+            "0.05",
+            "--vcf-pval",
+            "0.001",
+            "-N",
+            "TUM|NRM",
+            "--fisher",
+            "-R",
+            "chrX:7811670-7811868",
+        ])
+        .output()
+        .expect("run --preset somatic -V/-P overrides");
+    assert!(out_vp.status.success());
+    let vcf_vp = String::from_utf8(out_vp.stdout).unwrap();
+    assert!(
+        vcf_vp.contains("##FILTER=<ID=P0.001,"),
+        "missing overridden P0.001 in:\n{vcf_vp}"
+    );
+
+    // --preset somatic --parity must fail fast loudly.
+    let out_conf = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(&pair)
+        .args([
+            "--preset",
+            "somatic",
+            "--parity",
+            "-R",
+            "chrX:7811670-7811868",
+        ])
+        .output()
+        .expect("run --preset somatic --parity conflict");
+    assert!(!out_conf.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_conf.stderr).contains("compat")
+            || String::from_utf8_lossy(&out_conf.stderr).contains("parity"),
+        "expected parity conflict error"
+    );
+}

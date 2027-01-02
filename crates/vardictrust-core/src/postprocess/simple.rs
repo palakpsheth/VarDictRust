@@ -49,6 +49,7 @@ pub fn simple_post_process(
             splice,
             strict_bounds,
             None,
+            None,
             false,
             false,
         )
@@ -64,6 +65,7 @@ pub fn simple_post_process(
                 .map(|(&pos, vars)| (pos, std::borrow::Cow::Borrowed(vars))),
             splice,
             strict_bounds,
+            None,
             None,
             false,
             false,
@@ -113,6 +115,7 @@ pub(crate) fn simple_post_process_owned_with_bounds(
         splice,
         strict_bounds,
         None,
+        None,
     )
 }
 
@@ -123,6 +126,7 @@ pub(crate) fn simple_post_process_owned_with_bounds_and_ref(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<Variant> {
     simple_post_process_owned_with_bounds_and_ref_opts(
         config,
@@ -131,6 +135,7 @@ pub(crate) fn simple_post_process_owned_with_bounds_and_ref(
         splice,
         strict_bounds,
         ref_info,
+        owner_range,
         false,
         false,
     )
@@ -146,6 +151,7 @@ pub(crate) fn simple_post_process_owned_unbucketed_with_bounds_and_ref(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<Variant> {
     simple_post_process_owned_with_bounds_and_ref_opts(
         config,
@@ -154,6 +160,7 @@ pub(crate) fn simple_post_process_owned_unbucketed_with_bounds_and_ref(
         splice,
         strict_bounds,
         ref_info,
+        owner_range,
         true,
         false,
     )
@@ -169,6 +176,7 @@ pub(crate) fn simple_post_process_seam_owned_with_bounds_and_ref(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
 ) -> Vec<(i32, Variant)> {
     simple_post_process_owned_with_bounds_and_ref_opts(
         config,
@@ -177,6 +185,7 @@ pub(crate) fn simple_post_process_seam_owned_with_bounds_and_ref(
         splice,
         strict_bounds,
         ref_info,
+        owner_range,
         true,
         true,
     )
@@ -184,7 +193,7 @@ pub(crate) fn simple_post_process_seam_owned_with_bounds_and_ref(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal postprocess helper threads strict bounds, FASTA context, VCF bucketing, and seam deferred-dedup flags"
+    reason = "internal postprocess helper threads strict bounds, FASTA context, owner range, VCF bucketing, and seam deferred-dedup flags"
 )]
 fn simple_post_process_owned_with_bounds_and_ref_opts(
     config: &Config,
@@ -193,6 +202,7 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
     skip_vcf_bucketing: bool,
     seam_unfinalized: bool,
 ) -> Vec<(i32, Variant)> {
@@ -210,6 +220,7 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
             splice,
             strict_bounds,
             ref_info,
+            owner_range,
             skip_vcf_bucketing,
             seam_unfinalized,
         )
@@ -223,6 +234,7 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
             splice,
             strict_bounds,
             ref_info,
+            owner_range,
             skip_vcf_bucketing,
             seam_unfinalized,
         )
@@ -247,6 +259,7 @@ fn simple_post_process_core<'a>(
     splice: &rustc_hash::FxHashSet<String>,
     strict_bounds: Option<&[(i32, i32)]>,
     ref_info: Option<(&crate::reference::Reference, i32)>,
+    owner_range: Option<crate::pre_vcf_audit::TileOwnerRange>,
     skip_vcf_bucketing: bool,
     seam_unfinalized: bool,
 ) -> Vec<(i32, Variant)> {
@@ -367,6 +380,20 @@ fn simple_post_process_core<'a>(
                 let is_good =
                     vref_cow.is_good_var(ref_var_cow.as_deref(), &vtype_cow, splice, config);
                 if !is_good && !config.pileup {
+                    if let Some(audit) = config.active_pre_vcf_audit() {
+                        if audit.may_accept_pre_norm(vref_cow.as_ref(), config, Some(&region.chr)) {
+                            audit.capture_variant(
+                                position,
+                                vref_cow.into_owned(),
+                                region,
+                                config,
+                                ref_ctx,
+                                strict_bounds,
+                                owner_range,
+                                None,
+                            );
+                        }
+                    }
                     continue;
                 }
                 let mut vref = vref_cow.into_owned();

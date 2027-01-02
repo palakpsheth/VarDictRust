@@ -11,7 +11,7 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 66 [`config::CompatProfile`] accuracy switches while
+//!   ([`config::CompatTarget::Off`]) enables all 68 [`config::CompatProfile`] accuracy switches while
 //!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) permanently freezes `1..=57` (alongside immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
@@ -22,8 +22,9 @@
 //!   (`paired_pstd_respects_vcf_filter`), `Issues #240`/`#246` (`adjust_mnp_sclip_min_span_support`), `Issue #231`
 //!   Parts 1–2 (`sv_filter_proper_pair_and_dovetail_dup`, `sv_filter_weak_unpaired_split_inv`, `hi_check_bounded_by_af`,
 //!   `sv_filter_long_unpaired_split_inv`, `somatic_likely_requires_tumor_af_gt_normal`), `Issue #229`
-//!   (`sv_rescan_sink_guard`), `Issue #232` (`homopolymer_indel_noise_model`), and `Issue #261`
-//!   (`hybrid_multi_platform`) calling/statistical
+//!   (`sv_rescan_sink_guard`), `Issue #232` (`homopolymer_indel_noise_model`), `Issue #261`
+//!   (`hybrid_multi_platform`), `Issue #185` Gate G (`soft_filter_pre_vcf_drops`), and `Issue #233`
+//!   Part 2 (`orientation_bias_rc_deamination_coupling`) calling/statistical
 //!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
@@ -78,6 +79,7 @@ pub mod noise;
 pub mod orientation;
 pub mod output;
 pub mod postprocess;
+pub mod pre_vcf_audit;
 pub mod realign;
 pub mod reference;
 pub mod regions;
@@ -6047,6 +6049,10 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         Ok(())
     }
 
+    fn primary_chromosomes(&self) -> Vec<String> {
+        self.spilled_runs.keys().cloned().collect()
+    }
+
     fn emit_all<F>(mut self, mut on_chr_winner: F) -> Result<(), VardictError>
     where
         F: FnMut(&str, V) -> Result<(), VardictError>,
@@ -6173,7 +6179,12 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
             }
             Ok(())
         })?;
-        Some((agg.fit(), max_fdr))
+        Some((
+            agg.fit_with_rc_deamination_coupling(
+                config.compat.orientation_bias_rc_deamination_coupling,
+            ),
+            max_fdr,
+        ))
     } else {
         None
     };
@@ -6189,17 +6200,73 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
     }
 
     let exact_tie = config.compat.exact_binary_half_even;
+    let audit = config.active_pre_vcf_audit();
+    let learned_ref = learned_state.as_ref();
+    let stream_monotonic = config.compat.coordinate_sorted_vars;
+    let mut seen_chrs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let primary_chrs = vcf_acc.primary_chromosomes();
+    let (pending_vec, chr_rank) = audit
+        .map(|a| {
+            crate::pre_vcf_audit::plan_rescued_chromosome_order(
+                &primary_chrs,
+                a.rescued_single_chromosomes(),
+                vcf_contigs,
+                config.compat.preserve_mixed_sex_contigs,
+            )
+        })
+        .unwrap_or_default();
+    let mut pending_rescued_chrs: std::collections::VecDeque<String> =
+        pending_vec.into_iter().collect();
+    let chr_precedes = |cand: &str, target: &str| -> bool {
+        match (chr_rank.get(cand).copied(), chr_rank.get(target).copied()) {
+            (Some(rc), Some(rt)) => rc < rt,
+            _ => false,
+        }
+    };
     let mut cur_chr: Option<String> = None;
+    let mut cur_merger: Option<crate::pre_vcf_audit::StreamingChrMerger> = None;
     let mut streamer = crate::output::vcf::SingleRecordStreamer::from_config(config);
     vcf_acc.emit_all(|chr, mut cand| {
         if cur_chr.as_deref() != Some(chr) {
-            if cur_chr.is_some() {
+            if let Some(_prev_chr) = cur_chr.take() {
                 let prev = std::mem::replace(
                     &mut streamer,
                     crate::output::vcf::SingleRecordStreamer::from_config(config),
                 );
-                prev.finish(|line| writeln!(writer, "{line}"))
+                if let Some(mut merger) = cur_merger.take() {
+                    prev.finish(|line| {
+                        merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}"))
+                    })
                     .map_err(VardictError::Io)?;
+                    merger
+                        .finish(|l| writeln!(writer, "{l}"))
+                        .map_err(VardictError::Io)?;
+                } else {
+                    prev.finish(|line| writeln!(writer, "{line}"))
+                        .map_err(VardictError::Io)?;
+                }
+            }
+            if let Some(a) = audit {
+                while let Some(front) = pending_rescued_chrs.front() {
+                    if !seen_chrs.contains(front) && chr_precedes(front, chr) {
+                        if let Some(rem_chr) = pending_rescued_chrs.pop_front() {
+                            seen_chrs.insert(rem_chr.clone());
+                            for (_, _, _, line) in
+                                a.drain_formatted_single_for_chr(&rem_chr, config, learned_ref)
+                            {
+                                writeln!(writer, "{line}").map_err(VardictError::Io)?;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                seen_chrs.insert(chr.to_string());
+                let rescued = a.drain_formatted_single_for_chr(chr, config, learned_ref);
+                cur_merger = Some(crate::pre_vcf_audit::StreamingChrMerger::new(
+                    rescued,
+                    stream_monotonic,
+                ));
             }
             cur_chr = Some(chr.to_string());
         }
@@ -6208,14 +6275,42 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
                 rec.patch_learned_orientation_bias(prior, max_fdr, exact_tie);
             }
         }
-        streamer
-            .push_event(cand.event, |line| writeln!(writer, "{line}"))
-            .map_err(VardictError::Io)
+        if let Some(ref mut merger) = cur_merger {
+            streamer
+                .push_event(cand.event, |line| {
+                    merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}"))
+                })
+                .map_err(VardictError::Io)
+        } else {
+            streamer
+                .push_event(cand.event, |line| writeln!(writer, "{line}"))
+                .map_err(VardictError::Io)
+        }
     })?;
-    if cur_chr.is_some() {
-        streamer
-            .finish(|line| writeln!(writer, "{line}"))
-            .map_err(VardictError::Io)?;
+    if cur_chr.take().is_some() {
+        if let Some(mut merger) = cur_merger.take() {
+            streamer
+                .finish(|line| merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}")))
+                .map_err(VardictError::Io)?;
+            merger
+                .finish(|l| writeln!(writer, "{l}"))
+                .map_err(VardictError::Io)?;
+        } else {
+            streamer
+                .finish(|line| writeln!(writer, "{line}"))
+                .map_err(VardictError::Io)?;
+        }
+    }
+    if let Some(a) = audit {
+        for rem_chr in pending_rescued_chrs {
+            if seen_chrs.insert(rem_chr.clone()) {
+                for (_, _, _, line) in
+                    a.drain_formatted_single_for_chr(&rem_chr, config, learned_ref)
+                {
+                    writeln!(writer, "{line}").map_err(VardictError::Io)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -7975,7 +8070,7 @@ fn resolve_effective_config(
 
     if effective.amplicon_single_primer && effective.amplicon.is_none() {
         let msg = if effective.preset.is_some() && !has_region {
-            "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna|hifi|ont|ultima requires explicit -a (or use --preset amplicon)"
+            "--amplicon-single-primer (-sp) with --preset wgs|somatic|wes|ctdna|hifi|ont|ultima requires explicit -a (or use --preset amplicon)"
         } else {
             "--amplicon-single-primer (-sp) requires amplicon mode (-a or an 8-column amplicon BED)"
         };
@@ -8082,6 +8177,13 @@ fn resolve_effective_config(
         effective.output_path.is_none() && effective.debug_print.as_deref() == Some("ERR");
     if vcf_output && !header_goes_to_stdout {
         effective.column_header = false;
+    }
+    if effective.pre_vcf_drop_enabled() && vcf_output {
+        effective.pre_vcf_audit = Some(std::sync::Arc::new(
+            crate::pre_vcf_audit::PreVcfAuditCollector::new(paired),
+        ));
+    } else {
+        effective.pre_vcf_audit = None;
     }
 
     Ok((effective, mode, preloaded_bed_lines))
@@ -8977,6 +9079,9 @@ pub fn run(config: &config::Config) -> Result<(), VardictError> {
         let index_plan = output_index_plan(&effective);
         let (writer, staged_out) = open_output_writer_with_plan(&effective, index_plan.as_ref())?;
         let telemetry = RunTelemetryCounters::default();
+        if let Some(ref audit) = effective.pre_vcf_audit {
+            audit.attach_sv_caps(std::sync::Arc::clone(&telemetry.sv_caps));
+        }
         let engine_res = run_with_engine_writer_and_telemetry(
             &effective,
             mode,
@@ -10958,6 +11063,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         &var_data.splice,
                         chr_strict_slice,
                         Some((&reference, chr_len_i32)),
+                        Some((tile.start, tile.end, tile.original_start, tile.original_end)),
                     );
                 return Ok((
                     SimpleTileOutput::SeamSplit {
@@ -10986,6 +11092,12 @@ fn run_with_writer_inner<W: EngineWriter>(
                     &var_data.splice,
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
+                    is_split_tile.then_some((
+                        tile.start,
+                        tile.end,
+                        tile.original_start,
+                        tile.original_end,
+                    )),
                 )
             } else {
                 crate::postprocess::simple::simple_post_process_owned_with_bounds_and_ref(
@@ -10995,6 +11107,12 @@ fn run_with_writer_inner<W: EngineWriter>(
                     &var_data.splice,
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
+                    is_split_tile.then_some((
+                        tile.start,
+                        tile.end,
+                        tile.original_start,
+                        tile.original_end,
+                    )),
                 )
             };
             if config_clone.emit_intermediate {
@@ -11927,6 +12045,7 @@ fn run_amplicon<W: EngineWriter>(
                 }),
                 &splice,
                 seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                strict_chr_bounds.map(Vec::as_slice),
                 &mut |av| {
                     if let Some(b) = strict_chr_bounds {
                         if !variant_within_strict_bounds(
@@ -12072,6 +12191,7 @@ fn run_amplicon<W: EngineWriter>(
                             crate::postprocess::amplicon::amplicon_position_ref_stream(&segment),
                             &splice,
                             seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                            strict_chr_bounds.map(Vec::as_slice),
                             &mut |av| {
                                 if let Some(b) = strict_chr_bounds {
                                     if !variant_within_strict_bounds(
@@ -12103,6 +12223,7 @@ fn run_amplicon<W: EngineWriter>(
                             crate::postprocess::amplicon::amplicon_position_ref_stream(&segment),
                             &splice,
                             seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                            strict_chr_bounds.map(Vec::as_slice),
                             &mut |av| {
                                 if let Some(b) = strict_chr_bounds {
                                     if !variant_within_strict_bounds(
@@ -13320,6 +13441,12 @@ fn run_somatic<W: EngineWriter>(
                         combined_max_rl,
                         chr_strict_slice,
                         Some((&reference, chr_len_i32)),
+                        Some((
+                            tile.start,
+                            tile.end,
+                            tile.original_start,
+                            tile.original_end,
+                        )),
                     );
                 apply_normal_sa_vetoes_tagged(
                     &mut somatic_variants,
@@ -13351,6 +13478,12 @@ fn run_somatic<W: EngineWriter>(
                     combined_max_rl,
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
+                    is_split_tile.then_some((
+                        tile.start,
+                        tile.end,
+                        tile.original_start,
+                        tile.original_end,
+                    )),
                 );
             crate::sv::apply_normal_sa_somatic_vetoes(
                 &mut somatic_variants,
@@ -13969,7 +14102,12 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
             }
             Ok(())
         })?;
-        Some((agg.fit(), max_fdr))
+        Some((
+            agg.fit_with_rc_deamination_coupling(
+                config.compat.orientation_bias_rc_deamination_coupling,
+            ),
+            max_fdr,
+        ))
     } else {
         None
     };
@@ -13988,16 +14126,69 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
     }
 
     let exact_tie = config.compat.exact_binary_half_even;
+    let audit = config.active_pre_vcf_audit();
+    let learned_ref = learned_state.as_ref();
+    let stream_monotonic = config.compat.coordinate_sorted_vars;
+    let mut seen_chrs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let primary_chrs = vcf_acc.primary_chromosomes();
+    let (pending_vec, chr_rank) = audit
+        .map(|a| {
+            crate::pre_vcf_audit::plan_rescued_chromosome_order(
+                &primary_chrs,
+                a.rescued_paired_chromosomes(),
+                vcf_contigs,
+                config.compat.preserve_mixed_sex_contigs,
+            )
+        })
+        .unwrap_or_default();
+    let mut pending_rescued_chrs: std::collections::VecDeque<String> =
+        pending_vec.into_iter().collect();
+    let chr_precedes = |cand: &str, target: &str| -> bool {
+        match (chr_rank.get(cand).copied(), chr_rank.get(target).copied()) {
+            (Some(rc), Some(rt)) => rc < rt,
+            _ => false,
+        }
+    };
     let mut cur_chr: Option<String> = None;
+    let mut cur_merger: Option<crate::pre_vcf_audit::StreamingChrMerger> = None;
     let mut streamer = crate::output::vcf::PairedRecordStreamer::from_config(config);
     vcf_acc.emit_all(|chr, cand| {
         if cur_chr.as_deref() != Some(chr) {
-            if cur_chr.is_some() {
+            if cur_chr.take().is_some() {
                 let prev = std::mem::replace(
                     &mut streamer,
                     crate::output::vcf::PairedRecordStreamer::from_config(config),
                 );
-                prev.finish(|line| write_output_line(writer, line))?;
+                if let Some(mut merger) = cur_merger.take() {
+                    prev.finish(|line| {
+                        merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                    })?;
+                    merger.finish(|l| write_output_line(writer, l))?;
+                } else {
+                    prev.finish(|line| write_output_line(writer, line))?;
+                }
+            }
+            if let Some(a) = audit {
+                while let Some(front) = pending_rescued_chrs.front() {
+                    if !seen_chrs.contains(front) && chr_precedes(front, chr) {
+                        if let Some(rem_chr) = pending_rescued_chrs.pop_front() {
+                            seen_chrs.insert(rem_chr.clone());
+                            for (_, _, _, line) in
+                                a.drain_formatted_paired_for_chr(&rem_chr, config, learned_ref)
+                            {
+                                write_output_line(writer, &line)?;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                seen_chrs.insert(chr.to_string());
+                let rescued = a.drain_formatted_paired_for_chr(chr, config, learned_ref);
+                cur_merger = Some(crate::pre_vcf_audit::StreamingChrMerger::new(
+                    rescued,
+                    stream_monotonic,
+                ));
             }
             cur_chr = Some(chr.to_string());
         }
@@ -14005,12 +14196,36 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
             if let Some((ref prior, max_fdr)) = learned_state {
                 rec.patch_learned_orientation_bias(prior, max_fdr, exact_tie);
             }
-            streamer.push(rec, |line| write_output_line(writer, line))?;
+            if let Some(ref mut merger) = cur_merger {
+                streamer.push(rec, |line| {
+                    merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                })?;
+            } else {
+                streamer.push(rec, |line| write_output_line(writer, line))?;
+            }
         }
         Ok(())
     })?;
-    if cur_chr.is_some() {
-        streamer.finish(|line| write_output_line(writer, line))?;
+    if cur_chr.take().is_some() {
+        if let Some(mut merger) = cur_merger.take() {
+            streamer.finish(|line| {
+                merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+            })?;
+            merger.finish(|l| write_output_line(writer, l))?;
+        } else {
+            streamer.finish(|line| write_output_line(writer, line))?;
+        }
+    }
+    if let Some(a) = audit {
+        for rem_chr in pending_rescued_chrs {
+            if seen_chrs.insert(rem_chr.clone()) {
+                for (_, _, _, line) in
+                    a.drain_formatted_paired_for_chr(&rem_chr, config, learned_ref)
+                {
+                    write_output_line(writer, &line)?;
+                }
+            }
+        }
     }
 
     writer.flush().map_err(VardictError::Io)?;
@@ -14747,6 +14962,7 @@ fn compute_somatic_amplicon_segment_variants_with_caps(
             combined_max_rl,
             strict_chr_bounds,
             seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+            None,
         );
     if config.compat.suppress_pileup_sentinels {
         somatic_variants.retain(|sv| !sv.variant1.null_record);

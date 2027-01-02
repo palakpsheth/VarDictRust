@@ -53,11 +53,11 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=66` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=68` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=66` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`): permanently freezes switches `1..=57` (`v1.3.0`, keeping `58..=68` disabled) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=66`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=68`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -87,7 +87,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (66 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, `Issue #231` Parts 1–2, `Issue #229` legacy SV rescan sink-guard, `Issue #232` homopolymer-stratified indel noise, and `Issue #261` hybrid multi-platform flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (68 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, paired `pSTD`, `Issues #240`/`#246`, `Issue #231` Parts 1–2, `Issue #229` legacy SV rescan sink-guard, `Issue #232` homopolymer-stratified indel noise, `Issue #261` hybrid multi-platform, `Issue #185` Gate G pre-VCF soft-filter audit, and `Issue #233` Part 2 RC deamination coupling flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -240,9 +240,18 @@ pub struct CompatProfile {
     /// auto-detection, explicit `tag=path` / repeatable `--input` overrides, RNA-tagged inputs,
     /// `INFO/PLAT_SUP` & `INFO/PLAT_VAF`, and SNV/indel + SV platform arbitration).
     pub hybrid_multi_platform: bool,
+    /// Issue #185 Gate G (`Switch 67`): Retain clean realigned `is_good_var` hard-dropped
+    /// candidates as soft `FILTER=PreVcfDrop` VCF records under `--compat=off` (disabled in
+    /// `-p`/`--pileup` and `--vcf-pass-only`, bounded by `MAX_AUDIT_RECORDS_TOTAL = 200,000`
+    /// with `SvCapCategory::PreVcfDropAuditCapped` telemetry).
+    pub soft_filter_pre_vcf_drops: bool,
+    /// Issue #233 Part 2 (`Switch 68`): Couple Watson-Crick `C>T <-> G>A` FFPE cytosine
+    /// deamination priors in `NetAsym12` MAP EM orientation bias while preserving symmetric
+    /// `SBS7` cancellation and bit-exact `F1R2`/`F2R1` swap equivariance.
+    pub orientation_bias_rc_deamination_coupling: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 66 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 68 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -311,10 +320,12 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
     hybrid_multi_platform: false,
+    soft_filter_pre_vcf_drops: false,
+    orientation_bias_rc_deamination_coupling: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=66` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=68` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -383,10 +394,12 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
     hybrid_multi_platform: false,
+    soft_filter_pre_vcf_drops: false,
+    orientation_bias_rc_deamination_coupling: false,
 };
 
 /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
-/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=66` disabled.
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=68` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     sanitize_sample_info: true,
@@ -455,10 +468,12 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
     hybrid_multi_platform: false,
+    soft_filter_pre_vcf_drops: false,
+    orientation_bias_rc_deamination_coupling: false,
 };
 
 /// Immutable `v1.3` series compatibility profile (`--compat=v1.3`) permanently freezing switches
-/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=66` disabled.
+/// `1..=57` (`sanitize_sample_info` through `paired_pstd_respects_vcf_filter`) while keeping `58..=68` disabled.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
     sanitize_sample_info: true,
@@ -527,9 +542,11 @@ pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     sv_rescan_sink_guard: false,
     homopolymer_indel_noise_model: false,
     hybrid_multi_platform: false,
+    soft_filter_pre_vcf_drops: false,
+    orientation_bias_rc_deamination_coupling: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 66 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231`/`#229`/`#232`/`#261` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 68 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199`/`#220`/`#240`/`#231`/`#229`/`#232`/`#261`/`#185`/`#233` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -598,6 +615,8 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     sv_rescan_sink_guard: true,
     homopolymer_indel_noise_model: true,
     hybrid_multi_platform: true,
+    soft_filter_pre_vcf_drops: true,
+    orientation_bias_rc_deamination_coupling: true,
 };
 
 impl Default for CompatProfile {
@@ -607,8 +626,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=66`).
-pub const COMPAT_SWITCH_COUNT: usize = 66;
+/// Canonical count of [`CompatProfile`] switches (`1..=68`).
+pub const COMPAT_SWITCH_COUNT: usize = 68;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 128);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -639,7 +658,7 @@ impl CompatProfile {
         COMPAT_V1_3
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=66` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=68` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -713,6 +732,8 @@ impl CompatProfile {
             sv_rescan_sink_guard: _,
             homopolymer_indel_noise_model: _,
             hybrid_multi_platform: _,
+            soft_filter_pre_vcf_drops: _,
+            orientation_bias_rc_deamination_coupling: _,
         } = COMPAT_OFF;
 
         [
@@ -1112,6 +1133,18 @@ impl CompatProfile {
                 get: |p| p.hybrid_multi_platform,
                 set: |p, v| p.hybrid_multi_platform = v,
             },
+            CompatSwitchSpec {
+                index: 66,
+                name: "soft_filter_pre_vcf_drops",
+                get: |p| p.soft_filter_pre_vcf_drops,
+                set: |p, v| p.soft_filter_pre_vcf_drops = v,
+            },
+            CompatSwitchSpec {
+                index: 67,
+                name: "orientation_bias_rc_deamination_coupling",
+                get: |p| p.orientation_bias_rc_deamination_coupling,
+                set: |p, v| p.orientation_bias_rc_deamination_coupling = v,
+            },
         ]
     }
 
@@ -1203,8 +1236,10 @@ pub const LONG_READ_SPLIT_TILE_SEAM_HALO_BP: i32 = 163_840;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkflowPreset {
-    /// 30x-100x germline or paired tumor-normal whole-genome sequencing (`--preset wgs`).
+    /// 30x-100x germline whole-genome sequencing (`--preset wgs`).
     Wgs,
+    /// Paired tumor-normal whole-genome somatic sequencing (`--preset somatic`, Issue #262).
+    Somatic,
     /// 100x-500x germline or somatic whole-exome / broad capture sequencing (`--preset wes`).
     Wes,
     /// Targeted PCR or single-primer extension amplicon panels (`--preset amplicon`).
@@ -1225,6 +1260,7 @@ impl WorkflowPreset {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Wgs => "wgs",
+            Self::Somatic => "somatic",
             Self::Wes => "wes",
             Self::Amplicon => "amplicon",
             Self::Ctdna => "ctdna",
@@ -1250,18 +1286,18 @@ impl std::str::FromStr for WorkflowPreset {
     }
 }
 
-/// Parse a `--preset <PRESET>` string into [`WorkflowPreset`] (`AR-11`, `Issue #96`, `Issue #232`).
+/// Parse a `--preset <PRESET>` string into [`WorkflowPreset`] (`AR-11`, `Issue #96`, `Issue #232`, `Issue #262`).
 ///
 /// # Errors
 ///
 /// - Returns [`crate::types::VardictError::Parse`] if `raw` contains ASCII control characters
-///   (`< 0x20` or `0x7F`) or is not one of `wgs`, `wes`, `amplicon`, `ctdna`, `hifi`, `ont`, or `ultima`.
+///   (`< 0x20` or `0x7F`) or is not one of `wgs`, `somatic`, `wes`, `amplicon`, `ctdna`, `hifi`, `ont`, or `ultima`.
 pub fn parse_workflow_preset(raw: &str) -> Result<WorkflowPreset, crate::types::VardictError> {
     let invalid_preset_err = |input: &str| {
         let sanitized =
             crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
         crate::types::VardictError::Parse(format!(
-            "Invalid --preset '{sanitized}': expected 'wgs', 'wes', 'amplicon', 'ctdna', 'hifi', 'ont', or 'ultima'"
+            "Invalid --preset '{sanitized}': expected 'wgs', 'somatic', 'wes', 'amplicon', 'ctdna', 'hifi', 'ont', or 'ultima'"
         ))
     };
     if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -1270,6 +1306,8 @@ pub fn parse_workflow_preset(raw: &str) -> Result<WorkflowPreset, crate::types::
     let trimmed = raw.trim_matches(' ');
     if trimmed.eq_ignore_ascii_case("wgs") {
         Ok(WorkflowPreset::Wgs)
+    } else if trimmed.eq_ignore_ascii_case("somatic") {
+        Ok(WorkflowPreset::Somatic)
     } else if trimmed.eq_ignore_ascii_case("wes") {
         Ok(WorkflowPreset::Wes)
     } else if trimmed.eq_ignore_ascii_case("amplicon") {
@@ -1774,7 +1812,7 @@ pub struct Config {
     pub vcf_cluster_dist: Option<VcfThreshold<i32>>,
     /// Compatibility profile (`--compat=vardictjava|v1.1|v1.2|v1.3|off`; default: [`COMPAT_VARDICTJAVA_1_8_3`]).
     pub compat: CompatProfile,
-    /// Optional clinical workflow preset (`--preset wgs|wes|amplicon|ctdna|hifi|ont|ultima`).
+    /// Optional clinical workflow preset (`--preset wgs|somatic|wes|amplicon|ctdna|hifi|ont|ultima`).
     pub preset: Option<WorkflowPreset>,
     /// Emit all alleles passing filters at the same locus in VCF output (`--vcf-all-alleles` / `--all-alleles`, ports `var2vcf_valid.pl` / `var2vcf_paired.pl -A`).
     pub vcf_all_alleles: bool,
@@ -1798,6 +1836,8 @@ pub struct Config {
     pub hybrid_bam1_inputs: Vec<crate::hybrid::TaggedBamPath>,
     /// Pre-parsed normal `--input` specs preserving literal colons (`AR-17`, `Issue #261`).
     pub hybrid_bam2_inputs: Vec<crate::hybrid::TaggedBamPath>,
+    /// Opt-in per-run collector for `Issue #185` Gate G `FILTER=PreVcfDrop` soft-filtered rows (`Switch #67`).
+    pub pre_vcf_audit: Option<std::sync::Arc<crate::pre_vcf_audit::PreVcfAuditCollector>>,
 }
 
 impl Default for Config {
@@ -1912,6 +1952,7 @@ impl Default for Config {
             noise_model_explicit_off: false,
             hybrid_bam1_inputs: Vec::new(),
             hybrid_bam2_inputs: Vec::new(),
+            pre_vcf_audit: None,
         }
     }
 }
@@ -2011,6 +2052,22 @@ impl Config {
                 cfg.vcf_af = Some(VcfThreshold::new(0.05));
                 cfg.vcf_min_depth = Some(VcfThreshold::new(10));
                 cfg.vcf_min_vd = Some(VcfThreshold::new(3));
+                cfg.unique_mode_alignment_enabled = true;
+            }
+            WorkflowPreset::Somatic => {
+                // `Issue #262`: Paired tumor-normal WGS somatic preset calibrated on non-holdout
+                // HG008 v0.4 & SEQC2 HCC1395 0h. Keeps `vcf_paired_strict = false` to avoid
+                // losing low-depth somatic TPs on 50x WGS; pass `--paired-strict` on >150x WGS.
+                cfg.freq = 0.05;
+                cfg.af_threshold = 0.05;
+                cfg.vcf_af = Some(VcfThreshold::new(0.05));
+                cfg.vcf_min_depth = Some(VcfThreshold::new(10));
+                cfg.vcf_min_vd = Some(VcfThreshold::new(3));
+                cfg.lofreq = 0.02;
+                cfg.vcf_pval = 0.01;
+                cfg.unique_mode_alignment_enabled = true;
+                cfg.orientation_bias = Some(OrientationBiasConfig::learned());
+                cfg.noise_model = Some(crate::noise::NoiseModelConfig::default());
             }
             WorkflowPreset::Wes => {
                 cfg.vcf_af = Some(VcfThreshold::new(0.02));
@@ -2108,6 +2165,25 @@ impl Config {
             self.preset,
             Some(WorkflowPreset::Hifi | WorkflowPreset::Ont)
         )
+    }
+
+    /// True when `Switch #67` (`PreVcfDrop` soft-filter retention) applies to emitted VCF output.
+    #[inline]
+    pub const fn pre_vcf_drop_enabled(&self) -> bool {
+        self.compat.soft_filter_pre_vcf_drops
+            && !self.pileup
+            && !self.vcf_pass_only
+            && !self.emit_intermediate
+            && !self.splice
+    }
+
+    /// Active per-run `PreVcfDrop` audit collector when `Switch #67` is enabled on non-pileup, non-PASS-only VCF output.
+    #[inline]
+    pub fn active_pre_vcf_audit(&self) -> Option<&crate::pre_vcf_audit::PreVcfAuditCollector> {
+        if !self.pre_vcf_drop_enabled() {
+            return None;
+        }
+        self.pre_vcf_audit.as_deref()
     }
 
     /// True when multi-platform hybrid calling (`Switch #66`) is active for this run.
@@ -3187,9 +3263,11 @@ mod tests {
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
             hybrid_multi_platform,
+            soft_filter_pre_vcf_drops,
+            orientation_bias_rc_deamination_coupling,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 66] = [
+        let vj_switches: [bool; 68] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3256,6 +3334,8 @@ mod tests {
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
             hybrid_multi_platform,
+            soft_filter_pre_vcf_drops,
+            orientation_bias_rc_deamination_coupling,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -3328,9 +3408,11 @@ mod tests {
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
             hybrid_multi_platform,
+            soft_filter_pre_vcf_drops,
+            orientation_bias_rc_deamination_coupling,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 66] = [
+        let off_switches: [bool; 68] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -3397,6 +3479,8 @@ mod tests {
             sv_rescan_sink_guard,
             homopolymer_indel_noise_model,
             hybrid_multi_platform,
+            soft_filter_pre_vcf_drops,
+            orientation_bias_rc_deamination_coupling,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -4058,6 +4142,7 @@ mod tests {
 
         assert_eq!(Config::default().preset, None);
         assert_eq!(WorkflowPreset::Wgs.as_str(), "wgs");
+        assert_eq!(WorkflowPreset::Somatic.as_str(), "somatic");
         assert_eq!(WorkflowPreset::Wes.as_str(), "wes");
         assert_eq!(WorkflowPreset::Amplicon.as_str(), "amplicon");
         assert_eq!(WorkflowPreset::Ctdna.as_str(), "ctdna");
@@ -4065,6 +4150,7 @@ mod tests {
         assert_eq!(WorkflowPreset::Ont.as_str(), "ont");
         assert_eq!(WorkflowPreset::Ultima.as_str(), "ultima");
         assert_eq!(WorkflowPreset::Wgs.to_string(), "wgs");
+        assert_eq!(WorkflowPreset::Somatic.to_string(), "somatic");
         assert_eq!(WorkflowPreset::Wes.to_string(), "wes");
         assert_eq!(WorkflowPreset::Amplicon.to_string(), "amplicon");
         assert_eq!(WorkflowPreset::Ctdna.to_string(), "ctdna");
@@ -4076,6 +4162,9 @@ mod tests {
             ("wgs", WorkflowPreset::Wgs),
             ("WGS", WorkflowPreset::Wgs),
             ("  wgs  ", WorkflowPreset::Wgs),
+            ("somatic", WorkflowPreset::Somatic),
+            ("SOMATIC", WorkflowPreset::Somatic),
+            ("  somatic  ", WorkflowPreset::Somatic),
             ("wes", WorkflowPreset::Wes),
             ("WES", WorkflowPreset::Wes),
             ("amplicon", WorkflowPreset::Amplicon),
@@ -4209,9 +4298,11 @@ mod tests {
                 sv_rescan_sink_guard,
                 homopolymer_indel_noise_model,
                 hybrid_multi_platform,
+                soft_filter_pre_vcf_drops,
+                orientation_bias_rc_deamination_coupling,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 66] = [
+            let preset_switches: [bool; 68] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -4278,10 +4369,12 @@ mod tests {
                 sv_rescan_sink_guard,
                 homopolymer_indel_noise_model,
                 hybrid_multi_platform,
+                soft_filter_pre_vcf_drops,
+                orientation_bias_rc_deamination_coupling,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 66 CompatProfile switches enabled for preset {preset}"
+                "expected all 68 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -4312,6 +4405,30 @@ mod tests {
         assert_eq!(wgs.vcf_qmean, None);
         assert_eq!(wgs.vcf_mapq, Some(VcfThreshold::new(20.0)));
         assert_eq!(wgs.amplicon, None);
+        assert!(wgs.unique_mode_alignment_enabled);
+
+        let somatic = Config::from_preset(WorkflowPreset::Somatic);
+        assert_eq!(somatic.column_for_chromosome, Some(0));
+        assert!((somatic.freq - 0.05).abs() < f64::EPSILON);
+        assert!((somatic.af_threshold - 0.05).abs() < f64::EPSILON);
+        assert_eq!(somatic.min_reads, 2);
+        assert_eq!(somatic.vcf_af, Some(VcfThreshold::new(0.05)));
+        assert_eq!(somatic.vcf_min_depth, Some(VcfThreshold::new(10)));
+        assert_eq!(somatic.vcf_min_vd, Some(VcfThreshold::new(3)));
+        assert_eq!(somatic.vcf_mapq, Some(VcfThreshold::new(20.0)));
+        assert!((somatic.lofreq - 0.02).abs() < f64::EPSILON);
+        assert!((somatic.vcf_pval - 0.01).abs() < f64::EPSILON);
+        assert!(somatic.unique_mode_alignment_enabled);
+        assert!(!somatic.vcf_paired_strict);
+        assert_eq!(
+            somatic.orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+        assert_eq!(
+            somatic.noise_model,
+            Some(crate::noise::NoiseModelConfig::default())
+        );
+        assert_eq!(somatic.amplicon, None);
 
         let wes = Config::from_preset(WorkflowPreset::Wes);
         assert_eq!(wes.column_for_chromosome, Some(0));
@@ -4325,6 +4442,7 @@ mod tests {
         assert_eq!(wes.vcf_mapq, Some(VcfThreshold::new(20.0)));
         assert_eq!(wes.flag_filter, 0x504);
         assert_eq!(wes.samfilter_raw, "0x504");
+        assert!(!wes.unique_mode_alignment_enabled);
 
         let amp = Config::from_preset(WorkflowPreset::Amplicon);
         assert_eq!(amp.column_for_chromosome, None);
@@ -4340,6 +4458,7 @@ mod tests {
         assert_eq!(amp.vcf_min_vd, Some(VcfThreshold::new(5)));
         assert_eq!(amp.vcf_qmean, None);
         assert_eq!(amp.vcf_mapq, Some(VcfThreshold::new(20.0)));
+        assert!(!amp.unique_mode_alignment_enabled);
 
         let ctdna = Config::from_preset(WorkflowPreset::Ctdna);
         assert_eq!(ctdna.flag_filter, 0x504);
@@ -4353,13 +4472,14 @@ mod tests {
         assert_eq!(ctdna.vcf_min_vd, Some(VcfThreshold::new(4)));
         assert_eq!(ctdna.vcf_qmean, Some(VcfThreshold::new(25.0)));
         assert_eq!(ctdna.vcf_mapq, Some(VcfThreshold::new(20.0)));
+        assert!(!ctdna.unique_mode_alignment_enabled);
     }
 
     #[test]
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 66);
+        assert_eq!(COMPAT_SWITCH_COUNT, 68);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -4386,7 +4506,12 @@ mod tests {
         assert_eq!(specs[62].name, "somatic_likely_requires_tumor_af_gt_normal");
         assert_eq!(specs[63].name, "sv_rescan_sink_guard");
         assert_eq!(specs[64].name, "homopolymer_indel_noise_model");
-        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "hybrid_multi_platform");
+        assert_eq!(specs[65].name, "hybrid_multi_platform");
+        assert_eq!(specs[66].name, "soft_filter_pre_vcf_drops");
+        assert_eq!(
+            specs[COMPAT_SWITCH_COUNT - 1].name,
+            "orientation_bias_rc_deamination_coupling"
+        );
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
@@ -4867,6 +4992,11 @@ mod tests {
         assert_eq!(switches[63].name, "sv_rescan_sink_guard");
         assert_eq!(switches[64].name, "homopolymer_indel_noise_model");
         assert_eq!(switches[65].name, "hybrid_multi_platform");
+        assert_eq!(switches[66].name, "soft_filter_pre_vcf_drops");
+        assert_eq!(
+            switches[67].name,
+            "orientation_bias_rc_deamination_coupling"
+        );
         const {
             assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
             assert!(!COMPAT_V1_3.adjust_mnp_sclip_min_span_support);
@@ -4878,6 +5008,8 @@ mod tests {
             assert!(!COMPAT_V1_3.sv_rescan_sink_guard);
             assert!(!COMPAT_V1_3.homopolymer_indel_noise_model);
             assert!(!COMPAT_V1_3.hybrid_multi_platform);
+            assert!(!COMPAT_V1_3.soft_filter_pre_vcf_drops);
+            assert!(!COMPAT_V1_3.orientation_bias_rc_deamination_coupling);
             assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
             assert!(COMPAT_OFF.adjust_mnp_sclip_min_span_support);
             assert!(COMPAT_OFF.sv_filter_proper_pair_and_dovetail_dup);
@@ -4888,11 +5020,19 @@ mod tests {
             assert!(COMPAT_OFF.sv_rescan_sink_guard);
             assert!(COMPAT_OFF.homopolymer_indel_noise_model);
             assert!(COMPAT_OFF.hybrid_multi_platform);
+            assert!(COMPAT_OFF.soft_filter_pre_vcf_drops);
+            assert!(COMPAT_OFF.orientation_bias_rc_deamination_coupling);
         }
         let mask_65 = CompatProfile::from_mask(1u128 << 65);
         assert!(mask_65.hybrid_multi_platform);
         assert!(!mask_65.homopolymer_indel_noise_model);
         assert_eq!(mask_65.target, CompatTarget::Off);
+        let mask_66 = CompatProfile::from_mask(1u128 << 66);
+        assert!(mask_66.soft_filter_pre_vcf_drops);
+        assert!(!mask_66.orientation_bias_rc_deamination_coupling);
+        let mask_67 = CompatProfile::from_mask(1u128 << 67);
+        assert!(mask_67.orientation_bias_rc_deamination_coupling);
+        assert!(!mask_67.soft_filter_pre_vcf_drops);
 
         for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
             assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_1);
@@ -4925,8 +5065,8 @@ mod tests {
     fn sv_mode_parse_and_validation_contract() {
         assert_eq!(SvMode::default(), SvMode::Legacy);
         assert_eq!(Config::default().sv_mode, SvMode::Legacy);
-        assert_eq!(COMPAT_SWITCH_COUNT, 66);
-        assert_eq!(CompatProfile::all_switches().len(), 66);
+        assert_eq!(COMPAT_SWITCH_COUNT, 68);
+        assert_eq!(CompatProfile::all_switches().len(), 68);
 
         for (raw, expected) in [
             ("local", SvMode::Local),

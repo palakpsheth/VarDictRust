@@ -41,6 +41,16 @@ pub const DIRICHLET_ALPHA_F2: f64 = 0.5;
 /// Fixed count of deterministic IEEE-754 `f64` MAP EM iterations (`8`).
 pub const EM_ITERATIONS: usize = 8;
 
+/// Maximum coupled artifact prior mass (`f1 + f2 <= 0.99`) so `pi_bio` remains `>= 0.01`
+/// when Watson-Crick `C>T <-> G>A` deamination coupling (`Switch #68`) is active.
+pub const MAX_COUPLED_ARTIFACT_PRIOR: f64 = 0.99;
+
+/// Canonical channel indices for Watson-Crick cytosine deamination coupling (`C>T <-> G>A`).
+/// Watson-Crick `C>T` substitution channel index (`channel_index(b'C', b'T') == 5`).
+const DEAM_CT_CHANNEL: usize = 5;
+/// Watson-Crick `G>A` substitution channel index (`channel_index(b'G', b'A') == 6`).
+const DEAM_GA_CHANNEL: usize = 6;
+
 /// Inclusive lower reference orientation balance bound ($r_1 / R \ge 0.10$).
 pub const MIN_TRAIN_REF_F1_RATIO: f64 = 0.10;
 
@@ -394,6 +404,15 @@ impl SampleOrientationAggregator {
     /// ($\alpha_{\text{bio}} = 20.0, \alpha_{\text{F1}} = 0.5, \alpha_{\text{F2}} = 0.5$) and
     /// return the `NetAsym` priors after subtracting symmetric $\min(\hat{\pi}_{\text{F1}}, \hat{\pi}_{\text{F2}})$.
     pub fn fit(&self) -> LearnedOrientationPriors {
+        self.fit_with_rc_deamination_coupling(false)
+    }
+
+    /// Variant of [`Self::fit`] that optionally applies Watson-Crick `C>T <-> G>A`
+    /// reverse-complement FFPE deamination coupling (`Issue #233` Part 2, `Switch #68`).
+    pub fn fit_with_rc_deamination_coupling(
+        &self,
+        rc_deam_coupling: bool,
+    ) -> LearnedOrientationPriors {
         if self.total_trained_snvs == 0 {
             return LearnedOrientationPriors::neutral();
         }
@@ -527,6 +546,39 @@ impl SampleOrientationAggregator {
                 pi_f1: net_f1,
                 pi_f2: net_f2,
             };
+        }
+
+        if rc_deam_coupling {
+            if let (Some(ct), Some(ga)) = (
+                out_channels.get(DEAM_CT_CHANNEL).copied(),
+                out_channels.get(DEAM_GA_CHANNEL).copied(),
+            ) {
+                // Couple Watson-Crick complements without re-subtracting `min(f1, f2)`: each
+                // channel already underwent independent `NetAsym` subtraction above, so dual-
+                // channel same-orientation saturation is intentional when both strands carry
+                // independent excess bias. Group `(f1 + f2)` so `pi_bio` is bit-exact commutative
+                // under `F1R2 <-> F2R1` swap in IEEE-754.
+                let clamp_pair = |raw_f1: f64, raw_f2: f64| -> ChannelPrior {
+                    let sum = raw_f1 + raw_f2;
+                    let (f1, f2) = if sum > MAX_COUPLED_ARTIFACT_PRIOR {
+                        let scale = MAX_COUPLED_ARTIFACT_PRIOR / sum;
+                        (raw_f1 * scale, raw_f2 * scale)
+                    } else {
+                        (raw_f1, raw_f2)
+                    };
+                    ChannelPrior {
+                        pi_bio: (1.0 - (f1 + f2)).clamp(0.0, 1.0),
+                        pi_f1: f1,
+                        pi_f2: f2,
+                    }
+                };
+                if let Some(slot) = out_channels.get_mut(DEAM_CT_CHANNEL) {
+                    *slot = clamp_pair(ct.pi_f1.max(ga.pi_f2), ct.pi_f2.max(ga.pi_f1));
+                }
+                if let Some(slot) = out_channels.get_mut(DEAM_GA_CHANNEL) {
+                    *slot = clamp_pair(ga.pi_f1.max(ct.pi_f2), ga.pi_f2.max(ct.pi_f1));
+                }
+            }
         }
 
         LearnedOrientationPriors {
@@ -1125,6 +1177,161 @@ mod tests {
         );
         assert!(
             !evaluate_learned_obp(&pr_75k, "G", "T", 37_500, 37_500, 38, 38, false, 0.05, true).1
+        );
+    }
+
+    /// Real-data provenance (`Issue #233` Part 2, `Switch #68`):
+    /// - `C14-D1 24h` FFPE paired (`chr21+chr22` CDS) unilateral deamination tuples:
+    ///   `C>T (6,0) ref=(82,171)` and `G>A (10,0) ref=(49,229)` previously scored `OBP=1.00000`
+    ///   when the complementary Watson-Crick channel carried the directional artifact signal.
+    #[test]
+    fn rc_deamination_coupling_c14_sbs7_swap_equivariance_and_clamp() {
+        assert_eq!(channel_index(b'C', b'T'), Some(DEAM_CT_CHANNEL));
+        assert_eq!(channel_index(b'G', b'A'), Some(DEAM_GA_CHANNEL));
+
+        // 1. C14-D1 24h unilateral C>T (F2R1) & G>A (F1R2) cross-channel coupling.
+        let mut agg_c14 = SampleOrientationAggregator::new();
+        for _ in 0..40 {
+            agg_c14.observe_snv(b'G', b'A', 49, 229, 10, 0, false);
+        }
+        let pr_off = agg_c14.fit();
+        let pr_on = agg_c14.fit_with_rc_deamination_coupling(true);
+        let ct_off = pr_off.get(DEAM_CT_CHANNEL).unwrap();
+        let ct_on = pr_on.get(DEAM_CT_CHANNEL).unwrap();
+        let ga_on = pr_on.get(DEAM_GA_CHANNEL).unwrap();
+        assert_eq!((ct_off.pi_f1, ct_off.pi_f2), (0.0, 0.0));
+        assert_eq!(ct_on.pi_f2.to_bits(), ga_on.pi_f1.to_bits());
+        assert_eq!(ct_on.pi_f1, 0.0);
+        assert!(ga_on.pi_f1 > 0.15);
+        let (obp_off, fires_off) =
+            evaluate_learned_obp(&pr_off, "C", "T", 82, 171, 6, 0, false, 0.05, true);
+        let (obp_on, fires_on) =
+            evaluate_learned_obp(&pr_on, "C", "T", 82, 171, 6, 0, false, 0.05, true);
+        assert_eq!((obp_off, fires_off), (1.0, false));
+        // Opposite polarity (C>T F1R2=6 coupled to G>A F2R1): drive G>A F2R1=10 too.
+        assert!(obp_on == 1.0 && !fires_on);
+        let mut agg_c14_f2 = SampleOrientationAggregator::new();
+        for _ in 0..40 {
+            agg_c14_f2.observe_snv(b'G', b'A', 229, 49, 0, 10, false);
+        }
+        let pr_f2 = agg_c14_f2.fit_with_rc_deamination_coupling(true);
+        let (obp_ct_f1, fires_ct_f1) =
+            evaluate_learned_obp(&pr_f2, "C", "T", 82, 171, 6, 0, false, 0.05, true);
+        assert!(
+            fires_ct_f1 && obp_ct_f1 < 0.05,
+            "expected coupled C>T (6,0) ref=(82,171) to fire under G>A F2R1 prior, got obp={obp_ct_f1}"
+        );
+        // Same-polarity G>A (10,0) ref=(49,229) fires under G>A F1R2 prior.
+        let (obp_ga_f1, fires_ga_f1) =
+            evaluate_learned_obp(&pr_on, "G", "A", 49, 229, 10, 0, false, 0.05, true);
+        assert!(
+            fires_ga_f1 && obp_ga_f1 < 0.05,
+            "expected G>A (10,0) ref=(49,229) to fire under coupled prior, got obp={obp_ga_f1}"
+        );
+
+        // 2. Symmetric UV SBS7 stays at exact 0.0 on both channels.
+        let mut agg_uv = SampleOrientationAggregator::new();
+        for &(rf1, rf2, af1, af2) in &[
+            (25u32, 25u32, 12u32, 13u32),
+            (40, 40, 3, 0),
+            (40, 40, 0, 3),
+            (35, 35, 4, 0),
+            (35, 35, 0, 4),
+        ] {
+            agg_uv.observe_snv(b'C', b'T', rf1, rf2, af1, af2, false);
+            agg_uv.observe_snv(b'G', b'A', rf1, rf2, af1, af2, false);
+        }
+        let pr_uv = agg_uv.fit_with_rc_deamination_coupling(true);
+        assert_eq!(pr_uv.get(DEAM_CT_CHANNEL).unwrap(), ChannelPrior::neutral());
+        assert_eq!(pr_uv.get(DEAM_GA_CHANNEL).unwrap(), ChannelPrior::neutral());
+
+        // 3. Mathematical invariant (constructed counts): bit-exact F1R2 <-> F2R1 swap
+        //    equivariance across both coupled channels including dual-channel non-zero
+        //    same-polarity skew (`(1.0 - (f1 + f2))` commutativity).
+        let mixed: &[(u8, u8, u32, u32, u32, u32)] = &[
+            (b'C', b'T', 82, 171, 6, 0),
+            (b'C', b'T', 120, 80, 0, 4),
+            (b'G', b'A', 49, 229, 10, 0),
+            (b'G', b'A', 60, 60, 2, 1),
+            (b'C', b'A', 50, 50, 5, 0),
+        ];
+        let mut af = SampleOrientationAggregator::new();
+        let mut asw = SampleOrientationAggregator::new();
+        for &(r, a, rf1, rf2, af1, af2) in mixed {
+            af.observe_snv(r, a, rf1, rf2, af1, af2, false);
+            asw.observe_snv(r, a, rf2, rf1, af2, af1, false);
+        }
+        let pf = af.fit_with_rc_deamination_coupling(true);
+        let ps = asw.fit_with_rc_deamination_coupling(true);
+        for (cf, cs) in pf.channels.iter().zip(ps.channels.iter()) {
+            assert_eq!(cf.pi_bio.to_bits(), cs.pi_bio.to_bits());
+            assert_eq!(cf.pi_f1.to_bits(), cs.pi_f2.to_bits());
+            assert_eq!(cf.pi_f2.to_bits(), cs.pi_f1.to_bits());
+        }
+        // Asymmetric dual-channel same-polarity skew (unclamped, both f1 > 0 and f2 > 0).
+        let mut af2 = SampleOrientationAggregator::new();
+        let mut asw2 = SampleOrientationAggregator::new();
+        for _ in 0..14 {
+            af2.observe_snv(b'C', b'T', 100, 100, 10, 0, false);
+            asw2.observe_snv(b'C', b'T', 100, 100, 0, 10, false);
+        }
+        for _ in 0..9 {
+            af2.observe_snv(b'G', b'A', 100, 100, 10, 0, false);
+            asw2.observe_snv(b'G', b'A', 100, 100, 0, 10, false);
+        }
+        let pf2 = af2.fit_with_rc_deamination_coupling(true);
+        let ps2 = asw2.fit_with_rc_deamination_coupling(true);
+        for ch in [DEAM_CT_CHANNEL, DEAM_GA_CHANNEL] {
+            let ca = pf2.get(ch).unwrap();
+            let cb = ps2.get(ch).unwrap();
+            assert!(ca.pi_f1 > 0.0 && ca.pi_f2 > 0.0);
+            assert_eq!(ca.pi_f1.to_bits(), cb.pi_f2.to_bits());
+            assert_eq!(ca.pi_f2.to_bits(), cb.pi_f1.to_bits());
+            assert_eq!(ca.pi_bio.to_bits(), cb.pi_bio.to_bits());
+        }
+
+        // 4. Mathematical invariant (constructed counts): MAX_COUPLED_ARTIFACT_PRIOR (0.99) clamp
+        //    + bit-exact swap equivariance when both opposing channels dominate asymmetrically.
+        let mut agg_max = SampleOrientationAggregator::new();
+        let mut agg_max_sw = SampleOrientationAggregator::new();
+        for _ in 0..500 {
+            agg_max.observe_snv(b'C', b'T', 100, 100, 20, 0, false);
+            agg_max.observe_snv(b'G', b'A', 100, 100, 18, 0, false);
+            agg_max_sw.observe_snv(b'C', b'T', 100, 100, 0, 20, false);
+            agg_max_sw.observe_snv(b'G', b'A', 100, 100, 0, 18, false);
+        }
+        let pr_max = agg_max.fit_with_rc_deamination_coupling(true);
+        let pr_max_sw = agg_max_sw.fit_with_rc_deamination_coupling(true);
+        for ch in [DEAM_CT_CHANNEL, DEAM_GA_CHANNEL] {
+            let cp = pr_max.get(ch).unwrap();
+            let cs = pr_max_sw.get(ch).unwrap();
+            assert!(
+                cp.pi_f1 + cp.pi_f2 <= MAX_COUPLED_ARTIFACT_PRIOR + 1e-12,
+                "channel {ch} exceeded clamp: {cp:?}"
+            );
+            assert!(
+                cp.pi_bio >= 0.01 - 1e-12,
+                "channel {ch} pi_bio collapsed: {cp:?}"
+            );
+            assert_eq!(cp.pi_f1.to_bits(), cs.pi_f2.to_bits());
+            assert_eq!(cp.pi_f2.to_bits(), cs.pi_f1.to_bits());
+            assert_eq!(cp.pi_bio.to_bits(), cs.pi_bio.to_bits());
+        }
+
+        // 5. HD780 PIK3CA E545K TP and ROC1 truth G>A remain PASS under coupled priors.
+        let mut agg_hd = SampleOrientationAggregator::new();
+        for _ in 0..40 {
+            agg_hd.observe_snv(b'C', b'T', 5_883, 5_796, 0, 13, false);
+            agg_hd.observe_snv(b'G', b'A', 3_768, 3_478, 8, 0, false);
+        }
+        let pr_hd = agg_hd.fit_with_rc_deamination_coupling(true);
+        assert!(
+            !evaluate_learned_obp(&pr_hd, "G", "A", 13_774, 13_587, 14, 38, false, 0.05, true).1,
+            "HD780 PIK3CA E545K TP must remain PASS under RC-coupled prior"
+        );
+        assert!(
+            !evaluate_learned_obp(&pr_hd, "G", "A", 83_708, 76_853, 75, 115, false, 0.05, true).1,
+            "ROC1 truth chr4:1801426 G>A must remain PASS under RC-coupled prior"
         );
     }
 }
