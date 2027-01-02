@@ -7294,6 +7294,9 @@ pub fn adjust_mnp(
                     }
                     vars_on_pos.map.shift_remove(&left);
                 }
+                if let Some(hp) = var_data.hybrid_pileup.as_deref_mut() {
+                    hp.transfer_alt_key(false, position, &left, false, position, &vn);
+                }
                 let use_mnp_obs =
                     config.compat.mnp_exact_right_fold || config.compat.mnp_cis_haplotype_phasing;
                 if use_mnp_obs {
@@ -7544,6 +7547,9 @@ pub fn adjust_mnp(
                         {
                             right_vars.map.shift_remove(&right);
                         }
+                        if let Some(hp) = var_data.hybrid_pileup.as_deref_mut() {
+                            hp.transfer_alt_key(false, right_pos, &right, false, position, &vn);
+                        }
                     } else if fold_cnt > 0 {
                         let (mut fold_part, mut rem_part) =
                             split_variation_exact(&tref_clone, fold_cnt);
@@ -7633,8 +7639,25 @@ pub fn adjust_mnp(
                         {
                             if rem_part.cnt == 0 {
                                 right_vars.map.shift_remove(&right);
+                                if let Some(hp) = var_data.hybrid_pileup.as_deref_mut() {
+                                    hp.transfer_alt_key(
+                                        false, right_pos, &right, false, position, &vn,
+                                    );
+                                }
                             } else if let Some(slot) = right_vars.map.get_mut(&right) {
                                 *slot = rem_part;
+                                if let Some(hp) = var_data.hybrid_pileup.as_deref_mut() {
+                                    hp.split_alt_key(
+                                        false,
+                                        right_pos,
+                                        &right,
+                                        false,
+                                        position,
+                                        &vn,
+                                        fold_cnt,
+                                        tref_clone.cnt,
+                                    );
+                                }
                             }
                         }
                     } else if tref_clone.cnt == 0 {
@@ -7642,6 +7665,9 @@ pub fn adjust_mnp(
                             var_data.non_insertion_variants.get_mut(&right_pos)
                         {
                             right_vars.map.shift_remove(&right);
+                        }
+                        if let Some(hp) = var_data.hybrid_pileup.as_deref_mut() {
+                            hp.transfer_alt_key(false, right_pos, &right, false, position, &vn);
                         }
                     }
                 } else {
@@ -7734,6 +7760,9 @@ pub fn adjust_mnp(
                     }
                     if let Some(right_vars) = var_data.non_insertion_variants.get_mut(&right_pos) {
                         right_vars.map.shift_remove(&right);
+                    }
+                    if let Some(hp) = var_data.hybrid_pileup.as_deref_mut() {
+                        hp.transfer_alt_key(false, right_pos, &right, false, position, &vn);
                     }
                 }
             }

@@ -437,6 +437,17 @@ fn classify_pure_repeat_indel(
     })
 }
 
+/// Exposes strict ACGT pure-repeat indel classification for multi-platform arbitration
+/// (`crates/vardictrust-core/src/hybrid.rs`, `Issue #261`).
+#[inline]
+pub(crate) fn classify_pure_repeat_indel_strict(
+    ref_allele: &str,
+    var_allele: &str,
+    msint: i32,
+) -> bool {
+    classify_pure_repeat_indel(ref_allele, var_allele, msint, true).is_some()
+}
+
 /// Returns `true` iff `(ref_allele, var_allele)` is a pure repeat-unit insertion or deletion
 /// whose inserted/deleted sequence has length `k * msint` (`k >= 1`) and exact period `msint`.
 ///
@@ -517,6 +528,7 @@ fn evaluate_polymer_noise_core(
     paired_normal_vd_dp: Option<(i32, i32)>,
     allow_filter_ctx: bool,
     alt_is_dot: bool,
+    hybrid_plat_stats: Option<&crate::hybrid::PlatformCounts>,
     config: &Config,
 ) -> PolymerNoiseMetrics {
     let Some(nm) = config.noise_model else {
@@ -542,7 +554,29 @@ fn evaluate_polymer_noise_core(
     };
 
     let exact_tie = config.compat.exact_binary_half_even;
-    let modality = classify_modality(config.preset);
+    let base_modality = classify_modality(config.preset);
+    let modality = if config.hybrid_active() {
+        hybrid_plat_stats.map_or(base_modality, |ps| {
+            let sr_vd = ps.sr_vd();
+            let hifi_vd = ps.hifi_vd();
+            let ont_vd = ps.ont_vd();
+            let ultima_vd = ps.ultima_vd();
+            let max_vd = sr_vd.max(hifi_vd).max(ont_vd).max(ultima_vd);
+            if max_vd == 0 {
+                base_modality
+            } else if sr_vd == max_vd {
+                NoiseModality::ShortRead
+            } else if hifi_vd == max_vd {
+                NoiseModality::Hifi
+            } else if ultima_vd == max_vd {
+                NoiseModality::Ultima
+            } else {
+                NoiseModality::Ont
+            }
+        })
+    } else {
+        base_modality
+    };
 
     let msi_r = round_half_even_compat(eff_msi, 3, exact_tie);
     let is_1bp_del = eff_msint == 1 && indel_info.is_del && indel_info.is_single_bp;
@@ -772,6 +806,7 @@ pub fn evaluate_polymer_noise(
         None,
         true,
         alt_is_dot,
+        variant.plat_stats.as_deref(),
         config,
     )
 }
@@ -811,6 +846,7 @@ pub fn evaluate_paired_polymer_noise(
         Some((v2.pos_coverage, v2.total_pos_cov)),
         allow_filter_ctx,
         alt_is_dot,
+        v1.plat_stats.as_deref(),
         config,
     )
 }
@@ -1542,6 +1578,41 @@ mod tests {
 
         // 7. Multi-bp monomer deletion (`k=3`, `TAAA>T`, `msint=1`) routes to STR/multi-bp bucket.
         let multi_bp_mono = mk_indel_var("TAAA", "T", 4, 31, 35, 4.0, 1, 40.0, 60.0);
+
+        // 8. Hybrid majority-VD modality override: `--preset wgs` + Ultima-dominated `plat_stats`
+        //    routes `CT>C` MSI=2 into `NoiseModality::Ultima` (fires) while HiFi-dominated stays silent.
+        let mut hyb_noise_cfg = Config::from_preset(WorkflowPreset::Wgs);
+        hyb_noise_cfg.compat = COMPAT_OFF;
+        hyb_noise_cfg.noise_model = Some(NoiseModelConfig::default());
+        hyb_noise_cfg.hybrid_plan = Some(std::sync::Arc::new(crate::hybrid::resolve_hybrid_plan(
+            &crate::hybrid::parse_tagged_bam_spec("ilmn=a.bam:ultima=b.bam"),
+            &[],
+            &[],
+            &[],
+            true,
+        )));
+        let mut hyb_ultima_var = mk_indel_var("CT", "C", 8, 92, 100, 2.0, 1, 30.0, 60.0);
+        let mut u_pc = crate::hybrid::PlatformCounts::default();
+        u_pc.vd[crate::hybrid::PlatformTag::Ilmn.idx()] = 2;
+        u_pc.dp[crate::hybrid::PlatformTag::Ilmn.idx()] = 50;
+        u_pc.vd[crate::hybrid::PlatformTag::Ultima.idx()] = 6;
+        u_pc.dp[crate::hybrid::PlatformTag::Ultima.idx()] = 50;
+        hyb_ultima_var.plat_stats = Some(Box::new(u_pc));
+        assert!(
+            evaluate_polymer_noise(&hyb_ultima_var, &hyb_noise_cfg, false).fires,
+            "hybrid Ultima-majority VD must select NoiseModality::Ultima regardless of base --preset wgs"
+        );
+        let mut sr_pc = crate::hybrid::PlatformCounts::default();
+        sr_pc.vd[crate::hybrid::PlatformTag::Ilmn.idx()] = 6;
+        sr_pc.dp[crate::hybrid::PlatformTag::Ilmn.idx()] = 50;
+        sr_pc.vd[crate::hybrid::PlatformTag::Ultima.idx()] = 2;
+        sr_pc.dp[crate::hybrid::PlatformTag::Ultima.idx()] = 50;
+        hyb_ultima_var.plat_stats = Some(Box::new(sr_pc));
+        assert_eq!(
+            evaluate_polymer_noise(&hyb_ultima_var, &hyb_noise_cfg, false).errp_r,
+            0.0,
+            "hybrid Illumina-majority VD must stay in ShortRead (MSI=2 < 6)"
+        );
         assert_eq!(
             evaluate_polymer_noise(&multi_bp_mono, &hifi_cfg, false).errp_r,
             0.0,

@@ -934,6 +934,7 @@ impl<'a> ToVarsBuilder<'a> {
             &var_data.insertion_variants,
             &var_data.non_insertion_variants,
             &overlay,
+            var_data.hybrid_pileup.as_deref(),
             duprate,
             &debug_lines,
             &mut scratch1,
@@ -1155,6 +1156,7 @@ impl<'a> ToVarsBuilder<'a> {
                 &var_data.insertion_variants,
                 &var_data.non_insertion_variants,
                 &overlay,
+                var_data.hybrid_pileup.as_deref(),
                 duprate,
                 &debug_lines,
                 &mut scratch1,
@@ -2390,6 +2392,7 @@ impl<'a> ToVarsBuilder<'a> {
         insertion_variants: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
         orig_non_ins: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
         overlay: &rustc_hash::FxHashMap<i32, crate::variations::VariationMap>,
+        hybrid_pileup: Option<&crate::hybrid::HybridPileupTable>,
         duprate: f64,
         debug_lines: &[String],
         scratch1: &mut String,
@@ -3384,6 +3387,38 @@ impl<'a> ToVarsBuilder<'a> {
                         o_msint,
                     )
                 });
+                if self.config.hybrid_active() {
+                    if let Some(hp) = hybrid_pileup {
+                        let is_ins = vref.description.starts_with('+');
+                        let mut counts = hp.lookup_counts(is_ins, position, &vref.description);
+                        if counts.vd.iter().all(|&c| c == 0) {
+                            let alt_start =
+                                hp.lookup_counts(is_ins, start_position, &vref.description);
+                            if alt_start.vd.iter().any(|&c| c > 0) {
+                                counts = alt_start;
+                            } else if is_ins {
+                                let alt_ni = hp.lookup_counts(false, position, &vref.description);
+                                if alt_ni.vd.iter().any(|&c| c > 0) {
+                                    counts = alt_ni;
+                                }
+                            }
+                        }
+                        if vref.pos_coverage > 0 && counts.vd.iter().all(|&c| c == 0) {
+                            vref.plat_stats = None;
+                        } else {
+                            let rb = self
+                                .get_ref_base_i32(position)
+                                .unwrap_or(b'N')
+                                .to_ascii_uppercase();
+                            let rbuf = [rb];
+                            if let Ok(rkey) = std::str::from_utf8(&rbuf) {
+                                counts.ref_vd = hp.lookup_counts(false, position, rkey).vd;
+                                counts.ref_vd_populated = true;
+                            }
+                            vref.plat_stats = Some(Box::new(counts));
+                        }
+                    }
+                }
                 vref.shift3 = shift3;
                 vref.start_pos = start_position;
                 vref.end_pos = end_position;
@@ -3622,6 +3657,7 @@ impl<'a> ToVarsBuilder<'a> {
         vref.msi = 0.0;
         vref.msint = 0;
         vref.own_msi = None;
+        vref.plat_stats = None;
         if !vref.bias.contains(';') {
             vref.bias.push_str(";0");
         }

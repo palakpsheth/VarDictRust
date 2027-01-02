@@ -730,6 +730,50 @@ const HAPLOTYPE_INFO_HEADERS: &[&str] = &[
 ];
 
 const HAP_BIAS_FILTER_HEADER: &str = r#"##FILTER=<ID=HapBias,Description="Unphased homopolymer/repeat indel artifact contradicting local HP:i haplotype structure">"#;
+const HYBRID_INFO_HEADERS: [&str; 2] = [
+    r#"##INFO=<ID=PLAT_SUP,Number=.,Type=String,Description="Per-platform supporting read depth and total site depth (tag:vd/dp,...)">"#,
+    r#"##INFO=<ID=PLAT_VAF,Number=.,Type=String,Description="Per-platform variant allele fraction (tag:vaf,...)">"#,
+];
+const HYBRID_FILTER_HEADERS: [&str; 2] = [
+    r#"##FILTER=<ID=PlatformDiscordance,Description="Variant contradicted by higher-accuracy sequencing platform in hybrid mode">"#,
+    r#"##FILTER=<ID=RnaOnly,Description="Variant supported exclusively or disproportionately by RNA-Seq reads (possible RNA editing or artifact)">"#,
+];
+
+#[inline]
+fn append_hybrid_info(
+    buf: &mut String,
+    config: &Config,
+    plat_stats: Option<&crate::hybrid::PlatformCounts>,
+    exact_tie: bool,
+) {
+    if !config.hybrid_active() {
+        return;
+    }
+    let (Some(ref plan), Some(stats)) = (&config.hybrid_plan, plat_stats) else {
+        return;
+    };
+    if plan.active_platforms.is_empty() {
+        return;
+    }
+    buf.push_str(";PLAT_SUP=");
+    stats.format_plat_sup(&plan.active_platforms, buf);
+    buf.push_str(";PLAT_VAF=");
+    stats.format_plat_vaf(&plan.active_platforms, exact_tie, buf);
+}
+
+#[inline]
+fn write_hybrid_header_tag<W: Write>(w: &mut W, config: &Config) -> io::Result<()> {
+    if let Some(ref plan) = config.hybrid_plan {
+        if plan.active {
+            writeln!(
+                w,
+                "##VarDictRustHybrid=platforms={}",
+                plan.format_header_platforms()
+            )?;
+        }
+    }
+    Ok(())
+}
 
 const DMETH_INFO_HEADER: &str = r#"##INFO=<ID=DMETH,Number=1,Type=Float,Description="Allele-specific cis-CpG methylation difference (ALT - REF) within 200 bp">"#;
 
@@ -948,8 +992,14 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
     if let Some(ob) = config.active_orientation_bias() {
         write_orientation_bias_info_headers(w, ob)?;
     }
-    if config.is_long_read_preset() {
+    if config.effective_long_read_mode() {
         for line in HAPLOTYPE_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
+    if config.hybrid_active() {
+        write_hybrid_header_tag(w, config)?;
+        for line in HYBRID_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
     }
@@ -984,7 +1034,7 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
     write_common_vcf_filter_prefix(w, qmean, map_qual_val, pmean_val, sn_val)?;
     write_common_vcf_depth_af_filters(w, config, total_depth, var_depth, false)?;
     writeln!(w, "##FILTER=<ID=MSI{},Description=\"Variant in MSI region with {} non-monomer MSI or 13 monomer MSI\">", opt_i, opt_i)?;
-    if !config.is_long_read_preset() || config.vcf_max_nm.is_some() {
+    if !config.effective_long_read_mode() || config.vcf_max_nm.is_some() {
         let mut s_nm = crate::types::StackBuf::<64>::new();
         let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", 5.25, &mut s_nm);
         writeln!(w, "##FILTER=<ID=NM{},Description=\"Mean mismatches in reads >= {}, thus likely false positive\">", opt_m, opt_m)?;
@@ -1009,8 +1059,13 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
-    if config.is_long_read_preset() {
+    if config.effective_long_read_mode() {
         writeln!(w, "{HAP_BIAS_FILTER_HEADER}")?;
+    }
+    if config.hybrid_active() {
+        for line in HYBRID_FILTER_HEADERS {
+            writeln!(w, "{line}")?;
+        }
     }
     if let Some(nm) = config.noise_model {
         if !nm.annotate_only {
@@ -1034,7 +1089,7 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
     if config.methylation {
         writeln!(w, "{METH_FORMAT_HEADER}")?;
     }
-    if config.is_long_read_preset() {
+    if config.effective_long_read_mode() {
         writeln!(w, "{PS_FORMAT_HEADER}")?;
     }
     if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
@@ -1161,6 +1216,23 @@ impl<'a> StackFilterList<'a> {
     #[inline]
     fn is_empty(&self) -> bool {
         self.len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    fn retain(&mut self, mut pred: impl FnMut(&FilterTag<'a>) -> bool) {
+        let mut write = 0usize;
+        for read in 0..self.len {
+            if let Some(&tag) = self.tags.get(read) {
+                if pred(&tag) {
+                    if let Some(dst) = self.tags.get_mut(write) {
+                        *dst = tag;
+                    }
+                    write += 1;
+                }
+            }
+        }
+        self.len = write;
+        self.overflow.retain(pred);
     }
 
     #[inline]
@@ -1440,7 +1512,7 @@ impl<'a> ValidThresholds<'a> {
                 .map_or(1.5, |t| sanitize_nonneg_f64(t.value, 1.5)),
             max_nm: match config.vcf_max_nm.as_ref() {
                 Some(t) => Some(sanitize_nonneg_f64(t.value, 5.25)),
-                None if config.is_long_read_preset() => None,
+                None if config.effective_long_read_mode() => None,
                 None => Some(5.25),
             },
             msi: config
@@ -1538,22 +1610,53 @@ fn has_non_fisher_valid_filter_with_nm(
         None => thr.freq,
     };
     let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
+    let arb = if config.hybrid_active()
+        && variant.var_allele != "."
+        && !variant.ref_allele.eq_ignore_ascii_case(&variant.var_allele)
+    {
+        match (config.hybrid_plan.as_deref(), variant.plat_stats.as_deref()) {
+            (Some(plan), Some(stats)) if plan.active => crate::hybrid::evaluate_hybrid_arbitration(
+                plan,
+                stats,
+                &variant.ref_allele,
+                &variant.var_allele,
+                msi,
+                variant.msint,
+                variant.own_msi,
+                af,
+                eff_freq,
+                thr.mapq,
+                thr.gt_freq,
+                hs_opt.is_some(),
+                config,
+            ),
+            _ => crate::hybrid::HybridArbitrationResult::default(),
+        }
+    } else {
+        crate::hybrid::HybridArbitrationResult::default()
+    };
+    let eff_af = arb.effective_af_override.unwrap_or(af);
+    let eff_mapq = arb.effective_mapq_override.unwrap_or(mapq);
 
-    if (dp < thr.min_depth || hicnt < eff_min_vd) && !hi_check {
+    if (dp < thr.min_depth || (hicnt < eff_min_vd && !arb.rna_corroborates_vd)) && !hi_check {
         return true;
     }
-    if af < eff_freq
+    if eff_af < eff_freq
         || pmean < thr.pmean
         || (config.vcf_pstd_filter
             && !variant.pstd
             && !hs_exempt_pstd
+            && !arb.suppress_pstd_filter
             && amp.is_none()
-            && af < 0.35)
+            && eff_af < 0.35)
         || qmean < thr.qmean
-        || (mapq < thr.mapq && af < 0.8)
+        || (eff_mapq < thr.mapq && eff_af < 0.8)
         || sn < thr.sn
-        || thr.max_nm.is_some_and(|max_nm| nm > max_nm)
+        || (!arb.suppress_nm_filter && thr.max_nm.is_some_and(|max_nm| nm > max_nm))
     {
+        return true;
+    }
+    if arb.filter_platform_discordance || arb.filter_rna_only {
         return true;
     }
 
@@ -1585,10 +1688,10 @@ fn has_non_fisher_valid_filter_with_nm(
         return true;
     }
     let alt_is_dot = single_alt_is_dot(variant, config);
-    if hap_bias_fires(variant, variant.msi, config, alt_is_dot) {
+    if !arb.exempt_hap_bias && hap_bias_fires(variant, variant.msi, config, alt_is_dot) {
         return true;
     }
-    if config.noise_model.is_some_and(|nm| !nm.annotate_only) {
+    if !arb.exempt_polymer_noise && config.noise_model.is_some_and(|nm| !nm.annotate_only) {
         let nm_metrics = crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot);
         *cached_nm = Some(nm_metrics);
         if nm_metrics.fires {
@@ -1639,7 +1742,14 @@ fn resolve_long_read_gt_and_ps(
     alt_is_dot: bool,
     config: &Config,
 ) -> (&'static str, Option<u32>) {
-    if config.is_long_read_preset()
+    let sr_hom_lock = base_gt == "1/1"
+        && config.hybrid_active()
+        && variant.plat_stats.as_deref().is_some_and(|st| {
+            st.sr_dp() >= 15
+                && st.sr_mean_site_mq() >= 20.0
+                && 1.0 - st.sr_vaf() < effective_gt_freq(config)
+        });
+    if config.effective_long_read_mode()
         && config.vcf_gt_freq.is_none()
         && !alt_is_dot
         && alt != "."
@@ -1662,6 +1772,9 @@ fn resolve_long_read_gt_and_ps(
                 config.compat.exact_binary_half_even,
             );
             let ps = (variant.hps > 0).then_some(variant.hps);
+            if sr_hom_lock {
+                return (if ps.is_some() { "1|1" } else { "1/1" }, ps);
+            }
             if ah1 >= 3
                 && ah2 >= 3
                 && ah1 >= rh1.saturating_mul(2)
@@ -2058,6 +2171,33 @@ fn collect_valid_filters_into<'a>(
         None => thr.freq,
     };
     let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
+    let arb = if config.hybrid_active()
+        && variant.var_allele != "."
+        && !variant.ref_allele.eq_ignore_ascii_case(&variant.var_allele)
+    {
+        match (config.hybrid_plan.as_deref(), variant.plat_stats.as_deref()) {
+            (Some(plan), Some(stats)) if plan.active => crate::hybrid::evaluate_hybrid_arbitration(
+                plan,
+                stats,
+                &variant.ref_allele,
+                &variant.var_allele,
+                msi,
+                variant.msint,
+                variant.own_msi,
+                af,
+                eff_freq,
+                thr.mapq,
+                thr.gt_freq,
+                hs_opt.is_some(),
+                config,
+            ),
+            _ => crate::hybrid::HybridArbitrationResult::default(),
+        }
+    } else {
+        crate::hybrid::HybridArbitrationResult::default()
+    };
+    let eff_af = arb.effective_af_override.unwrap_or(af);
+    let eff_mapq = arb.effective_mapq_override.unwrap_or(mapq);
 
     if dp < thr.min_depth && !hi_check {
         let tag = match config.vcf_min_depth.as_ref() {
@@ -2067,7 +2207,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if hicnt < eff_min_vd && !hi_check {
+    if hicnt < eff_min_vd && !hi_check && !arb.rna_corroborates_vd {
         let tag = match config.vcf_min_vd.as_ref() {
             Some(t) => format_int_threshold_filter_tag(s_v, "v", t, 2, ""),
             None => FilterTag::Text("v2"),
@@ -2075,7 +2215,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if af < eff_freq {
+    if eff_af < eff_freq {
         filters.push(format_resolved_af_filter_tag(s_f, thr.af_thr));
     }
 
@@ -2087,7 +2227,13 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if config.vcf_pstd_filter && !variant.pstd && !hs_exempt_pstd && amp.is_none() && af < 0.35 {
+    if config.vcf_pstd_filter
+        && !variant.pstd
+        && !hs_exempt_pstd
+        && !arb.suppress_pstd_filter
+        && amp.is_none()
+        && eff_af < 0.35
+    {
         filters.push(FilterTag::Text("pSTD"));
     }
 
@@ -2099,7 +2245,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if mapq < thr.mapq && af < 0.8 {
+    if eff_mapq < thr.mapq && eff_af < 0.8 {
         let tag = match config.vcf_mapq.as_ref() {
             Some(t) => format_float_filter_tag(s_mapq, "Q", t, 10.0),
             None => FilterTag::Text("Q10"),
@@ -2115,7 +2261,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if thr.max_nm.is_some_and(|max_nm| nm > max_nm) {
+    if !arb.suppress_nm_filter && thr.max_nm.is_some_and(|max_nm| nm > max_nm) {
         let tag = match config.vcf_max_nm.as_ref() {
             Some(t) => format_float_filter_tag(s_nm, "NM", t, 5.25),
             None => FilterTag::Text("NM5.25"),
@@ -2170,7 +2316,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(FilterTag::Text("OrientationBias"));
     }
     let alt_is_dot = single_alt_is_dot(variant, config);
-    if hap_bias_fires(variant, variant.msi, config, alt_is_dot) {
+    if !arb.exempt_hap_bias && hap_bias_fires(variant, variant.msi, config, alt_is_dot) {
         filters.push(FilterTag::Text("HapBias"));
     }
     let nm_fires = match precomputed_nm {
@@ -2180,8 +2326,14 @@ fn collect_valid_filters_into<'a>(
                 && crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot).fires
         }
     };
-    if nm_fires {
+    if !arb.exempt_polymer_noise && nm_fires {
         filters.push(FilterTag::Text("PolymerNoise"));
+    }
+    if arb.filter_platform_discordance {
+        filters.push(FilterTag::Text("PlatformDiscordance"));
+    }
+    if arb.filter_rna_only {
+        filters.push(FilterTag::Text("RnaOnly"));
     }
 
     let pre_cluster_non_amp_empty = filters.is_empty();
@@ -2332,7 +2484,46 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     let mut gt = if alt_is_dot {
         "0/0"
     } else {
-        let af = crate::types::round_half_even_compat(variant.frequency, 4, exact_tie);
+        let af_raw = crate::types::round_half_even_compat(variant.frequency, 4, exact_tie);
+        let af_unrounded = sanitize_nonneg_f64(variant.frequency, 0.0);
+        let af = if config.hybrid_active() {
+            match (config.hybrid_plan.as_deref(), variant.plat_stats.as_deref()) {
+                (Some(plan), Some(stats)) if plan.active => {
+                    let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
+                    let eff_freq = match hs_opt {
+                        Some(hs) => hs.min_af.min(freq_threshold),
+                        None => freq_threshold,
+                    };
+                    let eff_mq = config
+                        .vcf_mapq
+                        .as_ref()
+                        .map_or(10.0, |t| sanitize_nonneg_f64(t.value, 10.0));
+                    let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
+                    let gt_arb = crate::hybrid::evaluate_hybrid_arbitration(
+                        plan,
+                        stats,
+                        &variant.ref_allele,
+                        &variant.var_allele,
+                        msi,
+                        variant.msint,
+                        variant.own_msi,
+                        af_unrounded,
+                        eff_freq,
+                        eff_mq,
+                        gt_freq,
+                        hs_opt.is_some(),
+                        config,
+                    );
+                    gt_arb
+                        .effective_gt_af_override
+                        .or(gt_arb.effective_af_override)
+                        .unwrap_or(af_raw)
+                }
+                _ => af_raw,
+            }
+        } else {
+            af_raw
+        };
         if 1.0 - af < gt_freq {
             "1/1"
         } else if af >= 0.5 {
@@ -2636,7 +2827,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         buf.push_str(";SOB=");
         push_stripped_compat(buf, ob.sob_r, 4, exact_tie);
     }
-    if config.is_long_read_preset() && !alt_is_dot {
+    if config.effective_long_read_mode() && !alt_is_dot {
         push_haplotype_info(buf, variant);
     }
     let rd = i64::from(variant.ref_fwd_cov) + i64::from(variant.ref_rev_cov);
@@ -2662,9 +2853,12 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     if config.hotspot.is_some() && !alt_is_dot && variant.is_hotspot {
         buf.push_str(";HOTSPOT");
     }
+    if !alt_is_dot {
+        append_hybrid_info(buf, config, variant.plat_stats.as_deref(), exact_tie);
+    }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
-    let emit_ps = config.is_long_read_preset();
+    let emit_ps = config.effective_long_read_mode();
     buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD");
     if has_ob {
         buf.push_str(":F1R2:F2R1");
@@ -3838,8 +4032,14 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
     if let Some(ob) = config.active_orientation_bias() {
         write_orientation_bias_info_headers(w, ob)?;
     }
-    if config.is_long_read_preset() {
+    if config.effective_long_read_mode() {
         for line in HAPLOTYPE_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
+    if config.hybrid_active() {
+        write_hybrid_header_tag(w, config)?;
+        for line in HYBRID_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
     }
@@ -3898,7 +4098,7 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
         w,
         r#"##FILTER=<ID=MSI{opt_i},Description="Variant in MSI region with {opt_i} non-monomer MSI or 12 monomer MSI">"#
     )?;
-    if !config.is_long_read_preset() || config.vcf_max_nm.is_some() {
+    if !config.effective_long_read_mode() || config.vcf_max_nm.is_some() {
         let mut s_nm = crate::types::StackBuf::<64>::new();
         let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", PAIRED_OPT_M, &mut s_nm);
         writeln!(
@@ -3930,8 +4130,13 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
-    if config.is_long_read_preset() {
+    if config.effective_long_read_mode() {
         writeln!(w, "{HAP_BIAS_FILTER_HEADER}")?;
+    }
+    if config.hybrid_active() {
+        for line in HYBRID_FILTER_HEADERS {
+            writeln!(w, "{line}")?;
+        }
     }
     if let Some(nm) = config.noise_model {
         if !nm.annotate_only {
@@ -3956,7 +4161,7 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
     if config.methylation {
         writeln!(w, "{METH_FORMAT_HEADER}")?;
     }
-    if config.is_long_read_preset() {
+    if config.effective_long_read_mode() {
         writeln!(w, "{PS_FORMAT_HEADER}")?;
     }
     if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
@@ -4509,7 +4714,7 @@ pub fn format_paired_vcf_record(
         .map_or(PAIRED_SN, |t| sanitize_nonneg_f64(t.value, PAIRED_SN));
     let eff_nm: Option<f64> = match config.vcf_max_nm.as_ref() {
         Some(t) => Some(sanitize_nonneg_f64(t.value, PAIRED_OPT_M)),
-        None if config.is_long_read_preset() => None,
+        None if config.effective_long_read_mode() => None,
         None => Some(PAIRED_OPT_M),
     };
     let eff_msi = config
@@ -4562,6 +4767,35 @@ pub fn format_paired_vcf_record(
     };
     let alt_is_dot = dot_alt_compat && v1_var_allele == ".";
 
+    let paired_arb = if config.hybrid_active() && !alt_is_dot && vd1 > 0 {
+        match (config.hybrid_plan.as_deref(), v1.plat_stats.as_deref()) {
+            (Some(plan), Some(stats)) if plan.active => {
+                let hs_opt = config.hotspot.as_ref().filter(|_| v1.is_hotspot);
+                let eff_freq_v1 = match hs_opt {
+                    Some(hs) => hs.min_af.min(eff_freq),
+                    None => eff_freq,
+                };
+                Some(crate::hybrid::evaluate_hybrid_arbitration(
+                    plan,
+                    stats,
+                    &v1.ref_allele,
+                    v1_var_allele,
+                    crate::types::round_half_even_compat(end_var.msi, 3, exact_tie),
+                    end_var.msint,
+                    end_var.own_msi,
+                    sanitize_nonneg_f64(v1.frequency, 0.0),
+                    eff_freq_v1,
+                    eff_mapq,
+                    eff_gt_freq,
+                    hs_opt.is_some(),
+                    config,
+                ))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut p_likely = false;
     let mut indel_likely = false;
     let mut tag_scratch = VcfFloatTagScratch::new();
@@ -4595,9 +4829,13 @@ pub fn format_paired_vcf_record(
             None => eff_freq,
         };
         let hs_exempt_pstd_v1 = hs_opt.is_some() && vd1 == 1 && eff_min_vd_v1 == 1;
+        let paired_arb = paired_arb.unwrap_or_default();
+        let eff_af1 = paired_arb.effective_af_override.unwrap_or(af1);
+        let eff_mapq1 = paired_arb.effective_mapq_override.unwrap_or(mapq1);
 
         // Tumor depth filters with StrongSomatic exception (:156-161).
-        let ss_exception = status == "StrongSomatic" && ptot_r < 0.15 && af1 * vd1 as f64 >= 0.5;
+        let ss_exception =
+            status == "StrongSomatic" && ptot_r < 0.15 && eff_af1 * vd1 as f64 >= 0.5;
         if dp1 < eff_min_depth && !ss_exception {
             let tag = match config.vcf_min_depth.as_ref() {
                 Some(t) => format_int_threshold_filter_tag(s_d, "d", t, PAIRED_MIN_DEPTH, ""),
@@ -4605,7 +4843,7 @@ pub fn format_paired_vcf_record(
             };
             filters.push(tag);
         }
-        if vd1 < eff_min_vd_v1 && !ss_exception {
+        if vd1 < eff_min_vd_v1 && !ss_exception && !paired_arb.rna_corroborates_vd {
             let tag = match config.vcf_min_vd.as_ref() {
                 Some(t) => format_int_threshold_filter_tag(s_v, "v", t, PAIRED_VAR_DEPTH, ""),
                 None => FilterTag::Text("v3"),
@@ -4614,7 +4852,7 @@ pub fn format_paired_vcf_record(
         }
 
         // Tumor quality filters (:165-175).
-        if af1 < eff_freq_v1 {
+        if eff_af1 < eff_freq_v1 {
             filters.push(format_resolved_af_filter_tag(s_f, eff_af_thr));
         }
         if pmean1 < eff_pmean {
@@ -4628,6 +4866,7 @@ pub fn format_paired_vcf_record(
             && amp_tuple.is_none()
             && !v1.pstd
             && !hs_exempt_pstd_v1
+            && !paired_arb.suppress_pstd_filter
             && vd1 < eff_min_depth
         {
             filters.push(FilterTag::Text("pSTD"));
@@ -4639,8 +4878,8 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("q22.5"));
             }
         }
-        let mapq_low = mapq1 < eff_mapq;
-        let mapq_snv_low = mapq1 < 10.0 && var_type == "SNV";
+        let mapq_low = eff_mapq1 < eff_mapq;
+        let mapq_snv_low = eff_mapq1 < 10.0 && var_type == "SNV";
         if mapq_low || mapq_snv_low {
             let q_tag = if let Some(ref mq_thr) = config.vcf_mapq {
                 format_float_filter_tag(s_mapq, "Q", mq_thr, PAIRED_MQMEAN)
@@ -4664,7 +4903,7 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("SN1.5"));
             }
         }
-        if eff_nm.is_some_and(|max_nm| nm1 >= max_nm) {
+        if !paired_arb.suppress_nm_filter && eff_nm.is_some_and(|max_nm| nm1 >= max_nm) {
             if let Some(ref nm_thr) = config.vcf_max_nm {
                 filters.push(format_float_filter_tag(s_nm, "NM", nm_thr, PAIRED_OPT_M));
             } else {
@@ -4805,12 +5044,30 @@ pub fn format_paired_vcf_record(
     } else {
         None
     };
+    if let Some(arb) = paired_arb.as_ref() {
+        if arb.exempt_hap_bias {
+            filters.retain(|t| !matches!(t, FilterTag::Text("HapBias")));
+        }
+        if arb.exempt_polymer_noise {
+            filters.retain(|t| !matches!(t, FilterTag::Text("PolymerNoise")));
+        }
+        if arb.filter_platform_discordance {
+            filters.push(FilterTag::Text("PlatformDiscordance"));
+        }
+        if arb.filter_rna_only {
+            filters.push(FilterTag::Text("RnaOnly"));
+        }
+    }
 
     let (mut gt, mut gtm) = if alt_is_dot {
         ("0/0", "0/0")
     } else {
+        let af1_for_gt = paired_arb
+            .as_ref()
+            .and_then(|a| a.effective_gt_af_override.or(a.effective_af_override))
+            .unwrap_or(af1);
         (
-            paired_gt(af1, eff_freq, eff_gt_freq),
+            paired_gt(af1_for_gt, eff_freq, eff_gt_freq),
             paired_gt(af2, eff_freq, eff_gt_freq),
         )
     };
@@ -4978,7 +5235,7 @@ pub fn format_paired_vcf_record(
         line.push_str(";SOB=");
         push_stripped_compat(&mut line, ob.sob_r, 4, exact_tie);
     }
-    if config.is_long_read_preset() && !alt_is_dot {
+    if config.effective_long_read_mode() && !alt_is_dot {
         let hap_carrier = if vd1 > 0 { v1 } else { end_var };
         push_haplotype_info(&mut line, hap_carrier);
     }
@@ -5010,8 +5267,14 @@ pub fn format_paired_vcf_record(
     if config.hotspot.is_some() && !alt_is_dot && v1.is_hotspot {
         line.push_str(";HOTSPOT");
     }
+    let hybrid_stats = if vd1 > 0 {
+        v1.plat_stats.as_deref()
+    } else {
+        None
+    };
+    append_hybrid_info(&mut line, config, hybrid_stats, exact_tie);
 
-    let emit_ps = config.is_long_read_preset();
+    let emit_ps = config.effective_long_read_mode();
     line.push_str(
         "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM",
     );
@@ -5255,6 +5518,8 @@ pub(crate) struct BndVcfFormatInput<'a> {
     pub sr: u32,
     /// Supporting discordant spanning-pair count (`INFO/SPANPAIR`).
     pub sp: u32,
+    /// Optional per-platform supporting/site counts (`INFO/PLAT_SUP`, `INFO/PLAT_VAF`).
+    pub plat_stats: Option<&'a crate::hybrid::PlatformCounts>,
 }
 
 /// Per-breakend paired tumor/normal somatic VCF serialization payload for `SVTYPE=BND` records
@@ -5517,8 +5782,9 @@ pub(crate) fn build_single_bnd_vcf_event(
     if config.noise_model.is_some() {
         buf.push_str(";ERRP=0");
     }
+    append_hybrid_info(buf, config, input.plat_stats, exact_tie);
 
-    let emit_ps = config.is_long_read_preset();
+    let emit_ps = config.effective_long_read_mode();
     buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD");
     if has_ob {
         buf.push_str(":F1R2:F2R1");
@@ -5847,8 +6113,9 @@ pub(crate) fn build_somatic_bnd_vcf_event(
     if config.noise_model.is_some() {
         buf.push_str(";ERRP=0");
     }
+    append_hybrid_info(buf, config, input.tumor.plat_stats, exact_tie);
 
-    let emit_ps = config.is_long_read_preset();
+    let emit_ps = config.effective_long_read_mode();
     buf.push_str(
         "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM",
     );
@@ -12801,6 +13068,53 @@ mod tests {
         assert!(p_germ_cols[9].starts_with("0|1:") && p_germ_cols[9].ends_with(":8903002"));
         assert!(p_germ_cols[10].starts_with("0|1:") && p_germ_cols[10].ends_with(":8903002"));
 
+        // Hybrid regression: paired vd1 == 0 must NEVER leak normal v2.plat_stats,
+        // and phased sr_hom_lock (1/1) keeps PS without allowing HP downgrade to 1|0.
+        let mut hyb_cfg = Config::from_preset(WorkflowPreset::Hifi);
+        hyb_cfg.bam = "ilmn=t.bam:hifi=t2.bam|ilmn=n.bam:hifi=n2.bam".to_string();
+        let hyb_plan = crate::hybrid::resolve_hybrid_plan(
+            &crate::hybrid::parse_tagged_bam_spec("ilmn=t.bam:hifi=t2.bam"),
+            &crate::hybrid::parse_tagged_bam_spec("ilmn=n.bam:hifi=n2.bam"),
+            &[],
+            &[],
+            true,
+        );
+        hyb_cfg.hybrid_plan = Some(std::sync::Arc::new(hyb_plan));
+        let mut n_with_ps = v_01.clone();
+        let mut n_pc = crate::hybrid::PlatformCounts::default();
+        n_pc.vd[crate::hybrid::PlatformTag::Ilmn.idx()] = 8;
+        n_pc.dp[crate::hybrid::PlatformTag::Ilmn.idx()] = 20;
+        n_pc.site_mq_sum[crate::hybrid::PlatformTag::Ilmn.idx()] = 20 * 60;
+        n_with_ps.plat_stats = Some(Box::new(n_pc));
+        let mut t_zero = mk_phased_snv(0, 0, 10, 10, 0.0, 0.0, 0);
+        t_zero.pos_coverage = 0;
+        t_zero.fwd = 0;
+        t_zero.rev = 0;
+        t_zero.frequency = 0.0;
+        t_zero.plat_stats = None;
+        let p_leak = format_paired_vcf_record(
+            &somatic_sv(t_zero, Some(n_with_ps), "StrongLOH"),
+            "chr20",
+            &hyb_cfg,
+        );
+        assert!(
+            !p_leak.as_str().contains("PLAT_SUP=") && !p_leak.as_str().contains("PLAT_VAF="),
+            "paired vd1==0 must never leak normal v2.plat_stats: {}",
+            p_leak.as_str()
+        );
+        let mut v_hom_lock = mk_phased_snv(4, 0, 0, 4, 0.99, 1.0, 8_903_002);
+        let mut hl_pc = crate::hybrid::PlatformCounts::default();
+        hl_pc.vd[crate::hybrid::PlatformTag::Ilmn.idx()] = 20;
+        hl_pc.dp[crate::hybrid::PlatformTag::Ilmn.idx()] = 20;
+        hl_pc.site_mq_sum[crate::hybrid::PlatformTag::Ilmn.idx()] = 20 * 60;
+        v_hom_lock.plat_stats = Some(Box::new(hl_pc));
+        let (hl_gt, hl_ps) = resolve_long_read_gt_and_ps(&v_hom_lock, "1/1", "A", false, &hyb_cfg);
+        assert_eq!(
+            (hl_gt, hl_ps),
+            ("1|1", Some(8_903_002)),
+            "phased sr_hom_lock must emit 1|1 with PS preserved rather than 1|0 or PS=None"
+        );
+
         // 3. `extract_vcf_line_snv_orientation` + `patch_learned_orientation_bias` with `:PS` and `:METH:PS`:
         for with_meth in [false, true] {
             let mut ob_lr_cfg = Config::from_preset(WorkflowPreset::Hifi);
@@ -13372,6 +13686,7 @@ mod tests {
                     mean_mapq: 60.0,
                     sr: 11,
                     sp: 7,
+                    plat_stats: None,
                 },
                 "StrongSomatic",
                 0u32,
@@ -13399,6 +13714,7 @@ mod tests {
                     mean_mapq: 60.0,
                     sr: 9,
                     sp: 5,
+                    plat_stats: None,
                 },
                 "StrongSomatic",
                 0u32,
@@ -13426,6 +13742,7 @@ mod tests {
                     mean_mapq: 58.0,
                     sr: 0,
                     sp: 4,
+                    plat_stats: None,
                 },
                 "LikelySomatic",
                 0u32,
@@ -13453,6 +13770,7 @@ mod tests {
                     mean_mapq: 59.0,
                     sr: 0,
                     sp: 6,
+                    plat_stats: None,
                 },
                 "Germline",
                 5u32,
@@ -13664,6 +13982,7 @@ mod tests {
             mean_mapq: 60.0,
             sr: 10,
             sp: 6,
+            plat_stats: None,
         };
 
         // 1. SingleRecordStreamer: co-located [SNV @ 23272628, BND @ 23272628, SNV @ 23272632]

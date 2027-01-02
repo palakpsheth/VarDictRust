@@ -1567,6 +1567,7 @@ fn decode_bam_raw_consensus_bases(
                     b'c' | b'C' => 1usize,
                     b's' | b'S' => 2usize,
                     b'i' | b'I' | b'f' => 4usize,
+                    b'd' => 8usize,
                     _ => break,
                 };
                 let elem_cnt = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
@@ -1700,6 +1701,9 @@ pub struct SamRecord {
     pub ps: Option<u32>,
     pub mm: Option<Vec<u8>>,
     pub ml: Option<Vec<u8>>,
+    /// Sequencing platform resolved from explicit `tag=` override or `@RG PL:`/`@PG` header
+    /// (`Issue #261`, `Switch #66`); `None` outside active hybrid mode.
+    pub platform: Option<crate::hybrid::PlatformTag>,
 }
 
 /// Ports HTSJDK `SequenceUtil.bamReadBaseLookup` (127-byte lookup table initialized with `'N'`
@@ -1958,6 +1962,7 @@ impl SamRecord {
         self.ps = None;
         self.mm = None;
         self.ml = None;
+        self.platform = None;
     }
 
     /// Refill `self` from `src`, reusing `Vec` and `String` capacities in place
@@ -2010,6 +2015,7 @@ impl SamRecord {
             ps,
             mm,
             ml,
+            platform,
         } = src;
         self.name.clear();
         self.name.extend_from_slice(name);
@@ -2039,6 +2045,7 @@ impl SamRecord {
         self.ps = *ps;
         clone_opt_bytes(&mut self.mm, mm);
         clone_opt_bytes(&mut self.ml, ml);
+        self.platform = *platform;
         debug_assert_eq!(self, src);
     }
 
@@ -2768,6 +2775,7 @@ fn extract_bam_raw_ml_slice(mut src: &[u8]) -> Option<&[u8]> {
                     b'c' | b'C' => 1usize,
                     b's' | b'S' => 2usize,
                     b'i' | b'I' | b'f' => 4usize,
+                    b'd' => 8usize,
                     _ => break,
                 };
                 let elem_cnt = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
@@ -3230,6 +3238,7 @@ impl IndexedSamReader {
                         last_sa_tag_dropped: false,
                         last_mm_ml_tag_dropped: false,
                         dup_tel: FeedDupTelemetry::disabled(),
+                        platform_binding: None,
                     },
                     sam: SamRecord::new(),
                 };
@@ -5713,6 +5722,7 @@ struct BamFeedInner {
     last_sa_tag_dropped: bool,
     last_mm_ml_tag_dropped: bool,
     dup_tel: FeedDupTelemetry,
+    platform_binding: Option<crate::hybrid::BamPlatformBinding>,
 }
 
 impl Drop for BamFeedInner {
@@ -5964,6 +5974,14 @@ impl BamFeedInner {
                                 );
                                 self.last_sa_tag_dropped = sa_dropped;
                                 self.last_mm_ml_tag_dropped = mm_ml_dropped;
+                                if let Some(ref feed_bm) = self.platform_binding {
+                                    out.platform = resolve_bam_platform_for_record(
+                                        feed_bm,
+                                        self.record.data().as_ref(),
+                                    );
+                                } else {
+                                    out.platform = None;
+                                }
                                 if self.dup_tel.enabled
                                     && (out.flags & NON_PRIMARY_OR_UNMAPPED_TELEMETRY_MASK) == 0
                                     && self.dup_tel.in_span(alignment_start, alignment_end)
@@ -6009,6 +6027,14 @@ impl BamFeed {
     #[inline]
     pub(crate) fn enable_dup_telemetry(&mut self, spans: Option<&[(u32, Pos1, Pos1)]>) {
         self.inner.dup_tel.enable(spans);
+    }
+
+    #[inline]
+    pub(crate) fn set_platform_binding(
+        &mut self,
+        binding: Option<crate::hybrid::BamPlatformBinding>,
+    ) {
+        self.inner.platform_binding = binding;
     }
 
     #[inline]
@@ -7109,6 +7135,7 @@ pub struct SharedCramMeta {
     header: noodles::sam::Header,
     contig_names: Vec<std::sync::Arc<str>>,
     pg_consensus_orientation: PgConsensusOrientation,
+    mixed_rg_platform: bool,
     indexed_crai: IndexedCrai,
     spans_by_offset: HashMap<u64, Vec<(usize, usize, usize)>>,
     fasta_repo: std::sync::Arc<SharedFastaRepo>,
@@ -7466,6 +7493,9 @@ fn acquire_cram_meta(
         .map(|(name, _)| std::sync::Arc::<str>::from(String::from_utf8_lossy(name).as_ref()))
         .collect();
     let pg_consensus_orientation = detect_pg_consensus_orientation(&header);
+    let mixed_rg_platform = crate::hybrid::detect_platform_from_header(&header)
+        .1
+        .is_some();
     let id = next_bam_meta_id();
     let meta = std::sync::Arc::new(SharedCramMeta {
         id,
@@ -7473,6 +7503,7 @@ fn acquire_cram_meta(
         header,
         contig_names,
         pg_consensus_orientation,
+        mixed_rg_platform,
         indexed_crai,
         spans_by_offset,
         fasta_repo,
@@ -7606,47 +7637,92 @@ impl Drop for CramContigPinGuard {
     }
 }
 
-#[inline]
-fn has_bam_or_cram_extension_ci(seg: &str) -> bool {
-    Path::new(seg)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bam") || e.eq_ignore_ascii_case("cram"))
-}
-
 /// Splits a colon-delimited BAM/CRAM specification into non-empty file path slices.
 ///
-/// Preserves untrimmed segments and single-file paths whose directory or filename contains `:`
+/// Strips recognized explicit `tag=` prefixes (`ilmn=`, `hifi=`, `ont=`, `rna=`, etc.) while
+/// preserving untrimmed segments and single-file paths whose directory or filename contains `:`
 /// (`AR-17`, shared with `lib.rs::parse_colon_bams` and `runner.rs`).
 pub(crate) fn split_colon_bam_paths(spec: &str) -> Vec<&str> {
-    if spec.is_empty() {
-        return Vec::new();
+    crate::hybrid::split_colon_bam_path_slices(spec)
+}
+
+/// Read the SAM header of a BAM or CRAM file (reusing cached CRAM metadata when `.cram`).
+pub(crate) fn read_bam_or_cram_header(
+    path: &Path,
+    config: &crate::config::Config,
+) -> Result<noodles::sam::Header, crate::types::VardictError> {
+    if is_cram_path(path) {
+        if !config.reference.is_empty() {
+            if let Ok(meta) = acquire_cram_meta(path, config) {
+                return Ok(meta.header.clone());
+            }
+        }
+        let mut reader = noodles::cram::io::reader::Builder::default()
+            .build_from_path(path)
+            .map_err(crate::types::VardictError::Io)?;
+        reader.read_header().map_err(crate::types::VardictError::Io)
+    } else {
+        let mut reader = noodles::bam::io::reader::Builder
+            .build_from_path(path)
+            .map_err(crate::types::VardictError::Io)?;
+        reader.read_header().map_err(crate::types::VardictError::Io)
     }
-    let raw_parts: Vec<&str> = spec.split(':').collect();
-    let non_empty: Vec<&str> = raw_parts
-        .iter()
-        .copied()
-        .filter(|s| !s.is_empty())
-        .collect();
-    if non_empty.is_empty() {
-        return Vec::new();
+}
+
+#[inline]
+fn resolve_bam_platform_for_record(
+    binding: &crate::hybrid::BamPlatformBinding,
+    raw_bam_aux: &[u8],
+) -> Option<crate::hybrid::PlatformTag> {
+    if let Some(tag) = binding.fixed_tag {
+        return Some(tag);
     }
-    if spec.contains(':') {
-        let keep_unsplit = Path::new(spec).exists()
-            || (!raw_parts.iter().any(|s| s.is_empty())
-                && raw_parts
-                    .get(..raw_parts.len().saturating_sub(1))
-                    .is_some_and(|left_parts| {
-                        !left_parts.is_empty()
-                            && left_parts.iter().all(|seg| {
-                                !has_bam_or_cram_extension_ci(seg) && !Path::new(seg).exists()
-                            })
-                    }));
-        if keep_unsplit {
-            return vec![spec];
+    let map = binding.rg_map.as_deref()?;
+    let mut pos = 0usize;
+    while pos.saturating_add(3) <= raw_bam_aux.len() {
+        let tag_a = *raw_bam_aux.get(pos)?;
+        let tag_b = *raw_bam_aux.get(pos + 1)?;
+        let kind = *raw_bam_aux.get(pos + 2)?;
+        pos += 3;
+        let is_rg = tag_a == b'R' && tag_b == b'G';
+        match kind {
+            b'A' | b'c' | b'C' => pos = pos.saturating_add(1),
+            b's' | b'S' => pos = pos.saturating_add(2),
+            b'i' | b'I' | b'f' => pos = pos.saturating_add(4),
+            b'd' => pos = pos.saturating_add(8),
+            b'Z' | b'H' => {
+                let rest = raw_bam_aux.get(pos..)?;
+                let nul_rel = rest.iter().position(|&b| b == 0)?;
+                let val = rest.get(..nul_rel)?;
+                if is_rg && kind == b'Z' {
+                    return map.get(val).copied();
+                }
+                pos = pos.saturating_add(nul_rel).saturating_add(1);
+            }
+            b'B' => {
+                let sub = *raw_bam_aux.get(pos)?;
+                let len_bytes = raw_bam_aux.get(pos.checked_add(1)?..pos.checked_add(5)?)?;
+                let count = u32::from_le_bytes([
+                    *len_bytes.first()?,
+                    *len_bytes.get(1)?,
+                    *len_bytes.get(2)?,
+                    *len_bytes.get(3)?,
+                ]) as usize;
+                let elem_sz = match sub {
+                    b'c' | b'C' => 1usize,
+                    b's' | b'S' => 2usize,
+                    b'i' | b'I' | b'f' => 4usize,
+                    b'd' => 8usize,
+                    _ => return None,
+                };
+                pos = pos
+                    .saturating_add(5)
+                    .saturating_add(count.saturating_mul(elem_sz));
+            }
+            _ => return None,
         }
     }
-    non_empty
+    None
 }
 
 /// Warms and pins `chr` in [`SharedFastaRepo`] when `bam_spec` contains at least one
@@ -7770,6 +7846,7 @@ struct CachedCramExtraAux {
     mc: Option<String>,
     mm: Option<Vec<u8>>,
     ml: Option<Vec<u8>>,
+    rg_id: Option<Box<[u8]>>,
     consensus_bases: ConsensusBaseScratch,
 }
 
@@ -8777,6 +8854,7 @@ fn push_cram_record_to_arena(
     const TAG_MM_LEGACY: Tag = Tag::new(b'M', b'm');
     const TAG_ML: Tag = Tag::new(b'M', b'L');
     const TAG_ML_LEGACY: Tag = Tag::new(b'M', b'l');
+    const TAG_RG: Tag = Tag::new(b'R', b'G');
 
     let mut seen_nm_lower = false;
     let mut seen_nm_upper = false;
@@ -8790,6 +8868,7 @@ fn push_cram_record_to_arena(
     let mut mq: Option<u8> = None;
     let mut mm: Option<Vec<u8>> = None;
     let mut ml: Option<Vec<u8>> = None;
+    let mut rg_id: Option<Box<[u8]>> = None;
     let tag_len_cap = consensus_tag_len_cap(seq_len, lead_h, trail_h);
     let mut consensus_aux = ConsensusAuxState::default();
     let mut consensus_bases = ConsensusBaseScratch::default();
@@ -8844,6 +8923,11 @@ fn push_cram_record_to_arena(
                 }
             } else if tag == TAG_MQ {
                 mq = val.as_int().and_then(|x| u8::try_from(x).ok());
+            } else if meta.mixed_rg_platform && tag == TAG_RG {
+                if let Value::String(s) = val {
+                    let bytes: &[u8] = s.as_ref();
+                    rg_id = Some(bytes.to_vec().into_boxed_slice());
+                }
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
                 let mm_cap = max_mm_tag_bytes(seq_len);
                 if let Value::String(s) = val {
@@ -8914,18 +8998,24 @@ fn push_cram_record_to_arena(
         .0
         .as_ref()
         .is_some_and(|b| b.present_mask != 0);
-    let extra_aux =
-        if sa.is_some() || mc.is_some() || mm.is_some() || ml.is_some() || has_consensus_bases {
-            Some(Box::new(CachedCramExtraAux {
-                sa,
-                mc,
-                mm,
-                ml,
-                consensus_bases,
-            }))
-        } else {
-            None
-        };
+    let extra_aux = if sa.is_some()
+        || mc.is_some()
+        || mm.is_some()
+        || ml.is_some()
+        || rg_id.is_some()
+        || has_consensus_bases
+    {
+        Some(Box::new(CachedCramExtraAux {
+            sa,
+            mc,
+            mm,
+            ml,
+            rg_id,
+            consensus_bases,
+        }))
+    } else {
+        None
+    };
 
     let rec_meta = CachedCramRecordMeta {
         reference_sequence_id,
@@ -11086,6 +11176,7 @@ struct CramFeedInner {
     last_sa_tag_dropped: bool,
     last_mm_ml_tag_dropped: bool,
     dup_tel: FeedDupTelemetry,
+    platform_binding: Option<crate::hybrid::BamPlatformBinding>,
 }
 
 impl Drop for CramFeedInner {
@@ -11146,6 +11237,15 @@ impl CramFeedInner {
                             crate::count!(CramRecordsYielded);
                             block.fill_sam_record(rec, out);
                             self.populate_lazy_nm(rec, out);
+                            out.platform = self.platform_binding.as_ref().and_then(|b| {
+                                if let Some(tag) = b.fixed_tag {
+                                    Some(tag)
+                                } else {
+                                    let map = b.rg_map.as_deref()?;
+                                    let rg = rec.extra_aux.as_deref()?.rg_id.as_deref()?;
+                                    map.get(rg).copied()
+                                }
+                            });
                             self.last_sa_tag_dropped = rec.sa_tag_dropped;
                             self.last_mm_ml_tag_dropped = rec.mm_ml_tag_dropped;
                             if self.dup_tel.enabled
@@ -11249,6 +11349,7 @@ impl CramFeed {
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
                 dup_tel: FeedDupTelemetry::disabled(),
+                platform_binding: None,
             },
             sam: SamRecord::new(),
         }
@@ -11274,6 +11375,14 @@ impl CramFeed {
     #[inline]
     pub(crate) fn enable_dup_telemetry(&mut self, spans: Option<&[(u32, Pos1, Pos1)]>) {
         self.inner.dup_tel.enable(spans);
+    }
+
+    #[inline]
+    pub(crate) fn set_platform_binding(
+        &mut self,
+        binding: Option<crate::hybrid::BamPlatformBinding>,
+    ) {
+        self.inner.platform_binding = binding;
     }
 
     #[inline]
@@ -11355,6 +11464,18 @@ impl RecordFeed {
         match self {
             RecordFeed::Bam(feed) => feed.enable_dup_telemetry(spans),
             RecordFeed::Cram(feed) => feed.enable_dup_telemetry(spans),
+        }
+    }
+
+    /// Configures per-record sequencing platform resolution (`Switch #66`).
+    #[inline]
+    pub(crate) fn set_platform_binding(
+        &mut self,
+        binding: Option<crate::hybrid::BamPlatformBinding>,
+    ) {
+        match self {
+            RecordFeed::Bam(feed) => feed.set_platform_binding(binding),
+            RecordFeed::Cram(feed) => feed.set_platform_binding(binding),
         }
     }
 
@@ -11508,6 +11629,7 @@ pub fn query_region_iter_with_prefilter(
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
                 dup_tel: FeedDupTelemetry::disabled(),
+                platform_binding: None,
             },
             sam: SamRecord::new(),
         })))
@@ -11545,6 +11667,7 @@ pub fn query_region_iter_with_prefilter(
                     last_sa_tag_dropped: false,
                     last_mm_ml_tag_dropped: false,
                     dup_tel: FeedDupTelemetry::disabled(),
+                    platform_binding: None,
                 },
                 sam: SamRecord::new(),
             })));
@@ -11603,6 +11726,7 @@ pub fn query_region_iter_with_prefilter(
                 last_sa_tag_dropped: false,
                 last_mm_ml_tag_dropped: false,
                 dup_tel: FeedDupTelemetry::disabled(),
+                platform_binding: None,
             },
             sam: SamRecord::new(),
         })))
@@ -12056,6 +12180,7 @@ fn scan_cram_unplaced_unmapped(
 
 /// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
 /// across all `:`-separated sub-BAMs/CRAMs in `bam_spec` under strict `budget` caps.
+#[cfg(test)]
 pub(crate) fn query_unplaced_unmapped_bounded(
     bam_spec: &str,
     needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
@@ -12069,6 +12194,7 @@ pub(crate) fn query_unplaced_unmapped_bounded(
 
 /// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
 /// across all `:`-separated sub-BAMs/CRAMs in `bam_spec`, returning `(retained_reads, budget_exhausted)`.
+#[cfg(test)]
 pub(crate) fn query_unplaced_unmapped_bounded_with_status(
     bam_spec: &str,
     needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
@@ -12087,8 +12213,31 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_status(
 /// Scans EOF unplaced unmapped (`ref_id == -1`, `0x4`) OEA mates matching `needed_qname_hashes`
 /// across all `:`-separated sub-BAMs/CRAMs in `bam_spec`, returning
 /// `(retained_reads, budget_exhausted, oversized_reads_skipped)`.
+#[cfg(test)]
 pub(crate) fn query_unplaced_unmapped_bounded_with_telemetry(
     bam_spec: &str,
+    needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
+    budget: &UnplacedScanBudget,
+    config: &crate::config::Config,
+) -> Result<(Vec<UnplacedOeaRead>, bool, u64), crate::types::VardictError> {
+    let is_bam2 = config
+        .bam
+        .split_once('|')
+        .is_some_and(|(_, n)| n.trim() == bam_spec.trim());
+    query_unplaced_unmapped_bounded_for_side_with_telemetry(
+        bam_spec,
+        is_bam2,
+        needed_qname_hashes,
+        budget,
+        config,
+    )
+}
+
+/// Side-explicit variant of [`query_unplaced_unmapped_bounded_with_telemetry`] so hybrid mode
+/// never confuses tumor and normal paths even when both sides share an identical spec string.
+pub(crate) fn query_unplaced_unmapped_bounded_for_side_with_telemetry(
+    bam_spec: &str,
+    is_bam2: bool,
     needed_qname_hashes: &rustc_hash::FxHashSet<u64>,
     budget: &UnplacedScanBudget,
     config: &crate::config::Config,
@@ -12111,7 +12260,17 @@ pub(crate) fn query_unplaced_unmapped_bounded_with_telemetry(
     let mut retained: Vec<UnplacedOeaRead> = Vec::new();
     let mut any_budget_exhausted = false;
 
-    for raw_sub_path in split_colon_bam_paths(bam_spec) {
+    let tagged = if is_bam2 {
+        &config.hybrid_bam2_inputs
+    } else {
+        &config.hybrid_bam1_inputs
+    };
+    let sub_paths: Vec<&str> = if !tagged.is_empty() {
+        tagged.iter().map(|t| t.path.as_str()).collect()
+    } else {
+        split_colon_bam_paths(bam_spec)
+    };
+    for raw_sub_path in sub_paths {
         if records_visited >= budget.max_records_visited
             || retained.len() >= budget.max_retained_reads
         {
@@ -12759,6 +12918,7 @@ pub(crate) mod tests {
                     ps: None,
                     mm: None,
                     ml: None,
+                    platform: None,
                 }
             }
             // Deliberately unsorted starts with repeats (dup accounting) and
@@ -12893,6 +13053,7 @@ pub(crate) mod tests {
                 ps: Some(999_999),
                 mm: Some(b"STALE".to_vec()),
                 ml: Some(vec![255]),
+                platform: Some(crate::hybrid::PlatformTag::Ont),
             };
             let mut refilled = Vec::new();
             while feed.next_into(&mut reused).unwrap() {
@@ -13778,6 +13939,7 @@ pub(crate) mod tests {
             ps: None,
             mm: None,
             ml: None,
+            platform: None,
         };
         assert!(!preprocessor.preprocess_record(&bad_record, &config));
     }
@@ -13811,6 +13973,7 @@ pub(crate) mod tests {
             ps: None,
             mm: None,
             ml: None,
+            platform: None,
         };
         assert!(!preprocessor.preprocess_record(&bad_record, &config));
     }

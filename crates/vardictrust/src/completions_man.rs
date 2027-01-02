@@ -150,6 +150,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
             "completions"
                 | "reference"
                 | "bam"
+                | "input"
                 | "output"
                 | "stats_json"
                 | "compat"
@@ -828,8 +829,8 @@ mod tests {
         assert!(saw_hotspot, "missing --hotspot on Cli");
         assert!(saw_sv, "missing --sv on Cli");
         assert_eq!(
-            non_pos, 97,
-            "expected 97 non-positional CLI flags + 1 positional BED = 98"
+            non_pos, 98,
+            "expected 98 non-positional CLI flags + 1 positional BED = 99"
         );
 
         let mut man_buf = Vec::new();
@@ -845,8 +846,8 @@ mod tests {
             "manpage missing --orientation-bias, --noise-model, --methylation, --hotspot, or --sv"
         );
         assert!(
-            man_txt.contains("65 CompatProfile"),
-            "manpage missing 65 CompatProfile switch count"
+            man_txt.contains("66 CompatProfile"),
+            "manpage missing 66 CompatProfile switch count"
         );
     }
 }

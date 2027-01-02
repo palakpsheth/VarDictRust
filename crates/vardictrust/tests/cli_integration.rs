@@ -363,3 +363,162 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
         "--sv=local on 8-column amplicon BED must stamp ##VarDictRustSv=mode=local, got: {stdout}"
     );
 }
+
+#[test]
+fn cli_multi_platform_input_flags_conflicts_and_parity_guard() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let fa = dir.path().join("ref.fa");
+    let fai = dir.path().join("ref.fa.fai");
+    std::fs::write(
+        &fa,
+        ">chr1\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n",
+    )
+    .unwrap();
+    std::fs::write(&fai, "chr1\t52\t6\t52\t53\n").unwrap();
+    let bam_a = dir.path().join("a.bam");
+    let bam_b = dir.path().join("b.bam");
+    std::fs::write(&bam_a, b"").unwrap();
+    std::fs::write(&bam_b, b"").unwrap();
+
+    // 1. Conflict between -b and --input.
+    let out_conflict = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(&bam_a)
+        .arg("--input")
+        .arg(format!("ilmn={}", bam_a.display()))
+        .args(["-R", "chr1:1-50", "--compat=off"])
+        .output()
+        .expect("run conflicting -b and --input");
+    assert!(!out_conflict.status.success());
+    let err_conflict = String::from_utf8_lossy(&out_conflict.stderr);
+    assert!(
+        err_conflict.contains("--input") && err_conflict.contains("-b"),
+        "expected conflict error mentioning --input and -b, got: {err_conflict}"
+    );
+
+    // 2. Explicit tag= rejected without --compat=off.
+    let out_guard = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("--input")
+        .arg(format!("ilmn={}", bam_a.display()))
+        .arg("--input")
+        .arg(format!("hifi={}", bam_b.display()))
+        .args(["-R", "chr1:1-50"])
+        .output()
+        .expect("run --input without --compat=off");
+    assert!(!out_guard.status.success());
+    let err_guard = String::from_utf8_lossy(&out_guard.stderr);
+    assert!(
+        err_guard.contains("--compat=off") && err_guard.contains("66"),
+        "expected Switch #66 --compat=off guard, got: {err_guard}"
+    );
+
+    // 3. Explicit tag= in -b rejected under --compat=vardictjava.
+    let out_b_guard = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("-b")
+        .arg(format!("ilmn={}:hifi={}", bam_a.display(), bam_b.display()))
+        .args(["-R", "chr1:1-50", "--compat=vardictjava"])
+        .output()
+        .expect("run tagged -b with --compat=vardictjava");
+    assert!(!out_b_guard.status.success());
+    let err_b_guard = String::from_utf8_lossy(&out_b_guard.stderr);
+    assert!(
+        err_b_guard.contains("--compat=off"),
+        "expected --compat=off guard for tagged -b, got: {err_b_guard}"
+    );
+
+    // 4. AR-17 literal colon inside path with tag= accepted by parser (fails later on missing file/index, not tag parse).
+    let colon_path = format!("hifi={}/run:01/sample.bam", dir.path().display());
+    let out_colon = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("--input")
+        .arg(colon_path)
+        .args(["-R", "chr1:1-50", "--compat=off"])
+        .output()
+        .expect("run AR-17 colon path");
+    assert!(!out_colon.status.success());
+    let err_colon = String::from_utf8_lossy(&out_colon.stderr);
+    assert!(
+        !err_colon.contains("Multi-platform --input"),
+        "AR-17 tagged colon path should pass Switch #66 guard, got: {err_colon}"
+    );
+
+    // 5. --input tumor:... --input normal:... accepted by CLI parser (fails later on empty BAM, not flag parse).
+    let out_tn = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("--input")
+        .arg(format!("tumor:ilmn={}", bam_a.display()))
+        .arg("--input")
+        .arg(format!("normal:hifi={}", bam_b.display()))
+        .args(["-R", "chr1:1-50", "--compat=off"])
+        .output()
+        .expect("run tumor/normal --input");
+    assert!(!out_tn.status.success());
+    let err_tn = String::from_utf8_lossy(&out_tn.stderr);
+    assert!(
+        !err_tn.contains("Multi-platform --input") && !err_tn.contains("conflict"),
+        "paired tumor:/normal: --input should pass CLI validation, got: {err_tn}"
+    );
+
+    // 6. Single --input with '|' tumor:tag=path|normal:tag=path accepted by CLI parser.
+    let out_pipe = vardictrust_bin()
+        .arg("-G")
+        .arg(&fa)
+        .arg("--input")
+        .arg(format!(
+            "tumor:ilmn={}|normal:hifi={}",
+            bam_a.display(),
+            bam_b.display()
+        ))
+        .args(["-R", "chr1:1-50", "--compat=off"])
+        .output()
+        .expect("run single pipe --input");
+    assert!(!out_pipe.status.success());
+    let err_pipe = String::from_utf8_lossy(&out_pipe.stderr);
+    assert!(
+        !err_pipe.contains("Multi-platform --input")
+            && !err_pipe.contains("conflict")
+            && !err_pipe.contains("Unknown"),
+        "pipe tumor:ilmn=|normal:hifi= --input should pass CLI validation, got: {err_pipe}"
+    );
+
+    // 7. Reject multi-'|', empty path "ilmn=", and unknown tag "illm=a.bam".
+    for (bad_spec, label) in [
+        (
+            format!(
+                "{}|{}|{}",
+                bam_a.display(),
+                bam_b.display(),
+                bam_a.display()
+            ),
+            "multi-pipe",
+        ),
+        ("ilmn=".to_string(), "empty-path"),
+        (format!("illm={}", bam_a.display()), "unknown-tag"),
+    ] {
+        let out_bad = vardictrust_bin()
+            .arg("-G")
+            .arg(&fa)
+            .arg("--input")
+            .arg(&bad_spec)
+            .args(["-R", "chr1:1-50", "--compat=off"])
+            .output()
+            .expect("run invalid --input");
+        assert!(
+            !out_bad.status.success(),
+            "expected error for {label} ({bad_spec})"
+        );
+        let err_bad = String::from_utf8_lossy(&out_bad.stderr);
+        assert!(
+            err_bad.contains("--input") || err_bad.contains("tag") || err_bad.contains("path"),
+            "expected actionable CLI parse error for {label}, got: {err_bad}"
+        );
+    }
+}

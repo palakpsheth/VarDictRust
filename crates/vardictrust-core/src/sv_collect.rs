@@ -416,6 +416,8 @@ pub struct BorrowedSvRead<'a> {
     pub nm: Option<i32>,
     /// Tumor vs Normal sample origin.
     pub color: SampleColor,
+    /// Optional sequencing platform tag (`Some` strictly when `config.hybrid_active()`).
+    pub platform: Option<crate::hybrid::PlatformTag>,
 }
 
 /// Deterministic 128-bit hash + tier + scalar priority key ordering reads inside a reservoir [`BTreeMap`].
@@ -484,10 +486,8 @@ pub struct CollectedSvRead {
     mate_mapq: Option<u8>,
     color: SampleColor,
     stratum: ReadStratum,
-    is_rev: bool,
-    is_placed_oea: bool,
-    is_short_clip_recount_only: bool,
-    has_internal_indel_or_hard_clip: bool,
+    packed_flags: u8,
+    platform: Option<crate::hybrid::PlatformTag>,
     lead_soft_clip_bp: u16,
     trail_soft_clip_bp: u16,
     seq: Box<[u8]>,
@@ -598,6 +598,11 @@ impl CollectedSvRead {
             read.mapq
         };
 
+        let packed_flags = u8::from((read.flags & 0x0010) != 0)
+            | (u8::from(is_placed_oea) << 1)
+            | (u8::from(is_short_clip_recount_only) << 2)
+            | (u8::from(clip_summary.2) << 3);
+
         Self {
             pos: read.pos,
             end_pos,
@@ -607,10 +612,8 @@ impl CollectedSvRead {
             mate_mapq: read.mate_mapq,
             color: read.color,
             stratum,
-            is_rev: (read.flags & 0x0010) != 0,
-            is_placed_oea,
-            is_short_clip_recount_only,
-            has_internal_indel_or_hard_clip: clip_summary.2,
+            packed_flags,
+            platform: read.platform,
             lead_soft_clip_bp: clip_summary.0,
             trail_soft_clip_bp: clip_summary.1,
             seq,
@@ -699,14 +702,14 @@ impl CollectedSvRead {
     #[inline]
     #[must_use]
     pub const fn is_rev(&self) -> bool {
-        self.is_rev
+        (self.packed_flags & (1 << 0)) != 0
     }
 
     /// `true` when collected via opt-in placed-OEA pass-through.
     #[inline]
     #[must_use]
     pub const fn is_placed_oea(&self) -> bool {
-        self.is_placed_oea
+        (self.packed_flags & (1 << 1)) != 0
     }
 
     /// Deterministic 64-bit `QNAME` digest.
@@ -721,14 +724,21 @@ impl CollectedSvRead {
     #[inline]
     #[must_use]
     pub const fn is_short_clip_recount_only(&self) -> bool {
-        self.is_short_clip_recount_only
+        (self.packed_flags & (1 << 2)) != 0
     }
 
     /// `true` when the CIGAR contained any hard-clip or internal indel/skip operation.
     #[inline]
     #[must_use]
     pub const fn has_internal_indel_or_hard_clip(&self) -> bool {
-        self.has_internal_indel_or_hard_clip
+        (self.packed_flags & (1 << 3)) != 0
+    }
+
+    /// Optional sequencing platform tag (`Some` strictly when `config.hybrid_active()`).
+    #[inline]
+    #[must_use]
+    pub const fn platform(&self) -> Option<crate::hybrid::PlatformTag> {
+        self.platform
     }
 
     /// Leading 5' soft-clip length in bp (`0` for unclipped or placed-OEA reads).
@@ -840,7 +850,7 @@ impl SvWindow {
         let ev_b = ev_read.byte_footprint();
         sr.used_bytes = sr.used_bytes.saturating_sub(ev_b);
         let mut removed_oea = false;
-        if ev_read.is_placed_oea {
+        if ev_read.is_placed_oea() {
             let ev_dedup = (ev_read.color, ev_read.qname_hash, ev_read.flags & 0x00C0);
             if self.oea_seen.remove(&ev_dedup).is_some() {
                 removed_oea = true;
@@ -915,7 +925,7 @@ impl SvWindow {
         self.sv
             .reads
             .values()
-            .filter(|r| !r.is_short_clip_recount_only)
+            .filter(|r| !r.is_short_clip_recount_only())
             .count()
     }
 
@@ -955,7 +965,7 @@ impl SvWindow {
         self.sv
             .reads
             .values()
-            .filter(|r| r.color == color && !r.is_short_clip_recount_only)
+            .filter(|r| r.color == color && !r.is_short_clip_recount_only())
             .count()
     }
 
@@ -1030,7 +1040,7 @@ impl SvWindow {
                 r.end_pos,
                 r.stratum,
                 r.color,
-                r.is_placed_oea,
+                r.is_placed_oea(),
                 r.flags,
                 r.qname_hash,
                 **k,
@@ -1508,6 +1518,9 @@ impl LocalSvCollector {
         index: Option<&RefKmerIndex>,
         force_recount_only: bool,
     ) -> ObserveOutcome {
+        if record.platform == Some(crate::hybrid::PlatformTag::Rna) {
+            return ObserveOutcome::FilteredFlagsOrUnmapped;
+        }
         match record.reference_name.as_deref() {
             Some(rn) if rn == self.chr => {}
             _ => {
@@ -1559,6 +1572,7 @@ impl LocalSvCollector {
             inter_chrom_mate,
             nm: record.nm,
             color,
+            platform: record.platform,
         };
         self.observe_read_inner(borrowed, index, force_recount_only)
     }
@@ -2718,6 +2732,7 @@ mod tests {
             inter_chrom_mate: false,
             nm: Some(base_r.nm),
             color: SampleColor::Tumor,
+            platform: None,
         };
 
         // Empty, `*`, and `> MAX_READ_LEN_BP` (`4,097 bp` cycled real FLT3) rejected.
@@ -2862,6 +2877,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -2885,6 +2901,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Normal,
+                    platform: None,
                 },
                 None
             ),
@@ -2908,6 +2925,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -3060,6 +3078,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(sr.nm),
                 color: SampleColor::Tumor,
+                platform: None,
             };
             assert_eq!(
                 flt3_col.classify_stratum(&b, false, None),
@@ -3081,6 +3100,7 @@ mod tests {
             inter_chrom_mate: false,
             nm: Some(0),
             color: SampleColor::Tumor,
+            platform: None,
         };
         assert_eq!(
             flt3_col.classify_stratum(&unclipped_itd, false, None),
@@ -3109,6 +3129,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(calr_r.nm),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 false,
                 None
@@ -3351,6 +3372,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(t.nm),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -3440,6 +3462,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(0),
                 color: SampleColor::Tumor,
+                platform: None,
             },
             None,
         );
@@ -3506,6 +3529,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(tmpl.nm),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -3549,6 +3573,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(tmpl.nm),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -3692,6 +3717,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(200),
                 color: SampleColor::Tumor,
+                platform: None,
             },
             None,
         );
@@ -3743,6 +3769,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(3_000),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -3811,6 +3838,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(0),
                 color: SampleColor::Tumor,
+                platform: None,
             };
             let k = ReservoirKey::compute(tight_cfg.reservoir_seed, &br);
             min_unfittable_prio = Some(min_unfittable_prio.map_or(k, |cur| cur.min(k)));
@@ -3834,6 +3862,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
             );
             min_fittable_prio = Some(min_fittable_prio.map_or(k, |cur| cur.min(k)));
@@ -3861,6 +3890,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(0),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None
                 ),
@@ -3884,6 +3914,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -3906,6 +3937,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -3925,6 +3957,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -4000,6 +4033,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(0),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -4072,6 +4106,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(0),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -4142,6 +4177,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -4169,6 +4205,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 };
                 (ReservoirKey::compute(oea_cap_cfg.reservoir_seed, &br), i)
             })
@@ -4205,6 +4242,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: None,
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -4227,6 +4265,7 @@ mod tests {
                             inter_chrom_mate: false,
                             nm: None,
                             color: SampleColor::Tumor,
+                            platform: None,
                         },
                         None
                     ),
@@ -4465,6 +4504,7 @@ mod tests {
             inter_chrom_mate: false,
             nm: None,
             color: SampleColor::Tumor,
+            platform: None,
         };
         assert_eq!(oea_with_cigar, oea_with_cigar.clone());
         let accepted_out = check_cigar.observe_read(oea_with_cigar, None);
@@ -4494,6 +4534,7 @@ mod tests {
             inter_chrom_mate: false,
             nm: Some(0),
             color: SampleColor::Tumor,
+            platform: None,
         };
         let rejected_out = check_cigar.observe_read(mapped_empty_cigar, None);
         assert_eq!(rejected_out, ObserveOutcome::RejectedInvalidCoordsOrCigar);
@@ -4557,6 +4598,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 };
                 let k = ReservoirKey::compute(cfg.reservoir_seed, &br);
                 if after.is_some_and(|lo| k <= lo) {
@@ -4654,6 +4696,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -4673,6 +4716,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -4699,6 +4743,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -4728,6 +4773,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -4766,6 +4812,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -4820,6 +4867,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -4878,6 +4926,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: if is_oea { None } else { Some(0) },
                     color: SampleColor::Tumor,
+                    platform: None,
                 };
                 let k = ReservoirKey::compute(base_cfg.reservoir_seed, &br);
                 if after.is_some_and(|lo| k <= lo) {
@@ -4926,6 +4975,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: if is_oea { None } else { Some(0) },
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -5002,6 +5052,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: if is_oea { None } else { Some(0) },
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -5084,6 +5135,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 };
                 let k = ReservoirKey::compute(cfg.reservoir_seed, &br);
                 if after.is_some_and(|lo| k <= lo) {
@@ -5140,6 +5192,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(0),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -5225,6 +5278,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -5271,6 +5325,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None
             ),
@@ -5498,6 +5553,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 };
                 let k_sv = ReservoirKey::compute(cfg.reservoir_seed, &br_sv);
                 best_sv = Some(best_sv.map_or(k_sv, |cur| cur.min(k_sv)));
@@ -5522,6 +5578,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 };
                 let k_wt = ReservoirKey::compute(cfg.reservoir_seed, &br_wt);
                 win_reads.push(AttackRead {
@@ -5580,6 +5637,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(0),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -5679,6 +5737,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -5699,6 +5758,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Normal,
+                    platform: None,
                 },
                 None,
             );
@@ -5718,6 +5778,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(0),
                 color: SampleColor::Tumor,
+                platform: None,
             },
             None,
         );
@@ -5739,6 +5800,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -5757,6 +5819,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(0),
                 color: SampleColor::Normal,
+                platform: None,
             },
             None,
         );
@@ -5843,6 +5906,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -5870,6 +5934,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -5932,6 +5997,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(0),
                 color: SampleColor::Tumor,
+                platform: None,
             };
             let rk = ReservoirKey::compute_tiered(DEFAULT_RESERVOIR_SEED, &br_rec, true);
             min_recount_key = Some(min_recount_key.map_or(rk, |cur| cur.min(rk)));
@@ -5956,6 +6022,7 @@ mod tests {
                 inter_chrom_mate: false,
                 nm: Some(0),
                 color: SampleColor::Tumor,
+                platform: None,
             };
             let dk = ReservoirKey::compute_tiered(DEFAULT_RESERVOIR_SEED, &br, false);
             assert!(
@@ -6053,6 +6120,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -6072,6 +6140,7 @@ mod tests {
                         inter_chrom_mate: false,
                         nm: Some(0),
                         color: SampleColor::Tumor,
+                        platform: None,
                     },
                     None,
                 );
@@ -6137,6 +6206,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: Some(0),
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
@@ -6154,6 +6224,7 @@ mod tests {
                     inter_chrom_mate: false,
                     nm: None,
                     color: SampleColor::Tumor,
+                    platform: None,
                 },
                 None,
             );
