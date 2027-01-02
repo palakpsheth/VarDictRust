@@ -43,6 +43,9 @@ const GNU_ONLY_LONG_FLAGS_SINGLE_DASH: &[&str] = &[
     "-methylation",
     "-hotspot",
     "-sv",
+    "-sv-tandem-repeats",
+    "-sv-blacklist",
+    "-sv-rmsk",
     "-vcf-pval",
     "-min-splitreads",
     "-no-pstd-filter",
@@ -264,6 +267,9 @@ fn takes_mandatory_next_token(arg: &str, next: Option<&str>) -> bool {
             | "--adaptor"
             | "--output"
             | "--stats-json"
+            | "--sv-tandem-repeats"
+            | "--sv-blacklist"
+            | "--sv-rmsk"
             | "--vcf-pval"
             | "--min-splitreads"
             | "--vcf-af"
@@ -1640,6 +1646,34 @@ pub struct Cli {
     )]
     pub sv: Vec<String>,
 
+    /// Optional BED/BED.gz tandem-repeat track for repeat-bounded SV clustering and `INFO/SV_TRF` annotation (requires --sv=local|graph|full under --compat=off; #241).
+    #[arg(
+        long = "sv-tandem-repeats",
+        value_name = "BED",
+        num_args = 1,
+        help_heading = "Structural Variants & Complex Indels"
+    )]
+    pub sv_tandem_repeats: Option<String>,
+
+    /// Optional BED/BED.gz blacklist track for soft `FILTER=Blacklist` annotation on SVs (requires --sv=local|graph|full under --compat=off; never hard-drops calls; #241).
+    #[arg(
+        long = "sv-blacklist",
+        value_name = "BED",
+        num_args = 1,
+        help_heading = "Structural Variants & Complex Indels"
+    )]
+    pub sv_blacklist: Option<String>,
+
+    /// Optional repeatable BED/BED.gz RepeatMasker track(s) for `INFO/SV_RMSK` annotation and Rule M-RMSK donor repeat collapse (requires --sv=local|graph|full under --compat=off; #241).
+    #[arg(
+        long = "sv-rmsk",
+        value_name = "BED",
+        num_args = 1,
+        action = clap::ArgAction::Append,
+        help_heading = "Structural Variants & Complex Indels"
+    )]
+    pub sv_rmsk: Vec<String>,
+
     /// SV minimum length. [default: 1000]
     #[arg(
         short = 'L',
@@ -2421,6 +2455,14 @@ impl Cli {
                 base.hybrid_bam2_inputs
             },
             pre_vcf_audit: None,
+            sv_tandem_repeats: self.sv_tandem_repeats.clone().or(base.sv_tandem_repeats),
+            sv_blacklist: self.sv_blacklist.clone().or(base.sv_blacklist),
+            sv_rmsk: if !self.sv_rmsk.is_empty() {
+                self.sv_rmsk.clone()
+            } else {
+                base.sv_rmsk
+            },
+            sv_tracks: base.sv_tracks,
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;
@@ -2676,7 +2718,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 99);
+        assert_eq!(cmd.get_arguments().count(), 102);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -5344,7 +5386,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 99);
+        assert_eq!(Cli::command().get_arguments().count(), 102);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5562,9 +5604,9 @@ mod tests {
             "8-col amplicon BED must auto-satisfy -sp without -a, got: {run_err_8}"
         );
 
-        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 99
+        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 102
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 99);
+        assert_eq!(cmd.get_arguments().count(), 102);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {

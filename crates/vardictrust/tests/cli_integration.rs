@@ -713,3 +713,347 @@ fn test_cli_preset_somatic_headers_defaults_and_overrides() {
         "expected parity conflict error"
     );
 }
+
+/// Real-data provenance: `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr10.LGDEL3.bam`
+/// against `VarDictJava/testdata/fastas/hg19.fa` (`chr10:127187158-127201055`, emitting reciprocal
+/// `PASS` `SVTYPE=BND` pairs `VRBND_1` `127190681 <-> 127197219` and `VRBND_2` `127191657 <-> 127197237`
+/// alongside the `PASS` SNV at `chr10:127191355 T>C`). Synthetic BED intervals wrap those real
+/// coordinates to verify opt-in `#241` track wiring end-to-end.
+#[test]
+fn cli_sv_tracks_headers_annotations_blacklist_tiling_and_guards() {
+    ensure_fastas_converted();
+    let droot = data_root();
+    let ref_hg19 = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+    let lgdel3_bam = droot.join(
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr10.LGDEL3.bam",
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trf_bed = dir.path().join("trf.bed");
+    let blk_bed = dir.path().join("blacklist.bed");
+    let rmsk_bed = dir.path().join("hg19_ucsc_rmsk_LINE.bed");
+    let bad_bed = dir.path().join("bad.bed");
+    let stats_json = dir.path().join("stats.json");
+    // Cover only VRBND_1_1 (127190681) and the real SNV (127191355); leave VRBND_2 uncovered.
+    let intervals = "chr10\t127190600\t127190800\nchr10\t127191300\t127191400\n";
+    std::fs::write(&trf_bed, intervals).expect("write trf");
+    std::fs::write(
+        &blk_bed,
+        "chr10\t127190600\t127190800\tHigh Signal Region\nchr10\t127191300\t127191400\tHigh Signal Region\n",
+    )
+    .expect("write blk");
+    std::fs::write(&rmsk_bed, intervals).expect("write rmsk");
+    std::fs::write(&bad_bed, "chr10\t500\t100\n").expect("write bad");
+
+    // 1. Baseline (--compat=off --sv=graph, no tracks): zero SV track headers or tags; both BNDs PASS.
+    let base_out = vardictrust_bin()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&lgdel3_bam)
+        .args([
+            "--compat=off",
+            "--sv=graph",
+            "-R",
+            "chr10:127187158-127201055",
+            "-f",
+            "0.001",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run baseline lgdel3");
+    assert!(
+        base_out.status.success(),
+        "baseline failed: {}",
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    let base_vcf = String::from_utf8(base_out.stdout).expect("utf8 base vcf");
+    assert!(!base_vcf.contains("ID=SV_TRF"));
+    assert!(!base_vcf.contains("ID=SV_RMSK"));
+    assert!(!base_vcf.contains("ID=Blacklist"));
+    assert!(!base_vcf.contains(";SV_TRF"));
+    assert!(!base_vcf.contains(";SV_RMSK="));
+    for id in ["VRBND_1_1", "VRBND_1_2", "VRBND_2_1", "VRBND_2_2"] {
+        let row = base_vcf
+            .lines()
+            .find(|l| !l.starts_with('#') && l.split('\t').nth(2) == Some(id))
+            .unwrap_or_else(|| panic!("missing baseline {id}:\n{base_vcf}"));
+        assert_eq!(row.split('\t').nth(6), Some("PASS"), "expected PASS: {row}");
+    }
+
+    // 2. With all 3 tracks: headers, symmetric VRBND_1 tagging, untouched VRBND_2 and SNV, stderr + stats-json.
+    let trk_out = vardictrust_bin()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&lgdel3_bam)
+        .arg("--sv-tandem-repeats")
+        .arg(&trf_bed)
+        .arg("--sv-blacklist")
+        .arg(&blk_bed)
+        .arg("--sv-rmsk")
+        .arg(&rmsk_bed)
+        .arg("--stats-json")
+        .arg(&stats_json)
+        .args([
+            "--compat=off",
+            "--sv=graph",
+            "-R",
+            "chr10:127187158-127201055",
+            "-f",
+            "0.001",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run tracked lgdel3");
+    assert!(
+        trk_out.status.success(),
+        "tracked run failed: {}",
+        String::from_utf8_lossy(&trk_out.stderr)
+    );
+    let trk_vcf = String::from_utf8(trk_out.stdout).expect("utf8 trk vcf");
+    let trk_err = String::from_utf8_lossy(&trk_out.stderr);
+    assert!(trk_vcf.contains("##INFO=<ID=SV_TRF,"));
+    assert!(trk_vcf.contains("##INFO=<ID=SV_RMSK,"));
+    assert!(trk_vcf.contains("##FILTER=<ID=Blacklist,"));
+
+    for id in ["VRBND_1_1", "VRBND_1_2"] {
+        let row = trk_vcf
+            .lines()
+            .find(|l| !l.starts_with('#') && l.split('\t').nth(2) == Some(id))
+            .unwrap_or_else(|| panic!("missing soft-filtered {id}:\n{trk_vcf}"));
+        let cols: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            cols[6], "Blacklist",
+            "expected FILTER=Blacklist on {id}: {row}"
+        );
+        assert!(
+            cols[7].contains(";SV_TRF"),
+            "expected ;SV_TRF on {id}: {row}"
+        );
+        assert!(
+            cols[7].contains(";SV_RMSK=LINE"),
+            "expected ;SV_RMSK=LINE on {id}: {row}"
+        );
+    }
+    for id in ["VRBND_2_1", "VRBND_2_2"] {
+        let row = trk_vcf
+            .lines()
+            .find(|l| !l.starts_with('#') && l.split('\t').nth(2) == Some(id))
+            .unwrap_or_else(|| panic!("missing uncovered {id}:\n{trk_vcf}"));
+        let cols: Vec<&str> = row.split('\t').collect();
+        assert_eq!(cols[6], "PASS", "expected PASS on {id}: {row}");
+        assert!(
+            !cols[7].contains(";SV_TRF"),
+            "unexpected ;SV_TRF on {id}: {row}"
+        );
+        assert!(
+            !cols[7].contains(";SV_RMSK="),
+            "unexpected ;SV_RMSK= on {id}: {row}"
+        );
+    }
+    let snv_row = trk_vcf
+        .lines()
+        .find(|l| {
+            !l.starts_with('#')
+                && l.split('\t').nth(1) == Some("127191355")
+                && l.split('\t').nth(3) == Some("T")
+                && l.split('\t').nth(4) == Some("C")
+        })
+        .expect("missing PASS SNV chr10:127191355 T>C");
+    let scols: Vec<&str> = snv_row.split('\t').collect();
+    assert_eq!(
+        scols[6], "PASS",
+        "SV tracks must never filter SNV: {snv_row}"
+    );
+    assert!(
+        !scols[7].contains(";SV_TRF"),
+        "SV tracks must never tag SNV: {snv_row}"
+    );
+    assert!(
+        !scols[7].contains(";SV_RMSK="),
+        "SV tracks must never tag SNV: {snv_row}"
+    );
+
+    assert!(
+        trk_err.contains("sv_blacklist_filtered"),
+        "expected stderr sv_caps warning mentioning sv_blacklist_filtered, got:\n{trk_err}"
+    );
+    let stats_txt = std::fs::read_to_string(&stats_json).expect("read stats json");
+    let blk_cnt: u64 = stats_txt
+        .split("\"sv_blacklist_filtered\":")
+        .nth(1)
+        .and_then(|s| s.trim_start().split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        blk_cnt, 2,
+        "expected sv_blacklist_filtered == 2 (VRBND_1_1 + VRBND_1_2) in stats.json: {stats_txt}"
+    );
+    assert!(
+        stats_txt.contains("chr10:127190681-127190681")
+            && stats_txt.contains("chr10:127197219-127197219"),
+        "expected both BND example loci in stats.json: {stats_txt}"
+    );
+
+    // 3. Tiled == Untiled bitwise identity with all 3 tracks enabled.
+    let tiled_out = vardictrust_bin()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&lgdel3_bam)
+        .arg("--sv-tandem-repeats")
+        .arg(&trf_bed)
+        .arg("--sv-blacklist")
+        .arg(&blk_bed)
+        .arg("--sv-rmsk")
+        .arg(&rmsk_bed)
+        .args([
+            "--compat=off",
+            "--sv=graph",
+            "--tile-size",
+            "4000",
+            "-R",
+            "chr10:127187158-127201055",
+            "-f",
+            "0.001",
+            "--threads=2",
+        ])
+        .output()
+        .expect("run tiled tracked lgdel3");
+    assert!(
+        tiled_out.status.success(),
+        "tiled run failed: {}",
+        String::from_utf8_lossy(&tiled_out.stderr)
+    );
+    let tiled_vcf = String::from_utf8(tiled_out.stdout).expect("utf8 tiled vcf");
+    assert_eq!(
+        trk_vcf, tiled_vcf,
+        "Tiled (--tile-size 4000) vs Untiled VCF must match byte-for-byte with SV tracks enabled"
+    );
+
+    // 4. --pass-only (-S) suppresses VRBND_1_1/VRBND_1_2 while retaining VRBND_2_1/VRBND_2_2
+    //    and records zero phantom sv_blacklist_filtered counts.
+    let po_stats = dir.path().join("po_stats.json");
+    let po_out = vardictrust_bin()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&lgdel3_bam)
+        .arg("--sv-blacklist")
+        .arg(&blk_bed)
+        .arg("--stats-json")
+        .arg(&po_stats)
+        .args([
+            "--compat=off",
+            "--sv=graph",
+            "--pass-only",
+            "-R",
+            "chr10:127187158-127201055",
+            "-f",
+            "0.001",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run pass-only tracked lgdel3");
+    assert!(po_out.status.success());
+    let po_stats_txt = std::fs::read_to_string(&po_stats).expect("read po_stats");
+    let po_blk_cnt: u64 = po_stats_txt
+        .split("\"sv_blacklist_filtered\":")
+        .nth(1)
+        .and_then(|s| s.trim_start().split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    assert_eq!(
+        po_blk_cnt, 0,
+        "expected zero phantom sv_blacklist_filtered under --pass-only: {po_stats_txt}"
+    );
+    let po_vcf = String::from_utf8(po_out.stdout).expect("utf8 pass-only vcf");
+    for id in ["VRBND_1_1", "VRBND_1_2"] {
+        assert!(
+            !po_vcf
+                .lines()
+                .any(|l| !l.starts_with('#') && l.split('\t').nth(2) == Some(id)),
+            "--pass-only must suppress Blacklist {id}:\n{po_vcf}"
+        );
+    }
+    for id in ["VRBND_2_1", "VRBND_2_2"] {
+        assert!(
+            po_vcf
+                .lines()
+                .any(|l| !l.starts_with('#') && l.split('\t').nth(2) == Some(id)),
+            "--pass-only must retain PASS {id}:\n{po_vcf}"
+        );
+    }
+
+    // 5. Negative CLI guards: --parity, missing --sv, --sv=off, missing file, malformed BED.
+    let missing_bed = dir.path().join("does_not_exist.bed");
+    for extra in [
+        vec!["--parity", "--sv-blacklist"],
+        vec!["--compat=off", "--sv-blacklist"],
+        vec!["--compat=off", "--sv=off", "--sv-blacklist"],
+    ] {
+        let mut cmd = vardictrust_bin();
+        cmd.arg("-G")
+            .arg(&ref_hg19)
+            .arg("-b")
+            .arg(&lgdel3_bam)
+            .args(&extra)
+            .arg(&blk_bed)
+            .args(["-R", "chr10:127187158-127201055"]);
+        let out = cmd.output().expect("run negative guard");
+        assert!(!out.status.success(), "expected failure for {extra:?}");
+    }
+    for bad in [&missing_bed, &bad_bed] {
+        let out = vardictrust_bin()
+            .arg("-G")
+            .arg(&ref_hg19)
+            .arg("-b")
+            .arg(&lgdel3_bam)
+            .arg("--sv-blacklist")
+            .arg(bad)
+            .args([
+                "--compat=off",
+                "--sv=graph",
+                "-R",
+                "chr10:127187158-127201055",
+            ])
+            .output()
+            .expect("run bad bed guard");
+        assert!(
+            !out.status.success(),
+            "expected failure for {}",
+            bad.display()
+        );
+    }
+
+    // 6. Paired somatic amplicon (--sv=local -a -b "T|N") loads tracks and fails fast on missing BED.
+    let pair_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let pair_bam = format!(
+        "{}|{}",
+        pair_dir.join("Zero_in_DUPSV_TUMOUR.bam").display(),
+        pair_dir.join("Zero_in_DUPSV_NORMAL.bam").display()
+    );
+    let amp_bed = dir.path().join("pair_amp.bed");
+    std::fs::write(
+        &amp_bed,
+        "chr19\t290742\t291636\tAMP1\t0\t.\t290762\t291616\n",
+    )
+    .expect("write amp bed");
+    let amp_missing = vardictrust_bin()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&pair_bam)
+        .arg(&amp_bed)
+        .arg("--sv-blacklist")
+        .arg(&missing_bed)
+        .args(["--compat=off", "--sv=local", "-a", "1:0.95", "-N", "T|N"])
+        .output()
+        .expect("run paired somatic amplicon missing BED");
+    assert!(
+        !amp_missing.status.success(),
+        "paired somatic amplicon must fail fast on missing --sv-blacklist BED"
+    );
+}

@@ -1838,6 +1838,14 @@ pub struct Config {
     pub hybrid_bam2_inputs: Vec<crate::hybrid::TaggedBamPath>,
     /// Opt-in per-run collector for `Issue #185` Gate G `FILTER=PreVcfDrop` soft-filtered rows (`Switch #67`).
     pub pre_vcf_audit: Option<std::sync::Arc<crate::pre_vcf_audit::PreVcfAuditCollector>>,
+    /// Opt-in BED/BED.gz tandem-repeat track for SV clustering & `INFO/SV_TRF` (`--sv-tandem-repeats`, `#241`).
+    pub sv_tandem_repeats: Option<String>,
+    /// Opt-in BED/BED.gz blacklist track for soft `FILTER=Blacklist` (`--sv-blacklist`, `#241`).
+    pub sv_blacklist: Option<String>,
+    /// Opt-in repeatable BED/BED.gz RepeatMasker track(s) for `INFO/SV_RMSK` & `M-RMSK` (`--sv-rmsk`, `#241`).
+    pub sv_rmsk: Vec<String>,
+    /// Pre-loaded shared [`crate::sv_tracks::SvTracks`] populated once at pipeline startup when any SV track is configured.
+    pub sv_tracks: Option<std::sync::Arc<crate::sv_tracks::SvTracks>>,
 }
 
 impl Default for Config {
@@ -1953,6 +1961,10 @@ impl Default for Config {
             hybrid_bam1_inputs: Vec::new(),
             hybrid_bam2_inputs: Vec::new(),
             pre_vcf_audit: None,
+            sv_tandem_repeats: None,
+            sv_blacklist: None,
+            sv_rmsk: Vec::new(),
+            sv_tracks: None,
         }
     }
 }
@@ -2522,6 +2534,16 @@ impl Config {
         Ok(())
     }
 
+    /// Returns `true` when any opt-in `#241` external SV track flag or preloaded catalog is configured.
+    #[inline]
+    #[must_use]
+    pub fn any_sv_track_configured(&self) -> bool {
+        self.sv_tandem_repeats.is_some()
+            || self.sv_blacklist.is_some()
+            || !self.sv_rmsk.is_empty()
+            || self.sv_tracks.is_some()
+    }
+
     /// Validates [`Self::sv_mode`] compatibility and mode guards, and reconciles
     /// [`SvMode::Off`] with [`Self::no_sv`].
     ///
@@ -2539,6 +2561,23 @@ impl Config {
     /// - (`graph` / `full` only) amplicon mode (`-a`, `--preset amplicon`, or an auto-detected
     ///   8-column amplicon BED) or `--emit-intermediate`.
     pub fn validate_sv_mode(&mut self) -> Result<(), crate::types::VardictError> {
+        if self.any_sv_track_configured() {
+            if self.compat.target == CompatTarget::VardictJava183 {
+                return Err(crate::types::VardictError::Unsupported(
+                    "--sv-tandem-repeats/--sv-blacklist/--sv-rmsk cannot be combined with --compat=vardictjava/--parity"
+                        .to_string(),
+                ));
+            }
+            if !self.sv_mode.is_new_engine() {
+                if self.sv_mode == SvMode::Off {
+                    self.no_sv = true;
+                }
+                return Err(crate::types::VardictError::Unsupported(
+                    "--sv-tandem-repeats/--sv-blacklist/--sv-rmsk require --sv=local|graph|full"
+                        .to_string(),
+                ));
+            }
+        }
         if self.sv_mode == SvMode::Off {
             self.no_sv = true;
             return Ok(());

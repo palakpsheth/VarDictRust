@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (1322 total:
-1014 core lib + 110 corpus_parity + 101 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 6 audit integration + 43 CLI bin + 43 CLI integration binary
+Verifies that all version-bearing files, workspace test counts (1328 total:
+1019 core lib + 110 corpus_parity + 101 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 6 audit integration + 43 CLI bin + 44 CLI integration binary
 tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
 SHA-256 manifests are synchronized for a target release version and phase.
 """
@@ -30,14 +30,14 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
 
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1322,
-    "core_lib": 1014,
+    "total_workspace": 1328,
+    "core_lib": 1019,
     "corpus_parity": 110,
     "engine_behavior": 101,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
     "cli_bin": 43,
-    "cli_integration": 43,
+    "cli_integration": 44,
     "audit_integration": 6,
     "harness_self_tests": 43,
     "harness_self_tests_sh": 26,
@@ -408,7 +408,7 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 99
+EXPECTED_CLI_FLAG_COUNT = 102
 EXPECTED_COMPAT_SWITCH_COUNT = 68
 
 
@@ -1427,7 +1427,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 99-flag / 7-group, 68-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 102-flag / 7-group, 68-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins

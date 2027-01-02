@@ -393,7 +393,7 @@ macro_rules! count {
 pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
 
 /// Total number of evidence-limiting `--sv` / auxiliary-tag / audit resource cap categories.
-pub const NUM_SV_EVIDENCE_CAPS: usize = 22;
+pub const NUM_SV_EVIDENCE_CAPS: usize = 23;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -455,10 +455,12 @@ pub enum SvCapCategory {
     SinkGuardLegacyRescanWindows = 20,
     /// Pre-VCF soft-filter audit records dropped after reaching `MAX_AUDIT_RECORDS_TOTAL = 200,000` (`Issue #185`, Switch `#67`).
     PreVcfDropAuditCapped = 21,
+    /// SV records tagged with soft `FILTER=Blacklist` via user-supplied `--sv-blacklist` (`Issue #241`).
+    SvBlacklistFiltered = 22,
 }
 
 impl SvCapCategory {
-    /// All 22 evidence-limiting resource cap categories in canonical index order.
+    /// All 23 evidence-limiting resource cap categories in canonical index order.
     pub const ALL: [Self; NUM_SV_EVIDENCE_CAPS] = [
         Self::SinkGuardLocalWindows,
         Self::SinkGuardPass2Windows,
@@ -482,6 +484,7 @@ impl SvCapCategory {
         Self::SvCollectorOrSinkEvicted,
         Self::SinkGuardLegacyRescanWindows,
         Self::PreVcfDropAuditCapped,
+        Self::SvBlacklistFiltered,
     ];
 
     /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
@@ -511,6 +514,7 @@ impl SvCapCategory {
             Self::SvCollectorOrSinkEvicted => "sv_collector_or_sink_evicted",
             Self::SinkGuardLegacyRescanWindows => "sink_guard_legacy_rescan_windows",
             Self::PreVcfDropAuditCapped => "pre_vcf_drop_audit_capped",
+            Self::SvBlacklistFiltered => "sv_blacklist_filtered",
         }
     }
 
@@ -559,10 +563,11 @@ impl SvCapCategory {
                 "crai_sv_rescan_hard_skip_slices_1kb=64/bam_pass2_sink=dynamic"
             }
             Self::PreVcfDropAuditCapped => "MAX_AUDIT_RECORDS_TOTAL=200000",
+            Self::SvBlacklistFiltered => "--sv-blacklist soft FILTER=Blacklist",
         }
     }
 
-    /// Numeric index into the 22-element [`SvCapTelemetry`] counter array.
+    /// Numeric index into the 23-element [`SvCapTelemetry`] counter array.
     #[inline(always)]
     #[must_use]
     pub const fn index(self) -> usize {
@@ -779,7 +784,8 @@ impl SvCapTelemetry {
             .load(Ordering::Relaxed)
     }
 
-    /// Returns `true` iff any of the 20 evidence-limiting cap categories has count `> 0`.
+    /// Returns `true` iff any of the 23 tracked categories (22 evidence-limiting resource caps +
+    /// soft `sv_blacklist_filtered`) has count `> 0`.
     ///
     /// Informational counters (`local_wt_reads_downsampled`, `poa_clusters_subsampled`,
     /// `sink_untripped_bins_evicted`, `asm_snp_bubble_dedup_capped_windows`) never set `any_triggered`.
@@ -808,10 +814,20 @@ impl SvCapTelemetry {
             return None;
         }
         let map = self.example_loci.lock().unwrap_or_else(|e| e.into_inner());
+        let only_blacklist = SvCapCategory::ALL
+            .iter()
+            .copied()
+            .all(|cat| cat == SvCapCategory::SvBlacklistFiltered || self.count(cat) == 0);
         let mut out = String::with_capacity(256);
-        out.push_str(
-            "vardictrust: warning: --sv resource cap(s) reached; SV sensitivity may be reduced in affected loci (use --stats-json <path> for full machine-readable counts):\n",
-        );
+        if only_blacklist {
+            out.push_str(
+                "vardictrust: info: --sv-blacklist soft-filtered SV record(s) with FILTER=Blacklist (use --stats-json <path> for full machine-readable counts):\n",
+            );
+        } else {
+            out.push_str(
+                "vardictrust: warning: --sv resource cap(s) reached; SV sensitivity may be reduced in affected loci (use --stats-json <path> for full machine-readable counts):\n",
+            );
+        }
         for cat in SvCapCategory::ALL {
             let cnt = self.count(cat);
             if cnt == 0 {
@@ -985,7 +1001,7 @@ mod tests {
 
     #[test]
     fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
-        assert_eq!(NUM_SV_EVIDENCE_CAPS, 22);
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 23);
         assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
         assert_eq!(
             SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
@@ -1007,6 +1023,11 @@ mod tests {
         assert_eq!(
             SvCapCategory::PreVcfDropAuditCapped.cap_limit_label(),
             "MAX_AUDIT_RECORDS_TOTAL=200000"
+        );
+        assert_eq!(SvCapCategory::SvBlacklistFiltered.index(), 22);
+        assert_eq!(
+            SvCapCategory::SvBlacklistFiltered.name(),
+            "sv_blacklist_filtered"
         );
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);

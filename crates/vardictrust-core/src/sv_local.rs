@@ -381,6 +381,7 @@ fn build_long_read_collector(
         ..DEFAULT_LONG_READ_COLLECTOR_CONFIG
     };
     LongReadSvCollector::new(chr, tile_start, tile_end, lr_cfg)
+        .map(|col| col.with_sv_tracks(config.sv_tracks.clone()))
 }
 
 /// Builds a bounded [`LocalSvContext`] for `[tile_start, tile_end]` with placed OEA enabled.
@@ -1149,6 +1150,7 @@ fn payload_kmer_jaccard_ge_half(a: &[u8], b: &[u8]) -> bool {
 
 fn dedup_symbolic_same_pos_candidates(
     items: Vec<(DiscoveredCandidate, PlantSpec)>,
+    trf_intervals: Option<&[(u32, u32)]>,
 ) -> Vec<(DiscoveredCandidate, PlantSpec)> {
     const MAX_SYM_LEN_DIFF_BP: u32 = 16;
     let mut kept: Vec<(DiscoveredCandidate, PlantSpec)> = Vec::with_capacity(items.len());
@@ -1157,7 +1159,14 @@ fn dedup_symbolic_same_pos_candidates(
             let cand_len = cand.event.sv_len.unsigned_abs();
             if let Some(pos_idx) = kept.iter().position(|(k_cand, k_spec)| {
                 k_spec.desc_key.contains('<')
-                    && k_spec.target_pos == spec.target_pos
+                    && (k_spec.target_pos == spec.target_pos
+                        || trf_intervals.is_some_and(|trf| {
+                            crate::sv_tracks::same_trf_cluster_interval(
+                                trf,
+                                u32::try_from(k_spec.target_pos.max(0)).unwrap_or(0),
+                                u32::try_from(spec.target_pos.max(0)).unwrap_or(0),
+                            )
+                        }))
                     && k_spec.sv_tag == spec.sv_tag
                     && k_cand.event.sv_len.unsigned_abs().abs_diff(cand_len) <= MAX_SYM_LEN_DIFF_BP
             }) {
@@ -1228,9 +1237,18 @@ pub(crate) fn run_local_sv_single(
             config,
         )?
     };
+    let trf_intervals = config
+        .sv_tracks
+        .as_deref()
+        .and_then(|t| t.trf_intervals_for_chr(chr));
     if has_lr_clusters {
         merge_local_sv_summaries(&mut summary, &poa_summary);
-        merge_poa_into_deduped(&mut deduped, poa_deduped, config.has_hybrid_long_read());
+        merge_poa_into_deduped(
+            &mut deduped,
+            poa_deduped,
+            config.has_hybrid_long_read(),
+            trf_intervals,
+        );
     }
 
     let eff_min_af = config.freq.max(0.0);
@@ -1251,7 +1269,7 @@ pub(crate) fn run_local_sv_single(
         };
         resolved_cands.push((cand, spec));
     }
-    for (cand, spec) in dedup_symbolic_same_pos_candidates(resolved_cands) {
+    for (cand, spec) in dedup_symbolic_same_pos_candidates(resolved_cands, trf_intervals) {
         let owning_range = var_data.owning_range;
         let split_parent_start = var_data.split_parent_start;
         let col_start = ctx.collector.tile_start();
@@ -1538,9 +1556,18 @@ pub(crate) fn run_local_sv_somatic_with_hybrid_ref_cov(
             config,
         )?
     };
+    let trf_intervals = config
+        .sv_tracks
+        .as_deref()
+        .and_then(|t| t.trf_intervals_for_chr(chr));
     if has_lr_clusters {
         merge_local_sv_summaries(&mut summary, &poa_summary);
-        merge_poa_into_deduped(&mut deduped, poa_deduped, config.has_hybrid_long_read());
+        merge_poa_into_deduped(
+            &mut deduped,
+            poa_deduped,
+            config.has_hybrid_long_read(),
+            trf_intervals,
+        );
     }
     if deduped.is_empty() {
         return Ok(summary);
@@ -1583,7 +1610,7 @@ pub(crate) fn run_local_sv_somatic_with_hybrid_ref_cov(
         };
         resolved_cands.push((cand, spec));
     }
-    for (cand, spec) in dedup_symbolic_same_pos_candidates(resolved_cands) {
+    for (cand, spec) in dedup_symbolic_same_pos_candidates(resolved_cands, trf_intervals) {
         let owning_range = var_data2.owning_range;
         let split_parent_start = var_data2.split_parent_start;
         let reg_start = builder_region.start;
@@ -4689,10 +4716,14 @@ fn discover_candidates_with_poa(
         }
 
         if !poa_deduped.is_empty() {
+            let trf_intervals = config
+                .sv_tracks
+                .as_deref()
+                .and_then(|t| t.trf_intervals_for_chr(chr));
             window_events.retain(|_, w_cand| {
                 !poa_deduped
                     .values()
-                    .any(|poa_cand| poa_cand_covers_event(poa_cand, &w_cand.event))
+                    .any(|poa_cand| poa_cand_covers_event(poa_cand, &w_cand.event, trf_intervals))
             });
         }
         if window_events.is_empty() {
@@ -7414,7 +7445,11 @@ fn merge_local_sv_summaries(dst: &mut LocalSvSummary, add: &LocalSvSummary) {
 }
 
 #[inline]
-fn poa_cand_covers_event(poa_cand: &DiscoveredCandidate, ev: &AlignedSvEvent) -> bool {
+fn poa_cand_covers_event(
+    poa_cand: &DiscoveredCandidate,
+    ev: &AlignedSvEvent,
+    trf_intervals: Option<&[(u32, u32)]>,
+) -> bool {
     if ev.kind == SvEventKind::Inversion
         || poa_cand.event.kind == SvEventKind::Inversion
         || ev.sv_len == 0
@@ -7441,14 +7476,24 @@ fn poa_cand_covers_event(poa_cand: &DiscoveredCandidate, ev: &AlignedSvEvent) ->
         lo = lo.min(w_lo.0);
         hi = hi.max(w_hi.0);
     }
-    ev.pos.0 >= lo.saturating_sub(DEFAULT_CLUSTER_POS_TOL_BP)
+    if ev.pos.0 >= lo.saturating_sub(DEFAULT_CLUSTER_POS_TOL_BP)
         && ev.pos.0 <= hi.saturating_add(DEFAULT_CLUSTER_POS_TOL_BP)
+    {
+        return true;
+    }
+    trf_intervals.is_some_and(|trf| {
+        crate::sv_tracks::same_trf_cluster_interval(trf, poa_cand.event.pos.0, ev.pos.0)
+            || poa_cand.poa_cluster_anchor_pos.is_some_and(|anc| {
+                crate::sv_tracks::same_trf_cluster_interval(trf, anc.0, ev.pos.0)
+            })
+    })
 }
 
 fn merge_poa_into_deduped(
     deduped: &mut BTreeMap<CanonicalEventKey, DiscoveredCandidate>,
     poa_deduped: BTreeMap<CanonicalEventKey, DiscoveredCandidate>,
     hybrid_lr_leads: bool,
+    trf_intervals: Option<&[(u32, u32)]>,
 ) {
     for (poa_key, mut poa_cand) in poa_deduped {
         let poa_total = poa_cand
@@ -7459,7 +7504,7 @@ fn merge_poa_into_deduped(
         let mut remove_keys: Vec<CanonicalEventKey> = Vec::new();
         let mut beaten_by_key: Option<CanonicalEventKey> = None;
         for (ex_key, ex_cand) in deduped.iter() {
-            if !poa_cand_covers_event(&poa_cand, &ex_cand.event) {
+            if !poa_cand_covers_event(&poa_cand, &ex_cand.event, trf_intervals) {
                 continue;
             }
             let ex_total = ex_cand
@@ -16688,7 +16733,8 @@ mod tests {
                 },
             )
         };
-        let ded = dedup_symbolic_same_pos_candidates(vec![mk_cand(1239, 3), mk_cand(1240, 4)]);
+        let ded =
+            dedup_symbolic_same_pos_candidates(vec![mk_cand(1239, 3), mk_cand(1240, 4)], None);
         assert_eq!(ded.len(), 1);
         assert_eq!(ded[0].0.event.sv_len, 1240);
     }
@@ -17470,7 +17516,7 @@ mod tests {
         deduped.insert(key.clone(), dbg_cand);
         let mut poa_deduped = BTreeMap::new();
         poa_deduped.insert(key.clone(), poa_cand);
-        merge_poa_into_deduped(&mut deduped, poa_deduped, true);
+        merge_poa_into_deduped(&mut deduped, poa_deduped, true, None);
         let winner = deduped.get(&key).expect("strong DBG winner preserved");
         assert!(
             !winner.from_long_read_poa,
