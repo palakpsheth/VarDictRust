@@ -286,7 +286,7 @@ COHORTS: list[dict[str, Any]] = [
     },
     {
         "dataset_id": "C16-D4",
-        "pod_id": "P6b",
+        "pod_id": "P6a",
         "claim_id": "C16",
         "ref_id": "GRCh38.d1.vd1",
         "ref_file": "GRCh38.d1.vd1.fa",
