@@ -12,20 +12,105 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-fn append_pre_vcf_drop_keeping_ampbias_last(cur: &str) -> String {
+pub(crate) fn append_filter_keeping_ampbias_last(cur: &str, tag: &str) -> String {
     if cur.is_empty() || cur == "PASS" || cur == "." {
-        return "PreVcfDrop".to_string();
+        return tag.to_string();
     }
-    if cur.split(';').any(|tok| tok == "PreVcfDrop") {
+    if cur.split(';').any(|tok| tok == tag) {
         return cur.to_string();
     }
     if cur == "AMPBIAS" {
-        return "PreVcfDrop;AMPBIAS".to_string();
+        return format!("{tag};AMPBIAS");
     }
     if let Some(prefix) = cur.strip_suffix(";AMPBIAS") {
-        return format!("{prefix};PreVcfDrop;AMPBIAS");
+        return format!("{prefix};{tag};AMPBIAS");
     }
-    format!("{cur};PreVcfDrop")
+    format!("{cur};{tag}")
+}
+
+fn append_pre_vcf_drop_keeping_ampbias_last(cur: &str) -> String {
+    append_filter_keeping_ampbias_last(cur, "PreVcfDrop")
+}
+
+#[derive(Clone, Copy)]
+struct SvTrackLocus<'a> {
+    chr: &'a str,
+    pos1: u32,
+    end1: u32,
+    mate_loc: Option<(&'a str, u32)>,
+    ref_a: &'a str,
+    alt_a: &'a str,
+}
+
+#[inline]
+fn is_sv_track_eligible_allele(config: &Config, ref_a: &str, alt_a: &str) -> bool {
+    if alt_a.starts_with('<') || alt_a.contains('[') || alt_a.contains(']') {
+        return true;
+    }
+    if !config.sv_mode.is_new_engine() || alt_a == "." {
+        return false;
+    }
+    let min_explicit_len = if config.effective_long_read_mode() {
+        30
+    } else {
+        50.min(usize::try_from(config.sv_min_len).unwrap_or(50))
+    };
+    ref_a.len().abs_diff(alt_a.len()) >= min_explicit_len
+}
+
+#[inline]
+fn sv_end_pos1(pos1: i32, ref_a: &str, alt_a: &str, raw_end: i32) -> u32 {
+    let p1 = u32::try_from(pos1.max(1)).unwrap_or(1);
+    if alt_a.starts_with('<') && alt_a != "<INS>" && raw_end > 0 {
+        return u32::try_from(raw_end).unwrap_or(p1).max(p1);
+    }
+    if alt_a.contains('[') || alt_a.contains(']') || alt_a == "<INS>" {
+        return p1;
+    }
+    p1.saturating_add(u32::try_from(ref_a.len().saturating_sub(1)).unwrap_or(0))
+}
+
+fn sv_blacklist_hit(config: &Config, locus: SvTrackLocus<'_>) -> bool {
+    let Some(tracks) = config.sv_tracks.as_deref() else {
+        return false;
+    };
+    if !tracks.has_blacklist() || !is_sv_track_eligible_allele(config, locus.ref_a, locus.alt_a) {
+        return false;
+    }
+    tracks.overlaps_blacklist(locus.chr, locus.pos1, locus.end1)
+        || locus
+            .mate_loc
+            .is_some_and(|(mc, mp)| tracks.overlaps_blacklist(mc, mp, mp))
+}
+
+fn append_sv_track_info(buf: &mut String, config: &Config, locus: SvTrackLocus<'_>) {
+    let Some(tracks) = config.sv_tracks.as_deref() else {
+        return;
+    };
+    if !is_sv_track_eligible_allele(config, locus.ref_a, locus.alt_a) {
+        return;
+    }
+    if tracks.has_tandem_repeats()
+        && (tracks.overlaps_trf(locus.chr, locus.pos1, locus.end1)
+            || locus
+                .mate_loc
+                .is_some_and(|(mc, mp)| tracks.overlaps_trf(mc, mp, mp)))
+    {
+        buf.push_str(";SV_TRF");
+    }
+    if tracks.has_rmsk() {
+        let cls = tracks
+            .rmsk_class_at(locus.chr, locus.pos1, locus.end1)
+            .or_else(|| {
+                locus
+                    .mate_loc
+                    .and_then(|(mc, mp)| tracks.rmsk_class_at(mc, mp, mp))
+            });
+        if let Some(lbl) = cls {
+            buf.push_str(";SV_RMSK=");
+            buf.push_str(lbl);
+        }
+    }
 }
 
 fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
@@ -1001,6 +1086,22 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
+    if config.sv_tandem_repeats.is_some()
+        || config
+            .sv_tracks
+            .as_deref()
+            .is_some_and(crate::sv_tracks::SvTracks::has_tandem_repeats)
+    {
+        writeln!(w, "{}", crate::sv_tracks::SV_TRF_INFO_HEADER)?;
+    }
+    if !config.sv_rmsk.is_empty()
+        || config
+            .sv_tracks
+            .as_deref()
+            .is_some_and(crate::sv_tracks::SvTracks::has_rmsk)
+    {
+        writeln!(w, "{}", crate::sv_tracks::SV_RMSK_INFO_HEADER)?;
+    }
     writeln!(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
@@ -1092,6 +1193,14 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
         for line in GRAPH_BND_FILTER_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.sv_blacklist.is_some()
+        || config
+            .sv_tracks
+            .as_deref()
+            .is_some_and(crate::sv_tracks::SvTracks::has_blacklist)
+    {
+        writeln!(w, "{}", crate::sv_tracks::SV_BLACKLIST_FILTER_HEADER)?;
     }
     if config.pre_vcf_drop_enabled() {
         writeln!(w, "{}", crate::pre_vcf_audit::PRE_VCF_DROP_FILTER_HEADER)?;
@@ -2484,6 +2593,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     amp: Option<(i32, i32, i32, bool)>,
     precomputed_ob: Option<OrientationBiasMetrics>,
     precomputed_nm: Option<crate::noise::PolymerNoiseMetrics>,
+    apply_sv_blacklist: bool,
     write_filter: F,
 ) -> (usize, usize) {
     buf.clear();
@@ -2603,8 +2713,30 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
     crate::util::push_i32(buf, qual_val);
     buf.push('\t');
+    let sv_pos1 = u32::try_from(variant.start_pos.max(1)).unwrap_or(1);
+    let sv_end1 = sv_end_pos1(
+        variant.start_pos,
+        &variant.ref_allele,
+        &variant.var_allele,
+        variant.end_pos,
+    );
+    let sv_locus = SvTrackLocus {
+        chr: &region.chr,
+        pos1: sv_pos1,
+        end1: sv_end1,
+        mate_loc: None,
+        ref_a: &variant.ref_allele,
+        alt_a: &variant.var_allele,
+    };
+    let sv_blk_hit = apply_sv_blacklist && !alt_is_dot && sv_blacklist_hit(config, sv_locus);
     let filter_start = buf.len();
-    write_filter(buf);
+    if sv_blk_hit {
+        let mut flt_tmp = String::with_capacity(32);
+        write_filter(&mut flt_tmp);
+        buf.push_str(&append_filter_keeping_ampbias_last(&flt_tmp, "Blacklist"));
+    } else {
+        write_filter(buf);
+    }
     let filter_end = buf.len();
     buf.push('\t');
 
@@ -2874,6 +3006,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
     if !alt_is_dot {
         append_hybrid_info(buf, config, variant.plat_stats.as_deref(), exact_tie);
+        append_sv_track_info(buf, config, sv_locus);
     }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
@@ -2996,6 +3129,7 @@ pub(crate) fn format_rescued_single_audit_line(
         amp,
         pre_ob,
         pre_nm,
+        false,
         |out| filters.write_vcf_filter_field(out),
     );
     let type_snv = variant.var_type == "SNV";
@@ -3025,7 +3159,7 @@ pub(crate) fn format_rescued_paired_audit_line(
     if perl_row_skipped(&sv.variant1.ref_allele) || config.vcf_pass_only {
         return String::new();
     }
-    let mut rec = format_paired_vcf_record(sv, chr, config);
+    let mut rec = format_paired_vcf_record_inner(sv, chr, config, false);
     if let Some(&(ref prior, max_fdr)) = learned_state {
         rec.patch_learned_orientation_bias(prior, max_fdr, config.compat.exact_binary_half_even);
     }
@@ -3063,6 +3197,7 @@ pub fn format_vcf_record_into(
         amp,
         None,
         None,
+        true,
         |out| {
             if filters.is_empty() {
                 out.push_str("PASS");
@@ -3153,6 +3288,7 @@ fn format_filtered_vcf_record_into(
         amp,
         pre_ob,
         pre_nm,
+        true,
         |out| filters.write_vcf_filter_field(out),
     );
 }
@@ -3201,7 +3337,7 @@ fn try_format_filtered_vcf_record_into(
         buf.clear();
         return false;
     }
-    let _ = format_vcf_record_with_filter(
+    let (filter_start, filter_end) = format_vcf_record_with_filter(
         buf,
         variant,
         region,
@@ -3213,8 +3349,13 @@ fn try_format_filtered_vcf_record_into(
         amp,
         pre_ob,
         pre_nm,
+        true,
         |out| filters.write_vcf_filter_field(out),
     );
+    if config.vcf_pass_only && buf.get(filter_start..filter_end) != Some("PASS") {
+        buf.clear();
+        return false;
+    }
     true
 }
 
@@ -3670,8 +3811,13 @@ pub fn build_single_vcf_event(
             amp,
             None,
             cached_nm,
+            true,
             |out| out.push_str("PASS"),
         );
+        if scratch.get(filter_start..filter_end) != Some("PASS") {
+            scratch.clear();
+            return SingleVcfEvent::Skip;
+        }
         let line = String::from(scratch.as_str());
         return SingleVcfEvent::Record(SingleVcfRecord {
             line,
@@ -3759,8 +3905,12 @@ pub fn build_single_vcf_event(
         amp,
         pre_ob,
         pre_nm,
+        true,
         |out| filters.write_vcf_filter_field(out),
     );
+    let blacklisted = scratch
+        .get(filter_start..filter_end)
+        .is_some_and(|f| f.split(';').any(|t| t == "Blacklist"));
     let line = String::from(scratch.as_str());
     SingleVcfEvent::Record(SingleVcfRecord {
         line,
@@ -3768,7 +3918,7 @@ pub fn build_single_vcf_event(
         filter_end,
         start: variant.start_pos,
         type_snv,
-        pre_cluster_non_amp_empty,
+        pre_cluster_non_amp_empty: pre_cluster_non_amp_empty && !blacklisted,
         has_ampbias,
         flags: pack_single_rec_flags(
             config.hotspot.is_some() && variant.is_hotspot,
@@ -4150,6 +4300,22 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
+    if config.sv_tandem_repeats.is_some()
+        || config
+            .sv_tracks
+            .as_deref()
+            .is_some_and(crate::sv_tracks::SvTracks::has_tandem_repeats)
+    {
+        writeln!(w, "{}", crate::sv_tracks::SV_TRF_INFO_HEADER)?;
+    }
+    if !config.sv_rmsk.is_empty()
+        || config
+            .sv_tracks
+            .as_deref()
+            .is_some_and(crate::sv_tracks::SvTracks::has_rmsk)
+    {
+        writeln!(w, "{}", crate::sv_tracks::SV_RMSK_INFO_HEADER)?;
+    }
     if let Some(ob) = config.active_orientation_bias() {
         write_orientation_bias_info_headers(w, ob)?;
     }
@@ -4268,6 +4434,14 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
         for line in GRAPH_BND_FILTER_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.sv_blacklist.is_some()
+        || config
+            .sv_tracks
+            .as_deref()
+            .is_some_and(crate::sv_tracks::SvTracks::has_blacklist)
+    {
+        writeln!(w, "{}", crate::sv_tracks::SV_BLACKLIST_FILTER_HEADER)?;
     }
     if config.pre_vcf_drop_enabled() {
         writeln!(w, "{}", crate::pre_vcf_audit::PRE_VCF_DROP_FILTER_HEADER)?;
@@ -4733,6 +4907,15 @@ pub fn format_paired_vcf_record(
     sv: &crate::postprocess::somatic::SomaticVariant,
     chr: &str,
     config: &Config,
+) -> PairedVcfRecord {
+    format_paired_vcf_record_inner(sv, chr, config, true)
+}
+
+fn format_paired_vcf_record_inner(
+    sv: &crate::postprocess::somatic::SomaticVariant,
+    chr: &str,
+    config: &Config,
+    apply_sv_blacklist: bool,
 ) -> PairedVcfRecord {
     let v1 = &sv.variant1;
     let v2 = sv
@@ -5259,8 +5442,25 @@ pub fn format_paired_vcf_record(
     crate::util::push_i32(&mut line, qual_col);
     line.push('\t');
 
+    let sv_pos1 = u32::try_from(v1.start_pos.max(1)).unwrap_or(1);
+    let sv_end1 = sv_end_pos1(v1.start_pos, &v1.ref_allele, v1_var_allele, v1.end_pos);
+    let sv_locus = SvTrackLocus {
+        chr,
+        pos1: sv_pos1,
+        end1: sv_end1,
+        mate_loc: None,
+        ref_a: &v1.ref_allele,
+        alt_a: v1_var_allele,
+    };
+    let sv_blk_hit = apply_sv_blacklist && !alt_is_dot && sv_blacklist_hit(config, sv_locus);
     let filter_start = line.len();
-    filters.write_vcf_filter_field(&mut line);
+    if sv_blk_hit {
+        let mut flt_tmp = String::with_capacity(32);
+        filters.write_vcf_filter_field(&mut flt_tmp);
+        line.push_str(&append_filter_keeping_ampbias_last(&flt_tmp, "Blacklist"));
+    } else {
+        filters.write_vcf_filter_field(&mut line);
+    }
     let filter_end = line.len();
     line.push('\t');
 
@@ -5408,6 +5608,9 @@ pub fn format_paired_vcf_record(
         None
     };
     append_hybrid_info(&mut line, config, hybrid_stats, exact_tie);
+    if !alt_is_dot {
+        append_sv_track_info(&mut line, config, sv_locus);
+    }
 
     let emit_ps = config.effective_long_read_mode();
     line.push_str(
@@ -5629,6 +5832,10 @@ pub(crate) struct BndVcfFormatInput<'a> {
     pub imprecise: bool,
     /// Whether the reciprocal mate breakend lies outside target BED regions (`INFO/OFFTARGET_MATE`).
     pub offtarget_mate: bool,
+    /// Reciprocal mate contig name (used for `#241` SV track overlap checks).
+    pub mate_chrom: &'a str,
+    /// Reciprocal mate 1-based position (used for `#241` SV track overlap checks).
+    pub mate_pos: crate::types::Pos1,
     /// Atomic pair `FILTER` string (`"PASS"` or `;`-joined filter tags).
     pub filter: &'a str,
     /// Record Phred-scaled `QUAL` score (clamped to `>= 0`).
@@ -5773,20 +5980,41 @@ pub(crate) fn build_single_bnd_vcf_event(
     input: &BndVcfFormatInput<'_>,
     config: &Config,
 ) -> SingleVcfEvent {
-    let filter_tok = sanitize_bnd_col_token(input.filter, "PASS");
-    if config.vcf_pass_only && filter_tok != "PASS" {
-        buf.clear();
-        return SingleVcfEvent::Skip;
-    }
-
-    let exact_tie = config.compat.exact_binary_half_even;
-    let start_i32 = i32::try_from(input.pos.0.max(1)).unwrap_or(i32::MAX);
+    let base_filter_tok = sanitize_bnd_col_token(input.filter, "PASS");
     let chrom_tok = sanitize_bnd_col_token(input.chrom, "unknown");
     let id_tok = sanitize_bnd_col_token(input.id, ".");
     let alt_tok = sanitize_bnd_col_token(input.alt, ".");
     let mate_id_tok = sanitize_bnd_info_val(input.mate_id, ".");
     let event_id_tok = sanitize_bnd_info_val(input.event_id, ".");
     let ref_char = normalize_bnd_ref_base(input.ref_base);
+    let ref_byte = [ref_char as u8];
+    let ref_s = std::str::from_utf8(&ref_byte).unwrap_or("N");
+    let mate_loc = (!input.mate_chrom.is_empty() && input.mate_pos.0 > 0)
+        .then_some((input.mate_chrom, input.mate_pos.0));
+    let bnd_pos1 = input.pos.0.max(1);
+    let sv_locus = SvTrackLocus {
+        chr: chrom_tok,
+        pos1: bnd_pos1,
+        end1: bnd_pos1,
+        mate_loc,
+        ref_a: ref_s,
+        alt_a: alt_tok,
+    };
+    let blk_hit = sv_blacklist_hit(config, sv_locus);
+    let merged_flt: String;
+    let filter_tok = if blk_hit {
+        merged_flt = append_filter_keeping_ampbias_last(base_filter_tok, "Blacklist");
+        merged_flt.as_str()
+    } else {
+        base_filter_tok
+    };
+    if config.vcf_pass_only && filter_tok != "PASS" {
+        buf.clear();
+        return SingleVcfEvent::Skip;
+    }
+
+    let exact_tie = config.compat.exact_binary_half_even;
+    let start_i32 = i32::try_from(bnd_pos1).unwrap_or(i32::MAX);
     let qual_col = sanitize_bnd_qual_col(input.qual);
 
     let (dp, vd, rf, rr, af_cnt, ar_cnt) = reconcile_bnd_sample_counts(
@@ -5918,6 +6146,7 @@ pub(crate) fn build_single_bnd_vcf_event(
         buf.push_str(";ERRP=0");
     }
     append_hybrid_info(buf, config, input.plat_stats, exact_tie);
+    append_sv_track_info(buf, config, sv_locus);
 
     let emit_ps = config.effective_long_read_mode();
     buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD");
@@ -6201,8 +6430,26 @@ pub(crate) fn build_somatic_bnd_vcf_event(
     buf.push('\t');
     crate::util::push_i32(buf, qual_col);
     buf.push('\t');
+    let ref_byte = [ref_char as u8];
+    let ref_s = std::str::from_utf8(&ref_byte).unwrap_or("N");
+    let mate_loc =
+        (!t.mate_chrom.is_empty() && t.mate_pos.0 > 0).then_some((t.mate_chrom, t.mate_pos.0));
+    let bnd_pos1 = t.pos.0.max(1);
+    let sv_locus = SvTrackLocus {
+        chr: chrom_tok,
+        pos1: bnd_pos1,
+        end1: bnd_pos1,
+        mate_loc,
+        ref_a: ref_s,
+        alt_a: alt_tok,
+    };
+    let blk_hit = sv_blacklist_hit(config, sv_locus);
     let filter_start = buf.len();
-    buf.push_str(filter_tok);
+    if blk_hit {
+        buf.push_str(&append_filter_keeping_ampbias_last(filter_tok, "Blacklist"));
+    } else {
+        buf.push_str(filter_tok);
+    }
     let filter_end = buf.len();
     buf.push('\t');
 
@@ -6249,6 +6496,7 @@ pub(crate) fn build_somatic_bnd_vcf_event(
         buf.push_str(";ERRP=0");
     }
     append_hybrid_info(buf, config, input.tumor.plat_stats, exact_tie);
+    append_sv_track_info(buf, config, sv_locus);
 
     let emit_ps = config.effective_long_read_mode();
     buf.push_str(
@@ -13809,6 +14057,8 @@ mod tests {
                     event_id: "VRBND_1",
                     imprecise: false,
                     offtarget_mate: false,
+                    mate_chrom: "chr5",
+                    mate_pos: Pos1(52_747_359),
                     filter: "PASS",
                     qual: 158.4,
                     dp: 52,
@@ -13837,6 +14087,8 @@ mod tests {
                     event_id: "VRBND_2",
                     imprecise: false,
                     offtarget_mate: true,
+                    mate_chrom: "chr2",
+                    mate_pos: Pos1(80_401_784),
                     filter: "PASS",
                     qual: 120.0,
                     dp: 44,
@@ -13865,6 +14117,8 @@ mod tests {
                     event_id: "VRBND_3",
                     imprecise: true,
                     offtarget_mate: true,
+                    mate_chrom: "chr11",
+                    mate_pos: Pos1(68_233_078),
                     filter: "q22.5;v3",
                     qual: 42.9,
                     dp: 30,
@@ -13893,6 +14147,8 @@ mod tests {
                     event_id: "VRBND_3",
                     imprecise: true,
                     offtarget_mate: false,
+                    mate_chrom: "chr3",
+                    mate_pos: Pos1(192_188_390),
                     filter: "q22.5;v3",
                     qual: 42.9,
                     dp: 34,
@@ -14105,6 +14361,8 @@ mod tests {
             event_id: "VRBND_1",
             imprecise: false,
             offtarget_mate: false,
+            mate_chrom: "chr5",
+            mate_pos: Pos1(52_747_359),
             filter: "PASS",
             qual: 160.0,
             dp: 50,

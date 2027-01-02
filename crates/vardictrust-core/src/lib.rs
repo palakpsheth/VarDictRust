@@ -96,6 +96,7 @@ pub mod sv_pass2;
 pub mod sv_poa;
 pub mod sv_score;
 pub mod sv_sink;
+pub mod sv_tracks;
 pub(crate) mod sys_budget;
 pub mod tovars;
 pub mod types;
@@ -6158,7 +6159,34 @@ fn emit_single_vcf_accumulator<W: std::io::Write>(
     config: &config::Config,
     writer: &mut W,
 ) -> Result<(), VardictError> {
-    emit_single_vcf_accumulator_with_contigs(vcf_acc, None, config, writer)
+    emit_single_vcf_accumulator_with_contigs(vcf_acc, None, config, writer, None)
+}
+
+#[inline]
+fn record_if_blacklisted_vcf_line(line: &str, sv_caps: Option<&crate::counters::SvCapTelemetry>) {
+    let Some(tel) = sv_caps else {
+        return;
+    };
+    let mut cols = line.split('\t');
+    let (Some(chr), Some(pos_s), _, _, _, _, Some(flt)) = (
+        cols.next(),
+        cols.next(),
+        cols.next(),
+        cols.next(),
+        cols.next(),
+        cols.next(),
+        cols.next(),
+    ) else {
+        return;
+    };
+    if flt.split(';').any(|tok| tok == "Blacklist") {
+        let locus = format!("{chr}:{pos_s}-{pos_s}");
+        tel.record(
+            crate::counters::SvCapCategory::SvBlacklistFiltered,
+            1,
+            Some(&locus),
+        );
+    }
 }
 
 fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
@@ -6166,6 +6194,7 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
     vcf_contigs: Option<&[(String, Option<u64>)]>,
     config: &config::Config,
     writer: &mut W,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     let learned_state = if let Some(config::OrientationBiasConfig {
         mode: crate::orientation::OrientationBiasMode::Learned { max_fdr },
@@ -6235,15 +6264,24 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
                 );
                 if let Some(mut merger) = cur_merger.take() {
                     prev.finish(|line| {
-                        merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}"))
+                        merger.push_primary(line.to_string(), |l| {
+                            record_if_blacklisted_vcf_line(l, sv_caps);
+                            writeln!(writer, "{l}")
+                        })
                     })
                     .map_err(VardictError::Io)?;
                     merger
-                        .finish(|l| writeln!(writer, "{l}"))
+                        .finish(|l| {
+                            record_if_blacklisted_vcf_line(l, sv_caps);
+                            writeln!(writer, "{l}")
+                        })
                         .map_err(VardictError::Io)?;
                 } else {
-                    prev.finish(|line| writeln!(writer, "{line}"))
-                        .map_err(VardictError::Io)?;
+                    prev.finish(|line| {
+                        record_if_blacklisted_vcf_line(line, sv_caps);
+                        writeln!(writer, "{line}")
+                    })
+                    .map_err(VardictError::Io)?;
                 }
             }
             if let Some(a) = audit {
@@ -6278,26 +6316,43 @@ fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
         if let Some(ref mut merger) = cur_merger {
             streamer
                 .push_event(cand.event, |line| {
-                    merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}"))
+                    merger.push_primary(line.to_string(), |l| {
+                        record_if_blacklisted_vcf_line(l, sv_caps);
+                        writeln!(writer, "{l}")
+                    })
                 })
                 .map_err(VardictError::Io)
         } else {
             streamer
-                .push_event(cand.event, |line| writeln!(writer, "{line}"))
+                .push_event(cand.event, |line| {
+                    record_if_blacklisted_vcf_line(line, sv_caps);
+                    writeln!(writer, "{line}")
+                })
                 .map_err(VardictError::Io)
         }
     })?;
     if cur_chr.take().is_some() {
         if let Some(mut merger) = cur_merger.take() {
             streamer
-                .finish(|line| merger.push_primary(line.to_string(), |l| writeln!(writer, "{l}")))
+                .finish(|line| {
+                    merger.push_primary(line.to_string(), |l| {
+                        record_if_blacklisted_vcf_line(l, sv_caps);
+                        writeln!(writer, "{l}")
+                    })
+                })
                 .map_err(VardictError::Io)?;
             merger
-                .finish(|l| writeln!(writer, "{l}"))
+                .finish(|l| {
+                    record_if_blacklisted_vcf_line(l, sv_caps);
+                    writeln!(writer, "{l}")
+                })
                 .map_err(VardictError::Io)?;
         } else {
             streamer
-                .finish(|line| writeln!(writer, "{line}"))
+                .finish(|line| {
+                    record_if_blacklisted_vcf_line(line, sv_caps);
+                    writeln!(writer, "{line}")
+                })
                 .map_err(VardictError::Io)?;
         }
     }
@@ -9852,17 +9907,37 @@ fn variant_from_pass2_sample(
     v
 }
 
-fn patch_vcf_line_filter_and_imprecise(
+fn load_sv_tracks_for_run(
+    config: &config::Config,
+    regions: &[Vec<crate::regions::Region>],
+) -> Result<Option<std::sync::Arc<crate::sv_tracks::SvTracks>>, VardictError> {
+    if !config.any_sv_track_configured() || config.sv_tracks.is_some() {
+        return Ok(None);
+    }
+    let target_chrs: std::collections::BTreeSet<String> =
+        regions.iter().flatten().map(|r| r.chr.clone()).collect();
+    let tracks = crate::sv_tracks::SvTracks::load(
+        config.sv_tandem_repeats.as_deref(),
+        config.sv_blacklist.as_deref(),
+        &config.sv_rmsk,
+        Some(&target_chrs),
+        config.sv_mode.is_graph_enabled(),
+    )?;
+    Ok(Some(std::sync::Arc::new(tracks)))
+}
+
+fn patch_vcf_line_pass2_ins(
     line: &str,
     desired_filter: &str,
     imprecise: bool,
+    rmsk_class: Option<&str>,
 ) -> Option<(String, usize, usize)> {
-    let flt = if desired_filter.is_empty() || desired_filter.bytes().any(|b| b <= 0x20 || b == 0x7F)
-    {
-        "PASS"
-    } else {
-        desired_filter
-    };
+    let base_flt =
+        if desired_filter.is_empty() || desired_filter.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+            "PASS"
+        } else {
+            desired_filter
+        };
 
     let mut tabs = 0usize;
     let mut filter_start = 0usize;
@@ -9886,26 +9961,61 @@ fn patch_vcf_line_filter_and_imprecise(
     }
 
     let prefix = line.get(..filter_start)?;
+    let orig_filter = line.get(filter_start..orig_filter_end)?;
     let info_with_leading_tab = line.get(orig_filter_end..info_end)?;
     let suffix_from_fmt_tab = line.get(info_end..)?;
 
-    let mut out = String::with_capacity(line.len().saturating_add(flt.len()).saturating_add(16));
+    // Preserve soft `FILTER=Blacklist` computed by `format_vcf_record_into` /
+    // `format_paired_vcf_record` using the shared helper (counted at final emission).
+    let has_blacklist = orig_filter.split(';').any(|tok| tok == "Blacklist");
+    let merged_flt: String;
+    let flt = if has_blacklist {
+        merged_flt = crate::output::vcf::append_filter_keeping_ampbias_last(base_flt, "Blacklist");
+        merged_flt.as_str()
+    } else {
+        base_flt
+    };
+
+    let mut out = String::with_capacity(
+        line.len()
+            .saturating_add(flt.len())
+            .saturating_add(rmsk_class.map_or(0, |s| s.len().saturating_add(12)))
+            .saturating_add(16),
+    );
     out.push_str(prefix);
     out.push_str(flt);
     let new_filter_end = out.len();
 
-    if imprecise && !info_with_leading_tab.contains(";IMPRECISE") {
+    let mut info_buf = if imprecise && !info_with_leading_tab.contains(";IMPRECISE") {
         if let Some(split_off) = info_with_leading_tab.find(";SPLITREAD=") {
-            out.push_str(info_with_leading_tab.get(..split_off)?);
-            out.push_str(";IMPRECISE");
-            out.push_str(info_with_leading_tab.get(split_off..)?);
+            let mut s = String::with_capacity(info_with_leading_tab.len() + 10);
+            s.push_str(info_with_leading_tab.get(..split_off)?);
+            s.push_str(";IMPRECISE");
+            s.push_str(info_with_leading_tab.get(split_off..)?);
+            s
         } else {
-            out.push_str(info_with_leading_tab);
-            out.push_str(";IMPRECISE");
+            format!("{info_with_leading_tab};IMPRECISE")
         }
     } else {
-        out.push_str(info_with_leading_tab);
+        info_with_leading_tab.to_string()
+    };
+
+    if let Some(cls) = rmsk_class.filter(|c| !c.is_empty()) {
+        let existing_pos = info_buf
+            .find(";SV_RMSK=")
+            .or_else(|| info_buf.find("\tSV_RMSK="));
+        if let Some(pos) = existing_pos {
+            let after_start = pos + ";SV_RMSK=".len();
+            let rest = info_buf.get(after_start..).unwrap_or("");
+            let end_rel = rest.find(';').unwrap_or(rest.len());
+            info_buf.replace_range(after_start..after_start + end_rel, cls);
+        } else {
+            info_buf.push_str(";SV_RMSK=");
+            info_buf.push_str(cls);
+        }
     }
+
+    out.push_str(&info_buf);
     out.push_str(suffix_from_fmt_tab);
 
     Some((out, filter_start, new_filter_end))
@@ -9928,6 +10038,9 @@ fn insert_pass2_single_into_vcf_acc(
     //    from `strict_region_bounds` so `MATEID` pairs never orphan).
     for pair in &pass2_out.bnd_pairs {
         for (bp_idx, bp) in [&pair.bp1, &pair.bp2].into_iter().enumerate() {
+            if config.vcf_pass_only && !bp.is_pass() {
+                continue;
+            }
             let inp = crate::output::vcf::BndVcfFormatInput {
                 chrom: &bp.chrom,
                 pos: bp.pos,
@@ -9938,6 +10051,8 @@ fn insert_pass2_single_into_vcf_acc(
                 event_id: &bp.event_id,
                 imprecise: bp.imprecise,
                 offtarget_mate: bp.offtarget_mate,
+                mate_chrom: &bp.mate_chrom,
+                mate_pos: bp.mate_pos,
                 filter: &bp.filter,
                 qual: bp.qual,
                 dp: bp.dp,
@@ -10047,18 +10162,25 @@ fn insert_pass2_single_into_vcf_acc(
             oddratio_buf.as_str(),
             None,
         );
-        let Some((patched_line, fs, fe)) =
-            patch_vcf_line_filter_and_imprecise(&scratch, &ins.filter, ins.imprecise)
-        else {
+        let Some((patched_line, fs, fe)) = patch_vcf_line_pass2_ins(
+            &scratch,
+            &ins.filter,
+            ins.imprecise,
+            ins.rmsk_class.as_deref(),
+        ) else {
             continue;
         };
+        let is_pass_after_tracks = patched_line.get(fs..fe) == Some("PASS");
+        if config.vcf_pass_only && !is_pass_after_tracks {
+            continue;
+        }
         let Some(rec) = crate::output::vcf::SingleVcfRecord::from_parts_checked(
             patched_line,
             fs,
             fe,
             pos_i32,
             false,
-            ins.is_pass(),
+            is_pass_after_tracks,
             false,
         ) else {
             continue;
@@ -10128,6 +10250,8 @@ fn insert_pass2_somatic_into_vcf_acc(
                     event_id: &bp.event_id,
                     imprecise: bp.imprecise,
                     offtarget_mate: bp.offtarget_mate,
+                    mate_chrom: &bp.mate_chrom,
+                    mate_pos: bp.mate_pos,
                     filter: &bp.filter,
                     qual: bp.qual,
                     dp: bp.dp,
@@ -10154,6 +10278,9 @@ fn insert_pass2_somatic_into_vcf_acc(
             };
             let rec =
                 crate::output::vcf::build_somatic_bnd_vcf_event(&mut scratch, &som_inp, config);
+            if config.vcf_pass_only && rec.filter_str() != "PASS" {
+                continue;
+            }
             let start_pos = i32::try_from(bp.pos.0.max(1)).unwrap_or(i32::MAX);
             let af_4dp = if config.vcf_all_alleles {
                 canonical_af_4dp(bp.af(), exact_tie)
@@ -10249,11 +10376,17 @@ fn insert_pass2_somatic_into_vcf_acc(
             v2_ref_variant: None,
         };
         let raw_rec = crate::output::vcf::format_paired_vcf_record(&sv, &ins.chrom, config);
-        let Some((patched_line, fs, fe)) =
-            patch_vcf_line_filter_and_imprecise(raw_rec.as_str(), &ins.filter, ins.imprecise)
-        else {
+        let Some((patched_line, fs, fe)) = patch_vcf_line_pass2_ins(
+            raw_rec.as_str(),
+            &ins.filter,
+            ins.imprecise,
+            ins.rmsk_class.as_deref(),
+        ) else {
             continue;
         };
+        if config.vcf_pass_only && patched_line.get(fs..fe) != Some("PASS") {
+            continue;
+        }
         let Some(rec) = crate::output::vcf::PairedVcfRecord::from_parts_checked(
             patched_line,
             fs,
@@ -10466,6 +10599,12 @@ fn run_with_writer_inner<W: EngineWriter>(
     let chromosomes_lengths = crate::bam::read_reference_lengths(Path::new(first_bam), config)?;
 
     let regions = parse_target_regions(config, preloaded_bed_lines, &chromosomes_lengths)?;
+    let cfg_with_tracks = load_sv_tracks_for_run(config, &regions)?.map(|tracks| {
+        let mut cloned = config.clone();
+        cloned.sv_tracks = Some(tracks);
+        cloned
+    });
+    let config = cfg_with_tracks.as_ref().unwrap_or(config);
 
     // Amplicon mode: process per-amplicon and combine via amplicon post-process
     if mode == CallingMode::Amplicon {
@@ -11568,7 +11707,13 @@ fn run_with_writer_inner<W: EngineWriter>(
         writer.emit_column_header(config)?;
     }
 
-    emit_single_vcf_accumulator_with_contigs(vcf_acc, vcf_contigs.as_deref(), config, &mut writer)?;
+    emit_single_vcf_accumulator_with_contigs(
+        vcf_acc,
+        vcf_contigs.as_deref(),
+        config,
+        &mut writer,
+        telemetry.map(|t| t.sv_caps.as_ref()),
+    )?;
     writer.flush().map_err(VardictError::Io)?;
 
     Ok(())
@@ -12296,7 +12441,13 @@ fn run_amplicon<W: EngineWriter>(
         writer.emit_column_header(config)?;
     }
 
-    emit_single_vcf_accumulator_with_contigs(vcf_acc, vcf_contigs.as_deref(), config, writer)?;
+    emit_single_vcf_accumulator_with_contigs(
+        vcf_acc,
+        vcf_contigs.as_deref(),
+        config,
+        writer,
+        telemetry.map(|t| t.sv_caps.as_ref()),
+    )?;
 
     writer.flush().map_err(VardictError::Io)?;
 
@@ -12328,6 +12479,12 @@ fn run_somatic<W: EngineWriter>(
     let chromosomes_lengths = crate::bam::read_reference_lengths(Path::new(first_bam1), config)?;
 
     let regions = parse_target_regions(config, preloaded_bed_lines, &chromosomes_lengths)?;
+    let cfg_with_tracks = load_sv_tracks_for_run(config, &regions)?.map(|tracks| {
+        let mut cloned = config.clone();
+        cloned.sv_tracks = Some(tracks);
+        cloned
+    });
+    let config = cfg_with_tracks.as_ref().unwrap_or(config);
     let strict_chr_bounds: StrictChrIntervals = if config.compat.strict_region_bounds {
         Some(std::sync::Arc::new(build_strict_chr_target_intervals(
             &regions,
@@ -13971,7 +14128,13 @@ fn run_somatic<W: EngineWriter>(
         }
     }
 
-    emit_paired_vcf_accumulator(vcf_acc, vcf_contigs.as_deref(), config, writer)
+    emit_paired_vcf_accumulator(
+        vcf_acc,
+        vcf_contigs.as_deref(),
+        config,
+        writer,
+        telemetry.map(|t| t.sv_caps.as_ref()),
+    )
 }
 
 fn format_unsplit_somatic_var_block(
@@ -14089,6 +14252,7 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
     vcf_contigs: Option<&[(String, Option<u64>)]>,
     config: &config::Config,
     writer: &mut W,
+    sv_caps: Option<&crate::counters::SvCapTelemetry>,
 ) -> Result<(), VardictError> {
     let learned_state = if let Some(config::OrientationBiasConfig {
         mode: crate::orientation::OrientationBiasMode::Learned { max_fdr },
@@ -14161,11 +14325,20 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
                 );
                 if let Some(mut merger) = cur_merger.take() {
                     prev.finish(|line| {
-                        merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                        merger.push_primary(line.to_string(), |l| {
+                            record_if_blacklisted_vcf_line(l, sv_caps);
+                            write_output_line(writer, l)
+                        })
                     })?;
-                    merger.finish(|l| write_output_line(writer, l))?;
+                    merger.finish(|l| {
+                        record_if_blacklisted_vcf_line(l, sv_caps);
+                        write_output_line(writer, l)
+                    })?;
                 } else {
-                    prev.finish(|line| write_output_line(writer, line))?;
+                    prev.finish(|line| {
+                        record_if_blacklisted_vcf_line(line, sv_caps);
+                        write_output_line(writer, line)
+                    })?;
                 }
             }
             if let Some(a) = audit {
@@ -14198,10 +14371,16 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
             }
             if let Some(ref mut merger) = cur_merger {
                 streamer.push(rec, |line| {
-                    merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                    merger.push_primary(line.to_string(), |l| {
+                        record_if_blacklisted_vcf_line(l, sv_caps);
+                        write_output_line(writer, l)
+                    })
                 })?;
             } else {
-                streamer.push(rec, |line| write_output_line(writer, line))?;
+                streamer.push(rec, |line| {
+                    record_if_blacklisted_vcf_line(line, sv_caps);
+                    write_output_line(writer, line)
+                })?;
             }
         }
         Ok(())
@@ -14209,11 +14388,20 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
     if cur_chr.take().is_some() {
         if let Some(mut merger) = cur_merger.take() {
             streamer.finish(|line| {
-                merger.push_primary(line.to_string(), |l| write_output_line(writer, l))
+                merger.push_primary(line.to_string(), |l| {
+                    record_if_blacklisted_vcf_line(l, sv_caps);
+                    write_output_line(writer, l)
+                })
             })?;
-            merger.finish(|l| write_output_line(writer, l))?;
+            merger.finish(|l| {
+                record_if_blacklisted_vcf_line(l, sv_caps);
+                write_output_line(writer, l)
+            })?;
         } else {
-            streamer.finish(|line| write_output_line(writer, line))?;
+            streamer.finish(|line| {
+                record_if_blacklisted_vcf_line(line, sv_caps);
+                write_output_line(writer, line)
+            })?;
         }
     }
     if let Some(a) = audit {
@@ -15020,6 +15208,12 @@ fn run_somatic_amplicon<W: EngineWriter>(
     };
 
     let segments = parse_target_regions(config, preloaded_bed_lines, &chromosomes_lengths)?;
+    let cfg_with_tracks = load_sv_tracks_for_run(config, &segments)?.map(|tracks| {
+        let mut cloned = config.clone();
+        cloned.sv_tracks = Some(tracks);
+        cloned
+    });
+    let config = cfg_with_tracks.as_ref().unwrap_or(config);
     let segments: Vec<Vec<crate::regions::Region>> =
         segments.into_iter().filter(|s| !s.is_empty()).collect();
 
@@ -15177,7 +15371,13 @@ fn run_somatic_amplicon<W: EngineWriter>(
         SomaticAmpliconSegmentOutput::approx_heap_bytes,
     )?;
 
-    emit_paired_vcf_accumulator(vcf_acc, vcf_contigs.as_deref(), config, writer)
+    emit_paired_vcf_accumulator(
+        vcf_acc,
+        vcf_contigs.as_deref(),
+        config,
+        writer,
+        telemetry.map(|t| t.sv_caps.as_ref()),
+    )
 }
 
 /// Paired-VCF row selection: bucket by tumor-variant start (var2vcf_paired.pl

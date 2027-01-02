@@ -355,6 +355,8 @@ pub struct Pass2RescuedIns {
     pub status: String,
     /// Non-negative VCF `QUAL` score (`>= 0.0`).
     pub qual: f64,
+    /// Optional RepeatMasker donor class label propagated onto `INFO/SV_RMSK` (`--sv-rmsk`, `#241`).
+    pub rmsk_class: Option<String>,
 }
 
 impl Pass2RescuedIns {
@@ -6553,6 +6555,7 @@ fn build_rescued_ins_inner(
         filter,
         status,
         qual,
+        rmsk_class: None,
     })
 }
 
@@ -7837,6 +7840,7 @@ fn rescue_eof_unplaced_oea_insertions(
                             filter,
                             status,
                             qual,
+                            rmsk_class: None,
                         });
                     }
                 }
@@ -8296,6 +8300,8 @@ fn collapse_templated_mei_shadow_bnds(
     normalized_bed: &BTreeMap<u32, Vec<(u32, u32)>>,
     unrestricted_bed: bool,
     is_somatic: bool,
+    contigs: &ContigTable,
+    sv_tracks: Option<&crate::sv_tracks::SvTracks>,
     config: &Config,
 ) -> Vec<Pass2RescuedIns> {
     if config.sv_mode != SvMode::Full || config.no_sv {
@@ -8567,7 +8573,61 @@ fn collapse_templated_mei_shadow_bnds(
                         })
                 });
 
-            if m_tsd_svlen.is_some() || m_fan || m_polya {
+            // Rule M-RMSK (`#241`): active iff `--sv-rmsk` is supplied; opposing `L` + `R` inter-chr
+            // PASS BNDs within pairwise focal TSD tolerance where both donors lie on **distinct**
+            // chromosomes overlapping `--sv-rmsk` with the **same** canonical retrotransposon
+            // class (`LINE`/`SINE`/`LTR`, never `"Repeat"`/`Simple_repeat`/`Satellite`/`DNA`) and
+            // neither donor has a nearby intra-chromosomal rearrangement BND. Requiring distinct
+            // donor chromosomes prevents falsely collapsing unbalanced translocations with a
+            // same-contig `15-50 kbp` donor deletion into `<INS>`.
+            let is_retrotransposon_class = |cls: &str| -> bool {
+                matches!(cls, "LINE" | "SINE" | "LTR")
+                    || cls.starts_with("LINE/")
+                    || cls.starts_with("SINE/")
+                    || cls.starts_with("LTR/")
+            };
+            let donor_rmsk_for = |p: &TargetBndProj| -> Option<&str> {
+                let tracks = sv_tracks.filter(|t| t.has_rmsk())?;
+                let (donor_chr, _) = contigs.get(&p.donor_tid)?;
+                tracks.rmsk_class_at(donor_chr, p.donor_pos.0, p.donor_pos.0)
+            };
+            let donor_has_intra_rearrangement = |tid: u32, pos: u32| -> bool {
+                intra_chr_bp_by_tid.get(&tid).is_some_and(|bps| {
+                    let guard_lo = pos.saturating_sub(MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP);
+                    let guard_hi = pos.saturating_add(MEI_DONOR_INTRA_REARRANGEMENT_PAD_BP);
+                    bps.iter().any(|&bp| bp >= guard_lo && bp <= guard_hi)
+                })
+            };
+            let mut m_rmsk_pair: Option<(TargetBndProj, TargetBndProj, String)> = None;
+            if has_right && has_left && sv_tracks.is_some_and(crate::sv_tracks::SvTracks::has_rmsk)
+            {
+                'rmsk_search: for pr in active.iter().filter(|p| p.clip_is_right) {
+                    let Some(r_cls) = donor_rmsk_for(pr).filter(|c| is_retrotransposon_class(c))
+                    else {
+                        continue;
+                    };
+                    if donor_has_intra_rearrangement(pr.donor_tid, pr.donor_pos.0) {
+                        continue;
+                    }
+                    for pl in active.iter().filter(|p| !p.clip_is_right) {
+                        if pr.ev_idx == pl.ev_idx
+                            || pr.donor_tid == pl.donor_tid
+                            || !pair_within_focal_tol(pr, pl)
+                        {
+                            continue;
+                        }
+                        if donor_rmsk_for(pl) != Some(r_cls)
+                            || donor_has_intra_rearrangement(pl.donor_tid, pl.donor_pos.0)
+                        {
+                            continue;
+                        }
+                        m_rmsk_pair = Some((*pr, *pl, r_cls.to_string()));
+                        break 'rmsk_search;
+                    }
+                }
+            }
+
+            if m_tsd_svlen.is_some() || m_fan || m_polya || m_rmsk_pair.is_some() {
                 let sv_len = m_tsd_svlen
                     .or_else(|| {
                         graph.estimate_mei_donor_span(
@@ -8579,22 +8639,45 @@ fn collapse_templated_mei_shadow_bnds(
                         )
                     })
                     .unwrap_or(0);
-                let anchor_proj = active
-                    .iter()
-                    .min_by_key(|p| (p.imprecise, p.target_pos.0, std::cmp::Reverse(p.vd)))
-                    .copied();
+                let only_m_rmsk = m_tsd_svlen.is_none() && !m_fan && !m_polya;
+                let anchor_proj = if only_m_rmsk {
+                    m_rmsk_pair
+                        .as_ref()
+                        .map(|(pr, pl, _)| {
+                            [pr, pl]
+                                .into_iter()
+                                .min_by_key(|p| {
+                                    (p.imprecise, p.target_pos.0, std::cmp::Reverse(p.vd))
+                                })
+                                .copied()
+                        })
+                        .unwrap_or(None)
+                } else {
+                    active
+                        .iter()
+                        .min_by_key(|p| (p.imprecise, p.target_pos.0, std::cmp::Reverse(p.vd)))
+                        .copied()
+                };
 
                 if let Some(ap) = anchor_proj {
-                    let best_right = active
-                        .iter()
-                        .filter(|p| p.clip_is_right && pair_within_focal_tol(p, &ap))
-                        .max_by_key(|p| p.vd)
-                        .copied();
-                    let best_left = active
-                        .iter()
-                        .filter(|p| !p.clip_is_right && pair_within_focal_tol(p, &ap))
-                        .max_by_key(|p| p.vd)
-                        .copied();
+                    let best_right = if only_m_rmsk {
+                        m_rmsk_pair.as_ref().map(|(pr, _, _)| *pr)
+                    } else {
+                        active
+                            .iter()
+                            .filter(|p| p.clip_is_right && pair_within_focal_tol(p, &ap))
+                            .max_by_key(|p| p.vd)
+                            .copied()
+                    };
+                    let best_left = if only_m_rmsk {
+                        m_rmsk_pair.as_ref().map(|(_, pl, _)| *pl)
+                    } else {
+                        active
+                            .iter()
+                            .filter(|p| !p.clip_is_right && pair_within_focal_tol(p, &ap))
+                            .max_by_key(|p| p.vd)
+                            .copied()
+                    };
                     if let Some(anchor_ev) = events.get(ap.ev_idx) {
                         let anchor_side = if ap.target_is_bp1 {
                             &anchor_ev.bp1
@@ -8722,6 +8805,14 @@ fn collapse_templated_mei_shadow_bnds(
                                 target_tid,
                                 anchor_side.pos,
                             ) {
+                                let rmsk_class =
+                                    m_rmsk_pair.as_ref().map(|(_, _, cls)| cls.clone()).or_else(
+                                        || {
+                                            [best_right, best_left].into_iter().flatten().find_map(
+                                                |p| donor_rmsk_for(&p).map(str::to_string),
+                                            )
+                                        },
+                                    );
                                 mei_rescued.push(Pass2RescuedIns {
                                     tid: target_tid,
                                     chrom: anchor_side.chrom.clone(),
@@ -8753,6 +8844,7 @@ fn collapse_templated_mei_shadow_bnds(
                                     filter,
                                     status,
                                     qual,
+                                    rmsk_class,
                                 });
                             }
                         }
@@ -9578,6 +9670,8 @@ fn run_pass2_internal_with_caps(
         &normalized_bed,
         unrestricted_bed,
         is_somatic,
+        contigs,
+        config.sv_tracks.as_deref(),
         config,
     );
     suppress_subordinate_low_mq_shadow_bnds(&mut accepted_events, is_somatic);
@@ -17667,6 +17761,8 @@ mod tests {
             &BTreeMap::new(),
             true,
             true,
+            &ContigTable::new(),
+            None,
             &cfg,
         );
 
@@ -19114,6 +19210,8 @@ mod tests {
             &BTreeMap::new(),
             true,
             true,
+            &ContigTable::new(),
+            None,
             &cfg,
         );
 
@@ -19533,5 +19631,267 @@ mod tests {
             Some(Pos1(100))
         );
         assert_eq!(validate_pass2_streamed_record(&oea_dup, false, false), None);
+    }
+
+    /// Real-data provenance: interval-geometry & Rule `M-RMSK` unit test modeled on `GRCh38`
+    /// RepeatMasker retrotransposon classes (`LINE`/`LINE/L1`/`SINE/Alu`) and `HG008` inter-chr
+    /// MEI shadow vs reciprocal-translocation geometry (note: empirical `--sv=full` activation
+    /// across `HG002`/`HG008` dev slices showed zero `M-RMSK` collapses; full WGS check runs in
+    /// Phase 4 certification).
+    #[test]
+    fn rule_m_rmsk_collapses_dispersed_same_class_and_preserves_reciprocal_and_cross_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let line_bed = dir.path().join("GRCh38_ucsc_rmsk_LINE.bed");
+        let sine_bed = dir.path().join("GRCh38_ucsc_rmsk_SINE.bed");
+        std::fs::write(&line_bed, "chr4\t4900\t6000\nchr12\t1900\t3000\n").unwrap();
+        std::fs::write(&sine_bed, "chr12\t8900\t9900\n").unwrap();
+
+        let tracks = crate::sv_tracks::SvTracks::load(
+            None,
+            None,
+            &[
+                line_bed.to_str().unwrap().to_string(),
+                sine_bed.to_str().unwrap().to_string(),
+            ],
+            None,
+            true,
+        )
+        .unwrap();
+
+        let mut contigs = ContigTable::new();
+        contigs.insert(0, ("chr10".to_string(), 100_000));
+        contigs.insert(1, ("chr4".to_string(), 100_000));
+        contigs.insert(2, ("chr12".to_string(), 100_000));
+
+        let mk_side = |tid: u32, chr: &str, pos: u32, orient: BndOrientation| PendingBndSide {
+            tid,
+            chrom: chr.to_string(),
+            pos: Pos1(pos),
+            ref_base: b'A',
+            alt: "A".to_string(),
+            orient,
+            offtarget_mate: false,
+            dp: 60,
+            vd: 8,
+            ref_fwd: 26,
+            ref_rev: 26,
+            alt_fwd: 4,
+            alt_rev: 4,
+            mean_qual: 36.0,
+            mean_mapq: 60.0,
+            sr: 8,
+            sp: 0,
+            normal_dp: 50,
+            normal_vd: 0,
+            normal_ref_fwd: 25,
+            normal_ref_rev: 25,
+            normal_alt_fwd: 0,
+            normal_alt_rev: 0,
+            normal_mean_qual: 0.0,
+            normal_mean_mapq: 0.0,
+            normal_sr: 0,
+            normal_sp: 0,
+            qual: 120.0,
+            plat_stats: None,
+        };
+        let mk_ev = |s1: PendingBndSide, s2: PendingBndSide| PendingBndEvent {
+            bp1: s1,
+            bp2: s2,
+            imprecise: false,
+            tumor_dp_mols: 0,
+            filter: "PASS".to_string(),
+            status: "StrongSomatic".to_string(),
+        };
+        let cfg = Config {
+            sv_mode: SvMode::Full,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let empty_graph = GlobalSvGraph::new();
+        let empty_polya = BTreeSet::new();
+
+        // 1. Dispersed same-class LINE donors on chr4 and chr12 -> collapse to <INS> with rmsk_class="LINE".
+        let mut dispersed = vec![
+            mk_ev(
+                mk_side(0, "chr10", 50_000, BndOrientation::PlusPlus),
+                mk_side(1, "chr4", 5_000, BndOrientation::PlusPlus),
+            ),
+            mk_ev(
+                mk_side(0, "chr10", 50_005, BndOrientation::MinusMinus),
+                mk_side(2, "chr12", 2_000, BndOrientation::MinusMinus),
+            ),
+        ];
+        let ins = collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut dispersed,
+            &empty_polya,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &contigs,
+            Some(&tracks),
+            &cfg,
+        );
+        assert_eq!(ins.len(), 1);
+        assert_eq!(ins[0].rmsk_class.as_deref(), Some("LINE"));
+        assert!(dispersed.is_empty());
+
+        // 2. Balanced reciprocal translocation (same donor chr4:5000 / 5001 inside LINE) -> preserved as BNDs.
+        let mut reciprocal = vec![
+            mk_ev(
+                mk_side(0, "chr10", 50_000, BndOrientation::PlusPlus),
+                mk_side(1, "chr4", 5_000, BndOrientation::PlusPlus),
+            ),
+            mk_ev(
+                mk_side(0, "chr10", 50_001, BndOrientation::MinusMinus),
+                mk_side(1, "chr4", 5_001, BndOrientation::MinusMinus),
+            ),
+        ];
+        let ins_recip = collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut reciprocal,
+            &empty_polya,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &contigs,
+            Some(&tracks),
+            &cfg,
+        );
+        assert!(
+            ins_recip.is_empty(),
+            "reciprocal translocation must NOT collapse"
+        );
+        assert_eq!(reciprocal.len(), 2);
+
+        // 3. Cross-family donors (chr4 LINE + chr12 SINE) -> preserved as BNDs.
+        let mut cross_fam = vec![
+            mk_ev(
+                mk_side(0, "chr10", 50_000, BndOrientation::PlusPlus),
+                mk_side(1, "chr4", 5_000, BndOrientation::PlusPlus),
+            ),
+            mk_ev(
+                mk_side(0, "chr10", 50_005, BndOrientation::MinusMinus),
+                mk_side(2, "chr12", 9_000, BndOrientation::MinusMinus),
+            ),
+        ];
+        let ins_cross = collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut cross_fam,
+            &empty_polya,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &contigs,
+            Some(&tracks),
+            &cfg,
+        );
+        assert!(
+            ins_cross.is_empty(),
+            "cross-family LINE+SINE must NOT collapse"
+        );
+        assert_eq!(cross_fam.len(), 2);
+
+        // 4. Same-chr 20 kbp donor deletion inside LINE -> preserved as BNDs (unbalanced translocation guard).
+        let same_chr_bed = dir.path().join("rmsk_LINE_samechr.bed");
+        std::fs::write(&same_chr_bed, "chr4\t4900\t6000\nchr4\t24900\t26000\n").unwrap();
+        let sc_tracks = crate::sv_tracks::SvTracks::load(
+            None,
+            None,
+            &[same_chr_bed.to_str().unwrap().to_string()],
+            None,
+            true,
+        )
+        .unwrap();
+        let mut same_chr_del = vec![
+            mk_ev(
+                mk_side(0, "chr10", 50_000, BndOrientation::PlusPlus),
+                mk_side(1, "chr4", 5_000, BndOrientation::PlusPlus),
+            ),
+            mk_ev(
+                mk_side(0, "chr10", 50_005, BndOrientation::MinusMinus),
+                mk_side(1, "chr4", 25_000, BndOrientation::MinusMinus),
+            ),
+        ];
+        assert!(collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut same_chr_del,
+            &empty_polya,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &contigs,
+            Some(&sc_tracks),
+            &cfg,
+        )
+        .is_empty());
+
+        // 5. Intra-chromosomal rearrangement near one donor blocks M-RMSK collapse.
+        let mut donor_rearr = vec![
+            mk_ev(
+                mk_side(0, "chr10", 50_000, BndOrientation::PlusPlus),
+                mk_side(1, "chr4", 5_000, BndOrientation::PlusPlus),
+            ),
+            mk_ev(
+                mk_side(0, "chr10", 50_005, BndOrientation::MinusMinus),
+                mk_side(2, "chr12", 2_000, BndOrientation::MinusMinus),
+            ),
+            mk_ev(
+                mk_side(1, "chr4", 5_100, BndOrientation::PlusMinus),
+                mk_side(1, "chr4", 9_100, BndOrientation::MinusPlus),
+            ),
+        ];
+        assert!(collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut donor_rearr,
+            &empty_polya,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &contigs,
+            Some(&tracks),
+            &cfg,
+        )
+        .is_empty());
+
+        // 6. Non-retrotransposon / fallback "Repeat" class never triggers M-RMSK.
+        let rep_bed = dir.path().join("custom_unknown.bed");
+        std::fs::write(&rep_bed, "chr4\t4900\t6000\nchr12\t1900\t3000\n").unwrap();
+        let rep_tracks = crate::sv_tracks::SvTracks::load(
+            None,
+            None,
+            &[rep_bed.to_str().unwrap().to_string()],
+            None,
+            true,
+        )
+        .unwrap();
+        let mut repeat_ev = vec![
+            mk_ev(
+                mk_side(0, "chr10", 50_000, BndOrientation::PlusPlus),
+                mk_side(1, "chr4", 5_000, BndOrientation::PlusPlus),
+            ),
+            mk_ev(
+                mk_side(0, "chr10", 50_005, BndOrientation::MinusMinus),
+                mk_side(2, "chr12", 2_000, BndOrientation::MinusMinus),
+            ),
+        ];
+        assert!(collapse_templated_mei_shadow_bnds(
+            &empty_graph,
+            &mut repeat_ev,
+            &empty_polya,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            true,
+            &contigs,
+            Some(&rep_tracks),
+            &cfg,
+        )
+        .is_empty());
     }
 }

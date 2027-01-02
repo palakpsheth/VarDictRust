@@ -3132,6 +3132,7 @@ pub struct LongReadCluster {
     end_pos_sum: u64,
     sv_len_sum: u64,
     obs_count: u64,
+    seed_pos: Pos1,
     tumor_seen: BTreeMap<u64, DedupObsMeta>,
     normal_seen: BTreeMap<u64, DedupObsMeta>,
     poa_reads: BTreeMap<PoaReservoirKey, RetainedPoaEntry>,
@@ -3157,6 +3158,7 @@ impl LongReadCluster {
             end_pos_sum: 0,
             sv_len_sum: 0,
             obs_count: 0,
+            seed_pos: obs.pos,
             tumor_seen: BTreeMap::new(),
             normal_seen: BTreeMap::new(),
             poa_reads: BTreeMap::new(),
@@ -3431,6 +3433,7 @@ fn find_best_matching_cluster(
     obs: &LongReadSvObs,
     pos_tol_bp: u32,
     min_len_ratio: f64,
+    trf_intervals: Option<&[(u32, u32)]>,
 ) -> Option<usize> {
     let mut best_idx: Option<usize> = None;
     let mut best_key: (u32, u32, usize) = (u32::MAX, u32::MAX, usize::MAX);
@@ -3440,7 +3443,10 @@ fn find_best_matching_cluster(
             continue;
         }
         let pos_diff = cl.anchor_pos.0.abs_diff(obs.pos.0);
-        if pos_diff > pos_tol_bp {
+        let in_same_trf = trf_intervals.is_some_and(|trf| {
+            crate::sv_tracks::same_trf_cluster_interval(trf, cl.seed_pos.0, obs.pos.0)
+        });
+        if pos_diff > pos_tol_bp && !in_same_trf {
             continue;
         }
         if !sv_lengths_match_ratio(cl.mean_sv_len, obs.sv_len, min_len_ratio) {
@@ -3485,6 +3491,27 @@ pub fn cluster_long_read_sv_obs(
     min_len_ratio: f64,
     high_qual_threshold: u8,
 ) -> Result<Vec<LongReadCluster>, VardictError> {
+    cluster_long_read_sv_obs_with_trf(
+        observations,
+        pos_tol_bp,
+        min_len_ratio,
+        high_qual_threshold,
+        None,
+    )
+}
+
+/// Clusters a batch of [`LongReadSvObs`] records with optional repeat-bounded tandem-repeat
+/// intervals (`<= 10 kbp`, `#241`).
+///
+/// # Errors
+/// Returns [`VardictError::Parse`] if `min_len_ratio` is not in `(0.0, 1.0]`.
+pub fn cluster_long_read_sv_obs_with_trf(
+    observations: &[LongReadSvObs],
+    pos_tol_bp: u32,
+    min_len_ratio: f64,
+    high_qual_threshold: u8,
+    trf_intervals: Option<&[(u32, u32)]>,
+) -> Result<Vec<LongReadCluster>, VardictError> {
     if !min_len_ratio.is_finite() || min_len_ratio <= 0.0 || min_len_ratio > 1.0 {
         return Err(VardictError::Parse(format!(
             "cluster_long_read_sv_obs: min_len_ratio must be in (0.0, 1.0] (got {min_len_ratio})"
@@ -3518,7 +3545,13 @@ pub fn cluster_long_read_sv_obs(
         let Some(obs) = observations.get(idx) else {
             continue;
         };
-        let c_idx = match find_best_matching_cluster(&clusters, obs, pos_tol_bp, min_len_ratio) {
+        let c_idx = match find_best_matching_cluster(
+            &clusters,
+            obs,
+            pos_tol_bp,
+            min_len_ratio,
+            trf_intervals,
+        ) {
             Some(existing) => existing,
             None => {
                 if clusters.len() >= MAX_LONG_READ_CLUSTERS {
@@ -3892,6 +3925,7 @@ pub struct LongReadSvCollector {
     read_spans: BTreeMap<SpanReservoirKey, LongReadSpan>,
     used_tile_bytes: usize,
     stats: LongReadCollectorStats,
+    sv_tracks: Option<std::sync::Arc<crate::sv_tracks::SvTracks>>,
 }
 
 impl Clone for LongReadSvCollector {
@@ -3905,6 +3939,7 @@ impl Clone for LongReadSvCollector {
             read_spans: self.read_spans.clone(),
             used_tile_bytes: 0,
             stats: self.stats,
+            sv_tracks: self.sv_tracks.clone(),
         };
         cloned.used_tile_bytes = cloned.recompute_tile_bytes();
         cloned
@@ -3945,7 +3980,19 @@ impl LongReadSvCollector {
             read_spans: BTreeMap::new(),
             used_tile_bytes: 0,
             stats: LongReadCollectorStats::default(),
+            sv_tracks: None,
         })
+    }
+
+    /// Attach shared opt-in [`crate::sv_tracks::SvTracks`] for repeat-bounded tandem-repeat
+    /// clustering (`#241`).
+    #[must_use]
+    pub fn with_sv_tracks(
+        mut self,
+        sv_tracks: Option<std::sync::Arc<crate::sv_tracks::SvTracks>>,
+    ) -> Self {
+        self.sv_tracks = sv_tracks;
+        self
     }
 
     /// Reference contig name owned by this collector.
@@ -4251,11 +4298,16 @@ impl LongReadSvCollector {
     fn ingest_sv_observation(&mut self, obs: LongReadSvObs) {
         self.stats.sv_obs_seen = self.stats.sv_obs_seen.saturating_add(1);
 
+        let trf_intervals = self
+            .sv_tracks
+            .as_deref()
+            .and_then(|t| t.trf_intervals_for_chr(&self.chr));
         let c_idx = match find_best_matching_cluster(
             &self.clusters,
             &obs,
             self.config.cluster_pos_tol_bp,
             self.config.cluster_min_len_ratio,
+            trf_intervals,
         ) {
             Some(existing) => existing,
             None => {
@@ -4634,15 +4686,22 @@ impl LongReadSvCollector {
             platform,
         );
 
-        let capture_lo = self
+        let raw_capture_lo = self
             .tile_start
             .0
             .saturating_sub(self.config.cluster_pos_tol_bp)
             .max(1);
-        let capture_hi = self
+        let raw_capture_hi = self
             .tile_end
             .0
             .saturating_add(self.config.cluster_pos_tol_bp);
+        let (capture_lo, capture_hi) = self
+            .sv_tracks
+            .as_deref()
+            .and_then(|t| t.trf_intervals_for_chr(&self.chr))
+            .map_or((raw_capture_lo, raw_capture_hi), |trf| {
+                crate::sv_tracks::expand_capture_bounds_for_trf(trf, raw_capture_lo, raw_capture_hi)
+            });
 
         let mut sv_events_recorded = 0u32;
         for obs in obs_list {
@@ -6796,5 +6855,67 @@ mod tests {
         assert_eq!(dp_capped_cons.reads_capped_by_nodes, 2);
         assert_eq!(dp_capped_cons.reads_band_skipped, 0);
         assert_eq!(dp_capped_cons.total_reads_dropped(), 2);
+    }
+
+    /// Pure interval-geometry test (zero DNA sequences) verifying repeat-bounded clustering
+    /// (`<= MAX_TRF_CLUSTER_SPAN_BP = 10,000 bp`) merges shifted observations inside one short TRF
+    /// block while keeping observations outside or inside giant `> 10 kbp` repeats separate.
+    #[test]
+    fn cluster_long_read_sv_obs_with_trf_bounds_repeat_merging() {
+        let mk_obs = |pos: u32, hash: u64| LongReadSvObs {
+            kind: LongReadSvKind::Insertion,
+            pos: Pos1(pos),
+            end_pos: Pos1(pos),
+            sv_len: 120,
+            color: SampleColor::Tumor,
+            qname_hash: hash,
+            is_rev: false,
+            mapq: 60,
+            mean_qual_x1000: 30_000,
+            min_dist_from_read_end: 500,
+            left_flank_bp: 125,
+            right_flank_bp: 125,
+            hp: 0,
+            ps: 0,
+            platform: None,
+            ref_window_start: Pos1(pos.saturating_sub(125)),
+            ref_window_end: Pos1(pos.saturating_add(125)),
+            payload: LongReadPoaPayload::Explicit {
+                seq: Box::new([]),
+                qual_raw: Box::new([]),
+            },
+        };
+        // 300 bp apart (> default pos_tol_bp = 150) inside [1000, 2000] (span = 1000 <= 10 kb).
+        let in_trf = [mk_obs(1_200, 1), mk_obs(1_500, 2)];
+        assert_eq!(
+            cluster_long_read_sv_obs(&in_trf, 150, 0.70, 20)
+                .unwrap()
+                .len(),
+            2
+        );
+        let trf_small = [(1_000u32, 2_000u32)];
+        assert_eq!(
+            cluster_long_read_sv_obs_with_trf(&in_trf, 150, 0.70, 20, Some(&trf_small))
+                .unwrap()
+                .len(),
+            1
+        );
+        // Outside TRF -> stays separate.
+        let out_trf = [mk_obs(3_200, 3), mk_obs(3_500, 4)];
+        assert_eq!(
+            cluster_long_read_sv_obs_with_trf(&out_trf, 150, 0.70, 20, Some(&trf_small))
+                .unwrap()
+                .len(),
+            2
+        );
+        // Inside giant 20 kbp repeat (> MAX_TRF_CLUSTER_SPAN_BP = 10_000) -> stays separate.
+        let trf_giant = [(10_000u32, 30_000u32)];
+        let in_giant = [mk_obs(11_200, 5), mk_obs(11_500, 6)];
+        assert_eq!(
+            cluster_long_read_sv_obs_with_trf(&in_giant, 150, 0.70, 20, Some(&trf_giant))
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

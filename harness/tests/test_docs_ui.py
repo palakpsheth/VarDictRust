@@ -1655,7 +1655,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 99 CLI flags across 7 groups, 68 CompatProfile switches, --compat=v1.3, --input, --hotspot, --orientation-bias, --noise-model, --methylation, --sv, --preset somatic|hifi|ont|ultima, and fgumi docs."""
+        """Verify 102 CLI flags across 7 groups, 68 CompatProfile switches, --compat=v1.3, --input, --hotspot, --orientation-bias, --noise-model, --methylation, --sv, --sv-tandem-repeats, --sv-blacklist, --sv-rmsk, --preset somatic|hifi|ont|ultima, and fgumi docs."""
         cfg_src = (
             REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs"
         ).read_text(encoding="utf-8")
@@ -1702,8 +1702,8 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         ]
         self.assertEqual(
             len(flag_rows),
-            99,
-            f"Expected 99 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}",
+            102,
+            f"Expected 102 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}",
         )
         self.assertIn("`--input`", cli_sec)
         self.assertIn(

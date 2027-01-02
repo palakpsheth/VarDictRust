@@ -829,8 +829,8 @@ mod tests {
         assert!(saw_hotspot, "missing --hotspot on Cli");
         assert!(saw_sv, "missing --sv on Cli");
         assert_eq!(
-            non_pos, 98,
-            "expected 98 non-positional CLI flags + 1 positional BED = 99"
+            non_pos, 101,
+            "expected 101 non-positional CLI flags + 1 positional BED = 102"
         );
 
         let mut man_buf = Vec::new();
