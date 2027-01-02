@@ -392,8 +392,8 @@ macro_rules! count {
 /// example loci retained per evidence-limiting `--sv` cap category in [`SvCapTelemetry`].
 pub const MAX_SV_CAP_EXAMPLE_LOCI: usize = 3;
 
-/// Total number of evidence-limiting `--sv` / auxiliary-tag resource cap categories.
-pub const NUM_SV_EVIDENCE_CAPS: usize = 21;
+/// Total number of evidence-limiting `--sv` / auxiliary-tag / audit resource cap categories.
+pub const NUM_SV_EVIDENCE_CAPS: usize = 22;
 
 /// Evidence-limiting `--sv` resource cap categories tracked by [`SvCapTelemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -453,10 +453,12 @@ pub enum SvCapCategory {
     SvCollectorOrSinkEvicted = 19,
     /// Legacy `sv.rs` remote mate/endpoint re-scans skipped by the index collapsed-repeat sink guard (`Issue #229`, Switch `#64`).
     SinkGuardLegacyRescanWindows = 20,
+    /// Pre-VCF soft-filter audit records dropped after reaching `MAX_AUDIT_RECORDS_TOTAL = 200,000` (`Issue #185`, Switch `#67`).
+    PreVcfDropAuditCapped = 21,
 }
 
 impl SvCapCategory {
-    /// All 20 evidence-limiting resource cap categories in canonical index order.
+    /// All 22 evidence-limiting resource cap categories in canonical index order.
     pub const ALL: [Self; NUM_SV_EVIDENCE_CAPS] = [
         Self::SinkGuardLocalWindows,
         Self::SinkGuardPass2Windows,
@@ -479,6 +481,7 @@ impl SvCapCategory {
         Self::BamAuxTagOrOeaCapped,
         Self::SvCollectorOrSinkEvicted,
         Self::SinkGuardLegacyRescanWindows,
+        Self::PreVcfDropAuditCapped,
     ];
 
     /// Stable snake_case category key used in `stderr` warnings and `--stats-json` `"sv_caps"`.
@@ -507,6 +510,7 @@ impl SvCapCategory {
             Self::BamAuxTagOrOeaCapped => "bam_aux_tag_or_oea_capped",
             Self::SvCollectorOrSinkEvicted => "sv_collector_or_sink_evicted",
             Self::SinkGuardLegacyRescanWindows => "sink_guard_legacy_rescan_windows",
+            Self::PreVcfDropAuditCapped => "pre_vcf_drop_audit_capped",
         }
     }
 
@@ -554,10 +558,11 @@ impl SvCapCategory {
             Self::SinkGuardLegacyRescanWindows => {
                 "crai_sv_rescan_hard_skip_slices_1kb=64/bam_pass2_sink=dynamic"
             }
+            Self::PreVcfDropAuditCapped => "MAX_AUDIT_RECORDS_TOTAL=200000",
         }
     }
 
-    /// Numeric index into the 20-element [`SvCapTelemetry`] counter array.
+    /// Numeric index into the 22-element [`SvCapTelemetry`] counter array.
     #[inline(always)]
     #[must_use]
     pub const fn index(self) -> usize {
@@ -980,7 +985,7 @@ mod tests {
 
     #[test]
     fn sv_cap_telemetry_categories_smallest_loci_and_formatting() {
-        assert_eq!(NUM_SV_EVIDENCE_CAPS, 21);
+        assert_eq!(NUM_SV_EVIDENCE_CAPS, 22);
         assert_eq!(SvCapCategory::Pass2OffFastaPartnersSkipped.index(), 16);
         assert_eq!(
             SvCapCategory::Pass2OffFastaPartnersSkipped.name(),
@@ -993,6 +998,15 @@ mod tests {
         assert_eq!(
             SvCapCategory::SinkGuardLegacyRescanWindows.name(),
             "sink_guard_legacy_rescan_windows"
+        );
+        assert_eq!(SvCapCategory::PreVcfDropAuditCapped.index(), 21);
+        assert_eq!(
+            SvCapCategory::PreVcfDropAuditCapped.name(),
+            "pre_vcf_drop_audit_capped"
+        );
+        assert_eq!(
+            SvCapCategory::PreVcfDropAuditCapped.cap_limit_label(),
+            "MAX_AUDIT_RECORDS_TOTAL=200000"
         );
         for (idx, cat) in SvCapCategory::ALL.iter().copied().enumerate() {
             assert_eq!(cat.index(), idx);

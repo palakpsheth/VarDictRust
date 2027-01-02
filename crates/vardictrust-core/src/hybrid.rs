@@ -802,6 +802,21 @@ impl PlatformCounts {
     }
 
     #[inline]
+    pub fn ont_dp(&self) -> u32 {
+        self.dp_of(PlatformTag::Ont)
+    }
+
+    #[inline]
+    pub fn ont_vaf(&self) -> f64 {
+        let dp = self.ont_dp();
+        if dp == 0 {
+            0.0
+        } else {
+            f64::from(self.ont_vd()) / f64::from(dp)
+        }
+    }
+
+    #[inline]
     pub fn ultima_vd(&self) -> u32 {
         self.vd_of(PlatformTag::Ultima)
     }
@@ -1374,6 +1389,16 @@ const RULE_A_CONFIRM_MIN_SR_VAF: f64 = 0.15;
 const RULE_A_CONFIRM_MIN_SR_MQ: f64 = 25.0;
 const RULE_B_ONT_VETO_MIN_SR_DP: u32 = 15;
 const RULE_B_ONT_VETO_MIN_SR_MQ: f64 = 30.0;
+/// Maximum short-read ALT count (`<= 2` noise reads) for Rule B ONT-lifted indel veto.
+const RULE_B_ONT_LIFT_MAX_SR_VD: u32 = 2;
+/// Minimum ONT ALT count (`>= 3`) so single-read low-depth ONT spikes do not trigger Rule B lift veto.
+const RULE_B_ONT_LIFT_MIN_ONT_VD: u32 = 3;
+/// Short-read VAF ceiling (`< 0.035`) below default `wgs` `-f 0.05` (validated `0 TP / 20 FP` on HG002 `ilmn+ont`).
+const RULE_B_ONT_LIFT_MAX_SR_VAF: f64 = 0.035;
+/// Required ONT/SR VAF ratio (`>= 4.0x`) mirroring Rule C's RNA-lift ratio.
+const RULE_B_ONT_LIFT_RATIO: f64 = 4.0;
+/// Denominator floor (`0.005`) preventing tiny `sr_vaf` values from waiving the minimum ONT VAF (`>= 0.02`).
+const RULE_B_ONT_LIFT_MIN_SR_VAF_FLOOR: f64 = 0.005;
 const RULE_C_EDITING_MIN_DNA_DP: u32 = 20;
 const RULE_C_EDITING_MAX_DNA_VAF: f64 = 0.05;
 const RULE_C_SUBTHR_MIN_DNA_DP: u32 = 30;
@@ -1388,7 +1413,9 @@ const RULE_C_RNA_LIFT_RATIO: f64 = 4.0;
 ///   confirmed wildtype short-read coverage (`wt >= 10 && wt * 2 >= sr_dp`) when `ref_vd_populated`.
 /// - **Rule B (long-read lead on low-MAPQ / ONT-only veto):** `lr_vd > 0` suppresses unset default
 ///   `NM5.25`; `lr_vd >= 3` suppresses `pSTD` and lifts effective MAPQ when `lr_mean_alt_mq >= eff_mapq`.
-///   ONT-only calls with `sr_dp >= 15 && sr_mean_site_mq >= 30.0 && !is_hotspot` get `PlatformDiscordance`.
+///   ONT-only calls with `sr_dp >= 15 && sr_mean_site_mq >= 30.0 && !is_hotspot` get `PlatformDiscordance`,
+///   as do concrete indels lifted onto `<= 2` sub-threshold SR noise reads (`sr_vaf < eff_freq && sr_vaf < 0.035`,
+///   confirmed wildtype SR, `ont_vaf >= 4.0 * max(sr_vaf, 0.005)`, validated `0 TP / 20 FP` on HG002 `ilmn+ont`).
 /// - **Rule C (DNA+RNA expressed-allele support):** `dna_vd == 0 && rna_vd > 0`, canonical A-to-I editing,
 ///   or sub-threshold DNA lifted `>= 4x` by RNA triggers `RnaOnly`.
 pub fn evaluate_hybrid_arbitration(
@@ -1436,6 +1463,13 @@ pub fn evaluate_hybrid_arbitration(
         res.effective_gt_af_override = Some(stats.hifi_vaf());
     }
 
+    let sr_truly_wt = if stats.ref_vd_populated {
+        let wt = stats.sr_wt_vd();
+        wt >= RULE_A_MIN_WT_VD && wt.saturating_mul(2) >= sr_dp
+    } else {
+        true
+    };
+
     // Rule A: Short reads lead on homopolymer / tandem-repeat indels (only when SR actually
     // confirms wildtype reference rather than carrying a co-located/shifted representation).
     if plan.has_short_read_dna && (plan.has_long_read || plan.has_ultima) {
@@ -1447,12 +1481,6 @@ pub fn evaluate_hybrid_arbitration(
             && sr_dp >= RULE_A_MIN_SR_DP
             && sr_mq >= RULE_A_MIN_SR_MQ
         {
-            let sr_truly_wt = if stats.ref_vd_populated {
-                let wt = stats.sr_wt_vd();
-                wt >= RULE_A_MIN_WT_VD && wt.saturating_mul(2) >= sr_dp
-            } else {
-                true
-            };
             if sr_truly_wt
                 && (sr_vd == 0 || (sr_vd <= 1 && sr_vaf < RULE_A_VETO_MAX_SR_VAF))
                 && !(is_hotspot && sr_vd >= 1)
@@ -1468,7 +1496,8 @@ pub fn evaluate_hybrid_arbitration(
         }
     }
 
-    // Rule B: Long reads lead on low-MAPQ / NM / pSTD, and short reads veto clean ONT-only calls.
+    // Rule B: Long reads lead on low-MAPQ / NM / pSTD, and short reads veto clean ONT-only or
+    // ONT-lifted sub-threshold SR concrete indel noise calls.
     if plan.has_long_read && lr_vd > 0 {
         res.suppress_nm_filter = config.vcf_max_nm.is_none();
         if lr_vd >= 3 {
@@ -1479,9 +1508,24 @@ pub fn evaluate_hybrid_arbitration(
             }
         }
     }
+    let is_concrete_indel = !ref_allele.is_empty()
+        && !var_allele.is_empty()
+        && !ref_allele.starts_with('<')
+        && !var_allele.starts_with('<')
+        && !var_allele.contains(['[', ']'])
+        && ref_allele.len() != var_allele.len();
+    let ont_vaf = stats.ont_vaf();
+    let ont_lifted_subthreshold_sr_indel = is_concrete_indel
+        && stats.ref_vd_populated
+        && sr_truly_wt
+        && ont_vd >= RULE_B_ONT_LIFT_MIN_ONT_VD
+        && sr_vd <= RULE_B_ONT_LIFT_MAX_SR_VD
+        && sr_vaf < eff_freq
+        && sr_vaf < RULE_B_ONT_LIFT_MAX_SR_VAF
+        && ont_vaf >= RULE_B_ONT_LIFT_RATIO * sr_vaf.max(RULE_B_ONT_LIFT_MIN_SR_VAF_FLOOR);
     if plan.has_short_read_dna
         && ont_vd > 0
-        && sr_vd == 0
+        && (sr_vd == 0 || ont_lifted_subthreshold_sr_indel)
         && hifi_vd == 0
         && sr_dp >= RULE_B_ONT_VETO_MIN_SR_DP
         && sr_mq >= RULE_B_ONT_VETO_MIN_SR_MQ
@@ -1874,6 +1918,52 @@ mod tests {
             &plan_io, &st_ont, "C", "G", 1.0, 1, None, 0.18, 0.05, 20.0, 0.2, false, &cfg,
         );
         assert!(r_ont.filter_platform_discordance);
+
+        // Rule B (real-data provenance: HG002 `chr20:10018781 TG>T`, `ilmn:2/107`, `ont:5/51`,
+        // `mq=60`, `wt=105`, `eff_freq=0.05`): ONT-lifted sub-threshold SR concrete indel noise.
+        let mut st_ont_lift = PlatformCounts::default();
+        st_ont_lift.vd[PlatformTag::Ilmn.idx()] = 2;
+        st_ont_lift.dp[PlatformTag::Ilmn.idx()] = 107;
+        st_ont_lift.ref_vd[PlatformTag::Ilmn.idx()] = 105;
+        st_ont_lift.ref_vd_populated = true;
+        st_ont_lift.site_mq_sum[PlatformTag::Ilmn.idx()] = 107 * 60;
+        st_ont_lift.vd[PlatformTag::Ont.idx()] = 5;
+        st_ont_lift.dp[PlatformTag::Ont.idx()] = 51;
+        let eval_lift = |st: &PlatformCounts, r: &str, a: &str, ef: f64, hs: bool| {
+            evaluate_hybrid_arbitration(
+                &plan_io, st, r, a, 3.0, 1, None, 0.0563, ef, 20.0, 0.2, hs, &cfg,
+            )
+            .filter_platform_discordance
+        };
+        assert!(eval_lift(&st_ont_lift, "TG", "T", 0.05, false));
+        // Negative & boundary guards: eff_freq <= sr_vaf, sr_vaf == 0.035, SNV, symbolic SV, BND,
+        // hotspot, HiFi support, non-WT SR, unpopulated ref_vd, and low ont_vd (1 < 3).
+        assert!(!eval_lift(&st_ont_lift, "TG", "T", 0.01, false));
+        assert!(!eval_lift(&st_ont_lift, "TG", "T", 2.0 / 107.0, false));
+        let mut st_sr_edge = st_ont_lift.clone();
+        st_sr_edge.vd[PlatformTag::Ilmn.idx()] = 7;
+        st_sr_edge.dp[PlatformTag::Ilmn.idx()] = 200;
+        st_sr_edge.ref_vd[PlatformTag::Ilmn.idx()] = 193;
+        st_sr_edge.site_mq_sum[PlatformTag::Ilmn.idx()] = 200 * 60;
+        assert!(!eval_lift(&st_sr_edge, "TG", "T", 0.05, false));
+        assert!(!eval_lift(&st_ont_lift, "A", "T", 0.05, false));
+        assert!(!eval_lift(&st_ont_lift, "T", "<DEL>", 0.05, false));
+        assert!(!eval_lift(&st_ont_lift, "T", "T[chr2:100[", 0.05, false));
+        assert!(!eval_lift(&st_ont_lift, "TG", "T", 0.05, true));
+        let mut st_with_hifi = st_ont_lift.clone();
+        st_with_hifi.vd[PlatformTag::Hifi.idx()] = 2;
+        st_with_hifi.dp[PlatformTag::Hifi.idx()] = 20;
+        assert!(!eval_lift(&st_with_hifi, "TG", "T", 0.05, false));
+        let mut st_non_wt = st_ont_lift.clone();
+        st_non_wt.ref_vd[PlatformTag::Ilmn.idx()] = 20;
+        assert!(!eval_lift(&st_non_wt, "TG", "T", 0.05, false));
+        let mut st_unpop = st_ont_lift.clone();
+        st_unpop.ref_vd_populated = false;
+        assert!(!eval_lift(&st_unpop, "TG", "T", 0.05, false));
+        let mut st_low_ont = st_ont_lift.clone();
+        st_low_ont.vd[PlatformTag::Ont.idx()] = 1;
+        st_low_ont.dp[PlatformTag::Ont.idx()] = 4;
+        assert!(!eval_lift(&st_low_ont, "TG", "T", 0.05, false));
 
         // Homozygous 1/1 SR variant diluted by noisy ONT keeps effective_gt_af_override = Some(sr_vaf).
         let mut st_hom = PlatformCounts::default();

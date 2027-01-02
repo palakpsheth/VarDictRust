@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (1315 total:
-1009 core lib + 110 corpus_parity + 100 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 6 audit integration + 43 CLI bin + 42 CLI integration binary
+Verifies that all version-bearing files, workspace test counts (1322 total:
+1014 core lib + 110 corpus_parity + 101 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 6 audit integration + 43 CLI bin + 43 CLI integration binary
 tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
 SHA-256 manifests are synchronized for a target release version and phase.
 """
@@ -30,14 +30,14 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
 
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1315,
-    "core_lib": 1009,
+    "total_workspace": 1322,
+    "core_lib": 1014,
     "corpus_parity": 110,
-    "engine_behavior": 100,
+    "engine_behavior": 101,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
     "cli_bin": 43,
-    "cli_integration": 42,
+    "cli_integration": 43,
     "audit_integration": 6,
     "harness_self_tests": 43,
     "harness_self_tests_sh": 26,
@@ -409,7 +409,7 @@ EXPECTED_CLI_HEADINGS = (
     "7. Performance & Concurrency",
 )
 EXPECTED_CLI_FLAG_COUNT = 99
-EXPECTED_COMPAT_SWITCH_COUNT = 66
+EXPECTED_COMPAT_SWITCH_COUNT = 68
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
@@ -619,9 +619,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         errors,
     )
 
-    # 66-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, Switches 54-56, Switch 57, Switch 58, Switches 59-60, Switches 61-62, Switch 63, Switch 64, Switch 65, & Switch 66 synchronization across docs
+    # 68-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, Switches 54-56, Switch 57, Switch 58, Switches 59-60, Switches 61-62, Switch 63, Switch 64, Switch 65, Switch 66, & Switches 67-68 synchronization across docs
     stale_switch_tok = (
-        r"(?:`?(?:41|42|48|49|50|51|52|53|54|55|56|58|59|60|61|62|63|64|65)`?|`?(?:43|44|45|46|47)`?)"
+        r"(?:`?(?:41|42|48|49|50|51|52|53|54|55|56|58|59|60|61|62|63|64|65|66|67)`?|`?(?:43|44|45|46|47)`?)"
     )
     stale_41_switch_re = (
         rf"(?<![A-Za-z0-9_=–-]){stale_switch_tok}\s+(?:(?:shipped|independent)\s+)?`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
@@ -629,7 +629,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         rf"|\ball\s+\*{{0,2}}{stale_switch_tok}\*{{0,2}}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy|`?--compat=off`?)"
         rf"|\bactivates\s+{stale_switch_tok}\s+(?:verified|accuracy|correctness)"
         rf"|(?<![A-Za-z0-9_=–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
-        rf"|(?<![A-Za-z0-9_=–-])(?:1|54|58)\.\.=(?:58|59|60|61|62|63|64|65)\b(?!`?\s+trimmed\s+ASCII|`?,\s+long-read\s+cluster)"
+        rf"|(?<![A-Za-z0-9_=–-])(?:1|54|58)\.\.=(?:58|59|60|61|62|63|64|65|66|67)\b(?!`?\s+trimmed\s+ASCII|`?,\s+long-read\s+cluster)"
     )
     for compat_doc in (
         "ROADMAP.md",
@@ -660,6 +660,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             "sv_rescan_sink_guard",
             "homopolymer_indel_noise_model",
             "hybrid_multi_platform",
+            "soft_filter_pre_vcf_drops",
+            "orientation_bias_rc_deamination_coupling",
         ):
             require_regex(
                 repo_root,
@@ -1425,7 +1427,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 99-flag / 7-group, 66-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 99-flag / 7-group, 68-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
@@ -1833,8 +1835,8 @@ def check_bioconda_meta_surface(
         )
         if bioconda_ver_tuple >= (1, 3, 0):
             # The pinned recipe describes that release: v1.3.0 shipped 56
-            # switches; Switch 57 (Issue #220) starts with v1.3.1; Switches 58–66
-            # (Issues #240, #246, #231 Parts 1–2, #229, #232, & #261) start with v1.4.0.
+            # switches; Switch 57 (Issue #220) starts with v1.3.1; Switches 58–68
+            # (Issues #240, #246, #231 Parts 1–2, #229, #232, #261, #185, & #233) start with v1.4.0.
             expected_sw = (
                 EXPECTED_COMPAT_SWITCH_COUNT
                 if bioconda_ver_tuple >= (1, 4, 0)

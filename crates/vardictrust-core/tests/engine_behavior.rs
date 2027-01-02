@@ -11204,7 +11204,7 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 66);
+        assert_eq!(COMPAT_SWITCH_COUNT, 68);
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
@@ -15495,8 +15495,197 @@ mod vcf_all_alleles_and_compat_off {
             (fa66, p_ilmn, p_hifi)
         };
 
+        // Switch 68 (index 67, `orientation_bias_rc_deamination_coupling`):
+        // Real-data provenance: FDA SEQC2 `FFX_IL_T_24h_1` (`seqc2_ffpe_6983641` in
+        // `fixtures/v120/v120_real_loci.tsv.gz`, 471 bp `chr12:6983350-6983820`, 126 verbatim
+        // reads with F1R2-skewed `G>A` at local 292). Tile 25 verbatim forward copies (stride
+        // 500 bp) to build a strong `G>A` `F1R2` prior, plus 1 exact reverse-complement copy at
+        // offset 12,500 (converting `G>A` `F1R2` -> `C>T` `F2R1` at pos `12500 + 471 - 292 + 1 = 12680`)
+        // keeping all verbatim reads so uncoupled `C>T` has `pi_f2 << 0.30` while Switch #68
+        // couples `G>A` `pi_f1` onto `C>T` `pi_f2`.
+        let (fa67, bam67) = {
+            fn rc_byte(b: u8) -> u8 {
+                match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    b'a' => b't',
+                    b'c' => b'g',
+                    b'g' => b'c',
+                    b't' => b'a',
+                    _ => b'N',
+                }
+            }
+            fn parse_cigar_ops(cig: &str) -> Vec<(usize, char)> {
+                let mut ops = Vec::new();
+                let mut n = 0usize;
+                for ch in cig.bytes() {
+                    if ch.is_ascii_digit() {
+                        n = n * 10 + usize::from(ch - b'0');
+                    } else {
+                        ops.push((n, ch as char));
+                        n = 0;
+                    }
+                }
+                ops
+            }
+            fn cigar_ref_span(ops: &[(usize, char)]) -> usize {
+                ops.iter()
+                    .filter(|&&(_, op)| matches!(op, 'M' | 'D' | 'N' | '=' | 'X'))
+                    .map(|&(len, _)| len)
+                    .sum()
+            }
+            let loci = common::v120_real_loci();
+            let ffpe_ref = loci
+                .refs
+                .get("seqc2_ffpe_6983641")
+                .expect("seqc2_ffpe_6983641 ref");
+            let ffpe_sams = loci
+                .sam_groups
+                .get("seqc2_ffpe_6983641")
+                .expect("seqc2_ffpe_6983641 sams");
+            let wlen = ffpe_ref.seq.len();
+            let stride = 500usize;
+            let n_fwd = 25usize;
+            let rc_offset = n_fwd * stride;
+            let rc_ref: Vec<u8> = ffpe_ref.seq.iter().rev().map(|&b| rc_byte(b)).collect();
+            let mut cat_ref = Vec::with_capacity(rc_offset + stride);
+            for _ in 0..n_fwd {
+                cat_ref.extend_from_slice(&ffpe_ref.seq);
+                cat_ref.extend_from_slice(&ffpe_ref.seq[..(stride - wlen)]);
+            }
+            cat_ref.extend_from_slice(&rc_ref);
+            cat_ref.extend_from_slice(&rc_ref[..(stride - wlen)]);
+            let fa67 = write_multi_contig_fasta(dir.path(), "m_w68_rc", &[("chr12", &cat_ref)]);
+
+            let offset_g = ffpe_ref.start1 - 1;
+            let mut seen_rgs = std::collections::BTreeSet::new();
+            for line in ffpe_sams {
+                for tok in line.split('\t').skip(11) {
+                    if let Some(rg_id) = tok.strip_prefix("RG:Z:") {
+                        seen_rgs.insert(rg_id.to_string());
+                    }
+                }
+            }
+            let mut sam_text = format!(
+                "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr12\tLN:{}\n",
+                cat_ref.len()
+            );
+            for rg_id in &seen_rgs {
+                sam_text.push_str(&format!("@RG\tID:{rg_id}\tSM:FFX_IL_T_24h_1\n"));
+            }
+            let mut rows: Vec<(usize, String)> = Vec::with_capacity(ffpe_sams.len() * (n_fwd + 1));
+            for c_idx in 0..n_fwd {
+                let shift = c_idx * stride;
+                for line in ffpe_sams {
+                    let mut cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+                    cols[0] = format!("c{c_idx}_{}", cols[0]);
+                    let pos_g: usize = cols[3].parse().expect("SAM POS");
+                    let pos_local = pos_g - offset_g;
+                    let new_pos = shift + pos_local;
+                    cols[3] = new_pos.to_string();
+                    let pnext_g: usize = cols[7].parse().unwrap_or(0);
+                    if pnext_g > 0 {
+                        let pnext_local = pnext_g.saturating_sub(offset_g).clamp(1, wlen);
+                        cols[7] = (shift + pnext_local).to_string();
+                    }
+                    let rg_tok = cols
+                        .iter()
+                        .skip(11)
+                        .find(|t| t.starts_with("RG:Z:"))
+                        .cloned();
+                    cols.truncate(11);
+                    if let Some(rg) = rg_tok {
+                        cols.push(rg);
+                    }
+                    rows.push((new_pos, cols.join("\t")));
+                }
+            }
+            for line in ffpe_sams {
+                let mut cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+                let flag: u16 = cols[1].parse().expect("SAM flag");
+                let pos_g: usize = cols[3].parse().expect("SAM POS");
+                let pos_local = pos_g - offset_g;
+                let ops = parse_cigar_ops(&cols[5]);
+                let span = cigar_ref_span(&ops);
+                cols[0] = format!("rc_{}", cols[0]);
+                // Flip 0x10 (rev) and 0x20 (mate rev), preserving 0x40/0x80 (R1/R2) to map F1R2 <-> F2R1.
+                cols[1] = (flag ^ 0x30).to_string();
+                let pos_rc_local = wlen + 2 - pos_local - span;
+                let new_pos = rc_offset + pos_rc_local;
+                cols[3] = new_pos.to_string();
+                cols[5] = ops
+                    .iter()
+                    .rev()
+                    .map(|&(len, op)| format!("{len}{op}"))
+                    .collect::<String>();
+                let pnext_g: usize = cols[7].parse().unwrap_or(0);
+                if pnext_g > 0 {
+                    let pnext_local = pnext_g.saturating_sub(offset_g).clamp(1, wlen);
+                    let pnext_rc_local = (wlen + 1 - pnext_local).clamp(1, wlen);
+                    cols[7] = (rc_offset + pnext_rc_local).to_string();
+                }
+                let tlen: i32 = cols[8].parse().unwrap_or(0);
+                cols[8] = (-tlen).to_string();
+                cols[9] = cols[9].bytes().rev().map(|b| rc_byte(b) as char).collect();
+                cols[10] = cols[10].chars().rev().collect();
+                let rg_tok = cols
+                    .iter()
+                    .skip(11)
+                    .find(|t| t.starts_with("RG:Z:"))
+                    .cloned();
+                cols.truncate(11);
+                if let Some(rg) = rg_tok {
+                    cols.push(rg);
+                }
+                rows.push((new_pos, cols.join("\t")));
+            }
+            rows.sort_by_key(|(p, _)| *p);
+            for (_, r) in &rows {
+                sam_text.push_str(r);
+                sam_text.push('\n');
+            }
+            let mut sam_reader =
+                noodles::sam::io::Reader::new(std::io::Cursor::new(sam_text.into_bytes()));
+            let hd = sam_reader.read_header().expect("parse m_w68_rc header");
+            let bam67 = dir.path().join("m_w68_rc.bam");
+            let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(&bam67).unwrap());
+            let mut bw = noodles::bam::io::Writer::from(bgzf);
+            bw.write_alignment_header(&hd).unwrap();
+            let mut indexer = noodles::csi::binning_index::Indexer::<
+                noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+            >::new(14, 5)
+            .unwrap();
+            for res in sam_reader.record_bufs(&hd) {
+                let rec = res.expect("parse m_w68_rc record");
+                let vstart = bw.get_ref().virtual_position();
+                bw.write_alignment_record(&hd, &rec).unwrap();
+                let vend = bw.get_ref().virtual_position();
+                if let Some(s) = rec.alignment_start() {
+                    let span = rec.cigar().alignment_span().saturating_sub(1).max(1);
+                    let e = noodles::core::Position::new(s.get() + span).unwrap();
+                    indexer
+                        .add_record(
+                            Some((0, s, e, true)),
+                            noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                                vstart, vend,
+                            ),
+                        )
+                        .unwrap();
+                }
+            }
+            bw.try_finish().unwrap();
+            noodles::bam::bai::io::Writer::new(
+                std::fs::File::create(bam67.with_extension("bam.bai")).unwrap(),
+            )
+            .write_index(&indexer.build(1))
+            .unwrap();
+            (fa67, bam67)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 65 switches across the 4 laws!
+        // Exhaustively execute all 68 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u128 << COMPAT_SWITCH_COUNT) - 1;
@@ -16243,6 +16432,41 @@ mod vcf_all_alleles_and_compat_off {
                     realign: 0,
                     ..Config::default()
                 },
+                66 => {
+                    ensure_fastas_converted();
+                    let droot = data_root();
+                    Config {
+                        reference: droot
+                            .join("VarDictJava/testdata/fastas/hg19.fa")
+                            .to_string_lossy()
+                            .into_owned(),
+                        bam: droot
+                            .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DELSV3Happy.bam")
+                            .to_string_lossy()
+                            .into_owned(),
+                        sample: "S_W67".to_string(),
+                        sample_explicit: true,
+                        region: Some("chr20:5023101-5026046".to_string()),
+                        freq: 0.001,
+                        af_threshold: 0.001,
+                        min_reads: 2,
+                        ..Config::default()
+                    }
+                }
+                67 => Config {
+                    reference: fa67.to_string_lossy().into_owned(),
+                    bam: bam67.to_string_lossy().into_owned(),
+                    sample: "S_W68".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr12:1-13000".to_string()),
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    min_reads: 2,
+                    orientation_bias: Some(
+                        vardictrust_core::config::OrientationBiasConfig::learned(),
+                    ),
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -16684,6 +16908,42 @@ mod vcf_all_alleles_and_compat_off {
                                     && cols[7].contains("PLAT_SUP=ilmn:0/25,hifi:10/18")
                             })
                     }
+                    66 => {
+                        // Switch 67 retains clean post-realignment `is_good_var` hard-dropped
+                        // candidates (on real `Colo829.chr20.DELSV3Happy.bam`, `-f 0.001`) as soft
+                        // `FILTER=PreVcfDrop` (never `PASS`).
+                        vcf_s.contains("##FILTER=<ID=PreVcfDrop,")
+                            && rows.iter().any(|r| {
+                                let cols: Vec<&str> = r.split('\t').collect();
+                                cols.len() >= 7
+                                    && cols[6] != "PASS"
+                                    && cols[6].split(';').any(|f| f == "PreVcfDrop")
+                            })
+                    }
+                    67 => {
+                        // Switch 68 couples Watson-Crick `G>A` `F1R2` prior into `C>T` `F2R1`
+                        // (`pi_f2 >= 0.30`) and filters the reverse-complement `C>T` site at
+                        // `chr12:12680` as `OrientationBias`.
+                        let ct_f2 = vcf_s
+                            .lines()
+                            .find_map(|l| l.strip_prefix("##VarDictRustOrientationPrior="))
+                            .and_then(|hdr| {
+                                hdr.split(';').find_map(|kv| kv.strip_prefix("C>T="))
+                            })
+                            .and_then(|pair| pair.split_once(':'))
+                            .and_then(|(_, f2)| f2.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        ct_f2 >= 0.30
+                            && rows.iter().any(|r| {
+                                let cols: Vec<&str> = r.split('\t').collect();
+                                cols.len() >= 7
+                                    && cols[0] == "chr12"
+                                    && cols[1] == "12680"
+                                    && cols[3] == "C"
+                                    && cols[4] == "T"
+                                    && cols[6].split(';').any(|f| f == "OrientationBias")
+                            })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -17082,6 +17342,30 @@ mod vcf_all_alleles_and_compat_off {
                     vcf_v13.contains("##VarDictRustCompat=v1.3\n")
                         && !target_holds(&var_v13, &vcf_v13),
                     "{sw_label}: frozen COMPAT_V1_3 must remain free of hybrid headers/arbitration, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 66 {
+                const {
+                    assert!(!COMPAT_V1_3.soft_filter_pre_vcf_drops);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must omit PreVcfDrop header and rows, got:\n{vcf_v13}"
+                );
+            }
+
+            if i == 67 {
+                const {
+                    assert!(!COMPAT_V1_3.orientation_bias_rc_deamination_coupling);
+                }
+                let (var_v13, vcf_v13) = run_pair(COMPAT_V1_3);
+                assert!(
+                    vcf_v13.contains("##VarDictRustCompat=v1.3\n")
+                        && !target_holds(&var_v13, &vcf_v13),
+                    "{sw_label}: frozen COMPAT_V1_3 must keep C>T and G>A orientation priors uncoupled, got:\n{vcf_v13}"
                 );
             }
         }
@@ -35843,4 +36127,196 @@ fn hybrid_multi_platform_snv_indel_rna_and_sv_e2e() {
         mr_del.contains("hifi:8/14"),
         "realign=1 mixed-@RG homopolymer DEL lost hifi VD: {mr_del}"
     );
+}
+
+/// Real-data provenance:
+/// - Switch #67 (`soft_filter_pre_vcf_drops`):
+///   - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DELSV3Happy.bam`
+///     against `hg19.fa` (`chr20:5023101-5026046`, `-f 0.001`, natural `is_good_var` hard drop).
+///   - `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/HCC2218_BL_realigins.bam`
+///     and `HCC2218_C_realigins.bam` against `hg19.fa` (`chrX:7811670-7811868`, `-f 0.001`).
+/// - Switch #68 (`orientation_bias_rc_deamination_coupling`):
+///   - Empirical `C14-D1 24h` / `G>A` `F2R1` count profile `(229, 49, 0, 10)` coupled onto
+///     opposite-channel `C>T` `F1R2` `(82, 171, 6, 0)` (see `orientation.rs` unit test for full
+///     `SBS7` cancellation, swap equivariance, and `0.99` clamp verification).
+#[test]
+fn switch_67_soft_filter_pre_vcf_drops_and_switch_68_rc_deamination_coupling() {
+    use std::collections::BTreeSet;
+    use vardictrust_core::config::{
+        CompatProfile, COMPAT_OFF, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
+    };
+
+    ensure_fastas_converted();
+    let droot = data_root();
+    let fa_hg19 = droot
+        .join("VarDictJava/testdata/fastas/hg19.fa")
+        .to_string_lossy()
+        .into_owned();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let bam_colo = bam_dir
+        .join("Colo829.chr20.DELSV3Happy.bam")
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. Single-sample Switch #67 on real Colo829 locus (`chr20:5023101-5026046`, `-f 0.001`).
+    let run_cfg = |compat: CompatProfile, pileup: bool, pass_only: bool| {
+        run_core_vcf(&Config {
+            reference: fa_hg19.clone(),
+            bam: bam_colo.clone(),
+            sample: "Colo829".to_string(),
+            sample_explicit: true,
+            region: Some("chr20:5023101-5026046".to_string()),
+            freq: 0.001,
+            af_threshold: 0.001,
+            min_reads: 2,
+            pileup,
+            vcf_pass_only: pass_only,
+            compat,
+            ..Config::default()
+        })
+        .expect("run sw67 single config")
+    };
+
+    let only_67 = run_cfg(CompatProfile::only_switch(66).unwrap(), false, false);
+    let without_67 = run_cfg(CompatProfile::without_switch(66).unwrap(), false, false);
+    let v13 = run_cfg(COMPAT_V1_3, false, false);
+    let sw67_pileup = run_cfg(CompatProfile::only_switch(66).unwrap(), true, false);
+    let sw67_pass_only = run_cfg(CompatProfile::only_switch(66).unwrap(), false, true);
+
+    assert!(only_67.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!without_67.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!v13.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!sw67_pileup.contains("##FILTER=<ID=PreVcfDrop,"));
+    assert!(!sw67_pass_only.contains("##FILTER=<ID=PreVcfDrop,"));
+
+    let pass_keys = |vcf: &str| -> Vec<String> {
+        vcf.lines()
+            .filter(|l| !l.starts_with('#') && l.split('\t').nth(6) == Some("PASS"))
+            .map(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                cols[..5].join("\t")
+            })
+            .collect()
+    };
+    assert_eq!(
+        pass_keys(&only_67),
+        pass_keys(&run_cfg(COMPAT_VARDICTJAVA_1_8_3, false, false)),
+        "Switch #67 must keep PASS rows identical to baseline"
+    );
+    assert!(
+        only_67.lines().any(|l| !l.starts_with('#')
+            && l.split('\t')
+                .nth(6)
+                .is_some_and(|f| f != "PASS" && f.split(';').any(|x| x == "PreVcfDrop"))),
+        "expected at least one non-PASS PreVcfDrop row on Colo829.chr20.DELSV3Happy.bam in:\n{only_67}"
+    );
+    assert!(
+        !without_67
+            .lines()
+            .any(|l| !l.starts_with('#') && l.contains("PreVcfDrop")),
+        "without_switch(66) must emit zero PreVcfDrop rows"
+    );
+
+    // 2. Paired somatic Switch #67 on real HCC2218 pair (`chrX:7811670-7811868`, `-f 0.001`):
+    // verify zero shadow collision with primary rows and unchanged `.var` output.
+    let som_pair = format!(
+        "{}|{}",
+        bam_dir.join("HCC2218_BL_realigins.bam").display(),
+        bam_dir.join("HCC2218_C_realigins.bam").display()
+    );
+    let som_cfg = |compat: CompatProfile| Config {
+        reference: fa_hg19.clone(),
+        bam: som_pair.clone(),
+        sample: "HCC2218_BL|HCC2218_C".to_string(),
+        sample_explicit: true,
+        region: Some("chrX:7811670-7811868".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        min_reads: 2,
+        fisher: true,
+        compat,
+        ..Config::default()
+    };
+    let som_var_only = run_core_var(&som_cfg(CompatProfile::only_switch(66).unwrap())).unwrap();
+    let som_var_base = run_core_var(&som_cfg(COMPAT_VARDICTJAVA_1_8_3)).unwrap();
+    assert_eq!(som_var_only, som_var_base, "Switch #67 must not alter .var");
+    let som_vcf_off = run_core_vcf(&som_cfg(COMPAT_OFF)).unwrap();
+    let mut primary_keys: BTreeSet<String> = BTreeSet::new();
+    let mut pvd_keys: BTreeSet<String> = BTreeSet::new();
+    for line in som_vcf_off
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let key = format!("{}:{}:{}>{}", cols[0], cols[1], cols[3], cols[4]);
+        if cols[6].split(';').any(|f| f == "PreVcfDrop") {
+            assert_ne!(cols[6], "PASS");
+            assert!(
+                pvd_keys.insert(key.clone()),
+                "duplicate PreVcfDrop key {key}"
+            );
+        } else {
+            primary_keys.insert(key);
+        }
+    }
+    assert!(
+        !pvd_keys.is_empty(),
+        "expected >=1 paired somatic PreVcfDrop row on HCC2218 chrX:7811670-7811868"
+    );
+    assert!(
+        primary_keys.is_disjoint(&pvd_keys),
+        "PreVcfDrop must not shadow primary paired somatic rows: {:?}",
+        primary_keys.intersection(&pvd_keys).collect::<Vec<_>>()
+    );
+
+    // 3. Switch #68: RC-coupled C>T <-> G>A orientation-bias prior changes OBP/filter
+    // on an opposite-channel C>T F1R2 skew when G>A F2R1 carries the artifact signal.
+    let mut agg_rc = vardictrust_core::orientation::SampleOrientationAggregator::new();
+    for _ in 0..40 {
+        agg_rc.observe_snv(b'G', b'A', 229, 49, 0, 10, false);
+    }
+    let pr_uncoupled = agg_rc.fit_with_rc_deamination_coupling(
+        CompatProfile::without_switch(67)
+            .unwrap()
+            .orientation_bias_rc_deamination_coupling,
+    );
+    let pr_coupled = agg_rc.fit_with_rc_deamination_coupling(
+        CompatProfile::only_switch(67)
+            .unwrap()
+            .orientation_bias_rc_deamination_coupling,
+    );
+    let (_, fire_uncoupled) = vardictrust_core::orientation::evaluate_learned_obp(
+        &pr_uncoupled,
+        "C",
+        "T",
+        82,
+        171,
+        6,
+        0,
+        false,
+        0.05,
+        true,
+    );
+    let (obp_coupled, fire_coupled) = vardictrust_core::orientation::evaluate_learned_obp(
+        &pr_coupled,
+        "C",
+        "T",
+        82,
+        171,
+        6,
+        0,
+        false,
+        0.05,
+        true,
+    );
+    assert!(!fire_uncoupled);
+    assert!(
+        fire_coupled && obp_coupled < 0.05,
+        "Switch #68 must couple G>A F2R1 onto C>T F1R2 (obp={obp_coupled})"
+    );
+    const {
+        assert!(!COMPAT_V1_3.orientation_bias_rc_deamination_coupling);
+        assert!(COMPAT_OFF.orientation_bias_rc_deamination_coupling);
+    }
 }

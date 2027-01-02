@@ -1734,7 +1734,7 @@ class TestRepoAgentSkills(unittest.TestCase):
             mod.check_bioconda_meta_surface(fake_root, "1.3.1", bc_131_errs)
             self.assertEqual(bc_131_errs, [], f"Valid 1.3.1 meta.yaml rejected: {bc_131_errs}")
 
-            valid_140 = valid_131.replace("(57 switches)", "(66 switches)").replace(
+            valid_140 = valid_131.replace("(57 switches)", "(68 switches)").replace(
                 '{% set version = "1.3.1" %}', '{% set version = "1.4.0" %}'
             )
             (bc_dir / "meta.yaml").write_text(valid_140, encoding="utf-8")

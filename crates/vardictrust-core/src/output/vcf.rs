@@ -12,6 +12,22 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
+fn append_pre_vcf_drop_keeping_ampbias_last(cur: &str) -> String {
+    if cur.is_empty() || cur == "PASS" || cur == "." {
+        return "PreVcfDrop".to_string();
+    }
+    if cur.split(';').any(|tok| tok == "PreVcfDrop") {
+        return cur.to_string();
+    }
+    if cur == "AMPBIAS" {
+        return "PreVcfDrop;AMPBIAS".to_string();
+    }
+    if let Some(prefix) = cur.strip_suffix(";AMPBIAS") {
+        return format!("{prefix};PreVcfDrop;AMPBIAS");
+    }
+    format!("{cur};PreVcfDrop")
+}
+
 fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
     if config.preset.is_some()
         && config.compat.target == crate::config::CompatTarget::VardictJava183
@@ -1076,6 +1092,9 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
         for line in GRAPH_BND_FILTER_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.pre_vcf_drop_enabled() {
+        writeln!(w, "{}", crate::pre_vcf_audit::PRE_VCF_DROP_FILTER_HEADER)?;
     }
 
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(SINGLE_FORMAT_TAIL) {
@@ -2922,6 +2941,97 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     (filter_start, filter_end)
 }
 
+/// Format a rescued single-sample/amplicon `is_good_var` drop as a `FILTER=PreVcfDrop` VCF line (`Issue #185`, `Switch #67`).
+pub(crate) fn format_rescued_single_audit_line(
+    variant: &Variant,
+    region: &Region,
+    config: &Config,
+    amp: Option<(i32, i32, i32, bool)>,
+    learned_state: Option<&(crate::orientation::LearnedOrientationPriors, f64)>,
+) -> String {
+    if perl_row_skipped(&variant.ref_allele) || config.vcf_pass_only {
+        return String::new();
+    }
+    let thr = ValidThresholds::from_config(config);
+    let fisher = crate::stats::FisherExact::new_with_mode(
+        variant.ref_fwd_cov,
+        variant.ref_rev_cov,
+        variant.fwd,
+        variant.rev,
+        config.fisher,
+    );
+    let sbf = fisher.get_p_value();
+    let oddratio_str = fisher.odds_ratio_buf();
+    let pre_ob = config
+        .active_orientation_bias()
+        .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
+    let mut tag_scratch = VcfFloatTagScratch::new();
+    let mut filters = StackFilterList::new();
+    let (pre_cluster_non_amp_empty, has_ampbias) = collect_valid_filters_into(
+        &mut filters,
+        &mut tag_scratch,
+        variant,
+        config,
+        &thr,
+        None,
+        amp,
+        sbf,
+        oddratio_str.as_str(),
+        pre_ob,
+        pre_nm,
+    );
+    let mut scratch = String::with_capacity(256);
+    let (filter_start, filter_end) = format_vcf_record_with_filter(
+        &mut scratch,
+        variant,
+        region,
+        config,
+        thr.freq,
+        thr.gt_freq,
+        sbf,
+        oddratio_str.as_str(),
+        amp,
+        pre_ob,
+        pre_nm,
+        |out| filters.write_vcf_filter_field(out),
+    );
+    let type_snv = variant.var_type == "SNV";
+    let mut rec = SingleVcfRecord {
+        line: scratch,
+        filter_start,
+        filter_end,
+        start: variant.start_pos,
+        type_snv,
+        pre_cluster_non_amp_empty,
+        has_ampbias,
+        flags: pack_single_rec_flags(variant.is_hotspot, variant.duplex_cnt >= 1),
+    };
+    if let Some(&(ref prior, max_fdr)) = learned_state {
+        rec.patch_learned_orientation_bias(prior, max_fdr, config.compat.exact_binary_half_even);
+    }
+    rec.into_pre_vcf_drop_line()
+}
+
+/// Format a rescued paired tumor/normal `is_good_var` drop as a `FILTER=PreVcfDrop` VCF line (`Issue #185`, `Switch #67`).
+pub(crate) fn format_rescued_paired_audit_line(
+    sv: &crate::postprocess::somatic::SomaticVariant,
+    chr: &str,
+    config: &Config,
+    learned_state: Option<&(crate::orientation::LearnedOrientationPriors, f64)>,
+) -> String {
+    if perl_row_skipped(&sv.variant1.ref_allele) || config.vcf_pass_only {
+        return String::new();
+    }
+    let mut rec = format_paired_vcf_record(sv, chr, config);
+    if let Some(&(ref prior, max_fdr)) = learned_state {
+        rec.patch_learned_orientation_bias(prior, max_fdr, config.compat.exact_binary_half_even);
+    }
+    rec.into_pre_vcf_drop_line()
+}
+
 /// Write a variant call as a VCF record line into `buf` (cleared first).
 /// Byte-identical to [`format_vcf_record`]; the caller's buffer is reused
 /// across rows (one reserve, `clear()` per variant) instead of one temp
@@ -3319,6 +3429,17 @@ impl SingleVcfRecord {
             &mut self.filter_end,
             cluster_tag,
         );
+    }
+
+    pub(crate) fn into_pre_vcf_drop_line(mut self) -> String {
+        let next_flt = append_pre_vcf_drop_keeping_ampbias_last(self.filter_str());
+        replace_vcf_filter_span(
+            &mut self.line,
+            self.filter_start,
+            &mut self.filter_end,
+            &next_flt,
+        );
+        self.line
     }
 
     #[inline]
@@ -4148,6 +4269,9 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
+    if config.pre_vcf_drop_enabled() {
+        writeln!(w, "{}", crate::pre_vcf_audit::PRE_VCF_DROP_FILTER_HEADER)?;
+    }
 
     // ports var2vcf_paired.pl:94-112
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(PAIRED_FORMAT_TAIL) {
@@ -4250,6 +4374,17 @@ impl PairedVcfRecord {
             &mut self.filter_end,
             cluster_tag,
         );
+    }
+
+    pub(crate) fn into_pre_vcf_drop_line(mut self) -> String {
+        let next_flt = append_pre_vcf_drop_keeping_ampbias_last(self.filter_str());
+        replace_vcf_filter_span(
+            &mut self.line,
+            self.filter_start,
+            &mut self.filter_end,
+            &next_flt,
+        );
+        self.line
     }
 
     #[inline]

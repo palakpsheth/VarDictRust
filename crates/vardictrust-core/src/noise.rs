@@ -475,6 +475,7 @@ const fn classify_modality(preset: Option<WorkflowPreset>) -> NoiseModality {
         None
         | Some(
             WorkflowPreset::Wgs
+            | WorkflowPreset::Somatic
             | WorkflowPreset::Wes
             | WorkflowPreset::Amplicon
             | WorkflowPreset::Ctdna,
