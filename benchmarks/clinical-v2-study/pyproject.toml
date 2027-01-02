@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vardictrust-clinical-v2-study"
+version = "0.1.0"
+description = "Pre-v2.0.0 clinical validation study harness, 57-switch/97-flag engine introspector, and dynamic resource governor for VarDictRust"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "pysam",
+    "duckdb",
+    "pyarrow",
+    "scipy",
+    "scikit-learn",
+    "statsmodels",
+    "matplotlib",
+    "pillow",
+    "cairosvg",
+    "python-pptx",
+    "psycopg2-binary",
+    "hgvs",
+    "pyyaml",
+    "pytest",
+]
+
+[tool.uv]
+# hgvs declares `psycopg2` (source build requiring libpq/pg_config), while
+# `psycopg2-binary` already supplies the identical `psycopg2` runtime module
+# as a prebuilt wheel with zero native compilation.
+exclude-dependencies = ["psycopg2"]
+
+[tool.setuptools]
+packages = ["lib"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "../.."]
+testpaths = ["tests"]

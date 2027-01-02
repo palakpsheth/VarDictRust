@@ -1,0 +1,15 @@
+# Conflict-isolated Python 3.10 environment for CRISPResso2 (targeted primary/WT CRISPR comparator where no published allele table exists).
+# Target prefix: $STUDY_CACHE_DIR/conda-clair3
+# Bootstrap example (zero writes outside /mnt/media_backups):
+#   CONDA_PKGS_DIRS="$STUDY_CACHE_DIR/conda-pkgs" TMPDIR="$STUDY_CACHE_DIR/tmp" \
+#   HOME="$STUDY_CACHE_DIR/sandbox_home" /home/palak/miniconda3/bin/conda env create \
+#     -p "$STUDY_CACHE_DIR/conda-clair3" -f benchmarks/clinical-v2-study/env/study-clair3.yml
+# Reuses /home/palak/miniconda3/envs/{g4-tools,truvari-env}/bin read-only.
+name: study-clair3
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.10
+  - crispresso2

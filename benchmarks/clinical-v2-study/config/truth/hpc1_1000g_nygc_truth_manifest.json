@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "dataset_id": "HPC-1",
+  "donor_group_id": "1000G_NON_EUR_N3",
+  "purpose": "Non-EUR ancestry-equity germline accuracy benchmark (AFR + AMR) complementing GIAB Ashkenazi/Han/CEPH donors",
+  "reference_build": "GRCh38.d1.vd1",
+  "nygc_3202_s3_base": "https://1000genomes.s3.amazonaws.com/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV",
+  "nygc_3202_ebi_base": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV",
+  "chrom_vcf_template": "1kGP_high_coverage_Illumina.{chrom}.filtered.SNV_INDEL_SV_phased_panel.vcf.gz",
+  "samples": {
+    "NA19240": {
+      "ancestry": "AFR",
+      "population": "YRI",
+      "item_id": "P2_HPC1_AFR_NA19240_NA19240.final.cram",
+      "staged_truth_vcf_rel": "1000g_nygc/NA19240.GRCh38.nygc_phased.vcf.gz",
+      "staged_eval_bed_rel": "1000g_nygc/GRCh38_1000g_strict_mask.bed"
+    },
+    "HG00733": {
+      "ancestry": "AMR",
+      "population": "PUR",
+      "item_id": "P2_HPC1_AMR_HG00733_HG00733.final.cram",
+      "staged_truth_vcf_rel": "1000g_nygc/HG00733.GRCh38.nygc_phased.vcf.gz",
+      "staged_eval_bed_rel": "1000g_nygc/GRCh38_1000g_strict_mask.bed"
+    },
+    "HG02723": {
+      "ancestry": "AFR",
+      "population": "GWD",
+      "item_id": "P2_HPC1_AFR_HG02723_HG02723.final.cram",
+      "staged_truth_vcf_rel": "1000g_nygc/HG02723.GRCh38.nygc_phased.vcf.gz",
+      "staged_eval_bed_rel": "1000g_nygc/GRCh38_1000g_strict_mask.bed"
+    }
+  }
+}

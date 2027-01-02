@@ -51,6 +51,7 @@ EXCLUDED_DIRS = (
     "wiki/",
     "paper/templates/",
     "benchmarks/data/",
+    "benchmarks/clinical-v2-study/",
 )
 IGNORED_PREFIXES = EXCLUDED_DIRS
 

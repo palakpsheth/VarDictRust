@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "dataset_id": "C05-D1",
+  "donor_group_id": "CANARY_PRJNA417811",
+  "bioproject": "PRJNA417811",
+  "citation": "Doig et al., Canary: an atomic pipeline for clinical amplicon assays, BMC Bioinformatics 2017",
+  "truth_vcf_rel": "HG001_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+  "truth_bed_rel": "HG001_GRCh38_1_22_v4.2.1_benchmark.bed",
+  "empirical_verification": {
+    "verified_date": "2026-12-21",
+    "runs_checked": [
+      {"srr": "SRR6244725", "covered_intervals": 81, "hg001_in_intervals": 16, "snv_matched_ge15pct": 10},
+      {"srr": "SRR6244735", "covered_intervals": 78, "hg001_in_intervals": 16, "snv_matched_ge15pct": 10},
+      {"srr": "SRR6244745", "covered_intervals": 431, "hg001_in_intervals": 104, "snv_matched_ge15pct": 55}
+    ],
+    "note": "Real staged Canary PRJNA417811 myeloid amplicon CRAMs empirically match NIST GIAB HG001 (NA12878) v4.2.1 truth genotypes across covered target intervals."
+  }
+}
